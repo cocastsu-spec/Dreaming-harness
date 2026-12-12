@@ -54,7 +54,7 @@ it.effect("publishes only the proven staging branch, candidate and ordered accep
     };
     // The accepted merge order differs from both the graph and the canonical completion manifest.
     const acceptedHeads = ["two", "one"].map(pinFor);
-    const requiredTasks = ["one", "two", "stage"];
+    const requiredTasks = ["one", "two"];
     const taskIds = [...requiredTasks, "optional"];
     const graph = {
       projectId: "p",
@@ -76,21 +76,35 @@ it.effect("publishes only the proven staging branch, candidate and ordered accep
     const op = (id: string) =>
       sql`INSERT INTO slp_operations VALUES(${id},'p','m','owner','fixture',${id},'hash','{}')`;
     yield* sql`INSERT INTO slp_mission_graphs VALUES('p','m',1,'historical:m',${JSON.stringify(graph)})`;
-    for (const taskId of taskIds) {
+    const acceptTask = Effect.fn(function* (taskId: string, graphVersion: number) {
       const pin = pinFor(taskId);
       const snapshot = { ...artifact, commit: pin.acceptedCommit };
       const reviewId = "review:" + taskId;
       yield* op(reviewId);
       yield* sql`INSERT INTO slp_tasks VALUES('p','m',${taskId},'first','ACCEPTED')`;
       yield* sql`INSERT INTO slp_attempts VALUES('p','m',${taskId},'first')`;
-      yield* sql`INSERT INTO slp_assignments VALUES(${"assignment:" + taskId},'p','m',${taskId},'first',${writer},'ws',0,1)`;
+      yield* sql`INSERT INTO slp_assignments VALUES(${"assignment:" + taskId},'p','m',${taskId},'first',${writer},${"ws:" + taskId},0,1)`;
       yield* sql`INSERT INTO slp_mission_review_attempts(project_id,mission_id,task_id,attempt_id,graph_version,base_commit,contract_version,criterion_version,assignment_id,engineer_id,workspace_ref,dependencies_json,handback_json,artifact_patch,review_id,review_decision_json,acceptance_json)
-      VALUES('p','m',${taskId},'first',1,${baseCommit},1,1,${"assignment:" + taskId},${writer},'ws','[]',
+      VALUES('p','m',${taskId},'first',${graphVersion},${baseCommit},1,1,${"assignment:" + taskId},${writer},${"ws:" + taskId},'[]',
       ${JSON.stringify({ commit: pin.acceptedCommit, artifact: snapshot, artifactDigest: pin.artifactDigest })},${patch},${reviewId},
       ${JSON.stringify({ verdict: "PASS", reviewId, reviewedCommit: pin.acceptedCommit, artifactDigest: pin.artifactDigest, applied: true })},
       ${JSON.stringify({ reviewId, acceptedCommit: pin.acceptedCommit, artifactDigest: pin.artifactDigest })})`;
-    }
-    yield* op("integration");
+    });
+    for (const taskId of taskIds) yield* acceptTask(taskId, 1);
+    const [lead] = yield* sql<{
+      id: string;
+    }>`SELECT actor_id AS id FROM slp_role_actors WHERE role='Lead'`;
+    const receipt = (operationId: string, action: string, intentId: string, attemptId: string) =>
+      JSON.stringify({
+        operationId,
+        action,
+        projectId: "p",
+        missionId: "m",
+        generation: 0,
+        actor: { role: "Lead", actorId: lead!.id, taskId: "stage", attemptId },
+        intentIds: [intentId],
+      });
+    yield* sql`INSERT INTO slp_operations VALUES('integration','p','m','owner','slp.integration.assign','integration','hash',${receipt("integration", "slp.integration.assign", "i", "first")})`;
     const assign = {
       schemaVersion: 1 as const,
       commandId: "cmd",
@@ -119,21 +133,110 @@ it.effect("publishes only the proven staging branch, candidate and ordered accep
       );
       assert.isEmpty(yield* sql`SELECT 1 FROM slp_integration_plans`);
     }
+    for (const taskId of taskIds) {
+      assert.isTrue(
+        (yield* Effect.flip(
+          projection.planIntegration(
+            { ...assign, target: { ...assign.target, taskId } },
+            "integration",
+          ),
+        )) instanceof Error,
+      );
+      assert.isEmpty(yield* sql`SELECT 1 FROM slp_task_lineages WHERE task_id=${taskId}`);
+    }
+    assert.isTrue(
+      (yield* Effect.flip(
+        projection.planIntegration(
+          {
+            ...assign,
+            target: { ...assign.target, taskId: "two" },
+            payload: { ...assign.payload, acceptedHeads: [pinFor("one")] },
+          },
+          "integration",
+        ),
+      )) instanceof Error,
+    );
+    assert.isEmpty(yield* sql`SELECT 1 FROM slp_integration_plans`);
     yield* projection.planIntegration(assign, "integration");
+    const stagedGraph = {
+      ...graph,
+      graphVersion: 2,
+      requiredTasks: [...requiredTasks, "stage"],
+      tasks: [...graph.tasks, { ...graph.tasks[0]!, taskId: "stage" }],
+    };
+    yield* sql`INSERT INTO slp_mission_graphs VALUES('p','m',2,'integration',${JSON.stringify(stagedGraph)})`;
+    yield* acceptTask("stage", 2);
     yield* op("complete");
     const manifest = {
       projectId: "p",
       missionId: "m",
       schemaVersion: 1,
-      graphVersion: 1,
-      requiredTasks: requiredTasks.map(pinFor),
+      graphVersion: 2,
+      requiredTasks: stagedGraph.requiredTasks.map(pinFor),
     };
     yield* sql`INSERT INTO slp_mission_completions VALUES('p','m','complete','{}',${JSON.stringify(manifest)})`;
     yield* sql`INSERT INTO slp_runtime_bindings(binding_id,project_id,mission_id,assignment_id,environment_id,thread_id,generation,grant_revision,account_use_grant_ref,resource_lease_ref)
     VALUES('b','p','m','assignment:stage','env','thread',0,1,'grant','lease')`;
-    const packet = JSON.stringify({ input: { launch: { workspace: { branch: "staging" } } } });
-    yield* sql`INSERT INTO slp_dispatch_intents(intent_id,operation_id,binding_id,project_id,mission_id,generation,action,state,thread_id,command_id,frozen_json,forward_payload_digest,available_at)
-    VALUES('i','integration','b','p','m',0,'start','ACCEPTED','thread','cmd',${packet},${slpProofDigest(packet)},'now')`;
+    const workspace = {
+      type: "existing_worktree",
+      branch: "staging",
+      worktreePath: "/fixture/stage",
+    };
+    yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,active_provider_thread_id,created_at,updated_at,payload_json,provider_instance_id)
+      VALUES('thread','p','stage','codex','approval-required','default','pt','now','now',${JSON.stringify(workspace)},'instance')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_provider_sessions(provider_session_id,thread_id,provider,status,updated_at,payload_json,provider_instance_id)
+      VALUES('provider-session','thread','codex','ready','now','{}','instance')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_provider_threads(provider_thread_id,thread_id,provider,provider_session_id,status,updated_at,payload_json,provider_instance_id)
+      VALUES('pt','thread','codex','provider-session','idle','now','{"nativeThreadRef":{"strength":"strong","nativeId":"native-thread"}}','instance')`;
+    const recordTurn = Effect.fn(function* (
+      intent: string,
+      operation: string,
+      ordinal: number,
+      source: string | null,
+    ) {
+      const run = "run:" + intent,
+        command = "cmd:" + intent,
+        message = "msg:" + intent,
+        turn = "turn:" + intent,
+        attempt = "native-attempt:" + intent;
+      const packet = JSON.stringify({
+        input: source ? { thread: "thread" } : { launch: { workspace } },
+        plan: {
+          bindingId: "b",
+          workspaceBase: baseCommit,
+          ...(source
+            ? {
+                revision: {
+                  sourceIntentId: source,
+                  engineerId: writer,
+                  assignmentId: "assignment:stage",
+                  taskId: "stage",
+                  workspaceRef: "ws:stage",
+                  commit: committed,
+                  nativeThreadId: "native-thread",
+                },
+              }
+            : {}),
+        },
+      });
+      yield* sql`INSERT INTO slp_dispatch_intents(intent_id,operation_id,binding_id,project_id,mission_id,generation,action,state,thread_id,command_id,message_id,source_intent_id,frozen_json,forward_payload_digest,available_at,native_receipt_ref,native_run_id)
+        VALUES(${intent},${operation},'b','p','m',0,${source ? "continue" : "start"},'ACCEPTED','thread',${command},${message},${source},${packet},${slpProofDigest(packet)},'now',${command},${run})`;
+      yield* sql`INSERT INTO slp_message_permits VALUES('thread',${message},${intent},'b','ENQUEUED')`;
+      yield* sql`INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,command_type,accepted_at,result_sequence,status)
+        VALUES(${command},'thread','thread',${source ? "message.dispatch" : "thread.create"},'now',${ordinal},'accepted')`;
+      yield* sql`INSERT INTO slp_turn_slots VALUES('p','m',0,${writer},'thread',${message},${run},'mcp-session','provider-session','instance','b','RELEASED',1)`;
+      yield* sql`INSERT INTO slp_role_launches VALUES(${writer},${run},'thread',0,1,'digest','developer',${operation},'mcp-session')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,provider_thread_id,status,requested_at,completed_at,payload_json)
+        VALUES(${run},'thread',${ordinal},'codex','instance','pt','completed','now','now',${JSON.stringify({ activeAttemptId: attempt, userMessageId: message })})`;
+      yield* sql`INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+        VALUES(${message},'thread',${run},'user',0,'now','now','{}')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_run_attempts(attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,provider_turn_id,status,payload_json,provider_instance_id)
+        VALUES(${attempt},'thread',${run},1,'node','codex','pt',${turn},'completed','{}','instance')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_provider_turns(provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,completed_at,payload_json)
+        VALUES(${turn},'thread','pt','node',${attempt},${ordinal},'completed','now',${JSON.stringify({ runAttemptId: attempt, nativeTurnRef: { strength: "strong", nativeId: turn } })})`;
+      yield* sql`UPDATE slp_runtime_bindings SET native_run_id=${run} WHERE binding_id='b'`;
+    });
+    yield* recordTurn("i", "integration", 1, null);
     const result = {
       taskId: "stage",
       attemptId: "first",
@@ -155,6 +258,35 @@ it.effect("publishes only the proven staging branch, candidate and ordered accep
       );
       assert.isUndefined(yield* projection.integration(target));
     }
+    const rejected = Effect.fn(function* (candidate: typeof result = result) {
+      const error = yield* Effect.flip(projection.saveIntegration(target, candidate, "complete"));
+      assert.propertyVal(error, "code", "STALE_EVIDENCE");
+      assert.isUndefined(yield* projection.integration(target));
+    });
+    for (const state of ["PREPARED", "REJECTED", "UNCERTAIN"]) {
+      yield* sql`UPDATE slp_dispatch_intents SET state=${state} WHERE intent_id='i'`;
+      yield* rejected();
+    }
+    yield* sql`UPDATE slp_dispatch_intents SET state='ACCEPTED' WHERE intent_id='i'`;
+    yield* op("ordinary");
+    yield* sql`UPDATE slp_dispatch_intents SET operation_id='ordinary' WHERE intent_id='i'`;
+    yield* rejected();
+    yield* sql`UPDATE slp_dispatch_intents SET operation_id='integration' WHERE intent_id='i'`;
+    yield* sql`UPDATE orchestration_command_receipts SET status='rejected' WHERE command_id='cmd:i'`;
+    yield* rejected();
+    yield* sql`UPDATE orchestration_command_receipts SET status='accepted' WHERE command_id='cmd:i'`;
+    yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json=${JSON.stringify({ ...workspace, worktreePath: "/source" })}`;
+    yield* rejected();
+    yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json=${JSON.stringify(workspace)}`;
+    yield* sql`UPDATE slp_mission_review_attempts SET workspace_ref='ws:stage' WHERE task_id='one'`;
+    yield* rejected();
+    yield* sql`UPDATE slp_mission_review_attempts SET workspace_ref='ws:one' WHERE task_id='one'`;
+    yield* sql`UPDATE slp_mission_review_attempts SET acceptance_json=json_set(acceptance_json,'$.acceptedCommit',${committed}) WHERE task_id='optional'`;
+    yield* rejected();
+    yield* sql`UPDATE slp_mission_review_attempts SET acceptance_json=json_set(acceptance_json,'$.acceptedCommit',${pinFor("optional").acceptedCommit}) WHERE task_id='optional'`;
+    yield* sql`UPDATE orchestration_v2_projection_provider_threads SET provider_session_id='unrelated-session' WHERE provider_thread_id='pt'`;
+    yield* rejected();
+    yield* sql`UPDATE orchestration_v2_projection_provider_threads SET provider_session_id='provider-session' WHERE provider_thread_id='pt'`;
     const incomplete = [pinFor("one")];
     // Simulate an incomplete older producer. Agreement between an incomplete plan and a result cannot authorize publication.
     yield* sql`UPDATE slp_integration_plans SET accepted_heads_json=${JSON.stringify(incomplete)}`;
@@ -179,6 +311,47 @@ it.effect("publishes only the proven staging branch, candidate and ordered accep
     yield* sql`UPDATE slp_mission_completions SET manifest_json=${JSON.stringify(manifest)}`;
     yield* projection.saveIntegration(target, result, "complete");
     assert.deepEqual(yield* projection.integration(target), result);
+
+    // Replay the fixture with a requested revision and its reviewed follow-up as the final attempt.
+    yield* sql`DELETE FROM slp_integration_results`;
+    yield* sql`INSERT INTO slp_attempts VALUES('p','m','stage','revised')`;
+    yield* sql`UPDATE slp_assignments SET attempt_id='revised' WHERE assignment_id='assignment:stage'`;
+    yield* sql`UPDATE slp_tasks SET current_attempt_id='revised' WHERE task_id='stage'`;
+    yield* sql`INSERT INTO slp_operations VALUES('revise','p','m','owner','slp.task.revise','revise','hash',${receipt("revise", "slp.task.revise", "i2", "first")})`;
+    yield* op("review:revised");
+    const revisedCommit = "d".repeat(40);
+    const revisedArtifact = { ...artifact, commit: revisedCommit };
+    const revisedDigest = slpProofDigest(JSON.stringify(revisedArtifact));
+    const revisedResult = {
+      ...result,
+      attemptId: "revised",
+      commit: revisedCommit,
+      artifactDigest: revisedDigest,
+    };
+    const revisedPin = {
+      ...pinFor("stage"),
+      attemptId: "revised",
+      acceptedCommit: revisedCommit,
+      artifactDigest: revisedDigest,
+    };
+    const revisedReview = "review:revised";
+    yield* sql`INSERT INTO slp_mission_review_attempts(project_id,mission_id,task_id,attempt_id,previous_attempt_id,graph_version,base_commit,
+      contract_version,criterion_version,assignment_id,engineer_id,workspace_ref,dependencies_json,revision_json,handback_json,artifact_patch,review_id,review_decision_json,acceptance_json)
+      VALUES('p','m','stage','revised','first',2,${baseCommit},1,1,'assignment:stage',${writer},'ws:stage','[]',
+        ${JSON.stringify({ operationId: "revise", leadId: lead!.id })},
+        ${JSON.stringify({ commit: revisedCommit, artifact: revisedArtifact, artifactDigest: revisedDigest })},${patch},${revisedReview},
+        ${JSON.stringify({ verdict: "PASS", reviewId: revisedReview, reviewedCommit: revisedCommit, artifactDigest: revisedDigest, applied: true })},
+        ${JSON.stringify({ reviewId: revisedReview, acceptedCommit: revisedCommit, artifactDigest: revisedDigest })})`;
+    yield* sql`UPDATE slp_mission_review_attempts SET acceptance_json=NULL,review_decision_json=json_set(review_decision_json,'$.verdict','REQUEST_CHANGES')
+      WHERE task_id='stage' AND attempt_id='first'`;
+    yield* sql`UPDATE slp_mission_completions SET manifest_json=${JSON.stringify({ ...manifest, requiredTasks: [pinFor("one"), pinFor("two"), revisedPin] })}`;
+    yield* rejected(revisedResult);
+    yield* recordTurn("i2", "revise", 2, "i");
+    yield* sql`UPDATE slp_mission_review_attempts SET previous_attempt_id=NULL WHERE task_id='stage' AND attempt_id='revised'`;
+    yield* rejected(revisedResult);
+    yield* sql`UPDATE slp_mission_review_attempts SET previous_attempt_id='first' WHERE task_id='stage' AND attempt_id='revised'`;
+    yield* projection.saveIntegration(target, revisedResult, "complete");
+    assert.deepEqual(yield* projection.integration(target), revisedResult);
   }).pipe(Effect.provide(layerMemory)),
 );
 

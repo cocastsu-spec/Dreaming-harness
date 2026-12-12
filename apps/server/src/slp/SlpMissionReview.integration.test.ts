@@ -483,6 +483,51 @@ it.effect(
         "codex",
       );
       const boundLead = yield* load("Lead", "thread:lead", target);
+      yield* sql`INSERT INTO slp_runtime_bindings(binding_id,project_id,mission_id,role_actor_id,environment_id,thread_id,generation,grant_revision,account_use_grant_ref,resource_lease_ref)
+        VALUES('lead-binding',${scope.projectId},${target.missionId},${id("Lead")},'environment:fixture','thread:lead',0,1,'lead-grant','lead-lease')`;
+      const leadSlot = (
+        actor: string,
+        message: string,
+      ) => sql`INSERT INTO slp_turn_slots VALUES(${scope.projectId},${target.missionId},0,${actor},'thread:lead',${message},
+        ${"run:" + message},'session:Lead','t3:lead','codex','lead-binding','ENQUEUING',1000)`;
+      assert.isTrue((yield* Effect.flip(leadSlot(id("Reviewer"), "wrong-lead"))) instanceof Error);
+      yield* leadSlot(id("Lead"), "lead");
+      const leadRuntime = (yield* ui.readMission(target)).runtime!;
+      assert.deepEqual(
+        leadRuntime.holders.map((h) => h.actorId),
+        [id("Lead")],
+      );
+      assert.equal(
+        leadRuntime.participants.find((a) => a.actorId === id("Lead"))?.status,
+        "ENQUEUING",
+      );
+      assert.isTrue(
+        (yield* Effect.flip(
+          sql`UPDATE slp_turn_slots SET actor_id=${id("Reviewer")} WHERE binding_id='lead-binding'`,
+        )) instanceof Error,
+      );
+      const rollback = yield* Effect.flip(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            // Read a pre-existing crossed row independently of the current writer constraint.
+            yield* sql`DROP TRIGGER slp_slot_owner_insert`;
+            yield* leadSlot(id("Reviewer"), "wrong-lead");
+            const recovered = (yield* ui.readMission(target)).runtime!;
+            assert.deepEqual(
+              recovered.holders.map((h) => h.actorId),
+              [id("Lead")],
+            );
+            assert.equal(
+              recovered.participants.find((p) => p.actorId === id("Reviewer"))?.status,
+              "UNASSIGNED",
+            );
+            assert.lengthOf(yield* sql`SELECT 1 FROM slp_turn_slots WHERE state='ENQUEUING'`, 2);
+            return yield* Effect.fail("rollback-fixture");
+          }),
+        ),
+      );
+      assert.equal(rollback, "rollback-fixture");
+      yield* sql`UPDATE slp_turn_slots SET state='RELEASED' WHERE binding_id='lead-binding'`;
       const pinnedGraph = {
         ...graph(),
         missionId: target.missionId,
@@ -568,7 +613,34 @@ it.effect(
         'run:Engineer','session:Engineer','provider-session','codex',${binding.bindingId},'ENQUEUING',1000)`;
       yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
         VALUES('run:Engineer',${binding.threadId},1,'codex','running','now','{}')`;
+      assert.isTrue(
+        (yield* Effect.flip(sql`INSERT INTO slp_turn_slots VALUES(${scope.projectId},${target.missionId},0,${id("Reviewer")},${binding.threadId},'wrong-engineer',
+        'run:wrong','session:Reviewer','provider-session','codex',${binding.bindingId},'ENQUEUING',1000)`)) instanceof
+          Error,
+      );
+      assert.isTrue(
+        (yield* Effect.flip(
+          sql`UPDATE slp_turn_slots SET actor_id=${id("Reviewer")} WHERE run_id='run:Engineer'`,
+        )) instanceof Error,
+      );
+      assert.isTrue(
+        (yield* Effect.flip(
+          sql`UPDATE slp_assignments SET engineer_id=${id("Reviewer")} WHERE assignment_id=${"assignment:" + taskA}`,
+        )) instanceof Error,
+      );
+      // Current affiliation can disappear while the physical slot is still reconciling.
+      yield* sql`UPDATE slp_role_actors SET thread_id=NULL WHERE actor_id=${id("Engineer")}`;
+      const unresolved = (yield* ui.readMission(target)).runtime!;
+      assert.isEmpty(unresolved.holders);
+      assert.isEmpty(unresolved.pausableWorkers);
+      assert.isFalse(unresolved.participants.some((a) => a.status === "ENQUEUING"));
+      assert.lengthOf(yield* sql`SELECT 1 FROM slp_turn_slots WHERE state='ENQUEUING'`, 1);
+      yield* sql`UPDATE slp_role_actors SET thread_id=${binding.threadId} WHERE actor_id=${id("Engineer")}`;
       let runtime = (yield* ui.readMission(target)).runtime!;
+      assert.deepEqual(
+        runtime.holders.map((h) => h.actorId),
+        [id("Engineer")],
+      );
       assert.equal(runtime.holders[0]?.effective?.runtimeMode, "approval-required");
       assert.equal(runtime.holders[0]?.effective?.model, "fixture");
       assert.isEmpty(runtime.pausableWorkers);

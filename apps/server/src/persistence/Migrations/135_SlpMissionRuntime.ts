@@ -53,6 +53,38 @@ export default Effect.gen(function* () {
     FOREIGN KEY(actor_id,project_id,mission_id) REFERENCES slp_role_actors(actor_id,project_id,mission_id),
     FOREIGN KEY(binding_id,project_id,mission_id,generation,thread_id) REFERENCES slp_runtime_bindings(binding_id,project_id,mission_id,generation,thread_id)
   )`;
+  // Legacy bindings name the Engineer through their assignment. New bindings can name the role directly.
+  yield* sql`CREATE VIEW slp_binding_slot_owners AS
+    SELECT b.binding_id,b.project_id,b.mission_id,b.generation,b.thread_id,b.assignment_id,a.actor_id
+    FROM slp_runtime_bindings b
+    LEFT JOIN slp_assignments w ON w.assignment_id=b.assignment_id AND w.project_id=b.project_id
+      AND w.mission_id=b.mission_id AND w.generation=b.generation
+    JOIN slp_role_actors a ON a.actor_id=COALESCE(b.role_actor_id,w.engineer_id)
+      AND a.project_id=b.project_id AND a.mission_id=b.mission_id
+    WHERE (b.assignment_id IS NULL OR w.assignment_id IS NOT NULL)
+      AND (b.role_actor_id IS NOT NULL OR a.role='Engineer')
+      AND (a.role<>'Engineer' OR (w.assignment_id IS NOT NULL AND w.engineer_id=a.actor_id))
+  `;
+  yield* sql`CREATE TRIGGER slp_slot_owner_insert BEFORE INSERT ON slp_turn_slots
+    WHEN NOT EXISTS(SELECT 1 FROM slp_binding_slot_owners o WHERE o.binding_id=NEW.binding_id AND o.actor_id=NEW.actor_id
+      AND o.project_id=NEW.project_id AND o.mission_id=NEW.mission_id AND o.generation=NEW.generation AND o.thread_id=NEW.thread_id)
+    BEGIN SELECT RAISE(ABORT,'Invalid native slot owner'); END`;
+  yield* sql`CREATE TRIGGER slp_slot_target_immutable BEFORE UPDATE OF actor_id,binding_id,thread_id,run_id,project_id,mission_id,generation,
+    message_id,mcp_session_id,provider_session_id,provider_instance_id ON slp_turn_slots
+    WHEN NEW.actor_id<>OLD.actor_id OR NEW.binding_id<>OLD.binding_id OR NEW.thread_id<>OLD.thread_id OR NEW.run_id<>OLD.run_id
+      OR NEW.project_id<>OLD.project_id OR NEW.mission_id<>OLD.mission_id OR NEW.generation<>OLD.generation
+      OR NEW.message_id<>OLD.message_id OR NEW.mcp_session_id<>OLD.mcp_session_id OR NEW.provider_session_id<>OLD.provider_session_id
+      OR NEW.provider_instance_id<>OLD.provider_instance_id
+    BEGIN SELECT RAISE(ABORT,'Native slot target is immutable'); END`;
+  yield* sql`CREATE TRIGGER slp_slot_binding_immutable BEFORE UPDATE OF assignment_id,role_actor_id ON slp_runtime_bindings
+    WHEN (NEW.assignment_id IS NOT OLD.assignment_id OR NEW.role_actor_id IS NOT OLD.role_actor_id)
+      AND EXISTS(SELECT 1 FROM slp_turn_slots WHERE binding_id=OLD.binding_id)
+    BEGIN SELECT RAISE(ABORT,'Native slot binding owner is immutable'); END`;
+  yield* sql`CREATE TRIGGER slp_slot_assignment_immutable BEFORE UPDATE OF engineer_id,project_id,mission_id,generation,task_id ON slp_assignments
+    WHEN (NEW.engineer_id<>OLD.engineer_id OR NEW.project_id<>OLD.project_id OR NEW.mission_id<>OLD.mission_id
+      OR NEW.generation<>OLD.generation OR NEW.task_id<>OLD.task_id) AND EXISTS(
+      SELECT 1 FROM slp_turn_slots s JOIN slp_runtime_bindings b USING(binding_id) WHERE b.assignment_id=OLD.assignment_id)
+    BEGIN SELECT RAISE(ABORT,'Native slot assignment owner is immutable'); END`;
   yield* sql`CREATE INDEX slp_turns_held ON slp_turn_slots(project_id,mission_id,generation) WHERE state<>'RELEASED'`;
   yield* sql`CREATE UNIQUE INDEX slp_turn_response_target ON slp_turn_slots(run_id,thread_id,provider_session_id,provider_instance_id,generation)`;
   yield* sql`CREATE TABLE slp_runtime_response_permits (
@@ -63,10 +95,51 @@ export default Effect.gen(function* () {
     FOREIGN KEY(run_id,thread_id,provider_session_id,provider_instance_id,generation)
       REFERENCES slp_turn_slots(run_id,thread_id,provider_session_id,provider_instance_id,generation)
   )`;
+  yield* sql`CREATE UNIQUE INDEX slp_integration_lineage_scope ON slp_task_lineages(task_lineage_id,project_id,mission_id,task_id)`;
+  // Historical admission proof uses immutable intent, T3 receipt, enqueue and native execution identities.
+  yield* sql`CREATE VIEW slp_completed_native_intents AS
+    SELECT i.*,s.actor_id AS actor_id,n.ordinal AS run_ordinal,s.provider_session_id AS slot_session,pt.provider_session_id AS current_session,
+      json_extract(pt.payload_json,'$.nativeThreadRef.nativeId') AS native_thread,
+      json_extract(t.payload_json,'$.branch') AS branch,json_extract(t.payload_json,'$.worktreePath') AS worktree
+    FROM slp_dispatch_intents i JOIN slp_message_permits permit ON permit.intent_id=i.intent_id AND permit.binding_id=i.binding_id
+      AND permit.message_id=i.message_id AND permit.thread_id=i.thread_id AND permit.enqueue_state='ENQUEUED'
+    JOIN orchestration_command_receipts cr ON cr.command_id=i.native_receipt_ref AND cr.aggregate_kind='thread'
+      AND cr.aggregate_id=i.thread_id AND cr.status='accepted'
+      AND ((i.action='start' AND cr.command_type='thread.create' AND cr.command_id=i.command_id)
+        OR (cr.command_type='message.dispatch' AND cr.command_id=COALESCE(i.related_command_id,i.command_id)))
+    JOIN slp_turn_slots s ON s.run_id=i.native_run_id AND s.thread_id=i.thread_id AND s.binding_id=i.binding_id
+      AND s.message_id=i.message_id AND s.generation=i.generation AND s.state='RELEASED'
+    JOIN slp_role_launches l ON l.run_id=s.run_id AND l.actor_id=s.actor_id AND l.thread_id=s.thread_id AND l.generation=s.generation
+      AND l.provider_session_id=s.mcp_session_id AND l.planned_operation_id=i.operation_id
+    JOIN orchestration_v2_projection_threads t ON t.thread_id=i.thread_id AND t.project_id=i.project_id AND t.provider_instance_id=s.provider_instance_id
+      AND t.archived_at IS NULL AND t.deleted_at IS NULL
+    JOIN orchestration_v2_projection_provider_sessions session ON session.provider_session_id=s.provider_session_id
+      AND session.thread_id=i.thread_id AND session.provider_instance_id=s.provider_instance_id
+    JOIN orchestration_v2_projection_runs n ON n.run_id=s.run_id AND n.thread_id=s.thread_id AND n.provider_instance_id=s.provider_instance_id
+      AND n.status='completed' AND n.completed_at IS NOT NULL AND json_extract(n.payload_json,'$.userMessageId')=i.message_id
+    JOIN orchestration_v2_projection_messages msg ON msg.message_id=i.message_id AND msg.run_id=n.run_id AND msg.thread_id=i.thread_id
+      AND msg.role='user' AND msg.streaming=0
+    JOIN orchestration_v2_projection_run_attempts a ON a.run_id=n.run_id AND a.thread_id=n.thread_id AND a.status='completed'
+      AND a.attempt_id=json_extract(n.payload_json,'$.activeAttemptId') AND a.provider_instance_id=n.provider_instance_id AND a.provider_thread_id=n.provider_thread_id
+    JOIN orchestration_v2_projection_provider_turns turn ON turn.run_attempt_id=a.attempt_id AND turn.thread_id=i.thread_id
+      AND turn.provider_thread_id=a.provider_thread_id AND (a.provider_turn_id IS NULL OR a.provider_turn_id=turn.provider_turn_id)
+      AND turn.status='completed' AND turn.completed_at IS NOT NULL AND json_extract(turn.payload_json,'$.runAttemptId')=a.attempt_id
+      AND json_extract(turn.payload_json,'$.nativeTurnRef.strength')='strong'
+      AND length(json_extract(turn.payload_json,'$.nativeTurnRef.nativeId'))>0
+    JOIN orchestration_v2_projection_provider_threads pt ON pt.provider_thread_id=a.provider_thread_id AND pt.thread_id=i.thread_id
+      AND pt.provider_instance_id=s.provider_instance_id AND json_extract(pt.payload_json,'$.nativeThreadRef.strength')='strong'
+      AND pt.provider_thread_id=t.active_provider_thread_id AND length(json_extract(pt.payload_json,'$.nativeThreadRef.nativeId'))>0
+      AND (json_type(turn.payload_json,'$.nativeThreadRef') IS NULL OR (json_extract(turn.payload_json,'$.nativeThreadRef.strength')='strong'
+        AND json_extract(turn.payload_json,'$.nativeThreadRef.nativeId')=json_extract(pt.payload_json,'$.nativeThreadRef.nativeId')))
+    WHERE i.state='ACCEPTED' AND i.action IN ('start','continue')
+  `;
   yield* sql`CREATE TABLE slp_integration_plans(
     project_id TEXT NOT NULL,mission_id TEXT NOT NULL,task_id TEXT NOT NULL,attempt_id TEXT NOT NULL,
     engineer_id TEXT NOT NULL REFERENCES slp_role_actors(actor_id),operation_id TEXT NOT NULL UNIQUE REFERENCES slp_operations(operation_id) DEFERRABLE INITIALLY DEFERRED,
+    task_lineage_id TEXT NOT NULL,source_graph_version INTEGER NOT NULL,generation INTEGER NOT NULL,
     accepted_heads_json TEXT NOT NULL CHECK(json_valid(accepted_heads_json)),PRIMARY KEY(project_id,mission_id),
+    FOREIGN KEY(task_lineage_id,project_id,mission_id,task_id) REFERENCES slp_task_lineages(task_lineage_id,project_id,mission_id,task_id),
+    FOREIGN KEY(project_id,mission_id,source_graph_version) REFERENCES slp_mission_graphs(project_id,mission_id,graph_version),
     FOREIGN KEY(project_id,mission_id) REFERENCES slp_missions
   )`;
   yield* sql`CREATE TABLE slp_integration_results(
