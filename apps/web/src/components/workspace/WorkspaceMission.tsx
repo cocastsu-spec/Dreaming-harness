@@ -1,8 +1,11 @@
 import {
+  AuthProvidersManageScope,
+  AuthSettingsWriteScope,
   type EnvironmentId,
   SlpId,
   type SlpMissionReadback,
   type SlpOperationReceipt,
+  type SlpPromptUpdate,
   type SlpPrepareAssignmentInput,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -17,24 +20,30 @@ import {
   useState,
 } from "react";
 
+import { useEnvironmentScope } from "../../state/session";
 import { randomUUID } from "../../lib/utils";
 import type { useProjects } from "../../state/entities";
-import type { EnvironmentPresentation } from "../../state/environments";
+import { type EnvironmentPresentation, useEnvironmentProviders } from "../../state/environments";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { Textarea } from "../ui/textarea";
 import { MissionDetails, type MissionView } from "./MissionDetails";
+import { MissionPicker } from "./MissionPicker";
+import { MissionPrompts } from "./MissionPrompts";
 import type { PendingTaskWrite } from "./TaskPlanning";
 import { ParticipantReview } from "./ParticipantReview";
+import { MissionOperator } from "./MissionOperator";
 import { ProjectProfile } from "./ProjectProfile";
 import {
   commitWorkspaceMission,
   type MissionCreateCommand,
   type MissionResult,
+  type OperatorCommand,
   type TaskStopCommand,
   readWorkspaceMission,
   readWorkspaceMissionIdentity,
+  readMissionProfilePolicy,
   useWorkspaceMissionAccess,
 } from "./workspaceMissionClient";
 
@@ -50,6 +59,7 @@ interface MissionProject {
   readonly environmentLabel: string;
   readonly projectId: string;
   readonly title: string;
+  readonly workspaceRoot: string;
 }
 
 interface MissionAttempt {
@@ -123,6 +133,7 @@ export function WorkspaceMission({
       environmentLabel,
       projectId: project.id,
       title: project.title,
+      workspaceRoot: project.workspaceRoot,
     });
   }
   const activeKey = choices.some((project) => project.key === selectedKey) ? selectedKey : "";
@@ -133,11 +144,11 @@ export function WorkspaceMission({
       className="grid gap-4 rounded-lg border border-border p-4"
     >
       <h2 id={`${pickerId}-title`} className="text-lg font-semibold">
-        {view === "Overview" ? <T>Mission drafts</T> : <T>Mission snapshot</T>}
+        {view === "Overview" ? <T>Missions</T> : <T>Mission snapshot</T>}
       </h2>
       {choices.length === 0 ? (
         <p className="text-sm text-muted-foreground">
-          <T>Open a workspace project to work with Mission drafts.</T>
+          <T>Open a project to start a Mission.</T>
         </p>
       ) : (
         <div className="grid gap-2">
@@ -230,7 +241,38 @@ function MissionProjectPanel({
     result: IdentityResult;
   } | null>(null);
   const [objective, setObjective] = useState("");
-  const [scope, setScope] = useState("");
+  const [scope, setScope] = useState(project.workspaceRoot);
+  const canReadPolicy = useEnvironmentScope(
+    active ? environmentId : null,
+    AuthProvidersManageScope,
+  );
+  const canEditPrompts = useEnvironmentScope(active ? environmentId : null, AuthSettingsWriteScope);
+  const [policyCheck, setPolicyCheck] = useState<{
+    connection: MissionConnection;
+    principalId: string;
+    result: Awaited<ReturnType<typeof readMissionProfilePolicy>>;
+  } | null>(null);
+  const allowedPolicy =
+    policyCheck?.connection === connection && policyCheck.result.status === "ok"
+      ? policyCheck.result.value.policy
+      : undefined;
+  const profiles = (useEnvironmentProviders().get(environmentId) ?? []).filter(
+    (provider) =>
+      (!canReadPolicy ||
+        (!!allowedPolicy &&
+          allowedPolicy.orderedIds.includes(provider.instanceId) &&
+          !allowedPolicy.excludedIds.includes(provider.instanceId))) &&
+      provider.driver === "codex" &&
+      provider.enabled &&
+      provider.installed &&
+      provider.status === "ready" &&
+      provider.auth.status === "authenticated" &&
+      provider.availability !== "unavailable",
+  );
+  const [profileId, setProfileId] = useState("");
+  const requestedProfile = profiles.find((provider) => provider.instanceId === profileId);
+  const operatorRetries = useRef(new Map<string, OperatorCommand>());
+  const promptRetries = useRef(new Map<string, SlpPromptUpdate>());
   const [editorPrincipal, setEditorPrincipal] = useState<string | null>(null);
   const [attempt, setAttempt] = useState<MissionAttempt | null>(null);
   const submissionController = useRef<AbortController | null>(null);
@@ -239,6 +281,7 @@ function MissionProjectPanel({
     signal: AbortSignal;
   } | null>(null);
   const [createError, setCreateError] = useState<Failure | null>(null);
+  const [createDetail, setCreateDetail] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<(OpenedMission & { value: SlpOperationReceipt }) | null>(
     null,
   );
@@ -260,6 +303,7 @@ function MissionProjectPanel({
     opened: OpenedMission;
     connection: MissionConnection;
     result: MissionResult<SlpMissionReadback>;
+    observedAt: string;
   } | null>(null);
 
   useLayoutEffect(() => {
@@ -283,10 +327,17 @@ function MissionProjectPanel({
         const { principalId } = verifiedResult.value;
         if (retryOwner.current !== principalId || !verifiedResult.value.isEnrolled) {
           stopRetries.current.clear();
+          operatorRetries.current.clear();
+          promptRetries.current.clear();
           setTaskWrites([]);
+          setPreparations([]);
           retryOwner.current = principalId;
         }
         const missionId = restoreMissionReference(missionReferenceKey(project, principalId));
+        if (missionId)
+          setOpened((previous) =>
+            previous?.principalId === principalId ? previous : { missionId, principalId },
+          );
         setReference((previous) =>
           previous?.principalId === principalId ? previous : { principalId, missionId },
         );
@@ -299,19 +350,37 @@ function MissionProjectPanel({
   const identityResult = identityCheck?.connection === connection ? identityCheck.result : null;
   const identity = identityResult?.status === "ok" ? identityResult.value : null;
   const principalId = identity?.principalId ?? null;
+  useLayoutEffect(() => {
+    if (!connection || !principalId || !canReadPolicy || !identity?.isEnrolled) return;
+    const controller = new AbortController();
+    void readMissionProfilePolicy(
+      environmentId,
+      { ...connection, principalId, projectId },
+      controller.signal,
+    ).then((result) => {
+      if (!controller.signal.aborted) setPolicyCheck({ connection, principalId, result });
+    });
+    return () => controller.abort();
+  }, [connection, principalId, canReadPolicy, identity?.isEnrolled, environmentId, projectId]);
 
   useLayoutEffect(() => {
     if (connection === null || opened === null || opened.principalId !== principalId) return;
     const controller = new AbortController();
-    void readWorkspaceMission(
-      environmentId,
-      {
-        ...connection,
-        target: { projectId, missionId: opened.missionId, taskId: null },
-        principalId,
-      },
-      controller.signal,
-    ).then((result) => {
+    let timer: ReturnType<typeof setTimeout>;
+    let reading = false;
+    async function refresh() {
+      if (reading || controller.signal.aborted || !connection || !opened || !principalId) return;
+      reading = true;
+      clearTimeout(timer);
+      const result = await readWorkspaceMission(
+        environmentId,
+        {
+          ...connection,
+          target: { projectId, missionId: opened.missionId, taskId: null },
+          principalId,
+        },
+        controller.signal,
+      );
       if (controller.signal.aborted || selected.current !== projectKey) return;
       const matches =
         result.status !== "ok" ||
@@ -329,10 +398,9 @@ function MissionProjectPanel({
         }
         setTaskWrites((writes) =>
           writes.filter(
-            ({ command, kind }) =>
+            ({ command }) =>
               command.target.missionId !== opened.missionId ||
-              (kind !== "confirm" &&
-                command.expectedVersion === result.value.mission.version &&
+              (command.expectedVersion === result.value.mission.version &&
                 command.target.generation === result.value.mission.generation),
           ),
         );
@@ -348,9 +416,28 @@ function MissionProjectPanel({
         );
         saveMissionReference(missionReferenceKey(project, principalId), opened.missionId);
       }
-      setReadback({ opened, connection, result: matches ? result : { status: "unavailable" } });
-    });
-    return () => controller.abort();
+      setReadback({
+        opened,
+        connection,
+        observedAt: new Date().toISOString(),
+        result: matches ? result : { status: "unavailable" },
+      });
+
+      reading = false;
+      if (!controller.signal.aborted) timer = setTimeout(refresh, 3000);
+    }
+    function visible() {
+      if (document.visibilityState === "visible") void refresh();
+    }
+    void refresh();
+    window.addEventListener("focus", visible);
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      window.removeEventListener("focus", visible);
+      document.removeEventListener("visibilitychange", visible);
+    };
   }, [connection, environmentId, opened, principalId, project, projectId, projectKey, selected]);
 
   const draftOwner = attempt?.principalId ?? editorPrincipal;
@@ -367,6 +454,7 @@ function MissionProjectPanel({
     access.canCreate &&
     !wrongPrincipal &&
     !submitting &&
+    (!profileId || requestedProfile !== undefined || attempt !== null) &&
     objective.trim().length > 0 &&
     scope.trim().length > 0;
 
@@ -390,12 +478,17 @@ function MissionProjectPanel({
       correlationId: randomUUID(),
       expectedVersion: 0,
       target: { projectId, missionId: randomUUID(), generation: 0, taskId: null, attemptId: null },
-      payload: { objective: objective.trim(), scope: scope.trim() },
+      payload: {
+        objective: objective.trim(),
+        scope: scope.trim(),
+        ...(requestedProfile ? { requestedProfileId: requestedProfile.instanceId } : {}),
+      },
     };
     const controller = new AbortController();
     submissionController.current = controller;
     setAttempt({ command, principalId });
     setCreateError(null);
+    setCreateDetail(null);
     setReceipt(null);
     setSubmission({ connection, signal: controller.signal });
     const result = await commitWorkspaceMission(
@@ -408,6 +501,7 @@ function MissionProjectPanel({
     setSubmission(null);
     if (result.status !== "ok") {
       setCreateError(result.status);
+      setCreateDetail(result.detail ?? null);
       // A denied retry may never have reached the original operation.
       if (result.status === "rejected" || (result.status === "denied" && attempt === null)) {
         setAttempt(null);
@@ -432,14 +526,16 @@ function MissionProjectPanel({
     setAttempt(null);
     setEditorPrincipal(null);
     setObjective("");
-    setScope("");
+    setScope(project.workspaceRoot);
   }
 
   const missionId = reference?.principalId === principalId ? reference.missionId : "";
   const openTarget = missionId.trim();
   const currentMission = opened?.principalId === principalId ? opened : null;
   const missionResult =
-    readback?.connection === connection && readback.opened === currentMission
+    readback?.connection === connection &&
+    readback.opened.missionId === currentMission?.missionId &&
+    readback.opened.principalId === principalId
       ? readback.result
       : null;
   const confirmedStop =
@@ -463,7 +559,7 @@ function MissionProjectPanel({
     missionResult?.status === "ok" &&
     !matchesStoppedAssignment(missionResult.value, confirmedStop.command);
   const createMessage = wrongPrincipal
-    ? gt("Return to the original sign-in to submit this Mission draft.")
+    ? gt("Return to the original sign-in to submit this Mission.")
     : access.denied || identityResult?.status === "denied"
       ? gt("This sign-in cannot access Missions in the selected project.")
       : identity && !identity.isEnrolled
@@ -471,12 +567,13 @@ function MissionProjectPanel({
         : identity && !access.canCreate
           ? gt("This sign-in lacks permission to create Missions.")
           : createError === "denied"
-            ? gt("The server denied creation of this Mission draft.")
+            ? gt("The server denied creation of this Mission.")
             : createError === "rejected"
-              ? gt("The server rejected this Mission draft. Check the objective and scope.")
+              ? (createDetail ??
+                gt("The server rejected this Mission. Check the objective and scope."))
               : identity && ((attempt && !submitting) || createError === "unavailable")
                 ? gt(
-                    "The server could not confirm this Mission draft. Retry to reuse the same operation.",
+                    "The server could not confirm this Mission. Retry to reuse the same operation.",
                   )
                 : null;
 
@@ -496,14 +593,30 @@ function MissionProjectPanel({
       ) : null}
       <div hidden={view !== "Overview"}>
         {identity && connection && (
-          <ProjectProfile
-            key={JSON.stringify([connection.connection, identity.principalId, access.canCreate])}
+          <details className="mb-4 text-sm">
+            <summary className="cursor-pointer">
+              <T>Project model settings</T>
+            </summary>
+            <ProjectProfile
+              key={JSON.stringify([connection.connection, identity.principalId, access.canCreate])}
+              environmentId={environmentId}
+              projectId={projectId}
+              principalId={identity.principalId}
+              connection={connection.connection}
+              current={currentDefault}
+              canEdit={access.canCreate}
+            />
+          </details>
+        )}
+        {identity?.isEnrolled && connection && (
+          <MissionPrompts
+            key={JSON.stringify([connection.connection, principalId])}
             environmentId={environmentId}
             projectId={projectId}
-            principalId={identity.principalId}
             connection={connection.connection}
-            current={currentDefault}
-            canEdit={access.canCreate}
+            principalId={identity.principalId}
+            canEdit={access.canCreate && canEditPrompts}
+            retries={promptRetries}
           />
         )}
         <form className="grid gap-3" onSubmit={(event) => void handleCreate(event)}>
@@ -524,26 +637,51 @@ function MissionProjectPanel({
               }}
             />
           </div>
-          <div className="grid gap-2">
-            <Label htmlFor={`${id}-scope`}>
-              <T>Mission scope</T>
-            </Label>
-            <Textarea
-              id={`${id}-scope`}
-              value={showDraft ? scope : ""}
-              maxLength={missionTextLimit}
-              readOnly={!editable}
-              onChange={(event) => {
-                if (editable) {
-                  setEditorPrincipal(principalId);
-                  setScope(event.target.value);
-                }
-              }}
-            />
-          </div>
+          <label className="grid gap-2 text-sm">
+            <T>Mission profile and account</T>
+            <select
+              className="w-full min-w-0 max-w-full rounded-md border border-border bg-background px-3 py-2 focus-visible:ring-2 focus-visible:ring-ring"
+              value={profileId}
+              disabled={!editable}
+              onChange={(event) => setProfileId(event.target.value)}
+            >
+              <option value="">{gt("Use the project account policy")}</option>
+              {profiles.map((provider) => (
+                <option key={provider.instanceId} value={provider.instanceId}>
+                  {provider.displayName ?? provider.instanceId} ·{" "}
+                  {provider.auth.label ?? provider.auth.email ?? gt("Account label unavailable")}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="text-xs text-muted-foreground">
+            <T>Project model</T> · {currentDefault?.model ?? gt("Provider default")}
+          </p>
+          <details className="text-sm">
+            <summary className="cursor-pointer">
+              <T>Project scope</T>
+            </summary>
+            <div className="grid gap-2">
+              <Label htmlFor={`${id}-scope`}>
+                <T>Mission scope</T>
+              </Label>
+              <Textarea
+                id={`${id}-scope`}
+                value={showDraft ? scope : ""}
+                maxLength={missionTextLimit}
+                readOnly={!editable}
+                onChange={(event) => {
+                  if (editable) {
+                    setEditorPrincipal(principalId);
+                    setScope(event.target.value);
+                  }
+                }}
+              />
+            </div>
+          </details>
           <div>
             <Button type="submit" disabled={!canCreate}>
-              {attempt && !submitting ? <T>Retry Mission draft</T> : <T>Create Mission draft</T>}
+              {attempt && !submitting ? <T>Retry Mission start</T> : <T>Start Mission</T>}
             </Button>
           </div>
         </form>
@@ -555,7 +693,7 @@ function MissionProjectPanel({
         </p>
       ) : submitting ? (
         <p className="mt-3 text-sm text-muted-foreground" role="status">
-          <T>Submitting Mission draft</T>
+          <T>Starting Mission</T>
         </p>
       ) : !identity ? (
         <p className="mt-3 text-sm text-muted-foreground" role="status">
@@ -586,58 +724,89 @@ function MissionProjectPanel({
         </p>
       ) : null}
 
-      <form
-        className="mt-4 grid gap-2 border-t border-border pt-4"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (principalId && connection && selected.current === projectKey && isSlpId(openTarget)) {
-            setOpened({ missionId: openTarget, principalId });
-          }
-        }}
-      >
-        <Label htmlFor={`${id}-mission-id`}>
-          <T>Mission ID</T>
-        </Label>
-        <div className="flex flex-wrap items-start gap-2">
-          <div className="min-w-40 flex-1">
-            <Input
-              id={`${id}-mission-id`}
-              nativeInput
-              value={missionId}
-              maxLength={256}
-              readOnly={!principalId}
-              onChange={(event) => {
-                if (principalId) setReference({ principalId, missionId: event.target.value });
-              }}
-            />
-          </div>
-          <Button
-            type="submit"
-            disabled={!active || !connection || !principalId || !isSlpId(openTarget)}
-            variant="outline"
-          >
-            <T>Open Mission</T>
-          </Button>
-        </div>
-      </form>
-      {view === "Review" && connection && principalId && isSlpId(openTarget) && (
-        <ParticipantReview
-          key={JSON.stringify([
-            environmentId,
-            projectId,
-            openTarget,
-            connection.connection,
-            principalId,
-            access.canCreate,
-          ])}
+      {connection && principalId && identity?.isEnrolled && (
+        <MissionPicker
+          key={JSON.stringify([connection.connection, principalId])}
           environmentId={environmentId}
           projectId={projectId}
-          missionId={openTarget}
-          connection={connection.connection}
           principalId={principalId}
-          canWrite={access.canCreate}
+          connection={connection.connection}
+          missionId={currentMission?.missionId ?? ""}
+          onOpen={(id) => {
+            const chosen = { principalId, missionId: id };
+            setReference(chosen);
+            setOpened(chosen);
+          }}
         />
       )}
+      <details className="mt-3 text-sm">
+        <summary className="cursor-pointer">
+          <T>Open by Mission ID</T>
+        </summary>
+        <form
+          className="mt-2 grid gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (
+              principalId &&
+              connection &&
+              selected.current === projectKey &&
+              isSlpId(openTarget)
+            ) {
+              setOpened({ missionId: openTarget, principalId });
+            }
+          }}
+        >
+          <Label htmlFor={`${id}-mission-id`}>
+            <T>Mission ID</T>
+          </Label>
+          <div className="flex flex-wrap items-start gap-2">
+            <div className="min-w-40 flex-1">
+              <Input
+                id={`${id}-mission-id`}
+                nativeInput
+                value={missionId}
+                maxLength={256}
+                readOnly={!principalId}
+                onChange={(event) => {
+                  if (principalId) setReference({ principalId, missionId: event.target.value });
+                }}
+              />
+            </div>
+            <Button
+              type="submit"
+              disabled={!active || !connection || !principalId || !isSlpId(openTarget)}
+              variant="outline"
+            >
+              <T>Open Mission</T>
+            </Button>
+          </div>
+        </form>
+      </details>
+      {view === "Review" &&
+        (missionResult?.status === "ok"
+          ? !missionResult.value.authority
+          : identity?.isEnrolled === false || missionResult?.status === "denied") &&
+        connection &&
+        principalId &&
+        isSlpId(openTarget) && (
+          <ParticipantReview
+            key={JSON.stringify([
+              environmentId,
+              projectId,
+              openTarget,
+              connection.connection,
+              principalId,
+              access.canCreate,
+            ])}
+            environmentId={environmentId}
+            projectId={projectId}
+            missionId={openTarget}
+            connection={connection.connection}
+            principalId={principalId}
+            canWrite={access.canCreate}
+          />
+        )}
       {view === "Tasks" && stopMismatch && (
         <p role="alert" className="mt-3 text-sm text-destructive">
           <T>The Mission snapshot does not confirm this Stop. Refresh before continuing.</T>
@@ -651,101 +820,133 @@ function MissionProjectPanel({
         </p>
       )}
       {missionResult?.status === "ok" ? (
-        view === "Overview" ? (
-          <MissionReadback mission={missionResult.value.mission} />
-        ) : (
-          <MissionDetails
-            snapshot={missionResult.value}
-            view={view}
-            receipt={receipt?.principalId === principalId ? receipt.value : null}
-            lead={
-              view === "Review" &&
-              connection &&
-              currentMission &&
-              identity?.isEnrolled &&
-              access.canCreate &&
-              currentMission.missionId === openTarget
-                ? {
-                    environmentId,
-                    connection: connection.connection,
-                    principalId: identity.principalId,
-                    refresh() {
-                      if (selected.current === projectKey) setOpened({ ...currentMission });
-                    },
-                  }
-                : null
-            }
-            stop={
-              view === "Tasks" &&
-              connection &&
-              currentMission &&
-              identity?.isEnrolled &&
-              access.canCreate &&
-              currentMission.missionId === openTarget &&
-              !stopMismatch
-                ? {
-                    environmentId,
-                    connection: connection.connection,
-                    principalId: identity.principalId,
-                    retries: stopRetries,
-                    pending: taskWrites.find(
-                      ({ command }) => command.target.missionId === currentMission.missionId,
-                    ),
-                    saved: preparations
-                      .filter(
-                        ({ principalId: owner, command: { target } }) =>
-                          owner === identity.principalId &&
-                          target.missionId === currentMission.missionId &&
-                          target.generation === missionResult.value.mission.generation,
-                      )
-                      .map(({ command }) => command),
-                    remember(write, rejectedPreparationId) {
-                      if (rejectedPreparationId) {
-                        setPreparations((saved) =>
-                          saved.filter(
-                            (item) => item.command.assignmentId !== rejectedPreparationId,
+        <>
+          {view === "Overview" && <MissionReadback mission={missionResult.value.mission} />}
+          {missionResult.value.authority && currentMission && principalId && connection && (
+            <MissionOperator
+              key={JSON.stringify([principalId, currentMission.missionId, connection.connection])}
+              snapshot={missionResult.value}
+              environmentId={environmentId}
+              principalId={principalId}
+              connection={connection.connection}
+              view={view}
+              retries={operatorRetries}
+              canWrite={
+                !!identity?.isEnrolled &&
+                access.canCreate &&
+                currentMission.missionId === openTarget
+              }
+              refresh={() => setOpened({ ...currentMission })}
+            />
+          )}
+          {readback && (
+            <p className="mt-3 text-xs text-muted-foreground">
+              <T>Read from server</T> ·{" "}
+              <time dateTime={readback.observedAt}>
+                {new Date(readback.observedAt).toLocaleTimeString()}
+              </time>
+            </p>
+          )}
+          {view !== "Overview" && (
+            <MissionDetails
+              snapshot={missionResult.value}
+              diffAccess={
+                connection && principalId
+                  ? { environmentId, principalId, connection: connection.connection }
+                  : undefined
+              }
+              view={view}
+              receipt={receipt?.principalId === principalId ? receipt.value : null}
+              lead={
+                !missionResult.value.authority &&
+                view === "Review" &&
+                connection &&
+                currentMission &&
+                identity?.isEnrolled &&
+                access.canCreate &&
+                currentMission.missionId === openTarget
+                  ? {
+                      environmentId,
+                      connection: connection.connection,
+                      principalId: identity.principalId,
+                      refresh() {
+                        if (selected.current === projectKey) setOpened({ ...currentMission });
+                      },
+                    }
+                  : null
+              }
+              stop={
+                view === "Tasks" &&
+                connection &&
+                currentMission &&
+                identity?.isEnrolled &&
+                access.canCreate &&
+                currentMission.missionId === openTarget &&
+                !stopMismatch
+                  ? {
+                      environmentId,
+                      connection: connection.connection,
+                      principalId: identity.principalId,
+                      retries: stopRetries,
+                      pending: taskWrites.find(
+                        ({ command }) => command.target.missionId === currentMission.missionId,
+                      ),
+                      saved: preparations
+                        .filter(
+                          ({ principalId: owner, command: { target } }) =>
+                            owner === identity.principalId &&
+                            target.missionId === currentMission.missionId &&
+                            target.generation === missionResult.value.mission.generation,
+                        )
+                        .map(({ command }) => command),
+                      remember(write, rejectedPreparationId) {
+                        if (rejectedPreparationId) {
+                          setPreparations((saved) =>
+                            saved.filter(
+                              (item) => item.command.assignmentId !== rejectedPreparationId,
+                            ),
+                          );
+                        }
+                        if (write?.kind === "prepare") {
+                          const { command } = write;
+                          setPreparations((saved) => [
+                            { principalId: identity.principalId, command },
+                            ...saved.filter(
+                              (item) => item.command.assignmentId !== command.assignmentId,
+                            ),
+                          ]);
+                        }
+                        setTaskWrites((writes) => [
+                          ...writes.filter(
+                            ({ command }) => command.target.missionId !== currentMission.missionId,
                           ),
-                        );
-                      }
-                      if (write?.kind === "prepare") {
-                        const { command } = write;
-                        setPreparations((saved) => [
-                          { principalId: identity.principalId, command },
-                          ...saved.filter(
-                            (item) => item.command.assignmentId !== command.assignmentId,
-                          ),
+                          ...(write ? [write] : []),
                         ]);
-                      }
-                      setTaskWrites((writes) => [
-                        ...writes.filter(
-                          ({ command }) => command.target.missionId !== currentMission.missionId,
-                        ),
-                        ...(write ? [write] : []),
-                      ]);
-                    },
-                    refresh() {
-                      if (selected.current === projectKey) setOpened({ ...currentMission });
-                    },
-                    onReceipt(command, value) {
-                      if (selected.current !== projectKey) return;
-                      setStopReceipt({
-                        connection,
-                        principalId: identity.principalId,
-                        command,
-                        value,
-                      });
-                      setOpened({ ...currentMission });
-                    },
-                  }
-                : null
-            }
-          />
-        )
+                      },
+                      refresh() {
+                        if (selected.current === projectKey) setOpened({ ...currentMission });
+                      },
+                      onReceipt(command, value) {
+                        if (selected.current !== projectKey) return;
+                        setStopReceipt({
+                          connection,
+                          principalId: identity.principalId,
+                          command,
+                          value,
+                        });
+                        setOpened({ ...currentMission });
+                      },
+                    }
+                  : null
+              }
+            />
+          )}
+        </>
       ) : currentMission ? (
         missionResult ? (
           <p className="mt-3 text-sm text-destructive" role="alert">
             {missionResult.status === "unavailable" ? (
-              <T>Mission readback is unavailable. Try opening the Mission again.</T>
+              <T>Mission state is unavailable. Checking again automatically.</T>
             ) : (
               <T>The server could not open this Mission in the selected project.</T>
             )}
@@ -757,7 +958,7 @@ function MissionProjectPanel({
         )
       ) : view !== "Overview" && identity ? (
         <p className="mt-3 text-sm">
-          <T>Open a Mission by ID or create a draft in Overview.</T>
+          <T>Choose a project Mission or start one in Overview.</T>
         </p>
       ) : null}
       {currentMission && missionResult && (
@@ -793,33 +994,32 @@ function matchesStoppedAssignment(snapshot: SlpMissionReadback, command: TaskSto
 
 function MissionReadback({ mission }: Pick<SlpMissionReadback, "mission">) {
   return (
-    <dl className="mt-3 grid min-w-0 gap-2 rounded-md border border-border p-3 text-sm">
-      <div>
-        <dt className="text-muted-foreground">
-          <T>Mission ID</T>
-        </dt>
-        <dd>
-          <code className="wrap-anywhere">{mission.missionId}</code>
-        </dd>
-      </div>
-      <div>
-        <dt className="text-muted-foreground">
-          <T>Status</T>
-        </dt>
-        <dd>{mission.status}</dd>
-      </div>
-      <div>
-        <dt className="text-muted-foreground">
-          <T>Mission objective</T>
-        </dt>
-        <dd className="whitespace-pre-wrap wrap-anywhere">{mission.objective}</dd>
-      </div>
-      <div>
-        <dt className="text-muted-foreground">
-          <T>Mission scope</T>
-        </dt>
-        <dd className="whitespace-pre-wrap wrap-anywhere">{mission.scope}</dd>
-      </div>
-    </dl>
+    <section
+      className="mt-4 grid min-w-0 gap-3 rounded-md border border-border p-4 text-sm"
+      aria-label={mission.objective}
+    >
+      <header className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="min-w-0 whitespace-pre-wrap wrap-anywhere text-base font-semibold">
+          {mission.objective}
+        </h3>
+        <span className="rounded bg-muted px-2 py-1 text-xs font-medium">{mission.status}</span>
+      </header>
+      <dl className="grid gap-x-6 gap-y-2 sm:grid-cols-2">
+        <div className="min-w-0">
+          <dt className="text-xs text-muted-foreground">
+            <T>Mission scope</T>
+          </dt>
+          <dd className="whitespace-pre-wrap wrap-anywhere">{mission.scope}</dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-xs text-muted-foreground">
+            <T>Mission ID</T>
+          </dt>
+          <dd>
+            <code className="wrap-anywhere">{mission.missionId}</code>
+          </dd>
+        </div>
+      </dl>
+    </section>
   );
 }

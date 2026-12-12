@@ -22,6 +22,8 @@ import {
   type EnvironmentId,
   type SlpCommand,
   SlpCommandError,
+  type SlpPromptUpdate,
+  type SlpPrepareAssignmentInput,
   SlpMemoryError,
   type SlpMemoryQuery,
   type SlpMemoryRead,
@@ -31,7 +33,6 @@ import {
   type SlpMemoryHit,
   type SlpMemoryQueryResult,
   type SlpMissionReadTarget,
-  type SlpPrepareAssignmentInput,
   WS_METHODS,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -63,16 +64,29 @@ export type ParticipantCommand = Extract<
   SlpCommand,
   { action: "slp.task.handback" | "slp.review.record" }
 >;
+export type OperatorCommand = Extract<
+  SlpCommand,
+  {
+    action:
+      | "slp.mission.stop"
+      | "slp.mission.resume"
+      | "slp.worker.pause"
+      | "slp.message.send"
+      | "slp.supervisor.request";
+  }
+>;
 type WorkspaceCommand =
+  | OperatorCommand
   | MissionCreateCommand
   | TaskStopCommand
   | GraphCommand
   | AssignCommand
   | LeadReviewCommand
   | ParticipantCommand;
+
 export type MissionResult<T> =
   | { readonly status: "ok"; readonly value: T }
-  | { readonly status: "denied" | "rejected" | "unavailable" };
+  | { readonly status: "denied" | "rejected" | "unavailable"; readonly detail?: string };
 
 interface MissionAccess {
   readonly connection: string | null;
@@ -156,8 +170,13 @@ function requireConnection(
 
 type MissionRpcTag =
   | typeof WS_METHODS.projectsMutate
-  | typeof WS_METHODS.slpReadIdentity
+  | typeof WS_METHODS.slpListMissions
+  | typeof WS_METHODS.slpReadAttemptDiff
+  | typeof WS_METHODS.slpReadAccountPolicy
+  | typeof WS_METHODS.slpReadPromptConfig
+  | typeof WS_METHODS.slpSavePrompt
   | typeof WS_METHODS.slpPrepareAssignment
+  | typeof WS_METHODS.slpReadIdentity
   | typeof WS_METHODS.slpCommit
   | typeof WS_METHODS.slpReadMission;
 
@@ -177,8 +196,9 @@ const requestMission = Effect.fnUntraced(function* <Tag extends MissionRpcTag>(
     registry,
     environmentId,
     input,
-    tag === WS_METHODS.slpCommit ||
+    tag === WS_METHODS.slpSavePrompt ||
       tag === WS_METHODS.slpPrepareAssignment ||
+      tag === WS_METHODS.slpCommit ||
       tag === WS_METHODS.projectsMutate,
   );
   const result = yield* Effect.exit(requestInSession(session, tag, payload));
@@ -291,7 +311,8 @@ function missionResult<T>(result: AtomCommandResult<T, unknown>): MissionResult<
     if (error.code === "SCOPE_DENIED" || error.code === "ROLE_DENIED") {
       return { status: "denied" };
     }
-    if (error.code !== "STORE_ERROR") return { status: "rejected" };
+    if (error.code !== "STORE_ERROR")
+      return { status: "rejected", detail: error.detail ?? error.code };
   }
   return { status: "unavailable" };
 }
@@ -308,6 +329,213 @@ export async function readWorkspaceMissionIdentity(
   return missionResult(
     await runAtomCommand(appAtomRegistry, readIdentity, { environmentId, input }, options(signal)),
   );
+}
+
+function projectRequest<
+  Tag extends
+    | typeof WS_METHODS.slpSavePrompt
+    | typeof WS_METHODS.slpReadPromptConfig
+    | typeof WS_METHODS.slpReadAccountPolicy
+    | typeof WS_METHODS.slpListMissions
+    | typeof WS_METHODS.slpReadAttemptDiff,
+>(tag: Tag, toPayload: (input: EnvironmentRpcInput<Tag>) => EnvironmentRpcInput<Tag>) {
+  return Effect.fnUntraced(function* (
+    input: PrincipalConnection & EnvironmentRpcInput<Tag>,
+    registry: AtomRegistry.AtomRegistry,
+    environmentId: EnvironmentId,
+  ) {
+    const session = yield* currentSession();
+    const { projectId } = input;
+    const identity = yield* requestMission(
+      registry,
+      environmentId,
+      input,
+      WS_METHODS.slpReadIdentity,
+      { projectId },
+      session,
+    );
+    if (
+      identity.projectId !== projectId ||
+      identity.principalId !== input.principalId ||
+      !identity.isEnrolled
+    ) {
+      return yield* new SlpCommandError({ code: "SCOPE_DENIED" });
+    }
+    return yield* requestMission(registry, environmentId, input, tag, toPayload(input), session);
+  });
+}
+
+const listMissions = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "workspace:mission-list",
+  tag: WS_METHODS.slpListMissions,
+  execute: projectRequest(WS_METHODS.slpListMissions, ({ projectId }) => ({ projectId })),
+});
+const readAttemptDiff = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "workspace:mission-diff",
+  tag: WS_METHODS.slpReadAttemptDiff,
+  execute: projectRequest(
+    WS_METHODS.slpReadAttemptDiff,
+    ({ projectId, missionId, taskId, attemptId, commit, artifactDigest, offset }) => ({
+      projectId,
+      missionId,
+      taskId,
+      attemptId,
+      commit,
+      artifactDigest,
+      ...(offset === undefined ? {} : { offset }),
+    }),
+  ),
+});
+
+export async function listWorkspaceMissions(
+  environmentId: EnvironmentId,
+  input: PrincipalConnection & { projectId: string },
+  signal: AbortSignal,
+) {
+  return missionResult(
+    await runAtomCommand(appAtomRegistry, listMissions, { environmentId, input }, options(signal)),
+  );
+}
+
+export type AttemptDiffInput = EnvironmentRpcInput<typeof WS_METHODS.slpReadAttemptDiff>;
+export async function readWorkspaceDiff(
+  environmentId: EnvironmentId,
+  access: PrincipalConnection,
+  target: AttemptDiffInput,
+  signal: AbortSignal,
+): Promise<MissionResult<string>> {
+  let offset = 0;
+  let buffer: Uint8Array<ArrayBuffer> | undefined;
+  let digest: string | undefined;
+  while (!signal.aborted) {
+    const result = missionResult(
+      await runAtomCommand(
+        appAtomRegistry,
+        readAttemptDiff,
+        { environmentId, input: { ...access, ...target, offset } },
+        options(signal),
+      ),
+    );
+    if (result.status !== "ok") return result;
+    const page = result.value;
+    if (
+      page.commit !== target.commit ||
+      page.artifactDigest !== target.artifactDigest ||
+      page.offset !== offset ||
+      page.byteLength < 0 ||
+      page.byteLength > 8 * 1024 * 1024 ||
+      (digest && digest !== page.patchDigest)
+    )
+      return { status: "unavailable" };
+    digest = page.patchDigest;
+    buffer ??= new Uint8Array(page.byteLength);
+    if (buffer.length !== page.byteLength) return { status: "unavailable" };
+    let bytes: Uint8Array;
+    try {
+      bytes = Uint8Array.from(atob(page.patchBase64), (char) => char.charCodeAt(0));
+    } catch {
+      return { status: "unavailable" };
+    }
+    if (offset + bytes.length > buffer.length) return { status: "unavailable" };
+    buffer.set(bytes, offset);
+    offset += bytes.length;
+    if (page.nextOffset === null) {
+      if (offset !== buffer.length) return { status: "unavailable" };
+      const hash = await crypto.subtle.digest("SHA-256", buffer);
+      const sha256 = Array.from(new Uint8Array(hash), (byte) =>
+        byte.toString(16).padStart(2, "0"),
+      ).join("");
+      return digest === "sha256:" + sha256
+        ? { status: "ok", value: new TextDecoder().decode(buffer) }
+        : { status: "unavailable" };
+    }
+    if (!bytes.length || page.nextOffset !== offset || offset >= buffer.length)
+      return { status: "unavailable" };
+  }
+  return { status: "unavailable" };
+}
+
+const readPolicy = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "workspace:mission-account-policy",
+  tag: WS_METHODS.slpReadAccountPolicy,
+  execute: projectRequest(WS_METHODS.slpReadAccountPolicy, ({ projectId }) => ({ projectId })),
+});
+
+export async function readMissionProfilePolicy(
+  environmentId: EnvironmentId,
+  input: PrincipalConnection & { projectId: string },
+  signal: AbortSignal,
+) {
+  const result = missionResult(
+    await runAtomCommand(appAtomRegistry, readPolicy, { environmentId, input }, options(signal)),
+  );
+  if (
+    result.status === "ok" &&
+    (result.value.environmentId !== environmentId ||
+      result.value.projectId !== input.projectId ||
+      result.value.principalId !== input.principalId)
+  )
+    return { status: "unavailable" } as const;
+  return result;
+}
+
+const readPrompts = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "workspace:mission-prompts",
+  tag: WS_METHODS.slpReadPromptConfig,
+  execute: projectRequest(WS_METHODS.slpReadPromptConfig, ({ projectId }) => ({ projectId })),
+});
+const savePrompt = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "workspace:mission-save-prompt",
+  tag: WS_METHODS.slpSavePrompt,
+  execute: projectRequest(
+    WS_METHODS.slpSavePrompt,
+    ({ projectId, role, instruction, operationKey, expectedVersion }) => ({
+      projectId,
+      role,
+      instruction,
+      operationKey,
+      expectedVersion,
+    }),
+  ),
+});
+
+export async function readWorkspacePrompts(
+  environmentId: EnvironmentId,
+  input: PrincipalConnection & { projectId: string },
+  signal: AbortSignal,
+) {
+  const result = missionResult(
+    await runAtomCommand(appAtomRegistry, readPrompts, { environmentId, input }, options(signal)),
+  );
+  if (result.status === "ok" && result.value.projectId !== input.projectId)
+    return { status: "unavailable" } as const;
+  return result;
+}
+
+export async function saveWorkspacePrompt(
+  environmentId: EnvironmentId,
+  input: PrincipalConnection & { payload: SlpPromptUpdate },
+  signal: AbortSignal,
+) {
+  const result = missionResult(
+    await runAtomCommand(
+      appAtomRegistry,
+      savePrompt,
+      {
+        environmentId,
+        input: { ...input.payload, connection: input.connection, principalId: input.principalId },
+      },
+      options(signal),
+    ),
+  );
+  if (
+    result.status === "ok" &&
+    (result.value.role !== input.payload.role ||
+      result.value.instruction !== input.payload.instruction ||
+      result.value.version !== input.payload.expectedVersion + 1)
+  )
+    return { status: "unavailable" } as const;
+  return result;
 }
 
 export async function prepareWorkspaceAssignment(
