@@ -932,6 +932,40 @@ export function makeSlpMissionReviewStore(
         acceptance: unpack<SlpTaskAcceptance>(acceptanceJson),
       };
     });
+    const current = attempts.find(
+      (a) => a.taskId === target.taskId && a.attemptId === tasks[0]?.currentAttemptId,
+    );
+    let taskContract: SlpMissionReadback["taskContract"];
+    if (current && target.taskId !== null) {
+      const [pinned] = yield* sql<{
+        graph: string;
+      }>`SELECT graph_json AS graph FROM slp_mission_graphs
+        WHERE ${missionScope(target)} AND graph_version=${current.graphVersion}`;
+      if (!pinned) return yield* deny("STORE_ERROR", "Missing pinned task graph.");
+      const snapshot = yield* decodeGraph(pinned.graph);
+      const contract = snapshot.tasks.find((t) => t.taskId === current.taskId);
+      if (
+        !contract ||
+        snapshot.projectId !== target.projectId ||
+        snapshot.missionId !== target.missionId ||
+        snapshot.graphVersion !== current.graphVersion ||
+        contract.contractVersion !== current.contractVersion ||
+        contract.criterionVersion !== current.criterionVersion
+      )
+        return yield* deny("STORE_ERROR", "Pinned task contract no longer matches the assignment.");
+      const criteria = snapshot.criteria.filter((c) => contract.criteriaIds.includes(c.id));
+      if (criteria.length !== contract.criteriaIds.length)
+        return yield* deny("STORE_ERROR", "Pinned task criteria are incomplete.");
+      taskContract = {
+        taskId: current.taskId,
+        attemptId: current.attemptId,
+        graphVersion: current.graphVersion,
+        contractVersion: contract.contractVersion,
+        criterionVersion: contract.criterionVersion,
+        criteria,
+        dependencies: current.dependencies,
+      };
+    }
     const completed = yield* completion(target);
     const graph = owner ? ((yield* latestGraph(target)) ?? null) : null;
     const completionDrain =
@@ -949,6 +983,7 @@ export function makeSlpMissionReviewStore(
     const status = completed === null ? mission.status : "COMPLETED";
     return {
       mission: { ...missionFields, status },
+      ...(taskContract ? { taskContract } : {}),
       graph,
       tasks:
         owner || scopedObserver

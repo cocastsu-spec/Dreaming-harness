@@ -153,6 +153,21 @@ export const makeSlpNativeSendGate = Effect.fn("SlpNativeSendGate.make")(functio
                     new SlpSendDenied({ reason: "Could not durably update the SLP send permit" }),
                 ),
               );
+          if (pin && launch)
+            yield* roles
+              .checkLaunch({
+                threadId,
+                providerInstanceId: launch.providerInstanceId,
+                providerSessionId: launch.providerSessionId,
+              })
+              .pipe(
+                Effect.mapError(
+                  () =>
+                    new SlpSendDenied({
+                      reason: "The native credential is no longer valid for this role binding.",
+                    }),
+                ),
+              );
           if (!(yield* record("ENQUEUING"))) {
             return yield* new SlpSendDenied({ reason: "SLP send permit is already consumed" });
           }

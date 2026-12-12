@@ -164,6 +164,7 @@ export type SlpMissionAuthority = typeof SlpMissionAuthority.Type;
 export const SLP_AUTHORITY_CONTRACT_VERSION = 1 as const;
 export const SLP_MAX_REVIEW_ROUNDS = 6 as const;
 
+const SlpTaskCriterion = Schema.Struct({ id: SlpId, oracleRef: Text, expectedBehavior: Text });
 export const SlpMissionGraph = Schema.Struct({
   ...mission,
   graphVersion: PositiveInt,
@@ -177,7 +178,7 @@ export const SlpMissionGraph = Schema.Struct({
     }),
   ),
   requiredTasks: Schema.Array(SlpId),
-  criteria: Schema.Array(Schema.Struct({ id: SlpId, oracleRef: Text, expectedBehavior: Text })),
+  criteria: Schema.Array(SlpTaskCriterion),
   integrationCriteria: Schema.Array(SlpId),
 });
 export type SlpMissionGraph = typeof SlpMissionGraph.Type;
@@ -547,7 +548,29 @@ const StopReceiptRef = Schema.Union([
   ),
 ]);
 
+export const SlpMissionRecovery = Schema.Struct({
+  recoveryRef: SlpId,
+  reason: Text,
+  allowedActions: Schema.Array(Schema.Literals(["resume", "stop"])),
+});
+
+export type SlpMissionRecovery = typeof SlpMissionRecovery.Type;
+
+export const SlpTaskContract = Schema.Struct({
+  taskId: SlpId,
+  attemptId: SlpId,
+  graphVersion: PositiveInt,
+  contractVersion: PositiveInt,
+  criterionVersion: PositiveInt,
+  criteria: Schema.Array(SlpTaskCriterion),
+  dependencies: Schema.Array(TaskPin),
+});
+
+export type SlpTaskContract = typeof SlpTaskContract.Type;
+
 export const SlpMissionReadback = Schema.Struct({
+  taskContract: Schema.optionalKey(SlpTaskContract),
+  recovery: Schema.optionalKey(Schema.NullOr(SlpMissionRecovery)),
   authority: Schema.optionalKey(SlpMissionAuthority),
   messages: Schema.optionalKey(Schema.Array(SlpRoleInboxItem)),
   incidents: Schema.optionalKey(Schema.Array(SlpSupervisorIncident)),

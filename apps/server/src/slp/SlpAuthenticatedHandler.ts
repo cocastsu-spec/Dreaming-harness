@@ -73,7 +73,12 @@ export function makeSlpAuthenticatedHandler(
     SlpCommandUow["Service"],
     "commit" | "prepareAssignment" | "readMission" | "publishEvidence"
   > &
-    Partial<Pick<SlpCommandUow["Service"], "operatorAccess" | "promptConfig" | "savePrompt">>,
+    Partial<
+      Pick<
+        SlpCommandUow["Service"],
+        "operatorAccess" | "promptConfig" | "savePrompt" | "missionProtocol"
+      >
+    >,
   isLocalProject: (projectId: string) => Effect.Effect<boolean, SlpCommandError>,
   projectLeads: ReadonlySet<string>,
   proofControllers: ReadonlySet<string>,
@@ -115,6 +120,13 @@ export function makeSlpAuthenticatedHandler(
     ...(environmentId ? { environmentId } : {}),
   });
 
+  const isLegacyMission = Effect.fn("SlpAuthenticatedHandler.isLegacyMission")(function* (
+    target: Pick<SlpMissionReadTarget, "projectId" | "missionId">,
+  ) {
+    if (!(yield* isLocalProject(target.projectId))) return yield* deny("SCOPE_DENIED");
+    return uow.missionProtocol !== undefined && (yield* uow.missionProtocol(target)) === 0;
+  });
+
   const commit = Effect.fn("SlpAuthenticatedHandler.commit")(function* (input: unknown) {
     if (!session.scopes.includes(AuthOrchestrationOperateScope)) return yield* deny("SCOPE_DENIED");
     const command = yield* Effect.try({
@@ -122,6 +134,14 @@ export function makeSlpAuthenticatedHandler(
       catch: () => deny("VALIDATION_ERROR"),
     });
     const { projectId } = command.target;
+    if (yield* isLegacyMission(command.target)) {
+      if (command.action === "slp.task.handback")
+        return yield* uow.commit(command, actor(projectId, "Engineer"));
+      if (command.action === "slp.review.record")
+        return yield* uow.commit(command, actor(projectId, "Reviewer"));
+      if (!isEnrolled(projectId)) return yield* deny("SCOPE_DENIED");
+      return yield* uow.commit(command, actor(projectId, "Lead"));
+    }
     if (!(yield* operator(projectId))) return yield* deny("SCOPE_DENIED");
     if (!slpRoleCanAct(command.action, "Human")) return yield* deny("ROLE_DENIED");
     return yield* uow.commit(command, actor(projectId, "Human"));
@@ -150,6 +170,10 @@ export function makeSlpAuthenticatedHandler(
       catch: () => deny("VALIDATION_ERROR"),
     });
     const { projectId } = preparation.target;
+    if (yield* isLegacyMission(preparation.target)) {
+      if (!isEnrolled(projectId)) return yield* deny("SCOPE_DENIED");
+      return yield* uow.prepareAssignment(preparation, actor(projectId, "Lead"));
+    }
     if (!(yield* operator(projectId))) {
       return yield* deny("SCOPE_DENIED");
     }
@@ -159,6 +183,12 @@ export function makeSlpAuthenticatedHandler(
   const readMission = Effect.fn("SlpAuthenticatedHandler.readMission")(function* (
     target: SlpMissionReadTarget,
   ) {
+    if (!session.scopes.includes(AuthOrchestrationReadScope)) return yield* deny("SCOPE_DENIED");
+    if (yield* isLegacyMission(target))
+      return yield* uow.readMission(
+        target,
+        actor(target.projectId, isEnrolled(target.projectId) ? "Lead" : "Engineer"),
+      );
     const identity = yield* readIdentity(target);
     if (!identity.isEnrolled) return yield* deny("SCOPE_DENIED");
     return yield* uow.readMission(target, actor(target.projectId, "Human"));

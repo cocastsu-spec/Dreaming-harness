@@ -464,7 +464,18 @@ it.effect(
       const pinnedGraph = {
         ...graph(),
         missionId: target.missionId,
-        tasks: graph().tasks.map((t) => ({ ...t, missionId: target.missionId })),
+        tasks: [
+          { ...task(taskA), missionId: target.missionId },
+          { ...task(taskB), missionId: target.missionId, criteriaIds: ["criterion:unrelated"] },
+        ],
+        criteria: [
+          ...graph().criteria,
+          {
+            id: "criterion:unrelated",
+            expectedBehavior: "Other task private rule",
+            oracleRef: "oracle:other",
+          },
+        ],
       };
       yield* uow.commit({ ...command("slp.graph.update", 1, pinnedGraph), target }, boundLead);
       const assignTask = assign(taskA, attempt1, 2);
@@ -504,6 +515,28 @@ it.effect(
       yield* gate.send({ ...sendTarget, launch }, enqueue);
       assert.deepEqual(queued, ["wire"]);
       const boundEngineer = yield* load("Engineer", binding.threadId, taskTargetA);
+      const checkContract = (role: typeof boundEngineer) =>
+        Effect.gen(function* () {
+          const view = yield* uow.readMission(taskTargetA, role);
+          assert.equal(view.graph, null);
+          assert.deepEqual(view.taskContract, {
+            taskId: taskA,
+            attemptId: attempt1,
+            graphVersion: 1,
+            contractVersion: 1,
+            criterionVersion: 2,
+            criteria: [
+              {
+                id: criterion,
+                oracleRef: "oracle:task",
+                expectedBehavior: "Task meets the contract",
+              },
+            ],
+            dependencies: [],
+          });
+          assert.isFalse(JSON.stringify(view).includes("Other task private rule"));
+        });
+      yield* checkContract(boundEngineer);
       const artifact = { ...handback(taskA, attempt1, 3), target: taskTargetA };
       yield* uow.commit(artifact, boundEngineer);
       // Seed five consumed previews; the concurrent sixth and its entire decision use domain commands.
@@ -553,6 +586,7 @@ it.effect(
         "codex",
       );
       const boundReviewer = yield* load("Reviewer", "thread:reviewer", taskTargetA);
+      yield* checkContract(boundReviewer);
       assert.equal((yield* Effect.flip(uow.commit(record, boundEngineer))).code, "ROLE_DENIED");
       yield* uow.commit(record, boundReviewer);
       const sixth = (yield* ui.readMission(target)).attempts[0]!.review!;
@@ -566,7 +600,9 @@ it.effect(
       const replace = {
         ...pinnedGraph,
         graphVersion: 2,
-        tasks: pinnedGraph.tasks.map((t) => ({ ...t, taskId: "replacement" })),
+        tasks: pinnedGraph.tasks.map((t) =>
+          t.taskId === taskA ? { ...t, taskId: "replacement" } : t,
+        ),
         requiredTasks: ["replacement"],
       };
       assert.equal(
@@ -1223,6 +1259,116 @@ it.effect(
       assert.equal(
         (yield* Effect.flip(makeHandler(owner, new Set()).readMission(target))).code,
         "SCOPE_DENIED",
+      );
+    }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect(
+  "preserves authenticated historic owner, Engineer and Reviewer operations without crossing into an R1 Mission",
+  () =>
+    Effect.gen(function* () {
+      const { uow, sql } = yield* fixture;
+      yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at)
+      VALUES(${scope.projectId},'Historic project','/fixture','[]','now','now')`;
+      const session = (key: string) => ({
+        sessionId: AuthSessionId.make("session:" + key),
+        subject: "one-time-token",
+        method: "dpop-access-token" as const,
+        proofKeyThumbprint: key,
+        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      });
+      const operatorSession = session("historic-owner");
+      const engineerSession = session("historic-engineer");
+      const reviewerSession = session("historic-reviewer");
+      const ownerId = slpPrincipalId(operatorSession),
+        engineerId = slpPrincipalId(engineerSession),
+        reviewerId = slpPrincipalId(reviewerSession);
+      const enrollment = parseSlpProjectEnrollment(
+        JSON.stringify([{ projectId: scope.projectId, principalId: ownerId }]),
+      );
+      const handler = (caller: ReturnType<typeof session>) =>
+        makeSlpAuthenticatedHandler(caller, uow, () => Effect.succeed(true), enrollment, new Set());
+      const ownerUi = handler(operatorSession),
+        engUi = handler(engineerSession),
+        reviewerUi = handler(reviewerSession);
+      const historical = { ...scope, missionId: "mission:legacy-public" };
+      yield* sql.withTransaction(
+        seedPreR1Mission(sql, scope.projectId, historical.missionId, ownerId),
+      );
+      const missionTarget = { ...historical, generation: 0, taskId: null, attemptId: null };
+      const taskTarget = { ...missionTarget, taskId: taskA, attemptId: attempt1 };
+      const legacyGraph = {
+        ...graph(),
+        ...historical,
+        tasks: graph().tasks.map((t) => ({ ...t, ...historical })),
+      };
+      const updated = yield* ownerUi.commit({
+        ...command("slp.graph.update", 1, legacyGraph),
+        target: missionTarget,
+      });
+      assert.equal(updated.version, 2);
+      const prepare = {
+        target: taskTarget,
+        expectedVersion: 2,
+        assignmentId: "assignment:" + taskA,
+        engineerId,
+      };
+      assert.equal((yield* ownerUi.prepareAssignment(prepare)).state, "RETRYABLE");
+      assert.equal((yield* Effect.flip(engUi.prepareAssignment(prepare))).code, "SCOPE_DENIED");
+      const assignment = assign(taskA, attempt1, 2);
+      yield* uow.commit(
+        { ...assignment, target: taskTarget, payload: { ...assignment.payload, engineerId } },
+        actor("Lead", ownerId),
+        forwardPlan(taskA),
+      );
+      assert.equal((yield* engUi.readMission(taskTarget)).attempts[0]?.engineerId, engineerId);
+      assert.equal((yield* Effect.flip(reviewerUi.readMission(taskTarget))).code, "SCOPE_DENIED");
+      yield* engUi.commit({ ...handback(taskA, attempt1, 3), target: taskTarget });
+      const request = yield* ownerUi.commit({
+        ...requestReview(taskA, attempt1, 4),
+        target: taskTarget,
+        payload: { reviewerId, artifactDigest: receipt1 },
+      });
+      assert.equal(
+        (yield* reviewerUi.readMission(taskTarget)).attempts[0]?.review?.reviewerId,
+        reviewerId,
+      );
+      const decision = decide(taskA, attempt1, 5, request.operationId);
+      const record = {
+        ...decision,
+        target: taskTarget,
+        payload: {
+          ...decision.payload,
+          verdict: "REQUEST_CHANGES",
+          findings: [],
+          criterionEvidence: [],
+        },
+      };
+      assert.equal((yield* Effect.flip(engUi.commit(record))).code, "ROLE_DENIED");
+      yield* reviewerUi.commit(record);
+      const fresh = { ...missionTarget, missionId: "mission:r1-public" };
+      yield* ownerUi.commit({
+        ...command("slp.mission.create", 0, { objective: "New R1 Mission", scope: "fixture" }),
+        target: fresh,
+      });
+      const forged = { ...command("slp.graph.update", 1, legacyGraph), target: fresh };
+      assert.equal((yield* Effect.flip(ownerUi.commit(forged))).code, "ROLE_DENIED");
+      assert.equal(
+        (yield* Effect.flip(ownerUi.commit({ ...forged, protocolVersion: 0 }))).code,
+        "VALIDATION_ERROR",
+      );
+      assert.equal(
+        (yield* Effect.flip(engUi.readMission({ ...fresh, taskId: taskA }))).code,
+        "SCOPE_DENIED",
+      );
+      assert.equal(
+        (yield* Effect.flip(
+          ownerUi.prepareAssignment({
+            ...prepare,
+            target: { ...taskTarget, missionId: fresh.missionId },
+          }),
+        )).code,
+        "ROLE_DENIED",
       );
     }).pipe(Effect.provide(Sqlite.layerMemory)),
 );

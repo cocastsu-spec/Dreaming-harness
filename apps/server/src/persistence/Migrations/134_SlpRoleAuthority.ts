@@ -21,6 +21,7 @@ export default Effect.gen(function* () {
   )`;
   yield* sql`CREATE TABLE slp_mission_start_plans (
     project_id TEXT NOT NULL, mission_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE,
+    protocol_version INTEGER NOT NULL DEFAULT 1 CHECK(protocol_version=1),
     environment_id TEXT, requested_profile_id TEXT, policy_revision INTEGER, policy_json TEXT CHECK(json_valid(policy_json)),
     execution_owner INTEGER NOT NULL DEFAULT 0 CHECK(execution_owner IN (0,1)),
     PRIMARY KEY(project_id,mission_id), FOREIGN KEY(project_id,mission_id) REFERENCES slp_missions,
@@ -40,6 +41,7 @@ export default Effect.gen(function* () {
   yield* sql`CREATE TABLE slp_role_launches (
     actor_id TEXT NOT NULL REFERENCES slp_role_actors, run_id TEXT NOT NULL, thread_id TEXT NOT NULL,
     generation INTEGER NOT NULL, version INTEGER NOT NULL, digest TEXT NOT NULL, injection_mode TEXT NOT NULL,
+    planned_operation_id TEXT NOT NULL REFERENCES slp_operations(operation_id), provider_session_id TEXT NOT NULL,
     PRIMARY KEY(actor_id, run_id)
   )`;
   yield* sql`CREATE INDEX slp_role_launch_thread ON slp_role_launches(thread_id)`;

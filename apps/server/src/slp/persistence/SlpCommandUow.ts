@@ -147,9 +147,12 @@ export function makeSlpCommandUow(
       operationId: string,
     ): Effect.Effect<readonly string[], SlpCommandError>;
     read(
-      target: SlpMissionReadTarget,
+      target: SlpMissionReadTarget & { readonly generation: number; readonly version: number },
       actor: SlpAuthenticatedContext,
-    ): Effect.Effect<Pick<SlpMissionReadback, "messages" | "incidents">, SlpCommandError>;
+    ): Effect.Effect<
+      Pick<SlpMissionReadback, "messages" | "incidents" | "recovery">,
+      SlpCommandError
+    >;
   },
 ) {
   const roles = makeSlpRoleAuthority(sql);
@@ -391,10 +394,9 @@ export function makeSlpCommandUow(
       actor.principalId.length === 0
     )
       return yield* fail("SCOPE_DENIED");
+    const storedProtocol = yield* roles.protocol(target).pipe(Effect.mapError(storeError));
     const r1 =
-      action === "slp.mission.create"
-        ? true
-        : yield* roles.exists(target).pipe(Effect.mapError(storeError));
+      storedProtocol === 1 || (storedProtocol === undefined && action === "slp.mission.create");
     if (!r1 && (actor.native || Schema.is(SlpRoleCommand)(decoded)))
       return yield* fail("ROLE_DENIED");
     if (r1 && actor.principalId !== actor.stableOperationOwnerId)
@@ -574,6 +576,8 @@ export function makeSlpCommandUow(
               captured?.workspaceRoot,
             );
             const [mission] = yield* readMission();
+            if (mission && r1 !== (yield* roles.exists(target)))
+              return yield* fail("VERSION_CONFLICT");
             if (r1 && actor.role !== "Human") yield* recheckNative(actor, target);
             if (action === "slp.task.handback" || action === "slp.review.record") {
               if (!mission || !(yield* reviews.participantCanCommit(decoded, actor.principalId))) {
@@ -671,6 +675,17 @@ export function makeSlpCommandUow(
                   return yield* fail("ROLE_DENIED");
                 // Each downstream owner supplies its transactional implementation at composition.
                 if (!extensions) return yield* fail("RESOURCE_UNAVAILABLE");
+                if (decoded.action === "slp.mission.resume") {
+                  const { recovery } = yield* extensions.read(
+                    { ...target, version: mission.version },
+                    actor,
+                  );
+                  if (
+                    !recovery?.allowedActions.includes("resume") ||
+                    recovery.recoveryRef !== decoded.payload.recoveryRef
+                  )
+                    return yield* fail("STALE_EVIDENCE");
+                }
                 const effects = yield* extensions.execute(decoded, actor, operationId);
                 intentIds.push(...effects);
               } else if (action === "slp.task.assign") {
@@ -1073,7 +1088,13 @@ export function makeSlpCommandUow(
             broad,
             scopedObserver,
           );
-          const communication = extensions ? yield* extensions.read(target, actor) : {};
+          const { recovery, ...communication } = extensions
+            ? yield* extensions.read(
+                { ...target, generation: view.mission.generation, version: view.mission.version },
+                actor,
+              )
+            : {};
+          const canReadRecovery = actor.role === "Human" && target.taskId === null;
           const incidents = [
             ...(communication.incidents ?? []),
             ...(yield* roles.blockedReviews(target, target.taskId)),
@@ -1081,6 +1102,7 @@ export function makeSlpCommandUow(
           return {
             ...view,
             ...communication,
+            ...(canReadRecovery && recovery !== undefined ? { recovery } : {}),
             incidents,
             authority: yield* roles.read(
               target,
@@ -1204,6 +1226,8 @@ export function makeSlpCommandUow(
     publishEvidence,
     nativeContext,
     operatorAccess,
+    missionProtocol: (scope: Pick<SlpMissionReadTarget, "projectId" | "missionId">) =>
+      roles.protocol(scope).pipe(Effect.mapError(storeError)),
     promptConfig,
     savePrompt,
   };

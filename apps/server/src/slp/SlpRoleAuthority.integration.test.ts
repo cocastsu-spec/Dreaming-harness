@@ -12,6 +12,8 @@ import {
   ThreadId,
   decodeSlpCommand,
   SlpRoleInstruction,
+  SlpMissionReadback,
+  type SlpRoleCommand,
   type SlpNativeRole,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -63,26 +65,214 @@ const session = {
   scopes: AuthAdministrativeClientScopes,
 };
 const roles: SlpNativeRole[] = ["Lead", "Engineer", "Reviewer", "Supervisor"];
-const setup = Effect.gen(function* () {
-  const sql = yield* SqlClient;
-  yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at)
+const makeSetup = (extensions?: Parameters<typeof makeSlpCommandUow>[12]) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient;
+    yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at)
     VALUES(${projectId},'R1 project','/fixture','[]','2026-01-01','2026-01-01')`;
-  const bindings = makeSlpRuntimeBindings(sql);
-  const gate = yield* makeSlpNativeSendGate(bindings, () => Effect.succeed(true));
-  const reservations = makeSlpResourceReservations(sql, "epoch:r1", gate.withMission);
-  const intents = makeSlpIntentStore(sql, { serverEpoch: "epoch:r1" });
-  const roleStore = makeSlpRoleAuthority(sql);
-  const uow = makeSlpCommandUow(sql, intents, bindings, gate, reservations);
-  const ui = makeSlpAuthenticatedHandler(
-    session,
-    uow,
-    () => Effect.succeed(true),
-    new Set(),
-    new Set(),
-    "environment:r1",
-  );
-  return { sql, gate, uow, ui, roleStore };
-});
+    const bindings = makeSlpRuntimeBindings(sql);
+    const gate = yield* makeSlpNativeSendGate(bindings, () => Effect.succeed(true));
+    const reservations = makeSlpResourceReservations(sql, "epoch:r1", gate.withMission);
+    const intents = makeSlpIntentStore(sql, { serverEpoch: "epoch:r1" });
+    const roleStore = makeSlpRoleAuthority(sql);
+    const uow = makeSlpCommandUow(
+      sql,
+      intents,
+      bindings,
+      gate,
+      reservations,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      extensions,
+    );
+    const ui = makeSlpAuthenticatedHandler(
+      session,
+      uow,
+      () => Effect.succeed(true),
+      new Set(),
+      new Set(),
+      "environment:r1",
+    );
+    return { sql, gate, uow, ui, roleStore };
+  });
+const setup = makeSetup();
+
+it.effect(
+  "retires a terminal Supervisor and admits a second scoped incident on a fresh credential",
+  () =>
+    Effect.gen(function* () {
+      let scopedRecovery: NonNullable<SlpMissionReadback["recovery"]> | null = {
+        recoveryRef: "recovery:first",
+        allowedActions: ["resume"],
+        reason: "Interrupted native task",
+      };
+      let resumeCalls = 0;
+      const { sql, roleStore, uow, ui } = yield* makeSetup({
+        execute: (command: SlpRoleCommand) =>
+          Effect.sync(() => {
+            if (command.action === "slp.mission.resume") {
+              resumeCalls++;
+              scopedRecovery = null;
+            }
+            return [];
+          }),
+        read: (read) =>
+          Effect.succeed({
+            recovery:
+              read.missionId === target.missionId && read.generation === 0 ? scopedRecovery : null,
+          }),
+      });
+      const receipt = yield* ui.commit(create(target.missionId));
+      const read = Schema.decodeUnknownSync(SlpMissionReadback)(yield* ui.readMission(target));
+      const roster = read.authority!;
+      const lead = roster.actors.find((a) => a.role === "Lead")!;
+      const supervisor = roster.actors.find((a) => a.role === "Supervisor")!;
+      const pin = roster.promptPins.find((p) => p.role === "Supervisor")!;
+      const alpha = { ...target, taskId: "task:a", attemptId: "attempt:a" };
+      const beta = { ...target, taskId: "task:b", attemptId: "attempt:b" };
+      const credential = {
+        threadId: "thread:supervisor",
+        providerSessionId: "mcp:one",
+        providerInstanceId: "codex",
+      };
+      yield* roleStore.planThread(
+        target,
+        lead.actorId,
+        receipt.operationId,
+        null,
+        "thread:lead",
+        "codex",
+      );
+      for (const t of [alpha, beta]) {
+        yield* sql`INSERT INTO slp_tasks(project_id,mission_id,task_id,current_attempt_id,status)
+        VALUES(${projectId},${t.missionId},${t.taskId},${t.attemptId},'ASSIGNED')`;
+      }
+      const request = (t: typeof alpha, v: number) =>
+        ui.commit({
+          ...create(t.missionId),
+          action: "slp.supervisor.request",
+          target: t,
+          expectedVersion: v,
+          operationKey: t.taskId,
+          payload: { reason: "An ownership conflict", evidenceRefs: [] },
+        });
+      const first = yield* request(alpha, 1);
+      const second = yield* request(beta, 2);
+      const plan = (t: typeof alpha | typeof target, op: string) =>
+        roleStore.planThread(t, supervisor.actorId, op, null, credential.threadId, "codex");
+      const retire = () =>
+        roleStore.retireThread(target, supervisor.actorId, credential.threadId, 0);
+      const bind = (sessionId: string, run: string) =>
+        sql.withTransaction(
+          roleStore.bindLaunch(
+            { ...credential, providerSessionId: sessionId },
+            run,
+            pin.digest,
+            "codex.turn/start.additionalContext.application",
+          ),
+        );
+      const call = (sessionId: string, t: typeof alpha) =>
+        uow.nativeContext(
+          {
+            credential: { ...credential, providerSessionId: sessionId },
+            live: Effect.succeed(true),
+          },
+          t,
+        );
+      assert.isTrue((yield* Effect.flip(plan(beta, first.operationId))) instanceof Error);
+      assert.isTrue((yield* Effect.flip(plan(target, first.operationId))) instanceof Error);
+      const changedAttempt = { ...alpha, attemptId: "attempt:replacement" };
+      yield* sql`UPDATE slp_tasks SET current_attempt_id=${changedAttempt.attemptId} WHERE project_id=${projectId} AND mission_id=${alpha.missionId} AND task_id=${alpha.taskId}`;
+      assert.isTrue((yield* Effect.flip(plan(changedAttempt, first.operationId))) instanceof Error);
+      yield* sql`UPDATE slp_tasks SET current_attempt_id=${alpha.attemptId} WHERE project_id=${projectId} AND mission_id=${alpha.missionId} AND task_id=${alpha.taskId}`;
+      yield* plan(alpha, first.operationId);
+      yield* bind("mcp:one", "run:first");
+      assert.equal((yield* call("mcp:one", alpha)).principalId, supervisor.actorId);
+      assert.equal((yield* Effect.flip(retire()))._tag, "SlpCommandError");
+      assert.isTrue((yield* Effect.flip(plan(beta, second.operationId))) instanceof Error);
+      yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+      VALUES('run:first',${credential.threadId},1,'codex','completed','now','now','{}')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+      VALUES('run:pending',${credential.threadId},2,'codex','running','now','{}')`;
+      assert.equal((yield* Effect.flip(retire()))._tag, "SlpCommandError");
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status='completed',completed_at='now' WHERE run_id='run:pending'`;
+      yield* retire();
+      assert.equal((yield* Effect.flip(call("mcp:one", alpha))).code, "SCOPE_DENIED");
+      assert.isTrue((yield* Effect.flip(plan(alpha, first.operationId))) instanceof Error);
+      yield* plan(beta, second.operationId);
+      assert.equal((yield* Effect.flip(retire()))._tag, "SlpCommandError");
+      assert.equal((yield* Effect.flip(roleStore.checkLaunch(credential)))._tag, "SlpCommandError");
+      assert.isTrue((yield* Effect.flip(bind("mcp:one", "run:stale"))) instanceof Error);
+      yield* bind("mcp:two", "run:second");
+      assert.equal((yield* Effect.flip(call("mcp:one", beta))).code, "SCOPE_DENIED");
+      const secondActor = yield* call("mcp:two", beta);
+      assert.equal(secondActor.principalId, supervisor.actorId);
+      assert.equal((yield* uow.readMission(beta, secondActor)).recovery, undefined);
+      yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+        VALUES('run:second',${credential.threadId},3,'codex','completed','now','now','{}')`;
+      const end = (operationId: string, runId: string) =>
+        roleStore.retireThread(target, supervisor.actorId, credential.threadId, 0, {
+          operationId,
+          runId,
+        });
+      assert.equal(
+        (yield* Effect.flip(end(first.operationId, "run:first")))._tag,
+        "SlpCommandError",
+      );
+      assert.equal(
+        (yield* Effect.flip(end(second.operationId, "run:first")))._tag,
+        "SlpCommandError",
+      );
+      assert.equal((yield* Effect.flip(retire()))._tag, "SlpCommandError");
+      yield* end(second.operationId, "run:second");
+      assert.equal((yield* Effect.flip(call("mcp:two", beta))).code, "SCOPE_DENIED");
+      assert.equal((yield* ui.readMission(beta)).recovery, undefined);
+
+      const recovery = Schema.decodeUnknownSync(SlpMissionReadback)(
+        yield* ui.readMission(target),
+      ).recovery!;
+      assert.deepEqual(recovery.allowedActions, ["resume"]);
+      const resume = {
+        ...create(target.missionId),
+        expectedVersion: 3,
+        action: "slp.mission.resume",
+        operationKey: "resume",
+        payload: { reason: "Continue from terminal proof", recoveryRef: recovery.recoveryRef },
+      };
+      assert.equal(
+        (yield* Effect.flip(
+          ui.commit({ ...resume, payload: { ...resume.payload, recoveryRef: "recovery:wrong" } }),
+        )).code,
+        "STALE_EVIDENCE",
+      );
+      const foreign = { ...target, missionId: "mission:another" };
+      yield* ui.commit(create(foreign.missionId));
+      assert.equal((yield* ui.readMission(foreign)).recovery, null);
+      assert.equal(
+        (yield* Effect.flip(
+          ui.commit({
+            ...resume,
+            target: foreign,
+            operationKey: "other:resume",
+            expectedVersion: 1,
+          }),
+        )).code,
+        "STALE_EVIDENCE",
+      );
+      scopedRecovery = { ...recovery, allowedActions: ["stop"] };
+      assert.equal((yield* Effect.flip(ui.commit(resume))).code, "STALE_EVIDENCE");
+      scopedRecovery = recovery;
+      const resumed = yield* ui.commit(resume);
+      assert.deepEqual(yield* ui.commit(resume), resumed);
+      assert.equal(resumeCalls, 1);
+      assert.equal((yield* ui.readMission(target)).recovery, null);
+    }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
 
 it.effect(
   "binds native MCP commands to the exact server-issued caller across credential revocation",

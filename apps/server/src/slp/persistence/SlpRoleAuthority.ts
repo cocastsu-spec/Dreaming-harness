@@ -71,10 +71,14 @@ export function slpRoleCanAct(action: SlpCommand["action"], role: SlpRole): bool
 export function makeSlpRoleAuthority(sql: SqlClient) {
   const inMission = ({ projectId, missionId }: Scope) =>
     sql`project_id=${projectId} AND mission_id=${missionId}`;
-  const exists = (scope: Scope) =>
-    sql`SELECT 1 FROM slp_mission_prompt_pins WHERE ${inMission(scope)} LIMIT 1`.pipe(
-      Effect.map((rows) => rows.length === 1),
+  const protocol = (scope: Scope) =>
+    sql<{ version: 0 | 1 }>`
+    SELECT COALESCE(p.protocol_version, 0) AS version FROM slp_missions m
+    LEFT JOIN slp_mission_start_plans p USING(project_id, mission_id)
+    WHERE m.project_id=${scope.projectId} AND m.mission_id=${scope.missionId}`.pipe(
+      Effect.map(([row]) => row?.version),
     );
+  const exists = (scope: Scope) => protocol(scope).pipe(Effect.map((version) => version === 1));
   const enroll = (projectId: string, principalId: string, bootstrap: boolean) => sql`
     INSERT INTO slp_project_operators(project_id,principal_id,bootstrapped) VALUES (${projectId},${principalId},${bootstrap ? 1 : 0})
     ON CONFLICT(project_id,principal_id) DO UPDATE SET bootstrapped=1 WHERE excluded.bootstrapped=1 AND bootstrapped=0`;
@@ -196,7 +200,12 @@ export function makeSlpRoleAuthority(sql: SqlClient) {
           AND p.operation_id=${operationId}))
         OR (role='Supervisor' AND ${assignmentId} IS NULL AND EXISTS(
           SELECT 1 FROM slp_operations o WHERE o.project_id=${target.projectId} AND o.mission_id=${target.missionId}
-          AND o.operation_id=${operationId} AND o.action='slp.supervisor.request' AND json_extract(o.receipt_json,'$.generation')=${target.generation})
+          AND o.operation_id=${operationId} AND o.action='slp.supervisor.request' AND json_extract(o.receipt_json,'$.generation')=${target.generation}
+          AND json_extract(o.receipt_json,'$.actor.taskId') IS ${target.taskId}
+          AND json_extract(o.receipt_json,'$.actor.attemptId') IS ${target.attemptId})
+          AND (planned_operation_id=${operationId} OR NOT EXISTS(SELECT 1 FROM slp_role_launches l
+            WHERE l.actor_id=slp_role_actors.actor_id AND l.planned_operation_id=${operationId}))
+          AND (thread_id IS NULL OR planned_operation_id=${operationId})
           AND (${target.taskId} IS NULL OR EXISTS(SELECT 1 FROM slp_tasks t WHERE t.project_id=${target.projectId}
             AND t.mission_id=${target.missionId} AND t.task_id=${target.taskId} AND t.current_attempt_id=${target.attemptId})))
         OR (role='Engineer' AND EXISTS(SELECT 1 FROM slp_assignments a WHERE a.assignment_id=${assignmentId}
@@ -236,22 +245,34 @@ export function makeSlpRoleAuthority(sql: SqlClient) {
     actorId: string,
     threadId: string,
     generation: number,
+    completedIncident?: { readonly operationId: string; readonly runId: string },
   ) {
+    // Without an explicit receipt, terminal evidence must identify one unambiguous incident on this thread.
+    const incident = completedIncident
+      ? sql`a.planned_operation_id=${completedIncident.operationId} AND l.run_id=${completedIncident.runId}`
+      : sql`NOT EXISTS(SELECT 1 FROM slp_role_launches prior WHERE prior.actor_id=a.actor_id
+          AND prior.thread_id=a.thread_id AND prior.planned_operation_id<>a.planned_operation_id)`;
     const [retired] =
       yield* sql`UPDATE slp_role_actors AS a SET thread_id=NULL,provider_session_id=NULL,provider_instance_id=NULL,
       task_id=NULL,attempt_id=NULL,assignment_id=NULL,planned_operation_id=NULL
       WHERE ${inMission(scope)} AND actor_id=${actorId} AND thread_id=${threadId} AND generation=${generation}
-        AND role IN ('Engineer','Reviewer') AND EXISTS(SELECT 1 FROM slp_missions m
+        AND role IN ('Engineer','Reviewer','Supervisor') AND EXISTS(SELECT 1 FROM slp_missions m
           WHERE m.project_id=a.project_id AND m.mission_id=a.mission_id AND m.generation=a.generation)
         AND ((role='Engineer' AND EXISTS(SELECT 1 FROM slp_tasks t WHERE t.project_id=a.project_id AND t.mission_id=a.mission_id
           AND t.task_id=a.task_id AND t.current_attempt_id=a.attempt_id AND t.status IN ('ACCEPTED','STOPPED')))
           OR (role='Reviewer' AND EXISTS(SELECT 1 FROM slp_mission_review_attempts r
-            WHERE r.review_id=a.planned_operation_id AND r.review_decision_json IS NOT NULL)))
+            WHERE r.review_id=a.planned_operation_id AND r.review_decision_json IS NOT NULL))
+          OR (role='Supervisor' AND EXISTS(SELECT 1 FROM slp_role_launches l WHERE l.actor_id=a.actor_id
+            AND l.thread_id=a.thread_id AND l.planned_operation_id=a.planned_operation_id AND ${incident})))
         AND EXISTS(SELECT 1 FROM slp_role_launches l WHERE l.actor_id=a.actor_id AND l.thread_id=a.thread_id)
         AND NOT EXISTS(SELECT 1 FROM slp_role_launches l LEFT JOIN orchestration_v2_projection_runs r
           ON r.run_id=l.run_id AND r.thread_id=l.thread_id WHERE l.actor_id=a.actor_id AND l.thread_id=a.thread_id
           AND (r.completed_at IS NULL OR r.status NOT IN ('completed','interrupted','failed','cancelled')))
-        AND NOT EXISTS(SELECT 1 FROM slp_dispatch_intents i WHERE i.thread_id=a.thread_id AND i.state IN ('PREPARED','FORWARDED','UNCERTAIN'))
+        AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id=a.thread_id
+          AND (r.completed_at IS NULL OR r.status NOT IN ('completed','interrupted','failed','cancelled')))
+        AND NOT EXISTS(SELECT 1 FROM slp_dispatch_intents i LEFT JOIN slp_message_permits p ON p.intent_id=i.intent_id
+          WHERE i.thread_id=a.thread_id AND (i.state IN ('PREPARED','FORWARDED','UNCERTAIN') OR
+            (i.action IN ('start','continue') AND i.state='ACCEPTED' AND p.enqueue_state IS NOT 'ENQUEUED')))
       RETURNING actor_id`;
     if (!retired) return yield* deny("ATTEMPT_ADMISSION_PENDING");
   });
@@ -304,6 +325,18 @@ export function makeSlpRoleAuthority(sql: SqlClient) {
       return yield* deny("STORE_ERROR");
     return row;
   });
+  // A reused native thread for a different incident must present a newly issued MCP session.
+  const currentSession = (providerSessionId: string) => sql`(role<>'Supervisor' OR NOT EXISTS(
+    SELECT 1 FROM slp_role_launches l WHERE l.actor_id=slp_role_actors.actor_id
+      AND l.provider_session_id=${providerSessionId} AND l.planned_operation_id<>slp_role_actors.planned_operation_id))`;
+  const checkLaunch = Effect.fn("SlpRoleAuthority.checkLaunch")(function* (
+    credential: SlpNativeCredential,
+  ) {
+    const [authorized] = yield* sql`SELECT 1 FROM slp_role_actors
+      WHERE thread_id=${credential.threadId} AND provider_instance_id=${credential.providerInstanceId}
+        AND revoked=0 AND ${currentSession(credential.providerSessionId)}`;
+    if (!authorized) return yield* deny("SCOPE_DENIED");
+  });
   const bindLaunch = Effect.fn("SlpRoleAuthority.bindLaunch")(function* (
     c: SlpNativeCredential,
     runId: string,
@@ -314,12 +347,15 @@ export function makeSlpRoleAuthority(sql: SqlClient) {
     if (!pin || pin.digest !== digest || pin.providerInstanceId !== c.providerInstanceId)
       return yield* deny("SCOPE_DENIED");
     const [bound] = yield* sql`UPDATE slp_role_actors SET provider_session_id=${c.providerSessionId}
-      WHERE actor_id=${pin.actorId} AND revoked=0 AND EXISTS(SELECT 1 FROM slp_missions m
+      WHERE actor_id=${pin.actorId} AND revoked=0
+        AND ${currentSession(c.providerSessionId)}
+        AND EXISTS(SELECT 1 FROM slp_missions m
         WHERE m.project_id=slp_role_actors.project_id AND m.mission_id=slp_role_actors.mission_id
         AND m.generation=slp_role_actors.generation AND m.status IN ('DRAFT','RUNNING')) RETURNING actor_id`;
     if (!bound) return yield* deny("STALE_GENERATION");
-    yield* sql`INSERT INTO slp_role_launches(actor_id,run_id,thread_id,generation,version,digest,injection_mode)
-      VALUES(${pin.actorId},${runId},${c.threadId},${pin.generation},${pin.version},${digest},${mode})`;
+    yield* sql`INSERT INTO slp_role_launches(actor_id,run_id,thread_id,generation,version,digest,injection_mode,planned_operation_id,provider_session_id)
+      SELECT actor_id,${runId},thread_id,generation,${pin.version},${digest},${mode},planned_operation_id,provider_session_id
+      FROM slp_role_actors WHERE actor_id=${pin.actorId}`;
   });
   const blockedReviews = (scope: Scope, taskId: string | null) =>
     sql<{
@@ -395,6 +431,7 @@ export function makeSlpRoleAuthority(sql: SqlClient) {
     } satisfies SlpMissionAuthority;
   });
   return {
+    protocol,
     exists,
     enroll,
     enrolled,
@@ -407,7 +444,9 @@ export function makeSlpRoleAuthority(sql: SqlClient) {
     retireThread,
     blockedReviews,
     instruction,
-    bindLaunch,
+    bindLaunch: (...args: Parameters<typeof bindLaunch>) =>
+      sql.withTransaction(bindLaunch(...args)),
+    checkLaunch,
     read,
     planThread: (...args: Parameters<typeof planThread>) =>
       sql.withTransaction(planThread(...args)),
