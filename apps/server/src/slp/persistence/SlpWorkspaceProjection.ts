@@ -12,6 +12,12 @@ import {
   type SlpMissionAuthority,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Clock from "effect/Clock";
+import {
+  matchesIntegrationGitProof,
+  type SlpIntegrationGitTarget,
+  type SlpIntegrationGitProof,
+} from "../integrations/SlpGitArtifact.ts";
 import * as Schema from "effect/Schema";
 import type { SqlClient } from "effect/sql/SqlClient";
 import { mismatchedPin } from "../domain/missions/MissionGraph.ts";
@@ -239,9 +245,9 @@ export function makeSlpWorkspaceProjection(
   });
   const verifyStaging = Effect.fn("SlpWorkspaceProjection.verifyStaging")(function* (
     target: SlpMissionReadTarget,
-    result: SlpIntegrationResult,
-    graphVersion: number,
+    result: SlpIntegrationGitTarget,
   ) {
+    const { graphVersion } = result;
     const rows = yield* sql<{
       attempt: string;
       previous: string | null;
@@ -266,7 +272,8 @@ export function makeSlpWorkspaceProjection(
         AND w.project_id=p.project_id AND w.mission_id=p.mission_id AND w.task_id=p.task_id AND w.generation=p.generation AND w.attempt_id=${result.attemptId}
       JOIN slp_binding_slot_owners b ON b.assignment_id=w.assignment_id AND b.actor_id=p.engineer_id
       JOIN slp_completed_native_intents i ON i.project_id=p.project_id AND i.mission_id=p.mission_id AND i.generation=p.generation
-        AND i.binding_id=b.binding_id AND i.thread_id=b.thread_id AND i.actor_id=b.actor_id AND i.branch=${result.branch}
+        AND i.binding_id=b.binding_id AND b.binding_id=${result.bindingId} AND i.thread_id=b.thread_id AND i.actor_id=b.actor_id
+        AND i.branch=${result.branch} AND i.worktree=${result.worktree}
         AND length(i.native_thread)>0 AND length(i.worktree)>0 AND json_extract(i.frozen_json,'$.plan.workspaceBase')=r.base_commit
         AND json_extract(i.frozen_json,'$.plan.bindingId')=b.binding_id
       JOIN slp_operations op ON op.operation_id=i.operation_id AND op.project_id=p.project_id AND op.mission_id=p.mission_id
@@ -292,11 +299,11 @@ export function makeSlpWorkspaceProjection(
           LEFT JOIN slp_runtime_bindings sb ON sb.assignment_id=sr.assignment_id
           LEFT JOIN slp_dispatch_intents si ON si.binding_id=sb.binding_id AND si.action='start' AND si.state='ACCEPTED'
           WHERE sr.project_id=p.project_id AND sr.mission_id=p.mission_id AND sr.task_id<>p.task_id AND sr.acceptance_json IS NOT NULL
-          AND (sr.workspace_ref=r.workspace_ref OR json_extract(sr.acceptance_json,'$.acceptedCommit')=${result.commit}
-            OR json_extract(sr.acceptance_json,'$.artifactDigest')=${result.artifactDigest}
+          AND (sr.workspace_ref=r.workspace_ref
             OR json_extract(si.frozen_json,'$.input.launch.workspace.worktreePath')=i.worktree
             OR json_extract(si.frozen_json,'$.input.launch.workspace.branch')=i.branch))
-        AND (r.attempt_id<>${result.attemptId} OR (i.slot_session=i.current_session AND EXISTS(SELECT 1 FROM slp_runtime_bindings latest
+        AND (r.attempt_id<>${result.attemptId} OR (i.intent_id=${result.intentId} AND i.native_run_id=${result.runId}
+          AND i.slot_session=i.current_session AND EXISTS(SELECT 1 FROM slp_runtime_bindings latest
           WHERE latest.binding_id=b.binding_id AND latest.native_run_id=i.native_run_id)
           AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs later WHERE later.thread_id=i.thread_id AND later.ordinal>i.run_ordinal)
           AND NOT EXISTS(SELECT 1 FROM slp_dispatch_intents pending WHERE pending.binding_id=b.binding_id
@@ -341,10 +348,72 @@ export function makeSlpWorkspaceProjection(
         return yield* deny("STALE_EVIDENCE");
     }
   });
+  const integrationTarget = Effect.fn("SlpWorkspaceProjection.integrationTarget")(function* (
+    target: SlpMissionReadTarget,
+    operationId: string,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const rows = yield* sql<
+      Omit<
+        SlpIntegrationGitTarget,
+        "acceptedHeads" | "operationId" | "reviewDigest" | "graphDigest" | "sourceGraphDigest"
+      > & { pins: string; review: string; graph: string; sourceGraph: string }
+    >`
+      SELECT p.project_id AS projectId,p.mission_id AS missionId,p.operation_id AS planId,p.task_lineage_id AS lineageId,
+        m.version,m.generation,p.source_graph_version AS sourceGraphVersion,
+        g.graph_version AS graphVersion,g.graph_json AS graph,src.graph_json AS sourceGraph,
+        json_array(r.handback_json,r.review_request_json,r.review_decision_json,r.acceptance_json) AS review,
+        json_extract(op.receipt_json,'$.actor.actorId') AS leadId,p.engineer_id AS engineerId,p.task_id AS taskId,
+        r.attempt_id AS attemptId,r.review_id AS reviewId,r.assignment_id AS assignmentId,r.workspace_ref AS workspaceRef,
+        b.binding_id AS bindingId,b.environment_id AS environmentId,lease.lease_id AS leaseId,lease.allocation_id AS allocationId,
+        lease.host_epoch AS hostEpoch,lease.server_epoch AS serverEpoch,json_extract(lease.lease_json,'$.fencingToken') AS fencingToken,
+        json_extract(lease.lease_json,'$.allocationEvidence.manifestDigest') AS manifestDigest,
+        i.intent_id AS intentId,i.native_run_id AS runId,project.workspace_root AS repository,i.worktree,i.branch,r.base_commit AS baseCommit,
+        json_extract(r.acceptance_json,'$.acceptedCommit') AS "commit",json_extract(r.handback_json,'$.artifact.tree') AS tree,
+        json_extract(r.acceptance_json,'$.artifactDigest') AS artifactDigest,p.accepted_heads_json AS pins
+      FROM slp_integration_plans p JOIN slp_operations op ON op.operation_id=p.operation_id
+      JOIN slp_mission_graphs src ON src.project_id=p.project_id AND src.mission_id=p.mission_id AND src.graph_version=p.source_graph_version
+      JOIN slp_mission_graphs g ON g.project_id=p.project_id AND g.mission_id=p.mission_id
+        AND g.graph_version=(SELECT MAX(graph_version) FROM slp_mission_graphs WHERE project_id=p.project_id AND mission_id=p.mission_id)
+      JOIN projection_projects project ON project.project_id=p.project_id AND project.archived_at IS NULL AND project.deleted_at IS NULL
+      JOIN slp_missions m ON m.project_id=p.project_id AND m.mission_id=p.mission_id AND m.generation=p.generation AND m.status IN ('RUNNING','DRAFT')
+      JOIN slp_tasks t ON t.project_id=p.project_id AND t.mission_id=p.mission_id AND t.task_id=p.task_id AND t.status='ACCEPTED'
+      JOIN slp_mission_review_attempts r ON r.project_id=p.project_id AND r.mission_id=p.mission_id AND r.task_id=p.task_id
+        AND r.attempt_id=t.current_attempt_id AND r.engineer_id=p.engineer_id AND r.acceptance_json IS NOT NULL
+      JOIN slp_assignments w ON w.assignment_id=r.assignment_id AND w.attempt_id=r.attempt_id AND w.active=1
+      JOIN slp_runtime_bindings b ON b.assignment_id=w.assignment_id AND b.generation=m.generation AND b.revoked=0
+      JOIN slp_completed_native_intents i ON i.binding_id=b.binding_id AND i.native_run_id=b.native_run_id AND i.actor_id=p.engineer_id
+      JOIN slp_resource_reservations lease ON lease.binding_id=b.binding_id AND lease.lease_id=b.resource_lease_ref
+        AND lease.project_id=p.project_id AND lease.mission_id=p.mission_id AND lease.mission_generation=m.generation
+        AND lease.environment_id=b.environment_id AND lease.assignment_id=w.assignment_id AND lease.principal=w.engineer_id
+        AND lease.state='ACTIVE' AND lease.expiry>${now} AND json_type(lease.lease_json,'$.fencingToken')='integer'
+        AND json_type(lease.lease_json,'$.allocationEvidence.manifestDigest')='text'
+      JOIN slp_resource_hosts host ON host.host_id=lease.host_id AND host.host_epoch=lease.host_epoch
+      WHERE p.project_id=${target.projectId} AND p.mission_id=${target.missionId}
+        AND NOT EXISTS(SELECT 1 FROM slp_turn_slots held WHERE held.binding_id=b.binding_id AND held.state<>'RELEASED')`;
+    const [row] = rows;
+    if (!row || rows.length !== 1) return yield* deny("STALE_EVIDENCE");
+    const { pins, review, graph, sourceGraph, ...scope } = row;
+    const acceptedHeads = yield* Schema.decodeUnknownEffect(
+      Schema.fromJsonString(SlpIntegrationResult.fields.acceptedHeads),
+    )(pins).pipe(Effect.mapError(() => deny("STALE_EVIDENCE")));
+    const snapshot = {
+      ...scope,
+      operationId,
+      acceptedHeads,
+      reviewDigest: slpProofDigest(review),
+      graphDigest: slpProofDigest(graph),
+      sourceGraphDigest: slpProofDigest(sourceGraph),
+    };
+    yield* verifyStaging(target, snapshot);
+    yield* checkHeads(target, snapshot.taskId, acceptedHeads);
+    return snapshot;
+  });
   const saveIntegration = Effect.fn("SlpWorkspaceProjection.saveIntegration")(function* (
     target: SlpMissionReadTarget,
     result: SlpIntegrationResult,
     operationId: string,
+    proof?: SlpIntegrationGitProof,
   ) {
     // Completion has already verified the review, dependency and integration evidence in this transaction.
     const [row] = yield* sql<{
@@ -410,10 +479,21 @@ export function makeSlpWorkspaceProjection(
       ) !== undefined
     )
       return yield* deny("STALE_EVIDENCE");
-    yield* verifyStaging(target, result, manifest.graphVersion);
-    yield* checkHeads(target, result.taskId, result.acceptedHeads);
-    yield* sql`INSERT INTO slp_integration_results(project_id,mission_id,result_json)
-      VALUES(${target.projectId},${target.missionId},${JSON.stringify(result)})`;
+    const observed = yield* integrationTarget(target, operationId);
+    if (
+      !proof ||
+      !matchesIntegrationGitProof(observed, proof) ||
+      manifest.graphVersion !== observed.graphVersion ||
+      result.commit !== observed.commit ||
+      result.taskId !== observed.taskId ||
+      result.attemptId !== observed.attemptId ||
+      result.branch !== observed.branch ||
+      result.baseCommit !== observed.baseCommit ||
+      result.artifactDigest !== observed.artifactDigest
+    )
+      return yield* deny("STALE_EVIDENCE");
+    yield* sql`INSERT INTO slp_integration_results(project_id,mission_id,result_json,operation_id,git_receipt_json)
+      VALUES(${target.projectId},${target.missionId},${JSON.stringify(result)},${operationId},${proof.receipt})`;
   });
   const checkHeads = Effect.fn("SlpWorkspaceProjection.checkHeads")(function* (
     target: SlpMissionReadTarget,
@@ -469,6 +549,7 @@ export function makeSlpWorkspaceProjection(
     list,
     diff,
     runtime,
+    integrationTarget,
     planIntegration: (...args: Parameters<typeof planIntegration>) =>
       sql.withTransaction(planIntegration(...args)),
     saveIntegration: (...args: Parameters<typeof saveIntegration>) =>

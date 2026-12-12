@@ -1488,7 +1488,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             ),
             input.stdin === undefined
               ? Effect.void
-              : Stream.run(Stream.encodeText(Stream.make(input.stdin)), child.stdin).pipe(
+              : Stream.run(
+                  Stream.encodeText(
+                    typeof input.stdin === "string"
+                      ? Stream.make(input.stdin)
+                      : input.stdin.pipe(Stream.interruptWhen(child.exitCode)),
+                  ),
+                  child.stdin,
+                ).pipe(
                   Effect.mapError(
                     (cause) =>
                       new GitCommandError({

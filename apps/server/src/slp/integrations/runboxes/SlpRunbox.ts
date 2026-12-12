@@ -15,6 +15,7 @@ import * as Scope from "effect/Scope";
 import * as ServerConfig from "../../../config.ts";
 import { GitVcsDriver, RepositoryHooks } from "../../../vcs/GitVcsDriver.ts";
 import { withWorkspaceLease } from "../../../workspace/workspaceLease.ts";
+import type { SlpIntegrationGitTarget } from "../SlpGitArtifact.ts";
 import type {
   HostBudget,
   LeaseHandle,
@@ -484,6 +485,32 @@ export const makeSlpRunbox = Effect.fn("SlpRunbox.make")(function* (
     Effect.orElseSucceed(() => false),
   );
 
+  const verifyIntegrationWorkspace = Effect.fn("SlpRunbox.verifyIntegrationWorkspace")(
+    function* (
+      input: Parameters<typeof verifyReviewHead>[0] &
+        Pick<
+          SlpIntegrationGitTarget,
+          "attemptId" | "allocationId" | "leaseId" | "hostEpoch" | "fencingToken" | "manifestDigest" | "worktree" | "branch"
+        >,
+    ) {
+      const entry = tracked.get(input.leaseId);
+      const manifest = entry?.manifest;
+      if (
+        !manifest ||
+        workspaceLeases.get(input.workspaceRef) !== input.leaseId ||
+        !samePath(manifest.paths.workspace, input.worktree) ||
+        manifest.branch !== input.branch ||
+        manifest.manifestDigest !== input.manifestDigest ||
+        manifest.handle.allocationId !== input.allocationId ||
+        manifest.handle.hostEpoch !== input.hostEpoch ||
+        manifest.handle.fencingToken !== input.fencingToken
+      )
+        return false;
+      const lease = yield* reservations.inspectOwned(entry.scope, input.leaseId, input.engineerId);
+      return lease?.request.attemptId === input.attemptId && (yield* verifyReviewHead(input));
+    },
+    Effect.orElseSucceed(() => false),
+  );
   const resolveAssignment = Effect.fn("SlpRunbox.resolveAssignment")(
     function* (input: {
       readonly scope: RunboxOwner["scope"];
@@ -757,6 +784,7 @@ export const makeSlpRunbox = Effect.fn("SlpRunbox.make")(function* (
     stop,
     resolveAssignment,
     verifyReviewHead,
+    verifyIntegrationWorkspace,
     readPreparedAssignmentWorkspace,
     verifyAssignment,
   };

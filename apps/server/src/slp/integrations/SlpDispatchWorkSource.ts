@@ -22,6 +22,7 @@ import { WorkflowAgents } from "../../workflows/WorkflowAgents.ts";
 import { initialAssignmentPreparationPhase } from "../domain/allocations/ResourceAdmission.ts";
 import {
   makeSlpCommandUow,
+  SlpCommandError,
   SlpCommandUow,
   type SlpPreparedAssignmentResolver,
 } from "../persistence/SlpCommandUow.ts";
@@ -44,7 +45,7 @@ import {
 import { makeSlpAccountAuthority, SlpAccountAuthority } from "./accounts/SlpAccountAuthority.ts";
 import { makeSlpRunbox, SlpRunbox } from "./runboxes/SlpRunbox.ts";
 import { makeSlpNativeSendGate, SlpNativeSendGate } from "./SlpNativeSendGate.ts";
-import { makeSlpGitArtifactCapture } from "./SlpGitArtifact.ts";
+import { makeSlpGitArtifactCapture, makeSlpIntegrationGitVerifier } from "./SlpGitArtifact.ts";
 import { makeSlpAssignmentPreparation } from "./SlpAssignmentPreparation.ts";
 import {
   makeSlpT3AdmissionBridge,
@@ -429,6 +430,7 @@ export const layer = Layer.effectContext(
       }).pipe(Effect.orElseSucceed(() => false)),
     );
     const captureArtifact = yield* makeSlpGitArtifactCapture;
+    const verifyGit = yield* makeSlpIntegrationGitVerifier;
     return Context.make(SlpDispatchWorkSource, source).pipe(
       Context.add(SlpNativeSendGate, gate),
       Context.add(SlpAccountAuthority, accountManagement),
@@ -456,6 +458,12 @@ export const layer = Layer.effectContext(
                 (instances) => instances.find((i) => i.instanceId === id)?.displayName ?? null,
               ),
             ),
+          (target) =>
+            Effect.gen(function* () {
+              if (!(yield* runbox.verifyIntegrationWorkspace(target)))
+                return yield* new SlpCommandError({ code: "STALE_EVIDENCE" });
+              return yield* verifyGit(target);
+            }),
         ),
       ),
     );

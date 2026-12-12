@@ -31,12 +31,7 @@ const domainFailure = (error: SlpCommandError) =>
         : "invalid_request",
     message: error.message,
   });
-const domainCaller = Effect.fn("SlpMcp.domainCaller")(function* (
-  target: SlpMissionReadTarget & {
-    readonly attemptId?: string | null;
-    readonly generation?: number;
-  },
-) {
+const domainNative = Effect.fn("SlpMcp.domainNative")(function* () {
   const scope = yield* McpInvocationContext;
   const session = scope.thread;
   if (!session || session.subagent || !scope.capabilities.has("orchestration"))
@@ -46,9 +41,16 @@ const domainCaller = Effect.fn("SlpMcp.domainCaller")(function* (
     });
   const uow = yield* SlpCommandUow;
   const registry = yield* McpSessionRegistry;
-  const actor = yield* uow
-    .nativeContext({ credential: session, live: registry.isLiveThreadCaller(session) }, target)
-    .pipe(Effect.mapError(domainFailure));
+  return { uow, native: { credential: session, live: registry.isLiveThreadCaller(session) } };
+});
+const domainCaller = Effect.fn("SlpMcp.domainCaller")(function* (
+  target: SlpMissionReadTarget & {
+    readonly attemptId?: string | null;
+    readonly generation?: number;
+  },
+) {
+  const { uow, native } = yield* domainNative();
+  const actor = yield* uow.nativeContext(native, target).pipe(Effect.mapError(domainFailure));
   return { uow, actor };
 });
 export const domainLayer = McpToolAccess.toLayer(SlpDomainToolkit, {
@@ -60,7 +62,16 @@ export const domainLayer = McpToolAccess.toLayer(SlpDomainToolkit, {
   ),
   t3_slp_commit: McpToolAccess.actsAsCaller(({ command }) =>
     Effect.gen(function* () {
-      const { uow, actor } = yield* domainCaller(command.target);
+      const { uow, native } = yield* domainNative();
+      if (command.action === "slp.mission.complete") {
+        const receipt = yield* uow
+          .replayCompletion(command, native)
+          .pipe(Effect.mapError(domainFailure));
+        if (receipt) return receipt;
+      }
+      const actor = yield* uow
+        .nativeContext(native, command.target)
+        .pipe(Effect.mapError(domainFailure));
       return yield* uow.commit(command, actor).pipe(Effect.mapError(domainFailure));
     }),
   ),

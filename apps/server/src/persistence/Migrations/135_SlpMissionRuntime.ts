@@ -142,8 +142,19 @@ export default Effect.gen(function* () {
     FOREIGN KEY(project_id,mission_id,source_graph_version) REFERENCES slp_mission_graphs(project_id,mission_id,graph_version),
     FOREIGN KEY(project_id,mission_id) REFERENCES slp_missions
   )`;
+  yield* sql`CREATE UNIQUE INDEX slp_completion_operation ON slp_mission_completions(project_id,mission_id,operation_id)`;
   yield* sql`CREATE TABLE slp_integration_results(
     project_id TEXT NOT NULL,mission_id TEXT NOT NULL,result_json TEXT NOT NULL CHECK(json_valid(result_json)),
-    PRIMARY KEY(project_id,mission_id),FOREIGN KEY(project_id,mission_id) REFERENCES slp_mission_completions
+    operation_id TEXT NOT NULL UNIQUE,git_receipt_json TEXT NOT NULL CHECK(json_valid(git_receipt_json)
+      AND json_extract(git_receipt_json,'$.operationId') IS operation_id
+      AND json_extract(git_receipt_json,'$.projectId') IS project_id AND json_extract(git_receipt_json,'$.missionId') IS mission_id
+      AND json_type(git_receipt_json,'$.git.head') IS 'text'
+      AND json_extract(git_receipt_json,'$.git.head') IS json_extract(result_json,'$.commit')
+      AND json_extract(git_receipt_json,'$.git.branchRef') IS ('refs/heads/'||json_extract(result_json,'$.branch'))
+      AND json_extract(git_receipt_json,'$.artifactDigest') IS json_extract(result_json,'$.artifactDigest')
+      AND json_extract(git_receipt_json,'$.taskId') IS json_extract(result_json,'$.taskId')
+      AND json_extract(git_receipt_json,'$.attemptId') IS json_extract(result_json,'$.attemptId')),
+    PRIMARY KEY(project_id,mission_id),
+    FOREIGN KEY(project_id,mission_id,operation_id) REFERENCES slp_mission_completions(project_id,mission_id,operation_id)
   )`;
 });

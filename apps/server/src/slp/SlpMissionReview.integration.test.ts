@@ -2008,6 +2008,25 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
       commit: head,
     };
     assert.isTrue(yield* runbox.verifyReviewHead(reviewHead));
+    const stagingOwner = {
+      ...reviewHead,
+      attemptId: attempt1,
+      worktree: prepared.paths.workspace,
+      branch: prepared.branch,
+      ...prepared.handle,
+      manifestDigest: prepared.manifestDigest,
+    };
+    assert.isTrue(yield* runbox.verifyIntegrationWorkspace(stagingOwner));
+    for (const changed of [
+      { worktree: repository },
+      { branch: "foreign" },
+      { repository: prepared.paths.workspace },
+      { leaseId: "foreign" },
+      { fencingToken: prepared.handle.fencingToken + 1 },
+      { attemptId: "foreign" },
+      { manifestDigest: "foreign" },
+    ])
+      assert.isFalse(yield* runbox.verifyIntegrationWorkspace({ ...stagingOwner, ...changed }));
     assert.isFalse(yield* runbox.verifyReviewHead({ ...reviewHead, assignmentId: "other" }));
     assert.isFalse(yield* runbox.verifyReviewHead({ ...reviewHead, engineerId: "other" }));
     assert.isFalse(yield* runbox.verifyReviewHead({ ...reviewHead, commit: baseCommit }));

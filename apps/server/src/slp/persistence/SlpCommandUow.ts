@@ -31,6 +31,12 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { SqlClient } from "effect/sql/SqlClient";
 
+import {
+  isIntegrationGitProofActive,
+  whileIntegrationGitProofHeld,
+  type SlpIntegrationGitProof,
+  type SlpIntegrationGitVerifier,
+} from "../integrations/SlpGitArtifact.ts";
 import type { SlpNativeSendGate } from "../integrations/SlpNativeSendGate.ts";
 import type { ThreadLaunchService } from "../../orchestration-v2/ThreadLaunchService.ts";
 import { workflowAgentIds } from "../../workflows/WorkflowAgentThreads.ts";
@@ -96,6 +102,13 @@ function canAct(action: SlpCommand["action"], role: SlpRole): boolean {
   }
 }
 
+type CommitTransactionResult =
+  | { readonly receipt: SlpOperationReceipt; readonly committed: false }
+  | {
+      readonly receipt: SlpOperationReceipt;
+      readonly committed: true;
+      readonly cancelled: readonly { intentId: string }[];
+    };
 interface MissionRow {
   readonly stableOwnerId: string;
   readonly version: number;
@@ -170,6 +183,7 @@ export function makeSlpCommandUow(
     >;
   },
   accountLabel?: (id: string) => Effect.Effect<string | null>,
+  verifyIntegrationGit?: SlpIntegrationGitVerifier,
 ) {
   const roles = makeSlpRoleAuthority(sql);
   const workspace = makeSlpWorkspaceProjection(sql, accountLabel);
@@ -197,6 +211,39 @@ export function makeSlpCommandUow(
       requireActiveProject: true as const,
     };
   });
+  // Completion advances the Mission generation. An exact retry by the original live MCP caller
+  // may read its committed receipt after that transition without regaining mutation authority.
+  const replayCompletion = Effect.fn("SlpCommandUow.replayCompletion")(function* (
+    command: Extract<SlpCommand, { action: "slp.mission.complete" }>,
+    native: NonNullable<SlpAuthenticatedContext["native"]>,
+  ) {
+    if (!(yield* native.live)) return yield* fail("SCOPE_DENIED");
+    const { target, action, operationKey, payload } = command;
+    const [row] = yield* sql<{
+      owner: string;
+      operationId: string;
+      payloadHash: string;
+      receipt: string;
+    }>`SELECT o.stable_owner_id AS owner,o.operation_id AS operationId,
+      o.business_payload_hash AS payloadHash,o.receipt_json AS receipt FROM slp_integration_results r
+      JOIN slp_operations o ON o.operation_id=r.operation_id AND o.project_id=r.project_id AND o.mission_id=r.mission_id
+      JOIN projection_projects p ON p.project_id=o.project_id AND p.archived_at IS NULL AND p.deleted_at IS NULL
+      WHERE r.project_id=${target.projectId} AND r.mission_id=${target.missionId} AND o.action=${action} AND o.operation_key=${operationKey}
+        AND json_extract(o.receipt_json,'$.actor.role')='Lead' AND json_extract(o.receipt_json,'$.actor.actorId')=o.stable_owner_id
+        AND json_extract(o.receipt_json,'$.actor.threadId')=${native.credential.threadId}
+        AND json_extract(o.receipt_json,'$.actor.providerInstanceId')=${native.credential.providerInstanceId}
+        AND json_extract(o.receipt_json,'$.actor.providerSessionId')=${native.credential.providerSessionId}
+        AND json_extract(r.git_receipt_json,'$.generation')=${target.generation}
+        AND json_extract(r.git_receipt_json,'$.version')=${command.expectedVersion}`;
+    if (!row) return;
+    if (
+      row.operationId !== "slp:op:" + digest([target.projectId, row.owner, action, operationKey]) ||
+      row.payloadHash !==
+        "sha256:" + digest([target.missionId, target.taskId, target.attemptId, payload])
+    )
+      return yield* fail("IDEMPOTENCY_CONFLICT");
+    return yield* decodeReceipt(row.receipt);
+  }, Effect.mapError(storeError));
   const recheckNative = Effect.fn("SlpCommandUow.recheckNative")(function* (
     actor: SlpAuthenticatedContext,
     target: SlpMissionReadTarget & {
@@ -431,6 +478,10 @@ export function makeSlpCommandUow(
       return yield* fail("TRANSACTION_SCOPE");
     }
 
+    if (r1 && decoded.action === "slp.mission.complete" && actor.native) {
+      const replay = yield* replayCompletion(decoded, actor.native);
+      if (replay && replay.actor?.actorId === actor.principalId) return replay;
+    }
     if (r1 && actor.role !== "Human") yield* recheckNative(actor, target);
     if (
       r1 &&
@@ -582,11 +633,11 @@ export function makeSlpCommandUow(
       if (candidate && (yield* verifyReviewHead(candidate)))
         checkedHead = JSON.stringify(candidate);
     }
-    const result = yield* gate
-      .withMission(
-        projectId,
-        missionId,
-        sql.withTransaction(
+    const commitTransaction = (
+      gitProof?: SlpIntegrationGitProof,
+    ): Effect.Effect<CommitTransactionResult, SlpCommandError> =>
+      sql
+        .withTransaction(
           Effect.gen(function* () {
             const activeProject = yield* checkProject(
               r1 ? { ...actor, requireActiveProject: true } : actor,
@@ -608,7 +659,7 @@ export function makeSlpCommandUow(
               if (previous.payloadHash !== payloadHash) return yield* fail("IDEMPOTENCY_CONFLICT");
               return {
                 receipt: yield* decodeReceipt(previous.receipt),
-                committed: false,
+                committed: false as const,
               };
             }
 
@@ -890,7 +941,7 @@ export function makeSlpCommandUow(
                       )
                         return yield* fail("STALE_EVIDENCE");
                     }
-                    yield* workspace.saveIntegration(target, result, operationId);
+                    yield* workspace.saveIntegration(target, result, operationId, gitProof);
                   }
                 }
                 const reason = action === "slp.mission.complete" ? "Mission completed" : decoded.payload.reason;
@@ -1073,11 +1124,43 @@ export function makeSlpCommandUow(
             ${payloadHash}, ${receiptJson}
           )
         `;
-            return { receipt, committed: true, cancelled };
+            if (gitProof && !isIntegrationGitProofActive(gitProof))
+              return yield* fail("STALE_EVIDENCE");
+            return { receipt, committed: true as const, cancelled };
+          }),
+        )
+        .pipe(Effect.mapError(storeError));
+    const result = yield* gate
+      .withMission(
+        projectId,
+        missionId,
+        Effect.scoped(
+          Effect.gen(function* () {
+            if (!r1 || decoded.action !== "slp.mission.complete") return yield* commitTransaction();
+            if (!actor.native || !extensions?.completionResult || !verifyIntegrationGit)
+              return yield* fail("PROOF_REQUIRED");
+            const replay = yield* replayCompletion(decoded, actor.native);
+            if (replay && replay.actor?.actorId === actor.principalId)
+              return { receipt: replay, committed: false };
+            const snapshot = yield* sql.withTransaction(
+              Effect.gen(function* () {
+                yield* recheckNative(actor, target);
+                const info = yield* workspace.integrationTarget(target, operationId);
+                if (
+                  info.version !== decoded.expectedVersion ||
+                  info.generation !== target.generation ||
+                  info.leadId !== actor.principalId
+                )
+                  return yield* fail("STALE_EVIDENCE");
+                return info;
+              }),
+            );
+            const gitProof = yield* verifyIntegrationGit(snapshot);
+            return yield* whileIntegrationGitProofHeld(gitProof, commitTransaction(gitProof));
           }),
         ),
       )
-      .pipe(Effect.mapError((error) => (isCommandError(error) ? error : fail("STORE_ERROR"))));
+      .pipe(Effect.mapError(storeError));
     if (result.committed) {
       if (reconcileCancelled && "cancelled" in result && result.cancelled) {
         for (const item of result.cancelled) yield* reconcileCancelled(item.intentId);
@@ -1359,6 +1442,7 @@ export function makeSlpCommandUow(
     readMission,
     publishEvidence,
     nativeContext,
+    replayCompletion,
     operatorAccess,
     listMissions,
     readAttemptDiff,
