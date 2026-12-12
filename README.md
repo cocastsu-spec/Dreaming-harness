@@ -1,121 +1,59 @@
 <p align="center">
-  <a href="https://t3.codes">
-    <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="T3 Code logo" />
-  </a>
+  <img src="./.github/readme/dreaming-harness.png" width="100%" alt="Dreaming Harness — một vầng trăng lưỡi liềm kéo con thuyền giấy qua biển mây" />
 </p>
 
-<h1 align="center">T3 Code</h1>
+<p align="center"><em>Một giấc mơ tưởng như bất khả thi. Một cách làm phần mềm nhẹ nhàng hơn.</em></p>
 
-<p align="center">The open-source control plane for coding agents.</p>
+**Dreaming Harness** là không gian làm việc để bạn giao việc cho nhiều AI lập trình, theo dõi những gì chúng thay đổi và quyết định khi nào có thể nhận kết quả.
 
-<p align="center">
-  <a href="https://t3.codes/download"><strong>Download</strong></a> ·
-  <a href="https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824">iOS</a> ·
-  <a href="https://play.google.com/store/apps/details?id=com.t3tools.t3code">Android</a> ·
-  <a href="https://app.t3.codes">Web</a> ·
-  <a href="./docs/README.md">Docs</a> ·
-  <a href="https://discord.gg/jn4EGJjrvv">Discord</a>
-</p>
+Dự án bắt đầu từ một câu hỏi nhỏ. Nếu một người có thể cùng một nhóm AI làm ra phần mềm mình hằng mơ tới, liệu người đó có phải dành cả ngày để chuyển lời giữa các cửa sổ chat?
 
-<p align="center">
-  <a href="https://t3.codes">
-    <img src="./.github/readme/hero.webp" width="100%" alt="T3 Code on desktop with a finished Claude thread, next to the phone app asking to approve a command from Codex" />
-  </a>
-</p>
+Mình muốn có thể gập máy vào buổi tối, sáng hôm sau mở lại và biết ngay việc nào đã xong, chỗ nào còn vướng và quyết định nào đang chờ mình. Đó là phần *Dreaming*. Còn *Harness* là những sợi dây nối mục tiêu, từng lượt làm việc và từng thay đổi trong mã nguồn lại với nhau.
 
-T3 Code runs the coding agents on your machine and gives them one fast interface. Start a thread at your desk, then approve the next step from your phone.
+> **Dreaming đang trong giai đoạn thử nghiệm.** Đây là dự án độc lập lấy [T3 Code](https://github.com/pingdotgg/t3code) làm lõi. T3 Tools không phát triển, bảo trợ hay duy trì bản này.
 
-It works with Claude Code, Codex, Cursor, OpenCode, Grok Build, Antigravity, Kiro, Pi, Muse Code, fx, and any [ACP](./docs/user/providers-acp.md) agent. If an agent is set up on your computer, T3 Code can control it.
+## Một lần làm việc cùng Dreaming
 
-## What you get
+Giả sử bạn muốn thêm tính năng nhập danh bạ từ tệp CSV. Bạn tạo một **Mission** và ghi rõ một điều dễ bị bỏ sót. *“Nếu một dòng thiếu số điện thoại, vẫn phải giữ lại tên người đó.”*
 
-- **Your subscriptions.** T3 Code does not resell tokens. It drives the agents you are already signed in to.
-- **Every agent in one place.** Change models in the middle of a thread. Let Claude hand a task to Codex.
-- **Desktop, web, and phone.** One server, and every client shows the same threads. There are apps for iOS and Android.
-- **Remote ready.** Run agents on any machine. Connect over your local network, Tailscale, or [T3 Connect](./docs/user/remote-access.md).
-- **Git built in.** Each thread can work in its own worktree. Review the diff, then commit, push, and open a pull request with one button.
-- **Fast.** Performance is a feature here. We measure it, and we treat a dropped frame as a bug.
-- **Open.** Source code is MIT licensed. If you don't like something, fork it under your own branding (see [Trademarks and forks](#trademarks-and-forks)).
+1. **Lead** chia việc. Một AI viết phần đọc CSV, một AI làm màn hình xem trước. Hai việc có thể chạy song song trong hai Git worktree riêng. Bước tích hợp chờ cả hai hoàn thành.
+2. **Engineer** nộp thay đổi kèm mã commit. **Reviewer** kiểm tra đúng phiên bản đó và phát hiện một liên hệ bị mất vì ô số điện thoại để trống.
+3. **Lead** gửi yêu cầu sửa về đúng Engineer. Nếu luồng AI ban đầu còn hợp lệ, Lead có thể chọn tiếp tục ngay trong luồng ấy mà không cần chép lại cuộc hội thoại.
+4. **Reviewer** kiểm tra lại dòng dữ liệu từng bị mất. **Lead** xem kết quả và quyết định có nhận bản sửa hay không.
 
-## Install
+Đây là ví dụ về quy trình Dreaming hướng tới. Các phần giao việc, kiểm tra và sửa lại đang được hoàn thiện. Khả năng tiếp tục một phiên còn phụ thuộc vào công cụ AI bạn dùng.
 
-### Desktop app
+## Chính dự án này cũng là một thử nghiệm
 
-[Download T3 Code](https://t3.codes/download) for macOS, Windows, or Linux. You can also use a package manager:
+**Toàn bộ phần phát triển riêng của Dreaming được vibe code bằng AI.** Mình mô tả điều muốn làm, dùng thử, chỉ ra chỗ chưa ổn và quyết định giữ lại điều gì. AI viết mã, đọc lại thay đổi, chạy thử và sửa lỗi.
 
-| Platform       | Command                                                              |
-| -------------- | -------------------------------------------------------------------- |
-| macOS          | `brew install --cask t3-code`                                        |
-| Windows        | `winget install T3Tools.T3Code` or `scoop install extras/t3code`     |
-| Arch Linux     | `yay -S t3code-bin`                                                  |
-| Nix            | `nix profile add github:NixOS/nixpkgs/nixos-unstable#t3code`         |
-| Debian, Ubuntu | `.deb` from [Releases](https://github.com/pingdotgg/t3code/releases) |
+Mình cũng muốn học từ những hệ thống cộng đồng đã xây dựng và dùng thành công. [T3 Code](https://github.com/pingdotgg/t3code) cung cấp nền tảng chạy các coding agent và quản lý hội thoại. [Git worktree](https://git-scm.com/docs/git-worktree) cho phép nhiều tác nhân làm việc trên cùng một dự án trong những thư mục riêng. [Agent Client Protocol](https://agentclientprotocol.com/) mở đường cho các công cụ khác nhau nói chuyện với cùng một giao diện.
 
-### Command line
+Phần Dreaming thêm vào là cách tổ chức những tác nhân ấy thành một nhóm cùng theo đuổi một mục tiêu, có người làm, người kiểm tra và người quyết định.
 
-This installs the `t3` command. Run `t3` to start the server and open the web app.
+## Chạy từ mã nguồn
 
-```bash
-curl -fsSL https://t3.codes/install.sh | sh
+Cần có Git, Node.js `26.13.1` và pnpm `12.14.0`. Các phiên bản được khai báo trong [package.json](./package.json).
+
+```sh
+git clone https://github.com/cocastsu-spec/Dreaming-harness.git
+cd Dreaming-harness
+pnpm install
+pnpm dev:desktop
 ```
 
-On Windows, in PowerShell:
+Để phát triển giao diện web cùng máy chủ, dùng `pnpm dev` thay cho `pnpm dev:desktop`. Khi muốn giao việc thật, hãy cấu hình công cụ AI và đăng nhập trên máy của bạn. Nên bắt đầu với một dự án thử nghiệm.
 
-```powershell
-irm https://t3.codes/install.ps1 | iex
-```
+## Đọc mã nguồn
 
-To try it once without an install, run `npx t3@latest`.
+| Bạn muốn tìm hiểu | Bắt đầu từ |
+| --- | --- |
+| Tạo Mission, chia việc và xem bản nộp | [Workspace](./apps/web/src/components/workspace) |
+| Giao việc, lưu trạng thái và kiểm tra kết quả | [Máy chủ Dreaming](./apps/server/src/slp) |
+| Các lệnh và kiểu dữ liệu dùng chung | [Hợp đồng giữa giao diện và máy chủ](./packages/contracts/src/slp.ts) |
+| Cách ứng dụng chạy trên máy tính | [Desktop](./apps/desktop) |
 
-### Phone
+## Ghi công và giấy phép
 
-Get the app from the [App Store](https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824) or [Google Play](https://play.google.com/store/apps/details?id=com.t3tools.t3code). Then follow [remote access](./docs/user/remote-access.md) to connect it to your computer.
+Cảm ơn những người đã xây dựng T3 Code và các [thư viện mã nguồn mở](./third-party-licenses) mà Dreaming dựa vào. Mã nguồn được phát hành theo [giấy phép MIT](./LICENSE). Tên, logo và các tài sản thương hiệu của T3 Tools có [quy định sử dụng riêng](./TRADEMARK.md).
 
-### Sign in to an agent
-
-T3 Code needs one agent that is installed and signed in. For example, install [Claude Code](https://claude.com/product/claude-code) and run `claude auth login`, or install [Codex CLI](https://developers.openai.com/codex/cli) and run `codex login`.
-
-[Provider setup](./docs/user/install.md#providers) has the steps for each agent. [Install T3 Code](./docs/user/install.md) covers nightly builds, AppImage, WSL, and NixOS.
-
-## "Wait, what are you selling me?"
-
-Nothing. We built T3 Code because we wanted the best possible development experience with agents. We were inspired by existing solutions like the Codex desktop app, Conductor, Claude Desktop and Cursor Glass, but none met our bar.
-
-We wanted something performant, remote-ready, and truly open. If we ever go the wrong direction, we want you to have everything you need to fork the source code and build the tool that you want, under your own name and branding.
-
-## Documentation
-
-- [Install and first run](./docs/user/install.md)
-- [Remote access from a phone or another machine](./docs/user/remote-access.md)
-- [Permission modes](./docs/user/permission-modes.md)
-- [Source control](./docs/user/source-control.md)
-- [Connect outside agents over MCP](./docs/user/outside-agents.md)
-- [FAQ](./docs/user/faq.md)
-
-[All docs](./docs/README.md) has the full list.
-
-## Contributing
-
-We have limited review capacity. Small, focused fixes are the most likely to be merged. Features need an approved discussion first.
-
-- Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you report a bug or open a pull request.
-- Put feature requests in [Ideas](https://github.com/pingdotgg/t3code/discussions/categories/ideas).
-- Build from source with the [development runbook](./docs/operations/00_development.md#first-checkout). The [architecture overview](./docs/internals/01_architecture.md) explains how it works.
-- Get help in [Discord](https://discord.gg/jn4EGJjrvv).
-
-## License
-
-The source code in this repository is licensed under the [MIT License](./LICENSE).
-
-## Trademarks and forks
-
-The MIT license applies **only to the source code**. It does not grant any rights to T3 Tools, Inc.'s trademarks, branding, or trade dress, including the **T3 Code** name, wordmark, logos, and application icons.
-
-If you fork, redistribute, or build on T3 Code's source code:
-
-- **Use your own branding.** Replace the T3 Code name, wordmark, logos, and application icons in any public fork, redistributed build, website, package, or app store listing.
-- **Be explicitly clear that your project is unofficial.** Do not use the T3 Code name, wordmark, logo, or branding in your own projects without making it unmistakably clear that your project is unofficial and not affiliated with or endorsed by T3 Tools, Inc.
-
-Using our name, wordmark, logo, or branding in a way that suggests official status or affiliation is trademark infringement and unlawful. **Any project indicating or implying that it is an official version of T3 Code when it is not will be pursued to the full extent of the law.**
-
-See [TRADEMARK.md](./TRADEMARK.md) for the full trademark and branding policy.
