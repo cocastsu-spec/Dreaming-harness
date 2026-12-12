@@ -3,6 +3,7 @@ import {
   SlpEffectiveExecution,
   SlpIntegrationResult,
   SlpMissionList,
+  SlpMissionOutputManifest,
   SlpMissionRuntime,
   type SlpAttemptDiffTarget,
   type SlpMissionReadback,
@@ -13,6 +14,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { SqlClient } from "effect/sql/SqlClient";
+import { mismatchedPin } from "../domain/missions/MissionGraph.ts";
 import { slpProofDigest } from "../domain/missions/MissionProof.ts";
 
 type Snapshot = SlpMissionReadback;
@@ -220,13 +222,15 @@ export function makeSlpWorkspaceProjection(
       reviewId: string;
       decision: string;
       acceptance: string;
-    }>`SELECT i.frozen_json AS packet,i.forward_payload_digest AS packetDigest,
+      manifest: string;
+      orderedHeads: string;
+    }>`SELECT plan.accepted_heads_json AS orderedHeads,c.manifest_json AS manifest,i.frozen_json AS packet,i.forward_payload_digest AS packetDigest,
       r.artifact_patch AS patch,r.handback_json AS handback,r.review_id AS reviewId,r.review_decision_json AS decision,r.acceptance_json AS acceptance FROM slp_mission_review_attempts r JOIN slp_tasks t USING(project_id,mission_id,task_id)
       JOIN slp_mission_completions c USING(project_id,mission_id)
       JOIN slp_integration_plans plan ON plan.project_id=r.project_id AND plan.mission_id=r.mission_id AND plan.task_id=r.task_id AND plan.engineer_id=r.engineer_id
       JOIN slp_dispatch_intents i ON i.project_id=r.project_id AND i.mission_id=r.mission_id AND i.action='start'
       JOIN slp_runtime_bindings b ON b.binding_id=i.binding_id AND b.assignment_id=r.assignment_id
-      WHERE plan.accepted_heads_json=${JSON.stringify(result.acceptedHeads)} AND json_extract(i.frozen_json,'$.input.launch.workspace.branch')=${result.branch} AND r.project_id=${target.projectId} AND r.mission_id=${target.missionId} AND r.task_id=${result.taskId}
+      WHERE json_extract(i.frozen_json,'$.input.launch.workspace.branch')=${result.branch} AND r.project_id=${target.projectId} AND r.mission_id=${target.missionId} AND r.task_id=${result.taskId}
       AND r.attempt_id=${result.attemptId} AND t.current_attempt_id=r.attempt_id AND t.status='ACCEPTED'
       AND c.operation_id=${operationId} AND r.base_commit=${result.baseCommit}
       AND EXISTS(SELECT 1 FROM json_each(c.manifest_json,'$.requiredTasks') required
@@ -253,6 +257,28 @@ export function makeSlpWorkspaceProjection(
       !decision.applied
     )
       return yield* deny("STALE_EVIDENCE");
+    // Manifest order is canonical by task ID. The plan independently pins the Lead's merge order.
+    const manifest = yield* Schema.decodeUnknownEffect(
+      Schema.fromJsonString(SlpMissionOutputManifest),
+    )(row.manifest).pipe(Effect.mapError(() => deny("STALE_EVIDENCE")));
+    const orderedHeads = yield* Schema.decodeUnknownEffect(
+      Schema.fromJsonString(SlpIntegrationResult.fields.acceptedHeads),
+    )(row.orderedHeads).pipe(Effect.mapError(() => deny("STALE_EVIDENCE")));
+    if (
+      mismatchedPin(result.acceptedHeads, orderedHeads) !== undefined ||
+      orderedHeads.some((pin, i) => pin.taskId !== result.acceptedHeads[i]?.taskId)
+    )
+      return yield* deny("STALE_EVIDENCE");
+    if (
+      manifest.projectId !== target.projectId ||
+      manifest.missionId !== target.missionId ||
+      manifest.requiredTasks.filter((pin) => pin.taskId === result.taskId).length !== 1 ||
+      mismatchedPin(
+        result.acceptedHeads,
+        manifest.requiredTasks.filter((pin) => pin.taskId !== result.taskId),
+      ) !== undefined
+    )
+      return yield* deny("STALE_EVIDENCE");
     yield* checkHeads(target, result.taskId, result.acceptedHeads);
     yield* sql`INSERT INTO slp_integration_results(project_id,mission_id,result_json)
       VALUES(${target.projectId},${target.missionId},${JSON.stringify(result)})`;
@@ -263,8 +289,31 @@ export function makeSlpWorkspaceProjection(
     heads: SlpIntegrationResult["acceptedHeads"],
   ) {
     if (!heads.length) return yield* deny("PROOF_REQUIRED");
+    const required = yield* sql<{
+      taskId: string;
+      contractVersion: number;
+      criterionVersion: number;
+    }>`
+      WITH current_graph AS (
+        SELECT graph_json AS graph FROM slp_mission_graphs WHERE project_id=${target.projectId} AND mission_id=${target.missionId}
+        ORDER BY graph_version DESC LIMIT 1
+      )
+      SELECT source.value AS taskId,json_extract(task.value,'$.contractVersion') AS contractVersion,
+        json_extract(task.value,'$.criterionVersion') AS criterionVersion
+      FROM current_graph g JOIN json_each(g.graph,'$.requiredTasks') source
+      LEFT JOIN json_each(g.graph,'$.tasks') task ON json_extract(task.value,'$.taskId')=source.value
+      WHERE source.value<>${taskId}`;
+    if (required.length !== heads.length) return yield* deny("STALE_EVIDENCE");
+    const expected = new Map(required.map((pin) => [pin.taskId, pin]));
     const ids = new Set<string>();
     for (const head of heads) {
+      const contract = expected.get(head.taskId);
+      if (
+        !contract ||
+        contract.contractVersion !== head.contractVersion ||
+        contract.criterionVersion !== head.criterionVersion
+      )
+        return yield* deny("STALE_EVIDENCE");
       if (head.taskId === taskId || ids.has(head.taskId)) return yield* deny("STALE_EVIDENCE");
       ids.add(head.taskId);
       const [valid] =

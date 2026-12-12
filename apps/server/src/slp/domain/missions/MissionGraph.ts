@@ -230,7 +230,7 @@ function samePin(pin: TaskArtifactPin, other: TaskArtifactPin): boolean {
   );
 }
 
-function mismatchedPin(
+export function mismatchedPin(
   current: readonly TaskArtifactPin[],
   frozen: readonly TaskArtifactPin[],
 ): string | null | undefined {
