@@ -6,6 +6,8 @@ import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import { SqlClient } from "effect/sql/SqlClient";
 
+import type { ProviderRoleLaunch } from "@t3tools/provider-core/server/ProviderAdapter";
+import { makeSlpRoleAuthority } from "../persistence/SlpRoleAuthority.ts";
 import type { AccountLaunchSelection } from "../persistence/SlpAccountGrants.ts";
 import { makeSlpRuntimeBindings, type SlpRuntimeBindings, type SlpSendPermit } from "../persistence/SlpRuntimeBindings.ts";
 
@@ -17,6 +19,7 @@ type SlpSendTarget =
   | { readonly ownership: "native"; readonly threadId?: ThreadId }
   | {
       readonly ownership: "slp";
+      readonly launch?: (ProviderRoleLaunch & { readonly runId: string }) | undefined;
       readonly threadId: ThreadId;
       readonly messageId: MessageId;
       readonly selection?: AccountLaunchSelection | undefined;
@@ -28,6 +31,15 @@ export const makeSlpNativeSendGate = Effect.fn("SlpNativeSendGate.make")(functio
   authorize: (permit: SlpSendPermit, selection?: AccountLaunchSelection) => Effect.Effect<boolean> = () => Effect.succeed(false),
   withPolicy: <A, E, R>(permit: SlpSendPermit, action: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R> = (_permit, action) => action,
 ) {
+  const roles = makeSlpRoleAuthority(bindings.sql);
+  const instruction = (threadId: ThreadId) =>
+    roles
+      .instruction(threadId)
+      .pipe(
+        Effect.mapError(
+          () => new SlpSendDenied({ reason: "Could not resolve the role instruction." }),
+        ),
+      );
   const lock = yield* KeyedLock.make<string>();
   const withMission = <A, E, R>(
     projectId: string,
@@ -103,29 +115,81 @@ export const makeSlpNativeSendGate = Effect.fn("SlpNativeSendGate.make")(functio
     return yield* withMission(
       planned.projectId,
       planned.missionId,
-      withPolicy(planned, Effect.gen(function* () {
-        yield* currentPermit(threadId, messageId, target.selection);
-        const record = (state: "ENQUEUING" | "ENQUEUED") =>
-          bindings
-            .recordEnqueue(threadId, messageId, state)
+      withPolicy(
+        planned,
+        Effect.gen(function* () {
+          const permit = yield* currentPermit(threadId, messageId, target.selection);
+          const pin = yield* instruction(threadId);
+          const launch = target.launch;
+          if (
+            pin &&
+            (!launch ||
+              launch.instruction !== pin.instruction ||
+              !launch.providerSessionId ||
+              launch.providerInstanceId !== pin.providerInstanceId)
+          ) {
+            return yield* new SlpSendDenied({
+              reason: "The native adapter did not present the exact pinned role instruction.",
+            });
+          }
+          if (
+            !pin &&
+            (yield* roles
+              .exists(permit)
+              .pipe(
+                Effect.mapError(
+                  () => new SlpSendDenied({ reason: "Could not verify Mission prompt pins." }),
+                ),
+              ))
+          ) {
+            return yield* new SlpSendDenied({ reason: "No role is bound to this R1 thread." });
+          }
+          const record = (state: "ENQUEUING" | "ENQUEUED") =>
+            bindings
+              .recordEnqueue(threadId, messageId, state)
+              .pipe(
+                Effect.mapError(
+                  () =>
+                    new SlpSendDenied({ reason: "Could not durably update the SLP send permit" }),
+                ),
+              );
+          if (!(yield* record("ENQUEUING"))) {
+            return yield* new SlpSendDenied({ reason: "SLP send permit is already consumed" });
+          }
+          const result = yield* enqueue;
+          yield* bindings.sql
+            .withTransaction(
+              Effect.gen(function* () {
+                if (pin && launch) {
+                  yield* roles.bindLaunch(
+                    {
+                      threadId,
+                      providerInstanceId: launch.providerInstanceId,
+                      providerSessionId: launch.providerSessionId,
+                    },
+                    launch.runId,
+                    pin.digest,
+                    launch.injectionMode,
+                  );
+                }
+                if (!(yield* record("ENQUEUED")))
+                  return yield* new SlpSendDenied({
+                    reason: "The SLP send outcome needs reconciliation",
+                  });
+              }),
+            )
             .pipe(
               Effect.mapError(
                 () => new SlpSendDenied({ reason: "Could not durably update the SLP send permit" }),
               ),
             );
-        if (!(yield* record("ENQUEUING"))) {
-          return yield* new SlpSendDenied({ reason: "SLP send permit is already consumed" });
-        }
-        const result = yield* enqueue;
-        if (!(yield* record("ENQUEUED"))) {
-          return yield* new SlpSendDenied({ reason: "The SLP send outcome needs reconciliation" });
-        }
-        return result;
-      })),
+          return result;
+        }),
+      ),
     );
   });
 
-  return { sql: bindings.sql, withMission, ownsThread, prepare, send };
+  return { sql: bindings.sql, withMission, ownsThread, prepare, send, instruction };
 });
 
 export class SlpNativeSendGate extends Context.Service<

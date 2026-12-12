@@ -2,6 +2,10 @@
 import { createHash } from "node:crypto";
 
 import {
+  AuthAccessWriteScope,
+  AuthAdministrativeClientScopes,
+  AuthSettingsWriteScope,
+  SlpPromptUpdate,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
@@ -19,8 +23,12 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
+import {
+  INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT,
+  type AuthenticatedSession,
+} from "../auth/EnvironmentAuth.ts";
 import type { SlpAccountAuthority } from "./integrations/accounts/SlpAccountAuthority.ts";
+import { slpRoleCanAct } from "./persistence/SlpRoleAuthority.ts";
 import type { SlpCommandUow } from "./persistence/SlpCommandUow.ts";
 
 const decodePolicyTarget = Schema.decodeUnknownSync(SlpPolicyTarget, { onExcessProperty: "error" });
@@ -64,7 +72,8 @@ export function makeSlpAuthenticatedHandler(
   uow: Pick<
     SlpCommandUow["Service"],
     "commit" | "prepareAssignment" | "readMission" | "publishEvidence"
-  >,
+  > &
+    Partial<Pick<SlpCommandUow["Service"], "operatorAccess" | "promptConfig" | "savePrompt">>,
   isLocalProject: (projectId: string) => Effect.Effect<boolean, SlpCommandError>,
   projectLeads: ReadonlySet<string>,
   proofControllers: ReadonlySet<string>,
@@ -75,12 +84,35 @@ export function makeSlpAuthenticatedHandler(
   const enrollmentKey = (projectId: string) => JSON.stringify([projectId, principalId]);
   const isEnrolled = (projectId: string) => projectLeads.has(enrollmentKey(projectId));
   const deny = (code: SlpCommandError["code"]) => new SlpCommandError({ code });
+  const operator = Effect.fn("SlpAuthenticatedHandler.operator")(function* (projectId: string) {
+    if (!(yield* isLocalProject(projectId))) return false;
+    const configured = isEnrolled(projectId);
+    if (!configured && proofControllers.has(enrollmentKey(projectId))) return false;
+    // Guest shares never yield an AuthenticatedSession. Bootstrap requires the environment's explicit delegation scope.
+    const bootstrap =
+      !!environmentId &&
+      ((session.verifiedDesktopBootstrap === true &&
+        session.subject === "desktop-bootstrap" &&
+        session.method === "bearer-access-token") ||
+        (session.subject === INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT &&
+          AuthAdministrativeClientScopes.every((scope) => session.scopes.includes(scope)))) &&
+      session.scopes.includes(AuthAccessWriteScope) &&
+      session.scopes.includes(AuthOrchestrationOperateScope);
+    return uow.operatorAccess
+      ? yield* uow.operatorAccess(
+          projectId,
+          principalId,
+          bootstrap ? "bootstrap" : configured ? "configured" : null,
+        )
+      : configured;
+  });
   const actor = (projectId: string, role: SlpRole) => ({
     projectId,
     principalId,
     stableOperationOwnerId: principalId,
     role,
     requireActiveProject: true as const,
+    ...(environmentId ? { environmentId } : {}),
   });
 
   const commit = Effect.fn("SlpAuthenticatedHandler.commit")(function* (input: unknown) {
@@ -90,13 +122,9 @@ export function makeSlpAuthenticatedHandler(
       catch: () => deny("VALIDATION_ERROR"),
     });
     const { projectId } = command.target;
-    if (!(yield* isLocalProject(projectId))) return yield* deny("SCOPE_DENIED");
-    if (command.action === "slp.task.handback")
-      return yield* uow.commit(command, actor(projectId, "Engineer"));
-    if (command.action === "slp.review.record")
-      return yield* uow.commit(command, actor(projectId, "Reviewer"));
-    if (!isEnrolled(projectId)) return yield* deny("SCOPE_DENIED");
-    return yield* uow.commit(command, actor(projectId, "Lead"));
+    if (!(yield* operator(projectId))) return yield* deny("SCOPE_DENIED");
+    if (!slpRoleCanAct(command.action, "Human")) return yield* deny("ROLE_DENIED");
+    return yield* uow.commit(command, actor(projectId, "Human"));
   });
 
   const readIdentity = Effect.fn("SlpAuthenticatedHandler.readIdentity")(function* ({
@@ -110,7 +138,7 @@ export function makeSlpAuthenticatedHandler(
     ) {
       return yield* deny("SCOPE_DENIED");
     }
-    return { projectId, principalId, isEnrolled: isEnrolled(projectId) };
+    return { projectId, principalId, isEnrolled: yield* operator(projectId) };
   });
 
   const prepareAssignment = Effect.fn("SlpAuthenticatedHandler.prepareAssignment")(function* (
@@ -122,21 +150,18 @@ export function makeSlpAuthenticatedHandler(
       catch: () => deny("VALIDATION_ERROR"),
     });
     const { projectId } = preparation.target;
-    if (!isEnrolled(projectId) || !(yield* isLocalProject(projectId))) {
+    if (!(yield* operator(projectId))) {
       return yield* deny("SCOPE_DENIED");
     }
-    return yield* uow.prepareAssignment(preparation, actor(projectId, "Lead"));
+    return yield* deny("ROLE_DENIED");
   });
 
   const readMission = Effect.fn("SlpAuthenticatedHandler.readMission")(function* (
     target: SlpMissionReadTarget,
   ) {
     const identity = yield* readIdentity(target);
-    // The owner read is allowed only after enrollment. The store separately checks participant history.
-    return yield* uow.readMission(
-      target,
-      actor(target.projectId, identity.isEnrolled ? "Lead" : "Engineer"),
-    );
+    if (!identity.isEnrolled) return yield* deny("SCOPE_DENIED");
+    return yield* uow.readMission(target, actor(target.projectId, "Human"));
   });
 
   const publishEvidence = Effect.fn("SlpAuthenticatedHandler.publishEvidence")(function* (
@@ -157,8 +182,9 @@ export function makeSlpAuthenticatedHandler(
     if (
       !session.scopes.includes(AuthProvidersManageScope) ||
       !session.scopes.includes(AuthOrchestrationOperateScope) ||
-      !isEnrolled(projectId) || !(yield* isLocalProject(projectId))
-    ) return yield* deny("SCOPE_DENIED");
+      !(yield* operator(projectId))
+    )
+      return yield* deny("SCOPE_DENIED");
     if (!accounts || !environmentId) return yield* deny("RESOURCE_UNAVAILABLE");
     return { accounts, scope: { projectId, environmentId } };
   });
@@ -219,5 +245,39 @@ export function makeSlpAuthenticatedHandler(
     return { ...access.scope, principalId, policy } satisfies SlpPolicyReadback;
   });
 
-  return { commit, prepareAssignment, publishEvidence, readIdentity, readMission, readAccountPolicy, setAccountPolicy };
+  const readPromptConfig = Effect.fn("SlpAuthenticatedHandler.readPromptConfig")(function* ({
+    projectId,
+  }: {
+    projectId: string;
+  }) {
+    if (!session.scopes.includes(AuthOrchestrationReadScope) || !(yield* operator(projectId)))
+      return yield* deny("SCOPE_DENIED");
+    if (!uow.promptConfig) return yield* deny("RESOURCE_UNAVAILABLE");
+    return yield* uow.promptConfig(projectId, principalId);
+  });
+  const savePrompt = Effect.fn("SlpAuthenticatedHandler.savePrompt")(function* (raw: unknown) {
+    const update = yield* Effect.try({
+      try: () => Schema.decodeUnknownSync(SlpPromptUpdate)(raw),
+      catch: () => deny("VALIDATION_ERROR"),
+    });
+    if (
+      !session.scopes.includes(AuthSettingsWriteScope) ||
+      !session.scopes.includes(AuthOrchestrationOperateScope) ||
+      !(yield* operator(update.projectId))
+    )
+      return yield* deny("SCOPE_DENIED");
+    if (!uow.savePrompt) return yield* deny("RESOURCE_UNAVAILABLE");
+    return yield* uow.savePrompt(update, principalId);
+  });
+  return {
+    commit,
+    prepareAssignment,
+    publishEvidence,
+    readIdentity,
+    readMission,
+    readAccountPolicy,
+    setAccountPolicy,
+    readPromptConfig,
+    savePrompt,
+  };
 }

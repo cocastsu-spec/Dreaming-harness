@@ -1,6 +1,8 @@
 import {
+  SLP_MAX_REVIEW_ROUNDS,
   SlpCommandError,
   SlpMissionGraph,
+  type SlpRoleCommand,
   type SlpCommand,
   type SlpEvidencePublication,
   type SlpMissionCompletion,
@@ -21,6 +23,7 @@ import {
   type TaskArtifactPin,
 } from "../domain/missions/MissionGraph.ts";
 import { slpProofDigest, type CapturedSlpArtifact } from "../domain/missions/MissionProof.ts";
+import { makeSlpRoleAuthority } from "./SlpRoleAuthority.ts";
 import { makeSlpMissionProofStore, matchesExecutedCriterion } from "./SlpMissionProofStore.ts";
 import type { SlpIntentStore } from "./SlpIntentStore.ts";
 import type { SlpRuntimeBindings } from "./SlpRuntimeBindings.ts";
@@ -34,7 +37,8 @@ type Decision = NonNullable<Review["decision"]>;
 type AttemptSnapshot = Omit<Attempt, "handback" | "review" | "acceptance">;
 type ReviewCommand = Exclude<
   SlpCommand,
-  { action: "slp.mission.create" | "slp.mission.stop" | "slp.task.stop" | "slp.task.assign" }
+  | SlpRoleCommand
+  | { action: "slp.mission.create" | "slp.mission.stop" | "slp.task.stop" | "slp.task.assign" }
 >;
 
 interface AttemptRow extends Omit<AttemptSnapshot, "dependencies" | "revision"> {
@@ -209,6 +213,15 @@ export function makeSlpMissionReviewStore(
     const started = yield* sql<{
       taskId: string;
     }>`SELECT task_id AS taskId FROM slp_tasks WHERE ${missionScope(target)}`;
+    const r1 = yield* makeSlpRoleAuthority(sql).exists(target);
+    if (r1 && started.length > 0)
+      return yield* deny("VERSION_CONFLICT", "Task graph is frozen after the first assignment.");
+    if (r1) {
+      for (const { taskId } of proposed.tasks) {
+        yield* sql`INSERT INTO slp_task_lineages(task_lineage_id,project_id,mission_id,task_id)
+          VALUES('slp:lineage:' || lower(hex(randomblob(16))),${target.projectId},${target.missionId},${taskId}) ON CONFLICT DO NOTHING`;
+      }
+    }
     const oldTasks = new Map(previous?.tasks.map((task) => [task.taskId, task]));
     const newTasks = new Map(proposed.tasks.map((task) => [task.taskId, task]));
     const oldCriteria = new Map(previous?.criteria.map((criterion) => [criterion.id, criterion]));
@@ -641,16 +654,31 @@ export function makeSlpMissionReviewStore(
         return yield* deny("VERSION_CONFLICT");
       if (!(yield* artifactIsRetained(target, handback))) return yield* deny("PROOF_REQUIRED");
       yield* dependencyPins(graph, task.taskId, dependencies);
-      const [previews] = yield* sql<{ count: number }>`
-        SELECT COUNT(review_id) AS count FROM slp_mission_review_attempts WHERE ${taskScope(target)}
-      `;
+      let previewIndex: number;
+      if (yield* makeSlpRoleAuthority(sql).exists(target)) {
+        const [round] = yield* sql<{
+          count: number;
+        }>`UPDATE slp_task_lineages SET review_rounds=review_rounds+1
+          WHERE ${taskScope(target)} AND review_rounds<${SLP_MAX_REVIEW_ROUNDS} RETURNING review_rounds AS count`;
+        if (!round)
+          return yield* deny(
+            "REVIEW_LIMIT",
+            "Six review rounds consumed. Operator decision required.",
+          );
+        previewIndex = round.count;
+      } else {
+        const [previews] = yield* sql<{
+          count: number;
+        }>`SELECT COUNT(review_id) AS count FROM slp_mission_review_attempts WHERE ${taskScope(target)}`;
+        previewIndex = (previews?.count ?? 0) + 1;
+      }
       const request: Omit<Review, "decision"> = {
         ...command.payload,
         reviewId: operationId,
         reviewedCommit: handback.commit,
         criterionVersion: row.criterionVersion,
         dependencies,
-        previewIndex: (previews?.count ?? 0) + 1,
+        previewIndex,
         requestedBy: principalId,
         requestedAt: now,
       };
@@ -670,7 +698,20 @@ export function makeSlpMissionReviewStore(
       ) {
         return yield* deny("VERSION_CONFLICT");
       }
+      const [lineage] = yield* sql<{
+        rounds: number;
+      }>`SELECT review_rounds AS rounds FROM slp_task_lineages WHERE ${taskScope(target)}`;
+      if (lineage && lineage.rounds >= SLP_MAX_REVIEW_ROUNDS)
+        return yield* deny(
+          "REVIEW_LIMIT",
+          "Six review rounds consumed. Operator decision required.",
+        );
       const resume = command.payload.resumeThread === true;
+      if (lineage && !resume)
+        return yield* deny(
+          "STALE_EVIDENCE",
+          "Revision must continue the assigned Engineer thread.",
+        );
       const decision = unpack<Decision>(row.decisionJson);
       const request = unpack<Omit<Review, "decision">>(row.requestJson);
       if (resume && (!request || !decision?.applied || decision.verdict !== "REQUEST_CHANGES" ||
@@ -781,7 +822,12 @@ export function makeSlpMissionReviewStore(
       yield* sql`
         UPDATE slp_mission_review_attempts SET review_decision_json = ${JSON.stringify(decision)} WHERE ${exact(target)}
       `;
-      if (isCurrent && payload.verdict !== "PASS") yield* writeStatus(target, "REVISION_REQUIRED");
+      if (isCurrent && payload.verdict !== "PASS") {
+        const blocked =
+          request.previewIndex >= SLP_MAX_REVIEW_ROUNDS &&
+          (yield* makeSlpRoleAuthority(sql).exists(target));
+        yield* writeStatus(target, blocked ? "BLOCKED" : "REVISION_REQUIRED");
+      }
       return;
     }
 
@@ -840,6 +886,7 @@ export function makeSlpMissionReviewStore(
     principalId: string,
     ownerId: string,
     allowOwner: boolean,
+    scopedObserver = false,
   ) {
     const [mission] = yield* sql<SlpMissionReadback["mission"] & { owner: string }>`
       SELECT project_id AS projectId, mission_id AS missionId, stable_owner_id AS owner,
@@ -850,14 +897,15 @@ export function makeSlpMissionReviewStore(
     const owner = allowOwner && mission.owner === ownerId;
     if (!owner && target.taskId === null) return yield* deny("SCOPE_DENIED");
     const selected = target.taskId === null ? sql`1 = 1` : sql`task_id = ${target.taskId}`;
-    const visibility = owner
-      ? sql`1 = 1`
-      : sql`(engineer_id = ${principalId} OR reviewer_id = ${principalId})`;
+    const visibility =
+      owner || scopedObserver
+        ? sql`1 = 1`
+        : sql`(engineer_id = ${principalId} OR reviewer_id = ${principalId})`;
     const rows = yield* sql<AttemptRow>`
       SELECT ${columns} FROM slp_mission_review_attempts WHERE ${missionScope(target)} AND ${selected}
       AND ${visibility} ORDER BY rowid
     `;
-    if (!owner && rows.length === 0) return yield* deny("SCOPE_DENIED");
+    if (!owner && !scopedObserver && rows.length === 0) return yield* deny("SCOPE_DENIED");
     const tasks = yield* sql<SlpMissionReadback["tasks"][number]>`
       SELECT task_id AS taskId, current_attempt_id AS currentAttemptId, status FROM slp_tasks
       WHERE ${missionScope(target)} AND ${selected} ORDER BY task_id
@@ -902,9 +950,10 @@ export function makeSlpMissionReviewStore(
     return {
       mission: { ...missionFields, status },
       graph,
-      tasks: owner
-        ? tasks
-        : tasks.filter((task) => rows.some((row) => row.attemptId === task.currentAttemptId)),
+      tasks:
+        owner || scopedObserver
+          ? tasks
+          : tasks.filter((task) => rows.some((row) => row.attemptId === task.currentAttemptId)),
       attempts,
       completion: owner ? (completed?.record ?? null) : null,
       outputManifest:

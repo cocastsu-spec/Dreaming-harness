@@ -64,6 +64,106 @@ const taskPinFields = {
 };
 const TaskPin = Schema.Struct(taskPinFields);
 
+export const SlpNativeRole = Schema.Literals(["Lead", "Engineer", "Reviewer", "Supervisor"]);
+export type SlpNativeRole = typeof SlpNativeRole.Type;
+
+// Codex counts UTF-8 bytes for each application additionalContext entry.
+export const SlpRoleInstruction = Schema.String.check(
+  Schema.makeFilter(
+    (text) => text.trim().length > 0 && new TextEncoder().encode(text).length <= 4_000,
+  ),
+);
+export const SlpPromptVersion = Schema.Struct({
+  role: SlpNativeRole,
+  version: PositiveInt,
+  digest: Digest,
+  instruction: SlpRoleInstruction,
+});
+export type SlpPromptVersion = typeof SlpPromptVersion.Type;
+export const SlpPromptConfig = Schema.Struct({
+  projectId: SlpId,
+  templates: Schema.Array(SlpPromptVersion),
+});
+export const SlpPromptUpdate = Schema.Struct({
+  projectId: SlpId,
+  role: SlpNativeRole,
+  expectedVersion: PositiveInt,
+  operationKey: envelope.operationKey,
+  instruction: SlpRoleInstruction,
+}).annotate({ parseOptions: { onExcessProperty: "error" } });
+export type SlpPromptUpdate = typeof SlpPromptUpdate.Type;
+
+const SlpRoleActor = Schema.Struct({
+  actorId: SlpId,
+  role: SlpNativeRole,
+  ordinal: PositiveInt,
+  threadId: Schema.NullOr(SlpId),
+  taskId: Schema.NullOr(SlpId),
+  attemptId: Schema.NullOr(SlpId),
+  assignmentId: Schema.NullOr(SlpId),
+  generation: NonNegativeInt,
+  plannedOperationId: Schema.NullOr(SlpId),
+});
+export const SlpLaunchManifest = Schema.Struct({
+  role: SlpNativeRole,
+  actorId: SlpId,
+  version: PositiveInt,
+  digest: Digest,
+  threadId: SlpId,
+  runId: SlpId,
+  generation: NonNegativeInt,
+  injectionMode: Schema.Literal("codex.turn/start.additionalContext.application"),
+});
+export type SlpLaunchManifest = typeof SlpLaunchManifest.Type;
+
+export const SlpRoleInboxItem = Schema.Struct({
+  messageId: SlpId,
+  senderId: SlpId,
+  recipientId: SlpId,
+  generation: NonNegativeInt,
+  taskId: Schema.NullOr(SlpId),
+  text: Text,
+  digest: Digest,
+  state: Schema.Literals(["SENT", "DELIVERED", "CONSUMED"]),
+  deliveryReceipt: Schema.NullOr(SlpId),
+});
+export const SlpSupervisorIncident = Schema.Struct({
+  incidentId: SlpId,
+  generation: NonNegativeInt,
+  taskId: Schema.NullOr(SlpId),
+  reason: Text,
+  state: Schema.Literals(["OPEN", "WAITING_FOR_CAPACITY", "NEEDS_OPERATOR", "RESOLVED"]),
+  evidenceRefs: Schema.Array(SlpId),
+  recommendation: Schema.NullOr(Text),
+});
+
+export const SlpMissionAuthority = Schema.Struct({
+  contractVersion: Schema.Literal(1),
+  startPlan: Schema.Struct({
+    operationId: SlpId,
+    requestedProfileId: Schema.NullOr(SlpId),
+    policyRevision: Schema.NullOr(PositiveInt),
+    ownsExecution: Schema.Boolean,
+  }),
+  participants: Schema.Array(
+    Schema.Struct({ actorId: SlpId, role: SlpNativeRole, ordinal: PositiveInt }),
+  ),
+  operatorId: SlpId,
+  actors: Schema.Array(SlpRoleActor),
+  promptPins: Schema.Array(SlpPromptVersion),
+  lineages: Schema.Array(
+    Schema.Struct({
+      taskId: SlpId,
+      taskLineageId: SlpId,
+      reviewRounds: NonNegativeInt,
+    }),
+  ),
+  launches: Schema.Array(SlpLaunchManifest),
+});
+export type SlpMissionAuthority = typeof SlpMissionAuthority.Type;
+export const SLP_AUTHORITY_CONTRACT_VERSION = 1 as const;
+export const SLP_MAX_REVIEW_ROUNDS = 6 as const;
+
 export const SlpMissionGraph = Schema.Struct({
   ...mission,
   graphVersion: PositiveInt,
@@ -93,6 +193,8 @@ const handbackFields = {
   commit: Commit,
   artifactDigest: Digest,
   dirtyPatchDigest: Schema.optionalKey(Digest),
+  changedPaths: Schema.optionalKey(Schema.Array(Text)),
+  limitations: Schema.optionalKey(Schema.Array(Text)),
   evidence: Schema.Array(Schema.Struct(evidenceFields)).check(Schema.isMinLength(1)),
 };
 export const SlpArtifactManifest = Schema.Struct({
@@ -130,12 +232,56 @@ const completionFields = {
   requiredTasks: Schema.Array(TaskPin),
 };
 
+const scopedTarget = Schema.Union([MissionTarget, TaskTarget]);
+export const SlpRoleCommand = Schema.Union([
+  Schema.Struct({
+    ...envelope,
+    action: Schema.Literal("slp.message.send"),
+    target: scopedTarget,
+    payload: Schema.Struct({ recipientId: SlpId, text: Text }),
+  }),
+  Schema.Struct({
+    ...envelope,
+    action: Schema.Literal("slp.supervisor.request"),
+    target: scopedTarget,
+    payload: Schema.Struct({ reason: Text, evidenceRefs: Schema.Array(SlpId) }),
+  }),
+  Schema.Struct({
+    ...envelope,
+    action: Schema.Literal("slp.worker.pause"),
+    target: TaskTarget,
+    payload: Schema.Struct({ assignmentId: SlpId, runId: RunId, reason: Text }),
+  }),
+  Schema.Struct({
+    ...envelope,
+    action: Schema.Literal("slp.mission.resume"),
+    target: MissionTarget,
+    payload: Schema.Struct({ recoveryRef: SlpId, reason: Text }),
+  }),
+  Schema.Struct({
+    ...envelope,
+    action: Schema.Literal("slp.integration.assign"),
+    target: TaskTarget,
+    payload: Schema.Struct({
+      engineerId: SlpId,
+      acceptedHeads: Schema.Array(TaskPin),
+      criteriaIds: Schema.Array(SlpId),
+    }),
+  }),
+]);
+export type SlpRoleCommand = typeof SlpRoleCommand.Type;
+
 export const SlpCommand = Schema.Union([
+  SlpRoleCommand,
   Schema.Struct({
     ...envelope,
     action: Schema.Literal("slp.mission.create"),
     target: MissionTarget,
-    payload: Schema.Struct({ objective: Text, scope: Text }),
+    payload: Schema.Struct({
+      objective: Text,
+      scope: Text,
+      requestedProfileId: Schema.optionalKey(ProviderInstanceId),
+    }),
   }),
   Schema.Struct({
     ...envelope,
@@ -264,6 +410,11 @@ export const SlpOperationReceipt = Schema.Struct({
   projectId: SlpId,
   missionId: SlpId,
   action: Schema.Literals([
+    "slp.message.send",
+    "slp.supervisor.request",
+    "slp.worker.pause",
+    "slp.mission.resume",
+    "slp.integration.assign",
     "slp.mission.create",
     "slp.task.assign",
     "slp.mission.stop",
@@ -280,6 +431,17 @@ export const SlpOperationReceipt = Schema.Struct({
   generation: NonNegativeInt,
   eventSequence: NonNegativeInt,
   intentIds: Schema.Array(SlpId),
+  actor: Schema.optionalKey(
+    Schema.Struct({
+      actorId: SlpId,
+      role: SlpRole,
+      threadId: Schema.NullOr(SlpId),
+      taskId: Schema.NullOr(SlpId),
+      attemptId: Schema.NullOr(SlpId),
+      providerInstanceId: Schema.NullOr(SlpId),
+      providerSessionId: Schema.NullOr(SlpId),
+    }),
+  ),
 });
 export type SlpOperationReceipt = typeof SlpOperationReceipt.Type;
 
@@ -300,6 +462,7 @@ export class SlpCommandError extends Schema.TaggedError<SlpCommandError>()("SlpC
     "STALE_EVIDENCE",
     "MISSION_CLOSED",
     "ATTEMPT_ADMISSION_PENDING",
+    "REVIEW_LIMIT",
   ]),
   detail: Schema.optional(Schema.String),
 }) {
@@ -385,6 +548,9 @@ const StopReceiptRef = Schema.Union([
 ]);
 
 export const SlpMissionReadback = Schema.Struct({
+  authority: Schema.optionalKey(SlpMissionAuthority),
+  messages: Schema.optionalKey(Schema.Array(SlpRoleInboxItem)),
+  incidents: Schema.optionalKey(Schema.Array(SlpSupervisorIncident)),
   mission: Schema.Struct({
     ...mission,
     objective: Text,

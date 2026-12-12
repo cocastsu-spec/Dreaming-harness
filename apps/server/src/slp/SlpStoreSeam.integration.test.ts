@@ -27,6 +27,7 @@ import { makeSlpIntentStore } from "./persistence/SlpIntentStore.ts";
 import { makeSlpResourceReservations } from "./persistence/SlpResourceReservations.ts";
 import { makeSlpRuntimeBindings, type SlpSendPermit } from "./persistence/SlpRuntimeBindings.ts";
 import { makeSlpNativeSendGate } from "./integrations/SlpNativeSendGate.ts";
+import { seedPreR1Mission } from "./preR1Mission.testkit.ts";
 import type { SlpDispatchWorkSource } from "./integrations/SlpDispatchWorkSource.ts";
 import type {
   SlpAdmissionBridge,
@@ -325,9 +326,15 @@ const makeFixture = Effect.gen(function* () {
       assert.equal(active.state, "ACTIVE");
       return { ...input, resourceLeaseRef: leaseId, effectiveProfileRef: resourceDigest };
     });
+  const createHistoricalMission = (suffix = "") =>
+    sql
+      .withTransaction(
+        seedPreR1Mission(sql, projectId, missionId + suffix, actor.stableOperationOwnerId),
+      )
+      .pipe(Effect.andThen(Ref.update(published, (n) => n + 1)));
   const queued = (suffix = "", input = plan) =>
     Effect.gen(function* () {
-      yield* uow.commit(command("slp.mission.create", suffix), actor);
+      yield* createHistoricalMission(suffix);
       const backed = yield* reserveAssignment(suffix, input);
       return yield* uow.commit(command("slp.task.assign", suffix), actor, backed);
     });
@@ -363,6 +370,7 @@ const makeFixture = Effect.gen(function* () {
     uow,
     reservations,
     reserveAssignment,
+    createHistoricalMission,
     queued,
     makeSource,
   };
@@ -412,7 +420,7 @@ it.effect("TX01 rolls back domain, receipt, intent, binding and stream together"
   provideDatabase(
     Effect.gen(function* () {
       const f = yield* makeFixture;
-      yield* f.uow.commit(command("slp.mission.create"), actor);
+      yield* f.createHistoricalMission();
       const backed = yield* f.reserveAssignment("", plan);
       yield* f.sql`CREATE TRIGGER fail_receipt BEFORE INSERT ON slp_operations
       BEGIN SELECT RAISE(ABORT, 'fixture failure after staged changes'); END`;
@@ -844,7 +852,13 @@ it.effect("TX15 refuses an ambient transaction or a different injected SqlClient
     Effect.gen(function* () {
       const f = yield* makeFixture;
       const nested = yield* Effect.flip(
-        f.sql.withTransaction(f.uow.commit(command("slp.mission.create"), actor)),
+        f.sql.withTransaction(
+          f.uow.commit(command("slp.mission.create"), {
+            ...actor,
+            role: "Human",
+            stableOperationOwnerId: actor.principalId,
+          }),
+        ),
       );
       assert.equal("code" in nested && nested.code, "TRANSACTION_SCOPE");
       const otherSql = yield* SqlClient.SqlClient.pipe(
@@ -858,7 +872,13 @@ it.effect("TX15 refuses an ambient transaction or a different injected SqlClient
         f.gate,
         makeSlpResourceReservations(otherSql, "epoch:other"),
       );
-      const mismatch = yield* Effect.flip(different.commit(command("slp.mission.create"), actor));
+      const mismatch = yield* Effect.flip(
+        different.commit(command("slp.mission.create"), {
+          ...actor,
+          role: "Human",
+          stableOperationOwnerId: actor.principalId,
+        }),
+      );
       assert.equal(mismatch.code, "TRANSACTION_SCOPE");
     }),
   ),
@@ -895,7 +915,7 @@ it.effect("M15 an unbacked resource ref cannot become a prepared assignment", ()
   provideDatabase(
     Effect.gen(function* () {
       const f = yield* makeFixture;
-      yield* f.uow.commit(command("slp.mission.create"), actor);
+      yield* f.createHistoricalMission();
       const result = yield* Effect.result(f.uow.commit(command("slp.task.assign"), actor, plan));
       assert.equal(result._tag, "Failure");
       if (result._tag === "Failure") assert.equal(result.failure.code, "RESOURCE_UNAVAILABLE");
@@ -1388,7 +1408,7 @@ it.effect("M15-T09 Stop during provisioning fences a late readback in the W01 tr
   provideDatabase(
     Effect.gen(function* () {
       const f = yield* makeFixture;
-      yield* f.uow.commit(command("slp.mission.create"), actor);
+      yield* f.createHistoricalMission();
       const offer = resourceOffer("");
       const decision = yield* f.reservations.reserve(offer, resourceAuthority, host);
       if (decision.state !== "RESERVED") throw new Error("Expected a reservation");

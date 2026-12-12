@@ -1,8 +1,18 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import {
+  SlpCommand,
+  SlpMissionReadTarget,
+  SlpMissionReadback,
+  SlpOperationReceipt,
+  SlpPrepareAssignmentInput,
+  SlpPrepareAssignmentResult,
+  OrchestratorMcpFailure,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import { ThreadManagementService } from "../../../orchestration-v2/ThreadManagementService.ts";
+import { SlpCommandUow } from "../../../slp/persistence/SlpCommandUow.ts";
+import { McpSessionRegistry } from "../../McpSessionRegistry.ts";
 import { SlpToolRegistry } from "../../../slp/domain/tools/ToolRegistry.ts";
 import { McpInvocationContext, hiddenFromOutsideClients } from "../../McpInvocationContext.ts";
 
@@ -46,6 +56,46 @@ const common = {
   dependencies: [McpInvocationContext, SlpToolRegistry],
 };
 const writeDependencies = [...common.dependencies, ThreadManagementService];
+
+const domainDependencies = [McpInvocationContext, McpSessionRegistry, SlpCommandUow];
+
+export const SlpDomainToolkit = Toolkit.make(
+  Tool.make("t3_slp_read", {
+    ...common,
+    dependencies: domainDependencies,
+    description:
+      "Read the current Mission or assigned task. Use its version, task pins and server-issued actor IDs for commands.",
+    parameters: SlpMissionReadTarget,
+    success: SlpMissionReadback,
+  })
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Destructive, false)
+    .annotate(McpSchema.EnabledWhen, hiddenFromOutsideClients),
+  Tool.make("t3_slp_commit", {
+    ...common,
+    dependencies: [...domainDependencies, ThreadManagementService],
+    description:
+      "Apply one Mission command as your bound role. Supply the current version and generation. Reuse the operation key on retries.",
+    parameters: Schema.Struct({
+      command: SlpCommand.annotate({ parseOptions: { onExcessProperty: "error" } }),
+    }),
+    success: SlpOperationReceipt,
+  })
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(McpSchema.EnabledWhen, hiddenFromOutsideClients),
+  Tool.make("t3_slp_prepare_assignment", {
+    ...common,
+    dependencies: [...domainDependencies, ThreadManagementService],
+    description:
+      "Prepare the selected Engineer's assignment before committing slp.task.assign. Use the returned workspace and operation key.",
+    parameters: SlpPrepareAssignmentInput.annotate({ parseOptions: { onExcessProperty: "error" } }),
+    success: SlpPrepareAssignmentResult,
+  })
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Destructive, true)
+    .annotate(McpSchema.EnabledWhen, hiddenFromOutsideClients),
+);
 
 export const SlpToolToolkit = Toolkit.make(
   Tool.make("t3_slp_tool_discover", {

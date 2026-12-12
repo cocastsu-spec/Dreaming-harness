@@ -19,6 +19,9 @@ import {
   SlpPolicyReadback,
   SlpPolicyTarget,
   SlpPolicyUpdate,
+  SlpPromptConfig,
+  SlpPromptVersion,
+  SlpPromptUpdate,
 } from "./slp.ts";
 import {
   SlpMemoryError,
@@ -514,6 +517,8 @@ import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 export const WS_METHODS = {
   slpCommit: "slp.commit",
   slpPrepareAssignment: "slp.prepareAssignment",
+  slpReadPromptConfig: "slp.readPromptConfig",
+  slpSavePrompt: "slp.savePrompt",
   slpReadAccountPolicy: "slp.readAccountPolicy",
   slpSetAccountPolicy: "slp.setAccountPolicy",
   slpPublishEvidence: "slp.publishEvidence",
@@ -2541,6 +2546,16 @@ export const WsRpcGroup = RpcGroup.make(
     // Decode the raw command strictly at the authenticated boundary.
     payload: Schema.Unknown,
     success: SlpOperationReceipt,
+    error: Schema.Union([SlpCommandError, EnvironmentAuthorizationError]),
+  }),
+  Rpc.make(WS_METHODS.slpReadPromptConfig, {
+    payload: SlpPolicyTarget,
+    success: SlpPromptConfig,
+    error: Schema.Union([SlpCommandError, EnvironmentAuthorizationError]),
+  }),
+  Rpc.make(WS_METHODS.slpSavePrompt, {
+    payload: SlpPromptUpdate,
+    success: SlpPromptVersion,
     error: Schema.Union([SlpCommandError, EnvironmentAuthorizationError]),
   }),
   Rpc.make(WS_METHODS.slpReadAccountPolicy, {

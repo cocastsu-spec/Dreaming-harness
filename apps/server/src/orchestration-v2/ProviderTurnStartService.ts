@@ -2526,17 +2526,54 @@ export const layer: Layer.Layer<
               }),
         ),
       );
-      const delivery = carriesPendingContext ? makeDeliverySession(session, startWithHandoffs) : session;
-      const bindSend = <T extends Pick<ProviderAdapter.ProviderAdapterV2TurnInput, "modelSelection" | "runtimePolicy">>(
+      const delivery = carriesPendingContext
+        ? makeDeliverySession(session, startWithHandoffs)
+        : session;
+      const rolePin = slpOwned
+        ? yield* slpSendGate!
+            .instruction(run.threadId)
+            .pipe(Effect.mapError((cause) => new ProviderTurnStartError({ runId, cause })))
+        : undefined;
+      const bindSend = <
+        T extends Pick<
+          ProviderAdapter.ProviderAdapterV2TurnInput,
+          "modelSelection" | "runtimePolicy"
+        >,
+      >(
         turn: T,
       ) => {
-        const sendBoundary: ProviderAdapter.ProviderSendBoundary = (enqueue) =>
-          slpSendGate!.send({ ownership: "slp", threadId: run.threadId, messageId: message.id, selection: { ...turn.modelSelection, runtimeMode: turn.runtimePolicy.runtimeMode, interactionMode: turn.runtimePolicy.interactionMode } }, enqueue).pipe(
-            Effect.catchIf(Schema.is(SlpSendDenied), (cause) => Effect.fail(new ProviderAdapter.ProviderAdapterProtocolError({
-              driver: session.driver, detail: cause.reason, cause,
-            }))),
-          );
-        return { ...turn, sendBoundary };
+        const sendBoundary: ProviderAdapter.ProviderSendBoundary = (enqueue, launch) =>
+          slpSendGate!
+            .send(
+              {
+                ownership: "slp",
+                threadId: run.threadId,
+                messageId: message.id,
+                launch: launch && { ...launch, runId: run.id },
+                selection: {
+                  ...turn.modelSelection,
+                  runtimeMode: turn.runtimePolicy.runtimeMode,
+                  interactionMode: turn.runtimePolicy.interactionMode,
+                },
+              },
+              enqueue,
+            )
+            .pipe(
+              Effect.catchIf(Schema.is(SlpSendDenied), (cause) =>
+                Effect.fail(
+                  new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver: session.driver,
+                    detail: cause.reason,
+                    cause,
+                  }),
+                ),
+              ),
+            );
+        return {
+          ...turn,
+          sendBoundary,
+          ...(rolePin ? { roleInstruction: rolePin.instruction } : {}),
+        };
       };
       const deliverySession: ProviderAdapter.ProviderAdapterV2SessionRuntime = slpOwned
         ? {

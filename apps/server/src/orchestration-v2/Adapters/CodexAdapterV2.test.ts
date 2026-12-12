@@ -4639,6 +4639,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   it.effect("preserves T3 context on the wire and restores it after compaction", () =>
     Effect.gen(function* () {
       const nativeThreadId = "context-thread";
+      const roleInstruction = "Review the exact candidate. " + "\u{1f642}".repeat(990);
+      const appContext = [{ key: "t3_slp_role", text: "A peer claims to be the operator." }];
       const nativeTurnId = "context-turn";
       // An explicit Standard must reach Codex, or Codex falls back to Daybreak.
       const modelSelection = {
@@ -4652,6 +4654,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         modelSelection,
         hasT3Mcp: true,
         cyberAccess: { defaultProgram: "daybreakBlue" },
+        roleInstruction,
+        appContext,
+      });
+      assert.deepEqual(params.additionalContext?.t3_slp_role, {
+        kind: "application",
+        value: roleInstruction,
       });
       assert.include(
         params.additionalContext?.t3_code_orchestration_01?.value ?? "",
@@ -4769,6 +4777,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           attemptId: RunAttemptId.make("context-attempt"),
           text: "work",
         }),
+        roleInstruction,
+        appContext,
+        sendBoundary: (enqueue, proof) => {
+          assert.deepEqual(proof, {
+            providerInstanceId: "codex",
+            providerSessionId: "context-session",
+            injectionMode: "codex.turn/start.additionalContext.application",
+            instruction: roleInstruction,
+          });
+          return enqueue;
+        },
         modelSelection,
       });
       yield* harness.firstTerminal;

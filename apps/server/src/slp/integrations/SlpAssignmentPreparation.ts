@@ -1,8 +1,13 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Preparation and resource keys use stable digests.
 import { createHash, randomUUID } from "node:crypto";
-import { ModelSelection, type HostResourcesSnapshot } from "@t3tools/contracts";
-import type { SlpPrepareAssignmentResult } from "@t3tools/contracts/slp";
+import {
+  ModelSelection,
+  type HostResourcesSnapshot,
+  type SlpPrepareAssignmentResult,
+} from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import type * as FileSystem from "effect/FileSystem";
+import type { ChildProcessSpawner } from "effect/process";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -29,7 +34,7 @@ const retry = (reason: Extract<SlpPrepareAssignmentResult, { state: "RETRYABLE" 
 const prepared = (workspaceRef: string, operationKey: string) =>
   ({ state: "PREPARED", workspaceRef, operationKey }) as const;
 
-export const makeSlpAssignmentPreparation = (
+export const makeSlpAssignmentPreparation = Effect.fn("SlpAssignmentPreparation.make")(function* (
   accounts: SlpAccountAuthority["Service"],
   reservations: SlpResourceReservations["Service"],
   runbox: SlpRunbox["Service"],
@@ -37,9 +42,15 @@ export const makeSlpAssignmentPreparation = (
   environmentId: string,
   readHost: Effect.Effect<HostResourcesSnapshot>,
   readDiskMiB: Effect.Effect<number>,
-): SlpAssignmentPreparation =>
-  Effect.fn("SlpAssignmentPreparation.prepare")(
-    function* ({ target, assignmentId, engineerId }, project) {
+) {
+  const os = yield* Effect.context<
+    FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
+  >();
+  return Effect.fn("SlpAssignmentPreparation.prepare")(
+    function* (
+      { target, assignmentId, engineerId }: Parameters<SlpAssignmentPreparation>[0],
+      project: Parameters<SlpAssignmentPreparation>[1],
+    ) {
       const { projectId, missionId, generation, taskId, attemptId } = target;
       const repository = project.workspaceRoot;
       const scope = { projectId, missionId, generation, environmentId };
@@ -83,7 +94,8 @@ export const makeSlpAssignmentPreparation = (
       if (Option.isNone(selection)) return retry("ACCOUNT_UNAVAILABLE");
       const policy = yield* accounts.getPolicy(scope);
       const driver = yield* accounts.getNativeDriver(selection.value.instanceId);
-      if (policy === undefined || driver === undefined) return retry("ACCOUNT_UNAVAILABLE");
+      if (policy === undefined || (driver !== "codex" && driver !== "pi"))
+        return retry("ACCOUNT_UNAVAILABLE");
 
       const head = yield* git
         .resolveCommit({ cwd: repository, revision: "HEAD" })
@@ -130,7 +142,7 @@ export const makeSlpAssignmentPreparation = (
             grantId: "slp-preparation-grant:" + randomUUID(),
             policyRevision: policy.revision,
             expiresAt,
-            driver,
+            driver: driver === "codex" ? "codex" : "pi",
             requested: {
               ...selection.value,
               runtimeMode: "approval-required",
@@ -203,5 +215,8 @@ export const makeSlpAssignmentPreparation = (
         }),
       );
     },
+    Effect.scoped,
+    Effect.provide(os),
     Effect.orElseSucceed(() => retry("OUTCOME_UNCERTAIN")),
-  );
+  ) satisfies SlpAssignmentPreparation;
+});

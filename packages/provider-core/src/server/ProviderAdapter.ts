@@ -586,13 +586,22 @@ export interface ProviderAdapterV2EnsureThreadInput {
   readonly forceNewNativeThread?: boolean;
 }
 
+export interface ProviderRoleLaunch {
+  readonly providerInstanceId: string;
+  readonly providerSessionId: string;
+  readonly instruction: string;
+  readonly injectionMode: "codex.turn/start.additionalContext.application";
+}
+
 /** Serialize the final transport queue offer with the owning Mission's Stop. */
 export type ProviderSendBoundary = <A, E, R>(
   enqueue: Effect.Effect<A, E, R>,
+  roleLaunch?: ProviderRoleLaunch,
 ) => Effect.Effect<A, E | ProviderAdapterProtocolError, R>;
 
 export interface ProviderAdapterV2TurnInput {
   readonly sendBoundary?: ProviderSendBoundary;
+  readonly roleInstruction?: string;
   readonly agentFeedback?: AgentFeedbackMode;
   readonly appThread: OrchestrationV2AppThread;
   readonly threadId: ThreadId;

@@ -19,6 +19,7 @@ import { WS_METHODS } from "./rpc.ts";
 
 /** Incremental client enforcement; the server still authorizes every request. */
 export const CLIENT_GUARDED_RPC_SCOPES = {
+  [WS_METHODS.slpSavePrompt]: AuthSettingsWriteScope,
   [WS_METHODS.slpReadAccountPolicy]: AuthProvidersManageScope,
   [WS_METHODS.slpSetAccountPolicy]: AuthProvidersManageScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
@@ -118,6 +119,8 @@ export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
+  if (method === WS_METHODS.slpSavePrompt)
+    return [AuthSettingsWriteScope, AuthOrchestrationOperateScope];
   if (method === WS_METHODS.slpReadAccountPolicy || method === WS_METHODS.slpSetAccountPolicy)
     return [AuthProvidersManageScope, AuthOrchestrationOperateScope];
   if (method === WS_METHODS.gitPreparePullRequestThread && input !== undefined) {

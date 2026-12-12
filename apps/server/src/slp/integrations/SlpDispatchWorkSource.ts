@@ -369,7 +369,7 @@ export const layer = Layer.effectContext(
       path.join(config.stateDir, "slp-runboxes"),
     );
     const accountManagement = accounts.management(reservations, gate);
-    const prepareAssignment = makeSlpAssignmentPreparation(
+    const prepareAssignment = yield* makeSlpAssignmentPreparation(
       accountManagement,
       reservations,
       runbox,
@@ -397,6 +397,7 @@ export const layer = Layer.effectContext(
           return yield* runbox.verifyAssignment({
             ...plan,
             ...workspace,
+            branch: workspace.branch,
             projectId,
             repository: project.workspaceRoot,
             baseCommit: plan.workspaceBase,

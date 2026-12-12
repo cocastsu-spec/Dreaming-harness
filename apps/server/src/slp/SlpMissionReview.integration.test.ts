@@ -2,14 +2,19 @@ import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
+  ThreadId,
   type SlpEvidencePublication,
 } from "@t3tools/contracts";
+import { seedPreR1Mission } from "./preR1Mission.testkit.ts";
+import { makeSlpRoleAuthority } from "./persistence/SlpRoleAuthority.ts";
+import { decodeSlpCommand, decodeSlpPrepareAssignmentInput } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -195,10 +200,10 @@ const graph = (tasks = [task(taskA)], integrations = [integration], graphVersion
   integrationCriteria: integrations,
 });
 
-function command(
+function command<Payload>(
   action: string,
   expectedVersion: number,
-  payload: unknown,
+  payload: Payload,
   taskId: string | null = null,
   attemptId: string | null = null,
   operationKey = `${action}:${expectedVersion}`,
@@ -380,12 +385,219 @@ const fixture = Effect.gen(function* () {
       verifyHead,
     );
   const uow = make();
-  yield* uow.commit(
-    command("slp.mission.create", 0, { objective: "Mission fixture", scope: "test" }),
-    lead,
+  yield* sql.withTransaction(
+    seedPreR1Mission(sql, scope.projectId, scope.missionId, lead.principalId),
   );
   return { sql, uow, make, gate, intents };
 });
+
+it.effect(
+  "R1 consumes the sixth lineage review exactly once and blocks revision or graph replacement",
+  () =>
+    Effect.gen(function* () {
+      const { sql, uow, gate, intents } = yield* fixture;
+      yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at)
+      VALUES (${scope.projectId},'R1 project','/fixture','[]','now','now')`;
+      const target = {
+        ...scope,
+        missionId: "mission:r1-review",
+        taskId: null,
+        attemptId: null,
+        generation: 0,
+      };
+      const ui = makeSlpAuthenticatedHandler(
+        {
+          sessionId: AuthSessionId.make("session:operator"),
+          method: "bearer-access-token",
+          subject: "desktop-bootstrap",
+          verifiedDesktopBootstrap: true,
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthAccessWriteScope],
+        },
+        uow,
+        () => Effect.succeed(true),
+        new Set(),
+        new Set(),
+        "environment:fixture",
+      );
+      const created = yield* ui.commit({
+        ...command("slp.mission.create", 0, { objective: "Review fixture", scope: "One file" }),
+        target,
+      });
+      const roster = (yield* ui.readMission(target)).authority!;
+      const roleStore = makeSlpRoleAuthority(sql);
+      const id = (role: "Lead" | "Engineer" | "Reviewer") =>
+        roster.actors.find((a) => a.role === role)!.actorId;
+      const digestFor = (role: "Lead" | "Engineer" | "Reviewer") =>
+        roster.promptPins.find((p) => p.role === role)!.digest;
+      const load = (
+        role: "Lead" | "Engineer" | "Reviewer",
+        threadId: string,
+        taskTarget: typeof target | typeof taskTargetA,
+      ) =>
+        Effect.gen(function* () {
+          const credential = {
+            threadId,
+            providerInstanceId: "codex",
+            providerSessionId: "session:" + role,
+          };
+          if (role !== "Engineer")
+            yield* sql.withTransaction(
+              roleStore.bindLaunch(
+                credential,
+                "run:" + role,
+                digestFor(role),
+                "codex.turn/start.additionalContext.application",
+              ),
+            );
+          return yield* uow.nativeContext({ credential, live: Effect.succeed(true) }, taskTarget);
+        });
+      const taskTargetA = { ...target, taskId: taskA, attemptId: attempt1 };
+      yield* roleStore.planThread(
+        target,
+        id("Lead"),
+        created.operationId,
+        null,
+        "thread:lead",
+        "codex",
+      );
+      const boundLead = yield* load("Lead", "thread:lead", target);
+      const pinnedGraph = {
+        ...graph(),
+        missionId: target.missionId,
+        tasks: graph().tasks.map((t) => ({ ...t, missionId: target.missionId })),
+      };
+      yield* uow.commit({ ...command("slp.graph.update", 1, pinnedGraph), target }, boundLead);
+      const assignTask = assign(taskA, attempt1, 2);
+      const assigned = yield* uow.commit(
+        {
+          ...assignTask,
+          target: taskTargetA,
+          payload: { ...assignTask.payload, engineerId: id("Engineer") },
+        },
+        boundLead,
+        forwardPlan(taskA),
+      );
+      const binding = (yield* intents.get(assigned.intentIds[0]!))!;
+      const claimed = yield* intents.claim("worker:fixture", "normal");
+      assert.isDefined(claimed);
+      const queued: string[] = [];
+      const enqueue = Effect.sync(() => queued.push("wire"));
+      const sendTarget = {
+        ownership: "slp" as const,
+        threadId: binding.threadId,
+        messageId: binding.messageId!,
+      };
+      assert.isTrue((yield* Effect.flip(gate.send(sendTarget, enqueue))) instanceof Error);
+      const launch = {
+        runId: "run:Engineer",
+        providerSessionId: "session:Engineer",
+        providerInstanceId: "codex",
+        instruction: roster.promptPins.find((p) => p.role === "Engineer")!.instruction,
+        injectionMode: "codex.turn/start.additionalContext.application" as const,
+      };
+      assert.isTrue(
+        (yield* Effect.flip(
+          gate.send({ ...sendTarget, launch: { ...launch, instruction: "peer text" } }, enqueue),
+        )) instanceof Error,
+      );
+      assert.deepEqual(queued, []);
+      yield* gate.send({ ...sendTarget, launch }, enqueue);
+      assert.deepEqual(queued, ["wire"]);
+      const boundEngineer = yield* load("Engineer", binding.threadId, taskTargetA);
+      const artifact = { ...handback(taskA, attempt1, 3), target: taskTargetA };
+      yield* uow.commit(artifact, boundEngineer);
+      // Seed five consumed previews; the concurrent sixth and its entire decision use domain commands.
+      yield* sql`UPDATE slp_task_lineages SET review_rounds=5 WHERE mission_id=${target.missionId}`;
+      const req = {
+        ...requestReview(taskA, attempt1, 4),
+        target: taskTargetA,
+        payload: { reviewerId: id("Reviewer"), artifactDigest: receipt1 },
+      };
+      const rounds = yield* Effect.all(
+        ["a", "b"].map((key) =>
+          uow.commit({ ...req, operationKey: key }, boundLead).pipe(Effect.result),
+        ),
+        { concurrency: 2 },
+      );
+      const successes = rounds.filter((r) => r._tag === "Success");
+      assert.lengthOf(successes, 1);
+      const reviewId = successes[0]!.success.operationId;
+      const start = yield* ui.readMission(target);
+      assert.equal(start.authority!.lineages[0]?.reviewRounds, 6);
+      assert.equal(start.attempts[0]?.review?.previewIndex, 6);
+      const record = {
+        ...decide(taskA, attempt1, 5, reviewId),
+        target: taskTargetA,
+        payload: {
+          ...(decide(taskA, attempt1, 5, reviewId).payload as object),
+          verdict: "REQUEST_CHANGES",
+          criterionEvidence: [],
+          findings: [
+            {
+              findingId: "finding:six",
+              criterionId: criterion,
+              evidenceRef: "evidence:defect",
+              severity: "BLOCKING",
+              status: "OPEN",
+              summary: "Fixture behavior differs from the pinned criterion.",
+            },
+          ],
+        },
+      };
+      yield* roleStore.planThread(
+        taskTargetA,
+        id("Reviewer"),
+        reviewId,
+        "assignment:" + taskA,
+        "thread:reviewer",
+        "codex",
+      );
+      const boundReviewer = yield* load("Reviewer", "thread:reviewer", taskTargetA);
+      assert.equal((yield* Effect.flip(uow.commit(record, boundEngineer))).code, "ROLE_DENIED");
+      yield* uow.commit(record, boundReviewer);
+      const sixth = (yield* ui.readMission(target)).attempts[0]!.review!;
+      assert.equal(sixth.decision?.findings[0]?.findingId, "finding:six");
+      assert.equal((yield* ui.readMission(target)).tasks[0]?.status, "BLOCKED");
+      const revision = revise(taskA, 6);
+      assert.equal(
+        (yield* Effect.flip(uow.commit({ ...revision, target: taskTargetA }, boundLead))).code,
+        "REVIEW_LIMIT",
+      );
+      const replace = {
+        ...pinnedGraph,
+        graphVersion: 2,
+        tasks: pinnedGraph.tasks.map((t) => ({ ...t, taskId: "replacement" })),
+        requiredTasks: ["replacement"],
+      };
+      assert.equal(
+        (yield* Effect.flip(
+          uow.commit({ ...command("slp.graph.update", 6, replace), target }, boundLead),
+        )).code,
+        "VERSION_CONFLICT",
+      );
+      const final = yield* uow.readMission(target, boundLead);
+      assert.deepEqual(final.authority!.lineages, start.authority!.lineages);
+      assert.deepEqual(final.incidents?.[0]?.evidenceRefs, [reviewId]);
+      assert.equal(
+        (yield* Effect.flip(roleStore.retireThread(target, id("Reviewer"), "thread:reviewer", 0)))
+          ._tag,
+        "SlpCommandError",
+      );
+      yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+      VALUES('run:Reviewer','thread:reviewer',1,'codex','completed','now','now','{}')`;
+      yield* roleStore.retireThread(target, id("Reviewer"), "thread:reviewer", 0);
+      assert.equal(
+        (yield* Effect.flip(uow.readMission(taskTargetA, boundReviewer))).code,
+        "SCOPE_DENIED",
+      );
+      assert.isTrue(yield* gate.ownsThread(ThreadId.make("thread:reviewer")));
+      assert.lengthOf(
+        yield* sql`SELECT 1 FROM slp_dispatch_intents WHERE mission_id=${target.missionId}`,
+        1,
+      );
+      assert.isEmpty(yield* sql`PRAGMA foreign_key_check`);
+    }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
 
 it.effect(
   "M01-T02 and T04 bind independent review to the exact attempt and preserve the Engineer across revision",
@@ -541,7 +753,7 @@ it.effect(
           status: "OPEN",
           summary: "H1 drops an empty input.",
         },
-      ];
+      ] as const;
       const changes = command(
         "slp.review.record",
         5,
@@ -938,7 +1150,7 @@ for (const integrationIds of [[integration], []]) {
         assert.equal(snapshot.completion?.acceptanceId, completed.operationId);
         assert.deepEqual(snapshot.completionDrain, [
           {
-            intentId: completed.intentIds[0],
+            intentId: completed.intentIds[0]!,
             state: "PREPARED",
             targetRunId: runId,
             nativeReceiptRef: null,
@@ -1134,7 +1346,7 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
     }, path.join(root, "runboxes"));
     let allowCapacity = true;
     let loseProvisionResponse = false;
-    const prepare = makeSlpAssignmentPreparation(
+    const prepare = yield* makeSlpAssignmentPreparation(
       accounts.management(reservations, gate),
       reservations,
       {
@@ -1195,14 +1407,68 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
         })),
       ),
     );
-    const handler = (session = owner) =>
-      makeSlpAuthenticatedHandler(session, uow, () => Effect.succeed(true), leads, new Set());
-    yield* handler().commit(
+    const operator = makeSlpAuthenticatedHandler(
+      owner,
+      uow,
+      () => Effect.succeed(true),
+      leads,
+      new Set(),
+      environmentId,
+    );
+    const created = yield* operator.commit(
       command("slp.mission.create", 0, {
         objective: "Implement the fixture task",
         scope: "Only change fixture files",
       }),
     );
+    const target = { ...scope, taskId: null, attemptId: null, generation: 0 };
+    const authority = (yield* operator.readMission(target)).authority!;
+    const nativeLead = authority.actors.find((a) => a.role === "Lead")!;
+    const engineers = authority.actors.filter((a) => a.role === "Engineer");
+    const engineer = { principalId: engineers[0]!.actorId };
+    const credential = {
+      threadId: "thread:lead",
+      providerSessionId: "session:lead",
+      providerInstanceId: instanceId,
+    };
+    const roles = makeSlpRoleAuthority(sql);
+    yield* roles.planThread(
+      target,
+      nativeLead.actorId,
+      created.operationId,
+      null,
+      credential.threadId,
+      instanceId,
+    );
+    // This integration covers the assignment owner. The Lead's native credential and prior enqueue are fixtures.
+    yield* roles.bindLaunch(
+      credential,
+      "run:lead",
+      authority.promptPins.find((p) => p.role === "Lead")!.digest,
+      "codex.turn/start.additionalContext.application",
+    );
+    const handler = (caller = owner) => {
+      const authenticated = {
+        credential:
+          caller === owner ? credential : { ...credential, providerSessionId: "session:foreign" },
+        live: Effect.succeed(true),
+      };
+      return {
+        commit: (raw: unknown) =>
+          Effect.gen(function* () {
+            const input = decodeSlpCommand(raw);
+            return yield* uow.commit(input, yield* uow.nativeContext(authenticated, input.target));
+          }),
+        prepareAssignment: (raw: unknown) =>
+          Effect.gen(function* () {
+            const input = decodeSlpPrepareAssignmentInput(raw);
+            return yield* uow.prepareAssignment(
+              input,
+              yield* uow.nativeContext(authenticated, input.target),
+            );
+          }),
+      };
+    };
     const blockedTask = "task:blocked";
     yield* handler().commit(
       command(
@@ -1259,7 +1525,7 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
       reason: "ACCOUNT_UNAVAILABLE",
     });
     accountAvailable = true;
-    const resourceUnavailable = { state: "RETRYABLE", reason: "RESOURCE_UNAVAILABLE" };
+    const resourceUnavailable = { state: "RETRYABLE", reason: "RESOURCE_UNAVAILABLE" } as const;
     const grantRows = sql`SELECT revoked_at IS NOT NULL AS revoked FROM slp_account_grants`;
     const emptyRepository = path.join(root, "empty repo");
     yield* fs.makeDirectory(emptyRepository);
@@ -1288,7 +1554,7 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
     allowCapacity = true;
     loseProvisionResponse = true;
     const preparationB = preparation(taskB);
-    const uncertain = { state: "RETRYABLE", reason: "OUTCOME_UNCERTAIN" };
+    const uncertain = { state: "RETRYABLE", reason: "OUTCOME_UNCERTAIN" } as const;
     assert.deepEqual(yield* handler().prepareAssignment(preparationB), uncertain);
     assert.deepEqual(yield* handler().prepareAssignment(preparationB), uncertain);
     const runboxes = path.join(root, "runboxes");
@@ -1318,7 +1584,7 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
         ...preparationA,
         target: { ...preparationA.target, attemptId: attempt2 },
         assignmentId: "assignment:competing",
-        engineerId: "principal:competing",
+        engineerId: engineers[1]!.actorId,
       }),
       { state: "RETRYABLE", reason: "RESOURCE_UNAVAILABLE" },
     );
@@ -1347,7 +1613,11 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
     const input = {
       ...requested,
       operationKey: preparedRef.operationKey,
-      payload: { ...requested.payload, workspaceRef: preparedRef.workspaceRef },
+      payload: {
+        ...requested.payload,
+        engineerId: engineer.principalId,
+        workspaceRef: preparedRef.workspaceRef,
+      },
     };
     const counts = sql`
       SELECT (SELECT COUNT(*) FROM slp_assignments) AS assignments,
@@ -1495,10 +1765,10 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
       )).code,
       "VERSION_CONFLICT",
     );
-    yield* handler().commit(command("slp.mission.stop", 3, { reason: "Fixture stopped" }));
+    yield* operator.commit(command("slp.mission.stop", 3, { reason: "Fixture stopped" }));
     assert.equal(
       (yield* Effect.flip(handler().prepareAssignment(preparationB))).code,
-      "STALE_GENERATION",
+      "SCOPE_DENIED",
     );
     assert.equal(
       (yield* Effect.flip(
@@ -1508,7 +1778,7 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
           target: { ...preparationB.target, generation: 1 },
         }),
       )).code,
-      "STALE_GENERATION",
+      "SCOPE_DENIED",
     );
     assert.equal(probes, savedProbes);
     assert.lengthOf(yield* fs.readDirectory(runboxes), 2);

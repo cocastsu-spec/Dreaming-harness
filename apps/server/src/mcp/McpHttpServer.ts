@@ -111,7 +111,8 @@ import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
 import * as SlpTools from "../slp/domain/tools/ToolRegistry.ts";
 import * as SlpToolHandlers from "./toolkits/slp/handlers.ts";
-import { SlpToolToolkit } from "./toolkits/slp/tools.ts";
+import { SlpCommandUow } from "../slp/persistence/SlpCommandUow.ts";
+import { SlpDomainToolkit, SlpToolToolkit } from "./toolkits/slp/tools.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
@@ -1576,6 +1577,19 @@ export const layerTools = Layer.mergeAll(
   layerHtmlToolkit,
   layerMessageToolkit,
   layerSlpToolToolkit,
+  Layer.unwrap(
+    Effect.serviceOption(SlpCommandUow).pipe(
+      Effect.map(
+        Option.match({
+          onNone: () => Layer.empty,
+          onSome: (uow) =>
+            toolkitRegistration(SlpDomainToolkit, SlpToolHandlers.domainLayer).pipe(
+              Layer.provide(Layer.succeed(SlpCommandUow, uow)),
+            ),
+        }),
+      ),
+    ),
+  ),
 );
 
 const layerToolExposure = Layer.effect(
@@ -1692,7 +1706,16 @@ export const layer = layerMcpTransport(
 );
 
 export const layerProduction = Layer.unwrap(
-  Effect.map(SlpTools.SlpToolRegistry, (registry) =>
-    layer.pipe(Layer.provide(Layer.succeed(SlpTools.SlpToolRegistry, registry))),
-  ),
+  Effect.gen(function* () {
+    const registry = yield* SlpTools.SlpToolRegistry;
+    const uow = yield* SlpCommandUow;
+    return layer.pipe(
+      Layer.provide(
+        Layer.merge(
+          Layer.succeed(SlpTools.SlpToolRegistry, registry),
+          Layer.succeed(SlpCommandUow, uow),
+        ),
+      ),
+    );
+  }),
 );

@@ -1,9 +1,16 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import {
+  type SlpCommandError,
+  type SlpMissionReadTarget,
+  OrchestratorMcpFailure,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import { SlpToolRegistry, type SlpToolFailure } from "../../../slp/domain/tools/ToolRegistry.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { SlpToolToolkit } from "./tools.ts";
+import { McpInvocationContext } from "../../McpInvocationContext.ts";
+import { McpSessionRegistry } from "../../McpSessionRegistry.ts";
+import { SlpCommandUow } from "../../../slp/persistence/SlpCommandUow.ts";
+import { SlpDomainToolkit, SlpToolToolkit } from "./tools.ts";
 
 const fail = (error: SlpToolFailure) =>
   new OrchestratorMcpFailure({
@@ -15,6 +22,55 @@ const fail = (error: SlpToolFailure) =>
           : "orchestration_error",
     message: "SLP tool request failed (" + error.code + ")",
   });
+
+const domainFailure = (error: SlpCommandError) =>
+  new OrchestratorMcpFailure({
+    code:
+      error.code === "ROLE_DENIED" || error.code === "SCOPE_DENIED"
+        ? "capability_denied"
+        : "invalid_request",
+    message: error.message,
+  });
+const domainCaller = Effect.fn("SlpMcp.domainCaller")(function* (
+  target: SlpMissionReadTarget & {
+    readonly attemptId?: string | null;
+    readonly generation?: number;
+  },
+) {
+  const scope = yield* McpInvocationContext;
+  const session = scope.thread;
+  if (!session || session.subagent || !scope.capabilities.has("orchestration"))
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: "A bound native role is required.",
+    });
+  const uow = yield* SlpCommandUow;
+  const registry = yield* McpSessionRegistry;
+  const actor = yield* uow
+    .nativeContext({ credential: session, live: registry.isLiveThreadCaller(session) }, target)
+    .pipe(Effect.mapError(domainFailure));
+  return { uow, actor };
+});
+export const domainLayer = McpToolAccess.toLayer(SlpDomainToolkit, {
+  t3_slp_read: McpToolAccess.readsAsCaller((target) =>
+    Effect.gen(function* () {
+      const { uow, actor } = yield* domainCaller(target);
+      return yield* uow.readMission(target, actor).pipe(Effect.mapError(domainFailure));
+    }),
+  ),
+  t3_slp_commit: McpToolAccess.actsAsCaller(({ command }) =>
+    Effect.gen(function* () {
+      const { uow, actor } = yield* domainCaller(command.target);
+      return yield* uow.commit(command, actor).pipe(Effect.mapError(domainFailure));
+    }),
+  ),
+  t3_slp_prepare_assignment: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { uow, actor } = yield* domainCaller(input.target);
+      return yield* uow.prepareAssignment(input, actor).pipe(Effect.mapError(domainFailure));
+    }),
+  ),
+});
 
 export const layer = McpToolAccess.toLayer(SlpToolToolkit, {
   t3_slp_tool_discover: McpToolAccess.readsAsCaller(() =>

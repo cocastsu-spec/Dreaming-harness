@@ -924,6 +924,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     /** ChatGPT token sharing does not accept service tiers. */
     readonly omitServiceTier?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"];
+    readonly roleInstruction?: string;
     /** Set only for a model that offers Cyber Access; custom models never do. */
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
@@ -995,9 +996,19 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     const additionalContext =
       t3Context === undefined &&
       workspaceContext === undefined &&
+      input.roleInstruction === undefined &&
       Object.keys(appContext).length === 0
         ? undefined
-        : { ...t3Context, ...workspaceContext, ...appContext };
+        : {
+            ...appContext,
+            ...t3Context,
+            ...workspaceContext,
+            ...(input.roleInstruction === undefined
+              ? {}
+              : {
+                  t3_slp_role: { kind: "application" as const, value: input.roleInstruction },
+                }),
+          };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
@@ -8071,11 +8082,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           );
         });
 
-        const enqueueTurn = (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) => {
+        const enqueueTurn = (
+          turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+          roleLaunch?: ProviderAdapter.ProviderRoleLaunch,
+        ) => {
           const boundary = turnInput.sendBoundary;
           if (boundary === undefined) return undefined;
           return (enqueue: Effect.Effect<void, CodexErrors.CodexAppServerError>) =>
-            boundary(enqueue).pipe(
+            boundary(enqueue, roleLaunch).pipe(
               Effect.catchTag("ProviderAdapterProtocolError", (cause) =>
                 Effect.fail(
                   new CodexErrors.CodexAppServerTransportError({
@@ -8116,6 +8130,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               runtimePolicy: turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,
               hasT3Mcp: mcpSession !== undefined,
+              ...(turnInput.roleInstruction === undefined
+                ? {}
+                : { roleInstruction: turnInput.roleInstruction }),
               agentFeedback: turnInput.agentFeedback ?? "off",
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
@@ -8123,6 +8140,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
+            const application = turnStartParams.additionalContext?.t3_slp_role;
+            const roleLaunch =
+              application?.kind === "application" &&
+              mcpSession &&
+              turnInput.roleInstruction !== undefined
+                ? {
+                    providerInstanceId: mcpSession.providerInstanceId,
+                    providerSessionId: mcpSession.providerSessionId,
+                    injectionMode: "codex.turn/start.additionalContext.application" as const,
+                    instruction: application.value,
+                  }
+                : undefined;
             const pendingTurn = { turnInput, hasPrompt: codexInput.length > 0 };
             yield* Ref.update(pendingRootTurns, (current) => {
               const updated = new Map(current);
@@ -8142,7 +8171,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(yield* Ref.get(activeTurns)),
             ]);
             const started = yield* client
-              .request("turn/start", turnStartParams, enqueueTurn(turnInput))
+              .request("turn/start", turnStartParams, enqueueTurn(turnInput, roleLaunch))
               .pipe(withAppServerDeadline("turn/start"));
             const previousTurn =
               previousTurns.get(started.turn.id) ??
@@ -8773,7 +8802,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               // as quoted user input, the way restoreAdditionalContext resends them.
               const sentContext = (yield* Ref.get(additionalContextByThread)).get(threadId);
               const unsentNotes = (turnInput.appContext ?? []).filter(
-                (entry) => sentContext?.[entry.key]?.value !== entry.text,
+                (entry) =>
+                  sentContext?.[entry.key]?.kind !== "application" &&
+                  sentContext?.[entry.key]?.value !== entry.text,
               );
               yield* client.request("turn/steer", {
                 expectedTurnId: activeTurn.nativeTurnId,

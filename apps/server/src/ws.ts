@@ -2126,6 +2126,9 @@ export const layerWsRpc = (
         [WS_METHODS.slpMemoryQuery]: memory.query,
         [WS_METHODS.slpMemoryRead]: memory.read,
         [WS_METHODS.slpCommit]: (input) => slpHandler?.commit(input) ?? slpUnavailable,
+        [WS_METHODS.slpSavePrompt]: (input) => slpHandler?.savePrompt(input) ?? slpUnavailable,
+        [WS_METHODS.slpReadPromptConfig]: (input) =>
+          slpHandler?.readPromptConfig(input) ?? slpUnavailable,
         [WS_METHODS.slpReadAccountPolicy]: (input) =>
           slpHandler?.readAccountPolicy(input) ?? slpUnavailable,
         [WS_METHODS.slpSetAccountPolicy]: (input) =>

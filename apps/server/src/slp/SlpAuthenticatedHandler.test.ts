@@ -232,8 +232,12 @@ it.effect("SLP transport authorizes exact projects and stable authenticated prin
       )).code,
       "VALIDATION_ERROR",
     );
-    assert.equal((yield* handler(successor).prepareAssignment(preparation)).state, "RETRYABLE");
-    assert.deepEqual(seen[3], seen[0]);
+    assert.equal(
+      (yield* Effect.flip(handler(successor).prepareAssignment(preparation))).code,
+      "ROLE_DENIED",
+    );
+    assert.equal(seen[0]?.role, "Human");
+    assert.lengthOf(seen, 3);
   }),
 );
 

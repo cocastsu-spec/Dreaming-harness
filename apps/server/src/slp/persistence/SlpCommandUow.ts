@@ -11,9 +11,12 @@ import {
   SlpCommandError,
   type SlpCommand,
   type SlpMissionReadTarget,
+  type SlpMissionReadback,
   SlpOperationReceipt,
   type SlpPrepareAssignmentInput,
   type SlpPrepareAssignmentResult,
+  SlpPromptUpdate,
+  SlpRoleCommand,
   type SlpRole,
   type SlpTraceContext,
 } from "@t3tools/contracts";
@@ -36,6 +39,11 @@ import {
   type SlpIntentIdentity,
   type SlpIntentStore,
 } from "./SlpIntentStore.ts";
+import {
+  makeSlpRoleAuthority,
+  slpRoleCanAct,
+  type SlpNativeCredential,
+} from "./SlpRoleAuthority.ts";
 import { makeSlpMissionReviewStore } from "./SlpMissionReviewStore.ts";
 import type { SlpResourceReservations } from "./SlpResourceReservations.ts";
 import type { SlpRuntimeBindings } from "./SlpRuntimeBindings.ts";
@@ -49,6 +57,11 @@ export interface SlpAuthenticatedContext {
   readonly stableOperationOwnerId: string;
   readonly role: SlpRole;
   readonly requireActiveProject?: true;
+  readonly environmentId?: string;
+  readonly native?: {
+    readonly credential: SlpNativeCredential;
+    readonly live: Effect.Effect<boolean>;
+  };
 }
 
 const storedReceipt = Schema.fromJsonString(SlpOperationReceipt);
@@ -126,8 +139,60 @@ export function makeSlpCommandUow(
     readonly commit: string;
     readonly repository: string;
   }) => Effect.Effect<boolean>,
+  extensions?: {
+    // Runs in the existing owner's transaction. Native delivery belongs to the committed outbox.
+    execute(
+      command: SlpRoleCommand,
+      actor: SlpAuthenticatedContext,
+      operationId: string,
+    ): Effect.Effect<readonly string[], SlpCommandError>;
+    read(
+      target: SlpMissionReadTarget,
+      actor: SlpAuthenticatedContext,
+    ): Effect.Effect<Pick<SlpMissionReadback, "messages" | "incidents">, SlpCommandError>;
+  },
 ) {
+  const roles = makeSlpRoleAuthority(sql);
   const reviews = makeSlpMissionReviewStore(sql, intents, bindings);
+  const storeError = (error: unknown) => (isCommandError(error) ? error : fail("STORE_ERROR"));
+  const nativeContext = Effect.fn("SlpCommandUow.nativeContext")(function* (
+    native: NonNullable<SlpAuthenticatedContext["native"]>,
+    target: SlpMissionReadTarget & {
+      readonly attemptId?: string | null;
+      readonly generation?: number;
+    },
+  ) {
+    if (!(yield* native.live)) return yield* fail("SCOPE_DENIED");
+    const bound = yield* roles
+      .resolveCredential(native.credential, target, target.taskId, target.attemptId)
+      .pipe(Effect.mapError(storeError));
+    if (target.generation !== undefined && bound.generation !== target.generation)
+      return yield* fail("STALE_GENERATION");
+    return {
+      projectId: target.projectId,
+      principalId: bound.actorId,
+      stableOperationOwnerId: bound.actorId,
+      role: bound.role,
+      native,
+      requireActiveProject: true as const,
+    };
+  });
+  const recheckNative = Effect.fn("SlpCommandUow.recheckNative")(function* (
+    actor: SlpAuthenticatedContext,
+    target: SlpMissionReadTarget & {
+      readonly attemptId?: string | null;
+      readonly generation?: number;
+    },
+  ) {
+    if (!actor.native) return yield* fail("ROLE_DENIED");
+    const bound = yield* nativeContext(actor.native, target);
+    if (
+      actor.principalId !== bound.principalId ||
+      actor.stableOperationOwnerId !== bound.stableOperationOwnerId ||
+      actor.role !== bound.role
+    )
+      return yield* fail("ROLE_DENIED");
+  });
   const readProject = (projectId: string) => sql<{
     readonly workspaceRoot: string;
     readonly defaultModelSelection: string | null;
@@ -179,7 +244,16 @@ export function makeSlpCommandUow(
           SELECT stable_owner_id AS stableOwnerId, version, generation, status
           FROM slp_missions WHERE project_id = ${projectId} AND mission_id = ${missionId}
         `;
-              if (!project || mission?.stableOwnerId !== actor.stableOperationOwnerId)
+              if (yield* roles.exists(target)) {
+                yield* recheckNative(actor, target);
+                if (!(yield* roles.actorIs(target, input.engineerId, "Engineer")))
+                  return yield* fail("ROLE_DENIED");
+              }
+              if (
+                !project ||
+                !mission ||
+                (!actor.native && mission.stableOwnerId !== actor.stableOperationOwnerId)
+              )
                 return yield* fail("SCOPE_DENIED");
               if ((yield* reviews.completion(target)) !== null)
                 return yield* fail("MISSION_CLOSED");
@@ -282,6 +356,19 @@ export function makeSlpCommandUow(
       }))
     )
       return yield* fail("RESOURCE_UNAVAILABLE");
+    if (yield* roles.exists(command.target)) {
+      const instanceId = nativeInput.model?.instanceId;
+      if (!instanceId || !(yield* roles.actorIs(command.target, engineerId, "Engineer")))
+        return yield* fail("ROLE_DENIED");
+      yield* roles.planThread(
+        command.target,
+        engineerId,
+        operationId,
+        assignmentId,
+        intent.threadId,
+        instanceId,
+      );
+    }
     if (!(yield* bindings.plan(intent, assignmentId))) return yield* fail("VERSION_CONFLICT");
     yield* intents.add(intent, now);
     return intent.intentId;
@@ -304,7 +391,15 @@ export function makeSlpCommandUow(
       actor.principalId.length === 0
     )
       return yield* fail("SCOPE_DENIED");
-    if (!canAct(action, actor.role)) {
+    const r1 =
+      action === "slp.mission.create"
+        ? true
+        : yield* roles.exists(target).pipe(Effect.mapError(storeError));
+    if (!r1 && (actor.native || Schema.is(SlpRoleCommand)(decoded)))
+      return yield* fail("ROLE_DENIED");
+    if (r1 && actor.principalId !== actor.stableOperationOwnerId)
+      return yield* fail("SCOPE_DENIED");
+    if (!(r1 ? slpRoleCanAct(action, actor.role) : canAct(action, actor.role))) {
       return yield* fail("ROLE_DENIED");
     }
     if (
@@ -317,6 +412,13 @@ export function makeSlpCommandUow(
       return yield* fail("TRANSACTION_SCOPE");
     }
 
+    if (r1 && actor.role !== "Human") yield* recheckNative(actor, target);
+    if (
+      r1 &&
+      actor.role === "Human" &&
+      !(yield* roles.enrolled(projectId, actor.principalId).pipe(Effect.mapError(storeError)))
+    )
+      return yield* fail("SCOPE_DENIED");
     const forwardPlan = yield* Effect.try({
       try: () => (plan === undefined ? undefined : structuredClone(plan)),
       catch: () => fail("VALIDATION_ERROR"),
@@ -389,7 +491,8 @@ export function makeSlpCommandUow(
       ) {
         const [mission] = yield* readMission().pipe(Effect.mapError(() => fail("STORE_ERROR")));
         if (
-          mission?.stableOwnerId === owner &&
+          mission &&
+          (actor.native || mission.stableOwnerId === owner) &&
           mission.generation === target.generation &&
           mission.version === decoded.expectedVersion &&
           (mission.status === "DRAFT" || mission.status === "RUNNING") &&
@@ -412,7 +515,8 @@ export function makeSlpCommandUow(
             const [mission] = yield* readMission();
             if (
               !project ||
-              mission?.stableOwnerId !== owner ||
+              !mission ||
+              (!actor.native && mission.stableOwnerId !== owner) ||
               mission.generation !== target.generation ||
               mission.version !== decoded.expectedVersion ||
               (mission.status !== "DRAFT" && mission.status !== "RUNNING") ||
@@ -435,18 +539,29 @@ export function makeSlpCommandUow(
     if (verifyReviewHead && (action === "slp.task.handback" || action === "slp.task.accept" ||
         (action === "slp.task.revise" && decoded.payload.resumeThread))) {
       // Do not run Git inside SQLite. Recheck the exact owner, version and assignment below.
-      const candidate = yield* sql.withTransaction(Effect.gen(function* () {
-        const [mission] = yield* readMission();
-        if (mission?.status !== "RUNNING" || mission.generation !== target.generation ||
-            mission.version !== decoded.expectedVersion ||
-            (action !== "slp.task.handback" && mission.stableOwnerId !== owner) ||
-            (yield* previousOperation()).length !== 0) return undefined;
-        const [project] = yield* readProject(projectId);
-        if (!project) return undefined;
-        const info = yield* reviews.reviewHead(decoded, actor.principalId);
-        return info && { ...info, repository: project.workspaceRoot };
-      })).pipe(Effect.mapError(() => fail("STORE_ERROR")));
-      if (candidate && (yield* verifyReviewHead(candidate))) checkedHead = JSON.stringify(candidate);
+      const candidate = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const [mission] = yield* readMission();
+            if (
+              mission?.status !== "RUNNING" ||
+              mission.generation !== target.generation ||
+              mission.version !== decoded.expectedVersion ||
+              (action !== "slp.task.handback" &&
+                !actor.native &&
+                mission.stableOwnerId !== owner) ||
+              (yield* previousOperation()).length !== 0
+            )
+              return undefined;
+            const [project] = yield* readProject(projectId);
+            if (!project) return undefined;
+            const info = yield* reviews.reviewHead(decoded, actor.principalId);
+            return info && { ...info, repository: project.workspaceRoot };
+          }),
+        )
+        .pipe(Effect.mapError(() => fail("STORE_ERROR")));
+      if (candidate && (yield* verifyReviewHead(candidate)))
+        checkedHead = JSON.stringify(candidate);
     }
     const result = yield* gate
       .withMission(
@@ -454,13 +569,17 @@ export function makeSlpCommandUow(
         missionId,
         sql.withTransaction(
           Effect.gen(function* () {
-            const activeProject = yield* checkProject(actor, captured?.workspaceRoot);
+            const activeProject = yield* checkProject(
+              r1 ? { ...actor, requireActiveProject: true } : actor,
+              captured?.workspaceRoot,
+            );
             const [mission] = yield* readMission();
+            if (r1 && actor.role !== "Human") yield* recheckNative(actor, target);
             if (action === "slp.task.handback" || action === "slp.review.record") {
               if (!mission || !(yield* reviews.participantCanCommit(decoded, actor.principalId))) {
                 return yield* fail("ROLE_DENIED");
               }
-            } else if (mission !== undefined && mission.stableOwnerId !== owner) {
+            } else if (mission !== undefined && !actor.native && mission.stableOwnerId !== owner) {
               return yield* fail("SCOPE_DENIED");
             }
             const [previous] = yield* previousOperation();
@@ -496,6 +615,14 @@ export function makeSlpCommandUow(
               ${decoded.payload.scope}, ${version}, ${generation}, 'DRAFT'
             )
           `;
+              if (r1) {
+                yield* roles.create(
+                  target,
+                  operationId,
+                  actor.environmentId,
+                  decoded.payload.requestedProfileId,
+                );
+              }
             } else {
               if (mission === undefined) return yield* fail("SCOPE_DENIED");
               if ((yield* reviews.completion(target)) !== null) {
@@ -504,7 +631,10 @@ export function makeSlpCommandUow(
               if (target.generation !== mission.generation) return yield* fail("STALE_GENERATION");
               if (decoded.expectedVersion !== mission.version)
                 return yield* fail("VERSION_CONFLICT");
-              if (mission.status === "STOPPED" || mission.status === "STOPPING") {
+              if (
+                (mission.status === "STOPPED" || mission.status === "STOPPING") &&
+                action !== "slp.mission.resume"
+              ) {
                 return yield* fail("STALE_GENERATION");
               }
 
@@ -516,7 +646,34 @@ export function makeSlpCommandUow(
                   return yield* fail("STALE_EVIDENCE");
               }
               let status: MissionRow["status"] = mission.status;
-              if (action === "slp.task.assign") {
+              if (Schema.is(SlpRoleCommand)(decoded)) {
+                if (
+                  decoded.action === "slp.message.send" &&
+                  decoded.payload.recipientId !== mission.stableOwnerId
+                ) {
+                  const [recipient] =
+                    yield* sql`SELECT 1 FROM slp_role_actors WHERE project_id=${projectId} AND mission_id=${missionId}
+                    AND generation=${target.generation} AND actor_id=${decoded.payload.recipientId} AND revoked=0`;
+                  if (!recipient) return yield* fail("SCOPE_DENIED");
+                }
+                if (decoded.action === "slp.worker.pause") {
+                  const [run] =
+                    yield* sql`SELECT 1 FROM slp_runtime_bindings b JOIN slp_assignments a USING(assignment_id)
+                    WHERE b.project_id=${projectId} AND b.mission_id=${missionId} AND b.generation=${target.generation}
+                    AND b.revoked=0 AND a.active=1 AND a.task_id=${taskId} AND a.attempt_id=${attemptId}
+                    AND b.assignment_id=${decoded.payload.assignmentId} AND b.native_run_id=${decoded.payload.runId}`;
+                  if (!run) return yield* fail("SCOPE_DENIED");
+                }
+                if (
+                  decoded.action === "slp.integration.assign" &&
+                  !(yield* roles.actorIs(target, decoded.payload.engineerId, "Engineer"))
+                )
+                  return yield* fail("ROLE_DENIED");
+                // Each downstream owner supplies its transactional implementation at composition.
+                if (!extensions) return yield* fail("RESOURCE_UNAVAILABLE");
+                const effects = yield* extensions.execute(decoded, actor, operationId);
+                intentIds.push(...effects);
+              } else if (action === "slp.task.assign") {
                 const graphAttempt = yield* reviews.prepareAssignment(decoded);
                 let plan = forwardPlan;
                 if (
@@ -754,7 +911,19 @@ export function makeSlpCommandUow(
                   status = pending ? "STOPPING" : "STOPPED";
                 }
               } else {
-                const revision = yield* reviews.apply(decoded, operationId, actor.principalId, now, captured);
+                if (
+                  r1 &&
+                  decoded.action === "slp.review.request" &&
+                  !(yield* roles.actorIs(target, decoded.payload.reviewerId, "Reviewer"))
+                )
+                  return yield* fail("ROLE_DENIED");
+                const revision = yield* reviews.apply(
+                  decoded,
+                  operationId,
+                  actor.principalId,
+                  now,
+                  captured,
+                );
                 if (decoded.action === "slp.task.revise" && decoded.payload.resumeThread) {
                   if (!revision || !checkedHead) return yield* fail("STALE_EVIDENCE");
                   const { assignmentId, engineerId, workspaceRef, previousAttemptId, commit } = revision;
@@ -797,6 +966,8 @@ export function makeSlpCommandUow(
             UPDATE slp_missions SET version = ${version}, generation = ${generation}, status = ${status}
             WHERE project_id = ${projectId} AND mission_id = ${missionId}
           `;
+              if (r1 && fencesMission && status === "STOPPED")
+                yield* roles.releaseExecution(target, generation);
             }
 
             const [event] = yield* sql<{ readonly sequence: number }>`
@@ -818,6 +989,19 @@ export function makeSlpCommandUow(
               generation,
               eventSequence: event.sequence,
               intentIds,
+              ...(r1
+                ? {
+                    actor: {
+                      actorId: actor.principalId,
+                      role: actor.role,
+                      taskId,
+                      attemptId,
+                      threadId: actor.native?.credential.threadId ?? null,
+                      providerInstanceId: actor.native?.credential.providerInstanceId ?? null,
+                      providerSessionId: actor.native?.credential.providerSessionId ?? null,
+                    },
+                  }
+                : {}),
             } satisfies SlpOperationReceipt;
             const receiptJson = yield* encodeReceipt(receipt);
             yield* sql`
@@ -846,7 +1030,7 @@ export function makeSlpCommandUow(
   const readMission = Effect.fn("SlpCommandUow.readMission")(function* (
     target: SlpMissionReadTarget,
     actor: SlpAuthenticatedContext,
-  ) {
+  ): Effect.fn.Return<SlpMissionReadback, SlpCommandError> {
     if (
       actor.projectId !== target.projectId ||
       !actor.principalId ||
@@ -856,16 +1040,55 @@ export function makeSlpCommandUow(
     }
     return yield* sql
       .withTransaction(
-        checkProject(actor).pipe(
-          Effect.andThen(
-            reviews.read(
+        Effect.gen(function* () {
+          yield* checkProject(actor);
+          if (!(yield* roles.exists(target)))
+            return yield* reviews.read(
               target,
               actor.principalId,
               actor.stableOperationOwnerId,
               actor.role === "Lead" || actor.role === "Human",
+            );
+          const [mission] = yield* sql<{
+            owner: string;
+          }>`SELECT stable_owner_id AS owner FROM slp_missions
+            WHERE project_id=${target.projectId} AND mission_id=${target.missionId}`;
+          if (!mission) return yield* fail("SCOPE_DENIED");
+          if (actor.role === "Human") {
+            if (
+              mission.owner !== actor.principalId ||
+              !(yield* roles.enrolled(target.projectId, actor.principalId))
+            )
+              return yield* fail("SCOPE_DENIED");
+          } else yield* recheckNative(actor, target);
+          const scopedObserver = actor.role === "Supervisor" && target.taskId !== null;
+          const broad =
+            actor.role === "Human" ||
+            actor.role === "Lead" ||
+            (actor.role === "Supervisor" && !scopedObserver);
+          const view = yield* reviews.read(
+            target,
+            actor.principalId,
+            mission.owner,
+            broad,
+            scopedObserver,
+          );
+          const communication = extensions ? yield* extensions.read(target, actor) : {};
+          const incidents = [
+            ...(communication.incidents ?? []),
+            ...(yield* roles.blockedReviews(target, target.taskId)),
+          ];
+          return {
+            ...view,
+            ...communication,
+            incidents,
+            authority: yield* roles.read(
+              target,
+              mission.owner,
+              broad ? undefined : actor.principalId,
             ),
-          ),
-        ),
+          };
+        }),
       )
       .pipe(Effect.mapError((error) => (isCommandError(error) ? error : fail("STORE_ERROR"))));
   });
@@ -919,7 +1142,71 @@ export function makeSlpCommandUow(
       .pipe(Effect.mapError((error) => (isCommandError(error) ? error : fail("STORE_ERROR"))));
   });
 
-  return { commit, prepareAssignment, readMission, publishEvidence };
+  const operatorAccess = Effect.fn("SlpCommandUow.operatorAccess")(function* (
+    projectId: string,
+    principalId: string,
+    source: "bootstrap" | "configured" | null,
+  ) {
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          if (!(yield* readProject(projectId))[0]) return false;
+          if (source) yield* roles.enroll(projectId, principalId, source === "bootstrap");
+          else
+            yield* sql`DELETE FROM slp_project_operators WHERE project_id=${projectId} AND principal_id=${principalId} AND bootstrapped=0`;
+          return yield* roles.enrolled(projectId, principalId);
+        }),
+      )
+      .pipe(Effect.mapError(storeError));
+  });
+  const promptConfig = Effect.fn("SlpCommandUow.promptConfig")(function* (
+    projectId: string,
+    principalId: string,
+  ) {
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          if (
+            !(yield* roles.enrolled(projectId, principalId)) ||
+            !(yield* readProject(projectId))[0]
+          )
+            return yield* fail("SCOPE_DENIED");
+          return yield* roles.readPrompts(projectId);
+        }),
+      )
+      .pipe(Effect.mapError(storeError));
+  });
+  const savePrompt = Effect.fn("SlpCommandUow.savePrompt")(function* (
+    input: unknown,
+    principalId: string,
+  ) {
+    const update = yield* Effect.try({
+      try: () => Schema.decodeUnknownSync(SlpPromptUpdate)(input),
+      catch: () => fail("VALIDATION_ERROR"),
+    });
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          if (
+            !(yield* roles.enrolled(update.projectId, principalId)) ||
+            !(yield* readProject(update.projectId))[0]
+          )
+            return yield* fail("SCOPE_DENIED");
+          return yield* roles.savePrompt(update, principalId);
+        }),
+      )
+      .pipe(Effect.mapError(storeError));
+  });
+  return {
+    commit,
+    prepareAssignment,
+    readMission,
+    publishEvidence,
+    nativeContext,
+    operatorAccess,
+    promptConfig,
+    savePrompt,
+  };
 }
 
 export class SlpCommandUow extends Context.Service<

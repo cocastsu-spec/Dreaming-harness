@@ -66,7 +66,9 @@ export function makeSlpRuntimeBindings(sql: SqlClient) {
   });
 
   const ownsThread = Effect.fn("SlpRuntimeBindings.ownsThread")(function* (threadId: ThreadId) {
-    const rows = yield* sql`SELECT 1 FROM slp_runtime_bindings WHERE thread_id = ${threadId}`;
+    const rows = yield* sql`SELECT 1 FROM slp_runtime_bindings WHERE thread_id = ${threadId}
+      UNION ALL SELECT 1 FROM slp_role_actors WHERE thread_id = ${threadId}
+      UNION ALL SELECT 1 FROM slp_role_launches WHERE thread_id = ${threadId} LIMIT 1`;
     return rows.length > 0;
   });
 
