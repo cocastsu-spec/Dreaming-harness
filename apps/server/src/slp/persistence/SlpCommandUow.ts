@@ -162,6 +162,7 @@ export function makeSlpCommandUow(
   }) => Effect.Effect<boolean>,
   extensions?: {
     refreshRecovery?(target: SlpMissionReadTarget & { generation: number }): Effect.Effect<void, SlpCommandError>;
+    afterOperation?(command: SlpCommand, operationId: string): Effect.Effect<void, SlpCommandError>;
     planResponse?(
       command: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
       actor: SlpAuthenticatedContext,
@@ -1141,6 +1142,8 @@ export function makeSlpCommandUow(
                 yield* finishSlpMissionDrain(sql, { projectId, missionId, generation }, true);
             }
 
+            if (r1 && extensions?.afterOperation)
+              yield* extensions.afterOperation(decoded, operationId);
             const [event] = yield* sql<{ readonly sequence: number }>`
           INSERT INTO slp_events (
             project_id, mission_id, operation_id, correlation_id, action, generation, occurred_at
