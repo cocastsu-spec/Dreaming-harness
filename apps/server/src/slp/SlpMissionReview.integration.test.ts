@@ -1,0 +1,1595 @@
+import { assert, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  RunId,
+  type SlpEvidencePublication,
+} from "@t3tools/contracts";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as Scope from "effect/Scope";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
+
+import * as ServerConfig from "../config.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import migrateAccounts from "../persistence/Migrations/123_SlpAccountGrants.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import {
+  makeSlpAuthenticatedHandler,
+  parseSlpProjectEnrollment,
+  slpPrincipalId,
+} from "./SlpAuthenticatedHandler.ts";
+import { slpProofDigest, type SlpArtifactCapture } from "./domain/missions/MissionProof.ts";
+import { createEvidenceBundle } from "./evidence/EvidenceBundle.ts";
+import { makeSlpAccountAuthority } from "./integrations/accounts/SlpAccountAuthority.ts";
+import { makeSlpAssignmentPreparation } from "./integrations/SlpAssignmentPreparation.ts";
+import {
+  makeSlpDispatchWorkSource,
+  makeSlpPreparedAssignmentResolver,
+  makeSlpStopReconciler,
+} from "./integrations/SlpDispatchWorkSource.ts";
+import { makeSlpNativeSendGate } from "./integrations/SlpNativeSendGate.ts";
+import { makeSlpRunbox, SlpRunboxError } from "./integrations/runboxes/SlpRunbox.ts";
+import { makeSlpAccountGrants } from "./persistence/SlpAccountGrants.ts";
+import {
+  makeSlpCommandUow,
+  type SlpAuthenticatedContext,
+  type SlpCommandUow,
+  type SlpForwardPlan,
+} from "./persistence/SlpCommandUow.ts";
+import { makeSlpIntentStore, type SlpAdmissionTarget } from "./persistence/SlpIntentStore.ts";
+import { makeSlpResourceReservations } from "./persistence/SlpResourceReservations.ts";
+import { makeSlpRuntimeBindings } from "./persistence/SlpRuntimeBindings.ts";
+
+const scope = { projectId: "project:review-fixture", missionId: "mission:review-fixture" };
+const actor = (
+  role: SlpAuthenticatedContext["role"],
+  principalId: string,
+): SlpAuthenticatedContext => ({
+  ...scope,
+  role,
+  principalId,
+  stableOperationOwnerId: principalId,
+});
+const lead = actor("Lead", "principal:lead");
+const engineer = actor("Engineer", "principal:engineer");
+const reviewer = actor("Reviewer", "principal:reviewer");
+const controller = actor("TestController", "principal:controller");
+const taskA = "task:a";
+const attempt1 = "attempt:one";
+const attempt2 = "attempt:two";
+const taskB = "task:b";
+const commit1 = "a".repeat(40);
+const commit2 = "b".repeat(40);
+const digest = (digit: string) => "sha256:" + digit.repeat(64);
+const fixtureArtifact = (commit: string) => {
+  const patch = Buffer.from(`fixture patch ${commit}`);
+  return {
+    manifest: {
+      schemaVersion: 1 as const,
+      baseCommit: commit1,
+      commit,
+      tree: commit,
+      patchDigest: slpProofDigest(patch),
+    },
+    patch,
+  };
+};
+const receipt1 = slpProofDigest(JSON.stringify(fixtureArtifact(commit1).manifest));
+const receipt2 = slpProofDigest(JSON.stringify(fixtureArtifact(commit2).manifest));
+const criterion = "criterion:task";
+const integration = "criterion:integration";
+const evidence = {
+  evidenceRef: "evidence:unpublished",
+  environmentRef: "environment:fixture",
+  command: "fixture-test",
+};
+const checkoutRef = "checkout:independent";
+const outputsRef = "outputs:reviewer";
+const checkoutCwd = "C:/fixtures/independent review checkout";
+
+function publication(
+  subject: SlpEvidencePublication["subject"],
+  commit: string,
+  packageDigest: string,
+) {
+  const artifact = (id: string, bytes: Uint8Array, mediaType: string) => ({
+    id,
+    producer: controller.principalId,
+    bytes,
+    mediaType,
+    digest: slpProofDigest(bytes),
+    redactionChecked: true,
+  });
+  const artifacts = [artifact(outputsRef, Buffer.from("fixture test completed"), "text/plain")];
+  if (subject.kind === "task-review")
+    artifacts.push(
+      artifact(
+        checkoutRef,
+        Buffer.from(JSON.stringify({ ...scope, generation: 0, ...subject, cwd: checkoutCwd })),
+        "application/json",
+      ),
+    );
+  const bundle = createEvidenceBundle(
+    { principalId: controller.principalId, role: "TEST_CONTROLLER" },
+    [],
+    {
+      schemaVersion: 1,
+      executionId: "execution:fixture",
+      caseId: subject.criterionId,
+      requirementIds: ["M01-R03"],
+      scope: "D1",
+      verdict: "PASS",
+      capabilityState: "SUPPORTED",
+      candidateCommit: commit,
+      packageDigest,
+      specDigest: digest("c"),
+      fixtureDigest: digest("d"),
+      oracleVersion: "fixture:one",
+      environment: {
+        os: "fixture",
+        architecture: "fixture",
+        hostAlias: evidence.environmentRef,
+        backend: "fixture",
+        backendVersion: "1",
+        imageDigest: null,
+        runtimeVersions: [],
+        toolchainManifestDigest: digest("e"),
+        permissionManifestDigest: digest("f"),
+      },
+      resourceLeaseId: null,
+      dependencyModes: [{ dependency: "checkout", mode: "LOCAL_FIXTURE", version: commit }],
+      actions: [{ argv: [evidence.command], cwd: checkoutCwd, exitCode: 0 }],
+      expected: "Fixture succeeds",
+      actual: "Fixture succeeded",
+      independentOracle: "fixture test",
+      startedAt: "2026-01-01T00:00:00Z",
+      endedAt: "2026-01-01T00:00:01Z",
+      blocker: null,
+      limitations: [],
+    },
+    artifacts,
+  );
+  return {
+    ...scope,
+    generation: 0,
+    subject,
+    bundleDigest: bundle.digest,
+    bundleBase64: bundle.bytes.toString("base64"),
+  };
+}
+const task = (
+  taskId: string,
+  dependencies: readonly { taskId: string; contractVersion: number }[] = [],
+) => ({
+  ...scope,
+  taskId,
+  contractVersion: 1,
+  criterionVersion: 2,
+  criteriaIds: [criterion],
+  dependencies,
+});
+const graph = (tasks = [task(taskA)], integrations = [integration], graphVersion = 1) => ({
+  ...scope,
+  graphVersion,
+  tasks,
+  requiredTasks: [tasks.at(-1)!.taskId],
+  criteria: [
+    { id: criterion, oracleRef: "oracle:task", expectedBehavior: "Task meets the contract" },
+    { id: integration, oracleRef: "oracle:integration", expectedBehavior: "Tasks work together" },
+  ],
+  integrationCriteria: integrations,
+});
+
+function command(
+  action: string,
+  expectedVersion: number,
+  payload: unknown,
+  taskId: string | null = null,
+  attemptId: string | null = null,
+  operationKey = `${action}:${expectedVersion}`,
+  generation = 0,
+) {
+  return {
+    schemaVersion: 1,
+    commandId: `command:${operationKey}`,
+    correlationId: `corr:${operationKey}`,
+    operationKey,
+    expectedVersion,
+    action,
+    target: { ...scope, taskId, attemptId, generation },
+    payload,
+  };
+}
+const assign = (taskId: string, attemptId: string, version: number) =>
+  command(
+    "slp.task.assign",
+    version,
+    {
+      assignmentId: `assignment:${taskId}`,
+      engineerId: engineer.principalId,
+      workspaceRef: `workspace:${taskId}`,
+    },
+    taskId,
+    attemptId,
+  );
+const handback = (
+  taskId: string,
+  attemptId: string,
+  version: number,
+  artifactDigest = receipt1,
+  commit = commit1,
+) =>
+  command(
+    "slp.task.handback",
+    version,
+    { commit, artifactDigest, evidence: [evidence] },
+    taskId,
+    attemptId,
+  );
+const requestReview = (
+  taskId: string,
+  attemptId: string,
+  version: number,
+  artifactDigest = receipt1,
+) =>
+  command(
+    "slp.review.request",
+    version,
+    { reviewerId: reviewer.principalId, artifactDigest },
+    taskId,
+    attemptId,
+  );
+const decide = (
+  taskId: string,
+  attemptId: string,
+  version: number,
+  reviewId: string,
+  artifactDigest = receipt1,
+  reviewedCommit = commit1,
+  evidenceRef = evidence.evidenceRef,
+) =>
+  command(
+    "slp.review.record",
+    version,
+    {
+      reviewId,
+      artifactDigest,
+      reviewedCommit,
+      criterionVersion: 2,
+      checkoutRef,
+      outputsRef,
+      verdict: "PASS",
+      findings: [],
+      criterionEvidence: [{ ...evidence, evidenceRef, criterionId: criterion, verdict: "PASS" }],
+    },
+    taskId,
+    attemptId,
+  );
+const recordVerifiedReview = Effect.fn("test.recordVerifiedReview")(function* (
+  uow: SlpCommandUow["Service"],
+  taskId: string,
+  attemptId: string,
+  version: number,
+  reviewId: string,
+  artifactDigest = receipt1,
+  commit = commit1,
+) {
+  const input = publication(
+    {
+      kind: "task-review",
+      taskId,
+      attemptId,
+      reviewId,
+      criterionId: criterion,
+      checkoutRef,
+      outputsRef,
+    },
+    commit,
+    artifactDigest,
+  );
+  const { evidenceRef } = yield* uow.publishEvidence(input, controller);
+  return yield* uow.commit(
+    decide(taskId, attemptId, version, reviewId, artifactDigest, commit, evidenceRef),
+    reviewer,
+  );
+});
+const accept = (
+  taskId: string,
+  attemptId: string,
+  version: number,
+  reviewId: string,
+  artifactDigest = receipt1,
+) => command("slp.task.accept", version, { reviewId, artifactDigest }, taskId, attemptId);
+const revise = (taskId: string, version: number) =>
+  command(
+    "slp.task.revise",
+    version,
+    { newAttemptId: attempt2, artifactDigest: receipt1, reason: "Request corrections" },
+    taskId,
+    attempt1,
+  );
+
+function forwardPlan(taskId: string): SlpForwardPlan {
+  return {
+    bindingId: `binding:${taskId}`,
+    environmentId: "environment:fixture",
+    grantRevision: 1,
+    accountUseGrantRef: "grant:fixture",
+    resourceLeaseRef: `lease:${taskId}`,
+    requestedProfileRef: "profile:fixture",
+    effectiveProfileRef: digest("e"),
+    workspaceBase: "refs/heads/main",
+    input: {
+      origin: { runId: "run:fixture", workflow: "slp", step: "assign" },
+      title: "Fixture",
+      prompt: "Fixture",
+      outputSchema: undefined,
+      model: { instanceId: "codex", model: "fixture" },
+      project: scope.projectId,
+      environment: "environment:fixture",
+      thread: undefined,
+      launch: {
+        workspace: { type: "worktree", baseRef: "refs/heads/main" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      },
+    },
+  };
+}
+
+const fixture = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const bindings = makeSlpRuntimeBindings(sql);
+  const gate = yield* makeSlpNativeSendGate(bindings, () => Effect.succeed(true));
+  const reservations = makeSlpResourceReservations(sql, "epoch:review", gate.withMission);
+  const intents = makeSlpIntentStore(sql, { serverEpoch: "epoch:review" });
+  // This fixture supplies the resource decision. The W01/W02A regression composes the real lease store.
+  const capture: SlpArtifactCapture = ({ commit }) =>
+    Effect.succeed(commit === commit1 || commit === commit2 ? fixtureArtifact(commit) : undefined);
+  const make = (
+    captureArtifact = capture,
+    verifyHead?: Parameters<typeof makeSlpCommandUow>[11],
+  ) =>
+    makeSlpCommandUow(
+      sql,
+      intents,
+      bindings,
+      gate,
+      { ...reservations, bindInTransaction: () => Effect.succeed(true) },
+      () => Effect.void,
+      () => Effect.succeed(commit1),
+      captureArtifact,
+      undefined,
+      undefined,
+      undefined,
+      verifyHead,
+    );
+  const uow = make();
+  yield* uow.commit(
+    command("slp.mission.create", 0, { objective: "Mission fixture", scope: "test" }),
+    lead,
+  );
+  return { sql, uow, make, gate, intents };
+});
+
+it.effect(
+  "M01-T02 and T04 bind independent review to the exact attempt and preserve the Engineer across revision",
+  () =>
+    Effect.gen(function* () {
+      const { uow, make, sql } = yield* fixture;
+      yield* uow.commit(command("slp.graph.update", 1, graph()), lead);
+      yield* uow.commit(assign(taskA, attempt1, 2), lead, forwardPlan(taskA));
+      assert.equal(
+        (yield* Effect.flip(
+          uow.commit(handback(taskA, attempt1, 3), actor("Engineer", "principal:other")),
+        )).code,
+        "ROLE_DENIED",
+      );
+      assert.equal(
+        (yield* Effect.flip(
+          uow.commit(handback(taskA, attempt1, 3, receipt1, "f".repeat(40)), engineer),
+        )).code,
+        "PROOF_REQUIRED",
+      );
+      const firstHandback = handback(taskA, attempt1, 3);
+      yield* sql`
+        INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+        VALUES (${scope.projectId}, 'Fixture project', '/fixture/current', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+      `;
+      const movedProject = make(() =>
+        Effect.succeed({ ...fixtureArtifact(commit1), workspaceRoot: "/stale/root" }),
+      );
+      assert.equal(
+        (yield* Effect.flip(movedProject.commit(firstHandback, engineer))).code,
+        "SCOPE_DENIED",
+      );
+      const submitted = yield* uow.commit(firstHandback, engineer);
+      assert.deepEqual(
+        yield* make(() => Effect.die("Replay must skip Git capture")).commit(
+          firstHandback,
+          engineer,
+        ),
+        submitted,
+      );
+      assert.equal(
+        (yield* Effect.flip(
+          uow.commit(
+            command(
+              "slp.review.request",
+              4,
+              {
+                reviewerId: engineer.principalId,
+                artifactDigest: receipt1,
+              },
+              taskA,
+              attempt1,
+            ),
+            lead,
+          ),
+        )).code,
+        "ROLE_DENIED",
+      );
+      const old = yield* uow.commit(requestReview(taskA, attempt1, 4), lead);
+      yield* uow.commit(revise(taskA, 5), lead);
+      yield* uow.commit(handback(taskA, attempt2, 6, receipt2, commit2), engineer);
+      const current = yield* uow.commit(requestReview(taskA, attempt2, 7, receipt2), lead);
+      yield* recordVerifiedReview(uow, taskA, attempt1, 8, old.operationId);
+      assert.equal(
+        (yield* Effect.flip(
+          uow.commit(accept(taskA, attempt2, 9, old.operationId, receipt1), lead),
+        )).code,
+        "STALE_EVIDENCE",
+      );
+      assert.equal(
+        (yield* Effect.flip(
+          uow.commit(decide(taskA, attempt2, 9, current.operationId, receipt2, commit1), reviewer),
+        )).code,
+        "STALE_EVIDENCE",
+      );
+      assert.equal(
+        (yield* Effect.flip(
+          uow.commit(decide(taskA, attempt2, 9, current.operationId, receipt2, commit2), reviewer),
+        )).code,
+        "PROOF_REQUIRED",
+      );
+      const proof = publication(
+        {
+          kind: "task-review",
+          taskId: taskA,
+          attemptId: attempt2,
+          reviewId: current.operationId,
+          criterionId: criterion,
+          checkoutRef,
+          outputsRef,
+        },
+        commit2,
+        receipt2,
+      );
+      assert.equal((yield* Effect.flip(uow.publishEvidence(proof, engineer))).code, "ROLE_DENIED");
+      assert.equal(
+        (yield* Effect.flip(uow.publishEvidence({ ...proof, generation: 1 }, controller))).code,
+        "STALE_GENERATION",
+      );
+      assert.equal(
+        (yield* Effect.flip(
+          uow.publishEvidence({ ...proof, bundleDigest: digest("0") }, controller),
+        )).code,
+        "PROOF_REQUIRED",
+      );
+      assert.equal(
+        (yield* Effect.flip(
+          uow.publishEvidence(
+            { ...proof, subject: { ...proof.subject, outputsRef: "outputs:other" } },
+            controller,
+          ),
+        )).code,
+        "PROOF_REQUIRED",
+      );
+      yield* recordVerifiedReview(uow, taskA, attempt2, 9, current.operationId, receipt2, commit2);
+      assert.equal(
+        (yield* Effect.flip(
+          uow.commit(accept(taskA, attempt2, 10, current.operationId, receipt2), engineer),
+        )).code,
+        "ROLE_DENIED",
+      );
+      yield* uow.commit(accept(taskA, attempt2, 10, current.operationId, receipt2), lead);
+      const snapshot = yield* uow.readMission({ ...scope, taskId: taskA }, lead);
+      assert.equal(snapshot.tasks[0]?.status, "ACCEPTED");
+      const [first, second] = snapshot.attempts;
+      assert.equal(first?.engineerId, engineer.principalId);
+      assert.equal(second?.engineerId, first?.engineerId);
+      assert.equal(second?.workspaceRef, first?.workspaceRef);
+      assert.equal(second?.previousAttemptId, first?.attemptId);
+      assert.equal(first?.review?.decision?.applied, false);
+      assert.equal(first?.review?.previewIndex, 1);
+      assert.equal(second?.review?.previewIndex, 2);
+      assert.equal(second?.acceptance?.acceptedCommit, commit2);
+    }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect(
+  "D03 routes F1 from rejected H1 to the original Engineer and accepts only verified H2",
+  () =>
+    Effect.gen(function* () {
+      const { sql, uow, make } = yield* fixture;
+      const target = { ...scope, taskId: taskA };
+      yield* uow.commit(command("slp.graph.update", 1, graph()), lead);
+      yield* uow.commit(assign(taskA, attempt1, 2), lead, forwardPlan(taskA));
+      yield* uow.commit(handback(taskA, attempt1, 3), engineer);
+      const first = yield* uow.commit(requestReview(taskA, attempt1, 4), lead);
+      const findings = [
+        {
+          findingId: "F1",
+          criterionId: criterion,
+          evidenceRef: "fixture:empty-input",
+          severity: "BLOCKING",
+          status: "OPEN",
+          summary: "H1 drops an empty input.",
+        },
+      ];
+      const changes = command(
+        "slp.review.record",
+        5,
+        {
+          reviewId: first.operationId,
+          reviewedCommit: commit1,
+          artifactDigest: receipt1,
+          criterionVersion: 2,
+          checkoutRef,
+          outputsRef,
+          verdict: "REQUEST_CHANGES",
+          findings,
+          criterionEvidence: [
+            {
+              ...evidence,
+              criterionId: criterion,
+              verdict: "FAIL",
+              evidenceRef: "fixture:empty-input",
+            },
+          ],
+        },
+        taskA,
+        attempt1,
+      );
+      assert.equal(
+        (yield* Effect.flip(uow.commit(changes, actor("Reviewer", engineer.principalId)))).code,
+        "ROLE_DENIED",
+      );
+      const recorded = yield* uow.commit(changes, reviewer);
+      assert.deepEqual(yield* uow.commit(changes, reviewer), recorded);
+      const rejected = yield* uow.readMission(target, engineer);
+      assert.equal(rejected.tasks[0]?.status, "REVISION_REQUIRED");
+      assert.deepEqual(rejected.attempts[0]?.review?.decision?.findings, findings);
+      assert.equal(rejected.graph, null);
+      assert.equal(
+        (yield* Effect.flip(uow.readMission({ ...scope, taskId: null }, engineer))).code,
+        "SCOPE_DENIED",
+      );
+      assert.equal(
+        (yield* Effect.flip(uow.commit(accept(taskA, attempt1, 6, first.operationId), lead))).code,
+        "PROOF_REQUIRED",
+      );
+      const revision = command(
+        "slp.task.revise",
+        6,
+        {
+          reason: "F1: preserve an empty input.",
+          artifactDigest: receipt1,
+          newAttemptId: attempt2,
+        },
+        taskA,
+        attempt1,
+      );
+      // A record-only command must stay safe. A request to resume cannot invent a native thread.
+      const resume = {
+        ...revision,
+        operationKey: "resume:unproven",
+        payload: { newAttemptId: attempt2, artifactDigest: receipt1, reason: "Correct F1", resumeThread: true },
+      };
+      assert.equal((yield* Effect.flip(uow.commit(resume, lead))).code, "STALE_EVIDENCE");
+      const unchanged = yield* uow.readMission(target, engineer);
+      assert.equal(unchanged.mission.version, 6);
+      assert.equal(unchanged.tasks[0]?.currentAttemptId, attempt1);
+      assert.equal(unchanged.attempts.length, 1);
+      const routed = yield* uow.commit(revision, lead);
+      assert.deepEqual(routed.intentIds, []);
+      assert.deepEqual(yield* uow.commit(revision, lead), routed);
+      const revised = yield* uow.readMission(target, engineer);
+      const [h1, h2] = revised.attempts;
+      assert.equal(revised.tasks[0]?.currentAttemptId, attempt2);
+      assert.equal(h2?.previousAttemptId, attempt1);
+      assert.equal(h2?.revision?.reason, "F1: preserve an empty input.");
+      assert.equal(h2?.engineerId, engineer.principalId);
+      assert.equal(h2?.workspaceRef, h1?.workspaceRef);
+      assert.equal(h2?.assignmentId, h1?.assignmentId);
+      assert.equal(h2?.handback, null);
+      assert.equal(h2?.review, null);
+      yield* uow.commit(handback(taskA, attempt2, 7, receipt2, commit2), engineer);
+      const next = yield* uow.commit(requestReview(taskA, attempt2, 8, receipt2), lead);
+      assert.notEqual(next.operationId, first.operationId);
+      assert.equal(
+        (yield* Effect.flip(
+          uow.commit(decide(taskA, attempt2, 9, next.operationId, receipt2, commit1), reviewer),
+        )).code,
+        "STALE_EVIDENCE",
+      );
+      yield* recordVerifiedReview(uow, taskA, attempt2, 9, next.operationId, receipt2, commit2);
+      const final = accept(taskA, attempt2, 10, next.operationId, receipt2);
+      assert.equal((yield* Effect.flip(uow.commit(final, engineer))).code, "ROLE_DENIED");
+      yield* sql`
+        INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+        VALUES (${scope.projectId}, 'Review fixture', '/fixture/assignment', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+      `;
+      let head = "f".repeat(40);
+      let checks = 0;
+      const guarded = make(undefined, (input) => Effect.sync(() => {
+        checks++;
+        assert.equal(input.attemptId, attempt2);
+        assert.equal(input.assignmentId, h2?.assignmentId);
+        assert.equal(input.workspaceRef, h2?.workspaceRef);
+        assert.equal(input.repository, "/fixture/assignment");
+        assert.equal(input.engineerId, engineer.principalId);
+        assert.equal(input.commit, commit2);
+        return head === input.commit;
+      }));
+      const owner = { ...lead, requireActiveProject: true as const };
+      assert.equal((yield* Effect.flip(guarded.commit(final, owner))).code, "STALE_EVIDENCE");
+      const pending = yield* guarded.readMission(target, owner);
+      assert.equal(pending.mission.version, 10);
+      assert.equal(pending.attempts[1]?.acceptance, null);
+      head = commit2;
+      const accepted = yield* guarded.commit(final, owner);
+      head = "f".repeat(40);
+      assert.deepEqual(yield* guarded.commit(final, owner), accepted);
+      assert.equal(checks, 2);
+      const done = yield* uow.readMission(target, lead);
+      assert.equal(done.mission.version, 11);
+      assert.equal(done.tasks[0]?.status, "ACCEPTED");
+      assert.equal(done.attempts[0]?.acceptance, null);
+      assert.deepEqual(done.attempts[0]?.review?.decision?.findings, findings);
+      assert.equal(done.attempts[1]?.review?.decision?.applied, true);
+      assert.equal(done.attempts[1]?.acceptance?.acceptedCommit, commit2);
+      assert.equal(done.attempts[1]?.acceptance?.artifactDigest, receipt2);
+    }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect(
+  "revision fences a queued old attempt while a claimed attempt waits for reconciliation",
+  () =>
+    Effect.gen(function* () {
+      const { sql, uow, intents, gate } = yield* fixture;
+      const unrelatedTask = "task:unrelated";
+      yield* uow.commit(
+        command("slp.graph.update", 1, graph([task(taskA), task(taskB), task(unrelatedTask)])),
+        lead,
+      );
+      const start = yield* uow.commit(assign(taskA, attempt1, 2), lead, forwardPlan(taskA));
+      const original = (yield* intents.get(start.intentIds[0]!))!;
+      const claimed = (yield* intents.claim("worker:early", "normal"))!;
+      assert.equal(claimed.intent.intentId, original.intentId);
+      yield* uow.commit(handback(taskA, attempt1, 3), engineer);
+      assert.equal(
+        (yield* Effect.flip(uow.commit(revise(taskA, 4), lead))).code,
+        "ATTEMPT_ADMISSION_PENDING",
+      );
+      const prompt = {
+        ownership: "slp" as const,
+        threadId: original.threadId,
+        messageId: original.messageId!,
+      };
+      let sent = 0;
+      yield* gate.send(
+        prompt,
+        Effect.sync(() => {
+          sent++;
+        }),
+      );
+      yield* intents.settle(claimed, {
+        state: "ACCEPTED",
+        receiptRef: "receipt:fixture",
+        runId: RunId.make("run:checked"),
+      });
+      yield* uow.commit(revise(taskA, 4), lead);
+      yield* Effect.flip(
+        gate.send(
+          prompt,
+          Effect.sync(() => {
+            sent++;
+          }),
+        ),
+      );
+      assert.equal(sent, 1);
+      const queued = yield* uow.commit(assign(taskB, attempt1, 5), lead, forwardPlan(taskB));
+      yield* uow.commit(handback(taskB, attempt1, 6), engineer);
+      const unrelated = yield* uow.commit(
+        assign(unrelatedTask, attempt1, 7),
+        lead,
+        forwardPlan(unrelatedTask),
+      );
+      const ready = yield* Deferred.make<void>();
+      const late = yield* Effect.forkChild(
+        Deferred.await(ready).pipe(Effect.andThen(intents.claim("worker:late", "normal"))),
+      );
+      yield* uow.commit(revise(taskB, 8), lead);
+      yield* Deferred.succeed(ready, undefined);
+      assert.equal((yield* intents.get(queued.intentIds[0]!))?.state, "CANCELLED");
+      assert.equal((yield* Fiber.join(late))?.intent.intentId, unrelated.intentIds[0]);
+      const [cancelled] = yield* sql<{ claims: number }>`
+        SELECT claim_attempt AS claims FROM slp_dispatch_intents WHERE intent_id = ${queued.intentIds[0]!}
+      `;
+      assert.equal(cancelled?.claims, 0);
+      assert.equal(yield* intents.claim("worker:another", "normal"), undefined);
+    }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect(
+  "M01-T03 and T05 serialize assignment, replay the same receipt and hold a dependent task",
+  () =>
+    Effect.gen(function* () {
+      const { sql, uow, make } = yield* fixture;
+      const cyclic = graph([
+        task(taskA, [{ taskId: taskB, contractVersion: 1 }]),
+        task(taskB, [{ taskId: taskA, contractVersion: 1 }]),
+      ]);
+      assert.equal(
+        (yield* Effect.flip(uow.commit(command("slp.graph.update", 1, cyclic), lead))).code,
+        "INVALID_GRAPH",
+      );
+      yield* uow.commit(
+        command(
+          "slp.graph.update",
+          1,
+          graph([task(taskA), task(taskB, [{ taskId: taskA, contractVersion: 1 }])]),
+        ),
+        lead,
+      );
+      assert.equal(
+        (yield* Effect.flip(uow.commit(assign(taskB, attempt1, 2), lead, forwardPlan(taskB)))).code,
+        "DEPENDENCY_BLOCKED",
+      );
+      const assignment = assign(taskA, attempt1, 2);
+      const raced = yield* Effect.all(
+        [
+          uow.commit(assignment, lead, forwardPlan(taskA)).pipe(Effect.result),
+          uow
+            .commit({ ...assignment, operationKey: "op:contender" }, lead, forwardPlan(taskA))
+            .pipe(Effect.result),
+        ],
+        { concurrency: 2 },
+      );
+      const winnerIndex = raced.findIndex((result) => result._tag === "Success");
+      assert.oneOf(winnerIndex, [0, 1]);
+      assert.equal(raced.filter((result) => result._tag === "Success").length, 1);
+      const winningCall =
+        winnerIndex === 0 ? assignment : { ...assignment, operationKey: "op:contender" };
+      const replay = yield* make().commit({ ...winningCall, commandId: "command:retry" }, lead);
+      assert.equal(replay.intentIds.length, 1);
+      const [totals] = yield* sql<{ assignments: number; intents: number }>`
+      SELECT (SELECT COUNT(*) FROM slp_assignments) AS assignments,
+             (SELECT COUNT(*) FROM slp_dispatch_intents) AS intents
+    `;
+      assert.deepEqual(totals, { assignments: 1, intents: 1 });
+    }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect("M01-T07 rechecks frozen dependency pins after the accepted ancestor reopens", () =>
+  Effect.gen(function* () {
+    const { uow } = yield* fixture;
+    yield* uow.commit(
+      command(
+        "slp.graph.update",
+        1,
+        graph([task(taskA), task(taskB, [{ taskId: taskA, contractVersion: 1 }])]),
+      ),
+      lead,
+    );
+    yield* uow.commit(assign(taskA, attempt1, 2), lead, forwardPlan(taskA));
+    yield* uow.commit(handback(taskA, attempt1, 3), engineer);
+    const ancestor = yield* uow.commit(requestReview(taskA, attempt1, 4), lead);
+    yield* recordVerifiedReview(uow, taskA, attempt1, 5, ancestor.operationId);
+    yield* uow.commit(accept(taskA, attempt1, 6, ancestor.operationId), lead);
+    yield* uow.commit(assign(taskB, attempt1, 7), lead, forwardPlan(taskB));
+    yield* uow.commit(handback(taskB, attempt1, 8, receipt2, commit2), engineer);
+    const child = yield* uow.commit(requestReview(taskB, attempt1, 9, receipt2), lead);
+    yield* recordVerifiedReview(uow, taskB, attempt1, 10, child.operationId, receipt2, commit2);
+    yield* uow.commit(revise(taskA, 11), lead);
+    assert.equal(
+      (yield* Effect.flip(
+        uow.commit(accept(taskB, attempt1, 12, child.operationId, receipt2), lead),
+      )).code,
+      "DEPENDENCY_BLOCKED",
+    );
+    yield* uow.commit(handback(taskA, attempt2, 12, receipt2, commit2), engineer);
+    const replacedAncestor = yield* uow.commit(requestReview(taskA, attempt2, 13, receipt2), lead);
+    yield* recordVerifiedReview(
+      uow,
+      taskA,
+      attempt2,
+      14,
+      replacedAncestor.operationId,
+      receipt2,
+      commit2,
+    );
+    yield* uow.commit(accept(taskA, attempt2, 15, replacedAncestor.operationId, receipt2), lead);
+    const stale = yield* Effect.flip(
+      uow.commit(accept(taskB, attempt1, 16, child.operationId, receipt2), lead),
+    );
+    assert.equal(stale.code, "DEPENDENCY_BLOCKED");
+    assert.equal(stale.detail, "STALE_DEPENDENCY: task:a");
+  }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+for (const integrationIds of [[integration], []]) {
+  it.effect(
+    `M01-T08 completes with explicit integration contract ${JSON.stringify(integrationIds)}`,
+    () =>
+      Effect.gen(function* () {
+        const { uow, intents } = yield* fixture;
+        const optional = "task:optional";
+        const queued = "task:queued";
+        yield* uow.commit(
+          command(
+            "slp.graph.update",
+            1,
+            graph([task(optional), task(queued), task(taskA)], integrationIds),
+          ),
+          lead,
+        );
+        yield* uow.commit(assign(taskA, attempt1, 2), lead, forwardPlan(taskA));
+        const opposite = integrationIds.length > 0 ? [] : [integration];
+        const change = yield* Effect.flip(
+          uow.commit(command("slp.graph.update", 3, graph([task(taskA)], opposite, 2)), lead),
+        );
+        assert.equal(change.detail, "Mission completion criteria are frozen after assignment.");
+        yield* uow.commit(handback(taskA, attempt1, 3), engineer);
+        const requested = yield* uow.commit(requestReview(taskA, attempt1, 4), lead);
+        yield* recordVerifiedReview(uow, taskA, attempt1, 5, requested.operationId);
+        yield* uow.commit(accept(taskA, attempt1, 6, requested.operationId), lead);
+        const finished = (yield* intents.claim("worker:fixture", "normal"))!;
+        yield* intents.settle(finished, {
+          state: "REJECTED",
+          reason: "Fixture task used committed Git proof",
+        });
+        yield* uow.commit(assign(optional, attempt1, 7), lead, forwardPlan(optional));
+        const running = (yield* intents.claim("worker:fixture", "normal"))!;
+        const runId = RunId.make("run:optional");
+        yield* intents.settle(running, {
+          state: "ACCEPTED",
+          receiptRef: "receipt:optional",
+          runId,
+        });
+        const queuedAssignment = yield* uow.commit(
+          assign(queued, attempt1, 8),
+          lead,
+          forwardPlan(queued),
+        );
+        const { outputManifest } = yield* uow.readMission({ ...scope, taskId: null }, lead);
+        assert.isNotNull(outputManifest);
+        const completion = {
+          graphVersion: 1,
+          outputManifestDigest: outputManifest!.digest,
+          requiredTasks: outputManifest!.manifest.requiredTasks,
+        };
+        const integrationEvidence = [];
+        if (integrationIds.length > 0) {
+          assert.equal(
+            (yield* Effect.flip(
+              uow.commit(
+                command("slp.mission.complete", 9, {
+                  ...completion,
+                  integrationEvidence: [],
+                }),
+                lead,
+              ),
+            )).code,
+            "PROOF_REQUIRED",
+          );
+          const input = publication(
+            {
+              kind: "mission-integration",
+              graphVersion: 1,
+              criterionId: integration,
+              outputManifestDigest: completion.outputManifestDigest,
+            },
+            commit1,
+            completion.outputManifestDigest,
+          );
+          const proof = yield* uow.publishEvidence(input, controller);
+          assert.deepEqual(yield* uow.publishEvidence(input, controller), proof);
+          integrationEvidence.push({
+            ...evidence,
+            evidenceRef: proof.evidenceRef,
+            criterionId: integration,
+            verdict: "PASS",
+          });
+        }
+        const complete = command("slp.mission.complete", 9, { ...completion, integrationEvidence });
+        const completed = yield* uow.commit(complete, lead);
+        assert.deepEqual(yield* uow.commit(complete, lead), completed);
+        assert.equal(completed.generation, 1);
+        assert.equal((yield* intents.get(queuedAssignment.intentIds[0]!))?.state, "CANCELLED");
+        const stop = command(
+          "slp.mission.stop",
+          10,
+          { reason: "After completion" },
+          null,
+          null,
+          "stop:late",
+          1,
+        );
+        assert.equal((yield* Effect.flip(uow.commit(stop, lead))).code, "MISSION_CLOSED");
+        const snapshot = yield* uow.readMission({ ...scope, taskId: null }, lead);
+        assert.equal(snapshot.mission.status, "COMPLETED");
+        assert.equal(snapshot.completion?.acceptanceId, completed.operationId);
+        assert.deepEqual(snapshot.completionDrain, [
+          {
+            intentId: completed.intentIds[0],
+            state: "PREPARED",
+            targetRunId: runId,
+            nativeReceiptRef: null,
+            nativeRunId: runId,
+          },
+        ]);
+        assert.equal((yield* intents.get(completed.intentIds[0]!))?.runId, runId);
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
+  );
+}
+
+it.effect(
+  "an enrolled authenticated principal owns its SQLite Mission and replays only through its proven successor",
+  () =>
+    Effect.gen(function* () {
+      const { sql, uow } = yield* fixture;
+      const { makeSlpAuthenticatedHandler, parseSlpProjectEnrollment, slpPrincipalId } =
+        yield* Effect.promise(() => import("./SlpAuthenticatedHandler.ts"));
+      const owner = {
+        sessionId: AuthSessionId.make("session:one"),
+        subject: "one-time-token",
+        method: "dpop-access-token" as const,
+        proofKeyThumbprint: "proven-key",
+        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      };
+      const successor = { ...owner, sessionId: AuthSessionId.make("session:two") };
+      const stranger = { ...successor, proofKeyThumbprint: "unrelated-key" };
+      const leads = parseSlpProjectEnrollment(
+        JSON.stringify([{ projectId: scope.projectId, principalId: slpPrincipalId(owner) }]),
+      );
+      const makeHandler = (session = owner, projectLeads = leads) =>
+        makeSlpAuthenticatedHandler(
+          session,
+          uow,
+          () => Effect.succeed(true),
+          projectLeads,
+          new Set(),
+        );
+      const target = { ...scope, missionId: "mission:owner-transport", taskId: null };
+      const input = {
+        ...command(
+          "slp.mission.create",
+          0,
+          { objective: "Transport fixture", scope: "test" },
+          null,
+          null,
+          "key:transport",
+        ),
+        target: { ...target, generation: 0, attemptId: null },
+      };
+      assert.equal((yield* Effect.flip(makeHandler().commit(input))).code, "SCOPE_DENIED");
+      yield* sql`
+      INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+      VALUES (${scope.projectId}, 'Fixture project', '/fixture/root', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+    `;
+      const accepted = yield* makeHandler().commit(input);
+      assert.deepEqual(
+        yield* makeHandler(successor).commit({ ...input, commandId: "command:replay" }),
+        accepted,
+      );
+      assert.equal(
+        (yield* makeHandler(successor).readMission(target)).mission.missionId,
+        target.missionId,
+      );
+      assert.equal((yield* Effect.flip(makeHandler(stranger).commit(input))).code, "SCOPE_DENIED");
+      assert.equal(
+        (yield* Effect.flip(makeHandler(owner, new Set()).commit(input))).code,
+        "SCOPE_DENIED",
+      );
+      assert.equal(
+        (yield* Effect.flip(makeHandler(owner, new Set()).readMission(target))).code,
+        "SCOPE_DENIED",
+      );
+    }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.live("prepares and assigns a real WORKTREE through authenticated SLP commands", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const git = yield* GitVcsDriver.GitVcsDriver;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const sql = yield* SqlClient.SqlClient;
+    // The source branch uses the owner's migration directly until integration registers it.
+    const [accountMigration] = yield* sql`
+      SELECT 1 FROM effect_sql_migrations WHERE migration_id = 123 AND name = 'SlpAccountGrants'
+    `;
+    if (accountMigration === undefined) yield* migrateAccounts;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "slp-initial-assignment-" });
+    const repository = path.join(yield* fs.realPath(root), "fixture repo");
+    yield* fs.makeDirectory(repository);
+    const runGit = (cwd: string, args: readonly string[]) =>
+      spawner.string(ChildProcess.make("git", args, { cwd }));
+    const identity = [
+      "-c",
+      "user.name=Assignment Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+    ];
+    yield* runGit(repository, ["init", "-q"]);
+    yield* runGit(repository, [...identity, "commit", "--allow-empty", "-qm", "baseline"]);
+    const baseCommit = (yield* runGit(repository, ["rev-parse", "HEAD"])).trim();
+    const environmentId = "environment:fixture";
+    const instanceId = ProviderInstanceId.make("codex-fixture");
+    const driver = ProviderDriverKind.make("codex");
+    const selection = { instanceId, model: "gpt-fixture" };
+    yield* sql`
+      INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, default_model_selection_json, created_at, updated_at)
+      VALUES (${scope.projectId}, 'Fixture project', ${repository}, '[]', ${JSON.stringify(selection)}, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+    `;
+    let accountAvailable = false;
+    let probes = 0;
+    let snapshotTimeOffset = 0;
+    let preparationTime = yield* Clock.currentTimeMillis;
+    const liveClock = yield* Clock.Clock;
+    const preparationClock: Clock.Clock = {
+      currentTimeMillisUnsafe: () => preparationTime,
+      currentTimeMillis: Effect.sync(() => preparationTime),
+      currentTimeNanosUnsafe: () => BigInt(preparationTime) * 1_000_000n,
+      currentTimeNanos: Effect.sync(() => BigInt(preparationTime) * 1_000_000n),
+      monotonicTimeNanosUnsafe: () => liveClock.monotonicTimeNanosUnsafe(),
+      monotonicTimeNanos: liveClock.monotonicTimeNanos,
+      sleep: (duration) => liveClock.sleep(duration),
+    };
+    const instance = {
+      instanceId,
+      driverKind: driver,
+      enabled: true,
+      snapshot: {
+        getSnapshot: Effect.sync(() => {
+          probes++;
+          preparationTime++;
+          const checkedAt = new Date(preparationTime + snapshotTimeOffset).toISOString();
+          return {
+            instanceId,
+            driver,
+            installed: true,
+            enabled: true,
+            status: "ready",
+            version: "1.0.0-fixture",
+            checkedAt,
+            slashCommands: [],
+            skills: [],
+            auth: accountAvailable
+              ? { status: "authenticated", workspaceId: "fixture-identity" }
+              : { status: "unauthenticated" },
+            models: [
+              { slug: selection.model, name: "Fixture model", isCustom: false, capabilities: null },
+            ],
+            usageLimits: {
+              checkedAt,
+              windows: [{ id: "weekly", kind: "weekly", label: "Fixture", usedPercent: 5 }],
+            },
+          };
+        }),
+      },
+      orchestrationAdapter: {
+        instanceId,
+        driver,
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+      },
+    } as unknown as ProviderInstance;
+    const accounts = yield* makeSlpAccountAuthority(
+      sql,
+      {
+        getInstance: (id) => Effect.succeed(id === instanceId ? instance : undefined),
+        listInstances: Effect.succeed([instance]),
+        listUnavailable: Effect.succeed([]),
+        streamChanges: Stream.empty,
+        subscribeChanges: Effect.die("Registry subscription is outside fixture scope"),
+      },
+      environmentId,
+    );
+    const bindings = makeSlpRuntimeBindings(sql);
+    const gate = yield* makeSlpNativeSendGate(bindings);
+    const grants = makeSlpAccountGrants(sql);
+    const reservations = makeSlpResourceReservations(
+      sql,
+      "epoch:initial-assignment",
+      gate.withMission,
+      accounts.reservationGrant,
+    );
+    const intents = makeSlpIntentStore(sql, { serverEpoch: "epoch:initial-assignment", bindings });
+    let moveProjectDuringDrain = false;
+    const runbox = yield* makeSlpRunbox(reservations, gate, {
+      ...git,
+      statusDetailsLocal: (...args) =>
+        git.statusDetailsLocal(...args).pipe(
+          Effect.tap(() => moveProjectDuringDrain
+            ? sql`UPDATE projection_projects SET workspace_root = 'changed' WHERE project_id = ${scope.projectId}`.pipe(Effect.orDie, Effect.asVoid)
+            : Effect.void),
+        ),
+    }, path.join(root, "runboxes"));
+    let allowCapacity = true;
+    let loseProvisionResponse = false;
+    const prepare = makeSlpAssignmentPreparation(
+      accounts.management(reservations, gate),
+      reservations,
+      {
+        ...runbox,
+        provision: (owner, leaseId) =>
+          runbox
+            .provision(owner, leaseId)
+            .pipe(
+              Effect.flatMap((manifest) =>
+                loseProvisionResponse
+                  ? Effect.fail(new SlpRunboxError({ reason: "OUTCOME_UNCERTAIN" }))
+                  : Effect.succeed(manifest),
+              ),
+            ),
+      },
+      git,
+      environmentId,
+      Effect.map(Clock.currentTimeMillis, (sampledAt) => ({
+        sampledAt,
+        cpuCount: 4,
+        cpuUtilization: 0,
+        availableMemoryBytes: 2 ** 30,
+        totalMemoryBytes: 2 ** 30,
+      })),
+      Effect.sync(() => (allowCapacity ? 1024 : 0)),
+    );
+    const resolve = makeSlpPreparedAssignmentResolver(runbox, grants, environmentId);
+    let resolutions = 0;
+    const uow = makeSlpCommandUow(
+      sql,
+      intents,
+      bindings,
+      gate,
+      reservations,
+      undefined,
+      undefined,
+      undefined,
+      (input) =>
+        Effect.sync(() => {
+          resolutions++;
+        }).pipe(Effect.andThen(resolve(input))),
+      (input, project) =>
+        prepare(input, project).pipe(Effect.provideService(Clock.Clock, preparationClock)),
+    );
+    const owner = {
+      sessionId: AuthSessionId.make("session:assignment"),
+      subject: "assignment-fixture",
+      method: "dpop-access-token" as const,
+      proofKeyThumbprint: "assignment-lead",
+      scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+    };
+    const stranger = { ...owner, proofKeyThumbprint: "other-lead" };
+    const leads = parseSlpProjectEnrollment(
+      JSON.stringify(
+        [owner, stranger].map((session) => ({
+          projectId: scope.projectId,
+          principalId: slpPrincipalId(session),
+        })),
+      ),
+    );
+    const handler = (session = owner) =>
+      makeSlpAuthenticatedHandler(session, uow, () => Effect.succeed(true), leads, new Set());
+    yield* handler().commit(
+      command("slp.mission.create", 0, {
+        objective: "Implement the fixture task",
+        scope: "Only change fixture files",
+      }),
+    );
+    const blockedTask = "task:blocked";
+    yield* handler().commit(
+      command(
+        "slp.graph.update",
+        1,
+        graph([
+          task(taskA),
+          task(taskB),
+          task(blockedTask, [{ taskId: taskA, contractVersion: 1 }]),
+        ]),
+      ),
+    );
+    const allocationScope = { ...scope, environmentId, generation: 0 };
+    assert.isTrue(
+      yield* grants.setPolicy(
+        {
+          scope: allocationScope,
+          revision: 1,
+          orderedIds: [instanceId],
+          excludedIds: [],
+          allowedModels: [selection.model],
+          maxConcurrent: 1,
+        },
+        null,
+      ),
+    );
+    const preparation = (taskId: string) => ({
+      target: { ...scope, generation: 0, taskId, attemptId: attempt1 },
+      expectedVersion: 2,
+      assignmentId: `assignment:${taskId}`,
+      engineerId: engineer.principalId,
+    });
+    const preparationA = preparation(taskA);
+    assert.equal(
+      (yield* Effect.flip(handler(stranger).prepareAssignment(preparationA))).code,
+      "SCOPE_DENIED",
+    );
+    assert.equal(
+      (yield* Effect.flip(handler().prepareAssignment({ ...preparationA, expectedVersion: 1 })))
+        .code,
+      "VERSION_CONFLICT",
+    );
+    assert.equal(
+      (yield* Effect.flip(handler().prepareAssignment(preparation("task:unknown")))).code,
+      "INVALID_GRAPH",
+    );
+    assert.equal(
+      (yield* Effect.flip(handler().prepareAssignment(preparation(blockedTask)))).code,
+      "DEPENDENCY_BLOCKED",
+    );
+    assert.equal(probes, 0);
+    assert.deepEqual(yield* handler().prepareAssignment(preparationA), {
+      state: "RETRYABLE",
+      reason: "ACCOUNT_UNAVAILABLE",
+    });
+    accountAvailable = true;
+    const resourceUnavailable = { state: "RETRYABLE", reason: "RESOURCE_UNAVAILABLE" };
+    const grantRows = sql`SELECT revoked_at IS NOT NULL AS revoked FROM slp_account_grants`;
+    const emptyRepository = path.join(root, "empty repo");
+    yield* fs.makeDirectory(emptyRepository);
+    yield* runGit(emptyRepository, ["init", "-q"]);
+    yield* sql`UPDATE projection_projects SET workspace_root = ${emptyRepository} WHERE project_id = ${scope.projectId}`;
+    const previousProbes = probes;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.deepEqual(yield* handler().prepareAssignment(preparationA), resourceUnavailable);
+    }
+    assert.equal(probes, previousProbes);
+    assert.isEmpty(yield* grantRows);
+    yield* sql`UPDATE projection_projects SET workspace_root = ${repository} WHERE project_id = ${scope.projectId}`;
+    allowCapacity = false;
+    snapshotTimeOffset = 1;
+    assert.deepEqual(yield* handler().prepareAssignment(preparationA), {
+      state: "RETRYABLE",
+      reason: "ACCOUNT_UNAVAILABLE",
+    });
+    snapshotTimeOffset = 0;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.deepEqual(yield* handler().prepareAssignment(preparationA), resourceUnavailable);
+    }
+    assert.isEmpty(yield* grantRows);
+    assert.isEmpty(yield* sql`SELECT lease_id FROM slp_resource_reservations`);
+    assert.isEmpty(yield* sql`SELECT operation_key FROM slp_resource_queue`);
+    allowCapacity = true;
+    loseProvisionResponse = true;
+    const preparationB = preparation(taskB);
+    const uncertain = { state: "RETRYABLE", reason: "OUTCOME_UNCERTAIN" };
+    assert.deepEqual(yield* handler().prepareAssignment(preparationB), uncertain);
+    assert.deepEqual(yield* handler().prepareAssignment(preparationB), uncertain);
+    const runboxes = path.join(root, "runboxes");
+    const [partial] = yield* fs.readDirectory(runboxes);
+    if (!partial) throw new Error("Expected the partial allocation to be retained");
+    assert.isTrue(yield* fs.exists(path.join(runboxes, partial, "src")));
+    assert.deepEqual(
+      yield* sql`SELECT state, binding_id AS binding FROM slp_resource_reservations`,
+      [{ state: "RELEASED", binding: null }],
+    );
+    assert.deepEqual(yield* grantRows, [{ revoked: 1 }]);
+    loseProvisionResponse = false;
+    const [preparedRef, duplicateRef] = yield* Effect.all(
+      [handler().prepareAssignment(preparationA), handler().prepareAssignment(preparationA)],
+      { concurrency: 2 },
+    );
+    if (preparedRef.state !== "PREPARED") throw new Error("Fixture could not prepare a worktree");
+    assert.deepEqual(duplicateRef, preparedRef);
+    assert.lengthOf(
+      yield* sql`SELECT grant_id FROM slp_account_grants WHERE revoked_at IS NULL`,
+      1,
+    );
+    const savedProbes = probes;
+    assert.deepEqual(yield* handler().prepareAssignment(preparationA), preparedRef);
+    assert.deepEqual(
+      yield* handler().prepareAssignment({
+        ...preparationA,
+        target: { ...preparationA.target, attemptId: attempt2 },
+        assignmentId: "assignment:competing",
+        engineerId: "principal:competing",
+      }),
+      { state: "RETRYABLE", reason: "RESOURCE_UNAVAILABLE" },
+    );
+    assert.deepEqual(
+      yield* handler().prepareAssignment({
+        ...preparationB,
+        assignmentId: preparationA.assignmentId,
+      }),
+      { state: "RETRYABLE", reason: "RESOURCE_UNAVAILABLE" },
+    );
+    assert.equal(probes, savedProbes);
+    const prepared = (yield* runbox.resolveAssignment({
+      scope: allocationScope,
+      repository,
+      workspaceRef: preparedRef.workspaceRef,
+      engineerId: engineer.principalId,
+      taskId: taskA,
+      attemptId: attempt1,
+    }))?.manifest;
+    if (prepared === undefined) throw new Error("Could not verify the prepared worktree");
+    assert.equal(
+      (yield* runGit(prepared.paths.workspace, ["rev-parse", "HEAD"])).trim(),
+      baseCommit,
+    );
+    const requested = assign(taskA, attempt1, 2);
+    const input = {
+      ...requested,
+      operationKey: preparedRef.operationKey,
+      payload: { ...requested.payload, workspaceRef: preparedRef.workspaceRef },
+    };
+    const counts = sql`
+      SELECT (SELECT COUNT(*) FROM slp_assignments) AS assignments,
+        (SELECT COUNT(*) FROM slp_operations) AS operations,
+        (SELECT COUNT(*) FROM slp_runtime_bindings) AS bindings,
+        (SELECT COUNT(*) FROM slp_dispatch_intents) AS intents
+    `;
+    const before = yield* counts;
+    let forwarded: SlpAdmissionTarget | undefined;
+    const firstPoll = yield* Deferred.make<void>();
+    const resumePoll = yield* Deferred.make<void>();
+    const released = yield* Deferred.make<void>();
+    const reconcileStop = makeSlpStopReconciler(
+      {
+        ...runbox,
+        reconcileStop: (stopId, env) =>
+          runbox.reconcileStop(stopId, env).pipe(
+            Effect.tap((done) =>
+              done
+                ? Deferred.succeed(released, undefined).pipe(Effect.asVoid)
+                : Deferred.succeed(firstPoll, undefined).pipe(Effect.andThen(Deferred.await(resumePoll))),
+            ),
+          ),
+      },
+      environmentId,
+      yield* Scope.Scope,
+    );
+    const source = yield* makeSlpDispatchWorkSource(
+      intents,
+      gate,
+      {
+        lookup: () =>
+          Effect.succeed(
+            forwarded
+              ? {
+                  kind: "accepted",
+                  receiptRef: "native:fixture",
+                  runId: RunId.make("run:fixture"),
+                }
+              : { kind: "absent" },
+          ),
+        forward: (target) =>
+          Effect.sync(() => {
+            forwarded = target;
+          }),
+      },
+      reservations,
+      { authorize: () => Effect.succeed("intact") },
+      reconcileStop,
+    );
+    assert.equal((yield* Effect.flip(handler(stranger).commit(input))).code, "SCOPE_DENIED");
+    assert.equal(
+      (yield* Effect.flip(handler().commit({ ...input, expectedVersion: 1 }))).code,
+      "VERSION_CONFLICT",
+    );
+    assert.equal(
+      (yield* Effect.flip(
+        handler().commit({
+          ...input,
+          target: { ...input.target, taskId: "task:unknown" },
+        }),
+      )).code,
+      "INVALID_GRAPH",
+    );
+    for (const invalid of [
+      requested,
+      { ...input, operationKey: "key:unrelated" },
+      { ...input, payload: { ...input.payload, assignmentId: "assignment:unrelated" } },
+      { ...input, payload: { ...input.payload, engineerId: "principal:unrelated" } },
+      { ...input, target: { ...input.target, attemptId: attempt2 } },
+    ]) {
+      assert.equal((yield* Effect.flip(handler().commit(invalid))).code, "RESOURCE_UNAVAILABLE");
+    }
+    yield* runGit(prepared.paths.workspace, [
+      ...identity,
+      "commit",
+      "--allow-empty",
+      "-qm",
+      "advanced",
+    ]);
+    const head = (yield* runGit(prepared.paths.workspace, ["rev-parse", "HEAD"])).trim();
+    const reviewHead = {
+      ...allocationScope,
+      repository,
+      workspaceRef: preparedRef.workspaceRef,
+      assignmentId: preparationA.assignmentId,
+      engineerId: engineer.principalId,
+      taskId: taskA,
+      baseCommit,
+      commit: head,
+    };
+    assert.isTrue(yield* runbox.verifyReviewHead(reviewHead));
+    assert.isFalse(yield* runbox.verifyReviewHead({ ...reviewHead, assignmentId: "other" }));
+    assert.isFalse(yield* runbox.verifyReviewHead({ ...reviewHead, engineerId: "other" }));
+    assert.isFalse(yield* runbox.verifyReviewHead({ ...reviewHead, commit: baseCommit }));
+    yield* runGit(prepared.paths.workspace, [...identity, "commit", "--allow-empty", "-qm", "H3"]);
+    assert.isFalse(yield* runbox.verifyReviewHead(reviewHead));
+    assert.equal((yield* Effect.flip(handler().commit(input))).code, "RESOURCE_UNAVAILABLE");
+    yield* runGit(prepared.paths.workspace, ["reset", "--keep", baseCommit]);
+    const manifestPath = path.join(prepared.paths.root, "manifest.json");
+    const manifest = yield* fs.readFileString(manifestPath);
+    yield* fs.writeFileString(manifestPath, "{}");
+    assert.equal((yield* Effect.flip(handler().commit(input))).code, "RESOURCE_UNAVAILABLE");
+    assert.deepEqual(yield* counts, before);
+    assert.isUndefined(yield* source.claim("worker:fixture", "normal"));
+    assert.isUndefined(forwarded);
+    yield* fs.writeFileString(manifestPath, manifest);
+    const receipt = yield* handler().commit(input);
+    const claim = yield* source.claim("worker:fixture", "normal");
+    if (claim === undefined) throw new Error("Assignment did not create a dispatch intent");
+    assert.equal(receipt.intentIds[0], claim.intent.intentId);
+    yield* source.execute(claim);
+    const native = yield* Effect.sync(() => forwarded);
+    assert.deepEqual(native?.input?.launch, {
+      workspace: {
+        type: "existing_worktree",
+        worktreePath: prepared.paths.workspace,
+        branch: prepared.branch,
+      },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+    });
+    assert.equal(native?.input?.model?.model, selection.model);
+    assert.match(native?.input?.prompt ?? "", /Implement the fixture task/);
+    assert.match(native?.input?.prompt ?? "", /Only change fixture files/);
+    assert.match(native?.input?.prompt ?? "", /Task meets the contract/);
+    assert.notMatch(native?.input?.prompt ?? "", /Tasks work together/);
+    assert.equal(native?.plan?.workspaceBase, baseCommit);
+    assert.equal(native?.plan?.effectiveProfileRef, prepared.manifestDigest);
+    yield* fs.writeFileString(manifestPath, "{}");
+    const savedResolutions = resolutions;
+    assert.deepEqual(
+      yield* handler().commit({ ...input, commandId: "command:prepared-replay" }),
+      receipt,
+    );
+    assert.equal(resolutions, savedResolutions);
+    assert.deepEqual(yield* counts, [{ assignments: 1, operations: 3, bindings: 1, intents: 1 }]);
+    assert.equal(
+      (yield* Effect.flip(
+        handler().prepareAssignment({
+          ...preparationA,
+          target: { ...preparationA.target, attemptId: attempt2 },
+          expectedVersion: 3,
+        }),
+      )).code,
+      "VERSION_CONFLICT",
+    );
+    yield* handler().commit(command("slp.mission.stop", 3, { reason: "Fixture stopped" }));
+    assert.equal(
+      (yield* Effect.flip(handler().prepareAssignment(preparationB))).code,
+      "STALE_GENERATION",
+    );
+    assert.equal(
+      (yield* Effect.flip(
+        handler().prepareAssignment({
+          ...preparationB,
+          expectedVersion: 4,
+          target: { ...preparationB.target, generation: 1 },
+        }),
+      )).code,
+      "STALE_GENERATION",
+    );
+    assert.equal(probes, savedProbes);
+    assert.lengthOf(yield* fs.readDirectory(runboxes), 2);
+
+    const stopClaim = yield* source.claim("worker:fixture", "normal");
+    if (stopClaim?.intent.action !== "stop") throw new Error("Expected a scoped Stop");
+    const stopId = stopClaim.intent.intentId;
+    const threadId = claim.intent.threadId;
+    const runId = "run:fixture";
+    const completedAt = "2026-01-01T00:01:00Z";
+    const terminal = JSON.stringify({
+      id: runId, threadId, userMessageId: claim.intent.messageId, status: "interrupted", completedAt,
+    });
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_threads
+        (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+      VALUES (${threadId}, ${scope.projectId}, 'fixture', 'codex', 'approval-required', 'default', 'now', 'now', '{}')
+    `;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+      VALUES (${runId}, ${threadId}, 1, 'codex', 'interrupted', 'now', ${completedAt}, ${terminal})
+    `;
+    // Hold the scheduler after its first miss so the denial checks cannot race the retry.
+    yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'running', completed_at = NULL`;
+    yield* source.execute(stopClaim);
+    yield* Deferred.await(firstPoll).pipe(Effect.timeout("3 seconds"));
+    yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'interrupted', completed_at = ${completedAt}`;
+    const candidate = reservations.terminalAssignment(stopId, environmentId);
+    assert.isDefined(yield* candidate);
+    assert.isUndefined(yield* makeSlpResourceReservations(sql, "restarted").terminalAssignment(stopId, environmentId));
+    assert.isUndefined(yield* reservations.terminalAssignment(stopId, "other-environment"));
+    yield* sql`UPDATE slp_runtime_bindings SET revoked = 0`;
+    assert.isUndefined(yield* candidate);
+    yield* sql`UPDATE slp_runtime_bindings SET revoked = 1`;
+    yield* sql`
+      INSERT INTO slp_runtime_bindings
+      SELECT 'other', project_id, mission_id, assignment_id, environment_id, 'thread:other', generation,
+        grant_revision, account_use_grant_ref, 'lease:other', NULL, 0 FROM slp_runtime_bindings
+    `;
+    assert.isUndefined(yield* candidate);
+    yield* sql`UPDATE slp_runtime_bindings SET account_use_grant_ref = 'grant:other',
+      resource_lease_ref = ${prepared.handle.leaseId} WHERE binding_id = 'other'`;
+    assert.isUndefined(yield* candidate);
+    yield* sql`DELETE FROM slp_runtime_bindings WHERE binding_id = 'other'`;
+    yield* sql`UPDATE slp_dispatch_intents SET state = 'UNCERTAIN' WHERE action = 'start'`;
+    assert.isUndefined(yield* candidate);
+    yield* sql`UPDATE slp_dispatch_intents SET state = 'ACCEPTED' WHERE action = 'start'`;
+    yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = json_set(payload_json, '$.userMessageId', 'wrong')`;
+    assert.isUndefined(yield* candidate);
+    yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = ${terminal}`;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+      VALUES ('run:live', ${threadId}, 2, 'codex', 'running', 'now', '{}')
+    `;
+    assert.isUndefined(yield* candidate);
+    yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'run:live'`;
+    // The owner manifest was deliberately damaged above. No grant or lease may be released.
+    assert.equal((yield* Effect.exit(runbox.reconcileStop(stopId, environmentId)))._tag, "Failure");
+    assert.isDefined(yield* candidate);
+    yield* fs.writeFileString(manifestPath, manifest);
+    moveProjectDuringDrain = true;
+    assert.equal((yield* Effect.exit(runbox.reconcileStop(stopId, environmentId)))._tag, "Failure");
+    moveProjectDuringDrain = false;
+    assert.deepEqual(yield* sql`SELECT workspace_root FROM projection_projects WHERE project_id = ${scope.projectId}`, [{ workspace_root: "changed" }]);
+    assert.lengthOf(yield* sql`SELECT grant_id FROM slp_account_grants WHERE revoked_at IS NULL`, 1);
+    yield* sql`UPDATE projection_projects SET workspace_root = ${repository} WHERE project_id = ${scope.projectId}`;
+    yield* fs.writeFileString(path.join(prepared.paths.artifacts, "retained"), "result");
+    assert.deepEqual(yield* sql`SELECT state FROM slp_resource_reservations WHERE binding_id IS NOT NULL`, [{ state: "DRAINING" }]);
+    yield* Deferred.succeed(resumePoll, undefined);
+    yield* Deferred.await(released).pipe(Effect.timeout("15 seconds"));
+    assert.deepEqual(yield* sql`SELECT state FROM slp_resource_reservations WHERE binding_id IS NOT NULL`, [{ state: "RELEASED" }]);
+    assert.isEmpty(yield* sql`SELECT grant_id FROM slp_account_grants WHERE revoked_at IS NULL`);
+    assert.equal(yield* fs.readFileString(path.join(prepared.paths.artifacts, "retained")), "result");
+    assert.isFalse(yield* runbox.reconcileStop(stopId, environmentId));
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(GitVcsDriver.layer, Sqlite.layerMemory).pipe(
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "slp-assignment-config-" })),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);

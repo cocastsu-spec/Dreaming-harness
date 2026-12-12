@@ -1,0 +1,928 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- canonical operation IDs use a synchronous digest.
+import * as NodeCrypto from "node:crypto";
+
+import {
+  CommandId,
+  FrozenWorkspaceCommit,
+  ProjectId,
+  ThreadId,
+  decodeSlpCommand,
+  decodeSlpEvidencePublication,
+  SlpCommandError,
+  type SlpCommand,
+  type SlpMissionReadTarget,
+  SlpOperationReceipt,
+  type SlpPrepareAssignmentInput,
+  type SlpPrepareAssignmentResult,
+  type SlpRole,
+  type SlpTraceContext,
+} from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import type { SqlClient } from "effect/sql/SqlClient";
+
+import type { SlpNativeSendGate } from "../integrations/SlpNativeSendGate.ts";
+import type { ThreadLaunchService } from "../../orchestration-v2/ThreadLaunchService.ts";
+import { workflowAgentIds } from "../../workflows/WorkflowAgentThreads.ts";
+import type { CapturedSlpArtifact, SlpArtifactCapture } from "../domain/missions/MissionProof.ts";
+import type { AccountLaunchSelection } from "./SlpAccountGrants.ts";
+import {
+  frozenSkillSelectionKey,
+  isFrozenSkillSelection,
+  type SlpForwardPlan,
+  type SlpIntentIdentity,
+  type SlpIntentStore,
+} from "./SlpIntentStore.ts";
+import { makeSlpMissionReviewStore } from "./SlpMissionReviewStore.ts";
+import type { SlpResourceReservations } from "./SlpResourceReservations.ts";
+import type { SlpRuntimeBindings } from "./SlpRuntimeBindings.ts";
+
+export type { SlpForwardPlan } from "./SlpIntentStore.ts";
+export { SlpCommandError };
+
+export interface SlpAuthenticatedContext {
+  readonly projectId: string;
+  readonly principalId: string;
+  readonly stableOperationOwnerId: string;
+  readonly role: SlpRole;
+  readonly requireActiveProject?: true;
+}
+
+const storedReceipt = Schema.fromJsonString(SlpOperationReceipt);
+const decodeReceipt = Schema.decodeEffect(storedReceipt);
+const encodeReceipt = Schema.encodeEffect(storedReceipt);
+const isCommandError = Schema.is(SlpCommandError);
+const isFrozenWorkspaceCommit = Schema.is(FrozenWorkspaceCommit);
+
+const fail = (code: SlpCommandError["code"]) => new SlpCommandError({ code });
+const invalidWorkspace = (detail: string) =>
+  new SlpCommandError({ code: "VALIDATION_ERROR", detail });
+const digest = (value: unknown) =>
+  NodeCrypto.createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
+
+function canAct(action: SlpCommand["action"], role: SlpRole): boolean {
+  switch (action) {
+    case "slp.task.handback":
+      return role === "Engineer";
+    case "slp.review.record":
+      return role === "Reviewer";
+    case "slp.mission.create":
+    case "slp.task.stop":
+    case "slp.mission.stop":
+      return role === "Lead" || role === "Human";
+    default:
+      return role === "Lead";
+  }
+}
+
+interface MissionRow {
+  readonly stableOwnerId: string;
+  readonly version: number;
+  readonly generation: number;
+  readonly status: "DRAFT" | "RUNNING" | "STOPPING" | "STOPPED";
+}
+
+interface PreparedAssignment extends Omit<SlpForwardPlan, "input" | "bindingId"> {
+  readonly worktreePath: string;
+  readonly branch: string;
+  readonly selection: AccountLaunchSelection;
+}
+
+export type SlpPreparedAssignmentResolver = (input: {
+  readonly command: Extract<SlpCommand, { action: "slp.task.assign" }>;
+  readonly repository: string;
+}) => Effect.Effect<PreparedAssignment | undefined>;
+
+export type SlpAssignmentPreparation = (
+  input: SlpPrepareAssignmentInput,
+  project: { readonly workspaceRoot: string; readonly defaultModelSelection: string | null },
+) => Effect.Effect<SlpPrepareAssignmentResult>;
+
+export function makeSlpCommandUow(
+  sql: SqlClient,
+  intents: SlpIntentStore,
+  bindings: SlpRuntimeBindings,
+  gate: SlpNativeSendGate["Service"],
+  reservations: SlpResourceReservations["Service"],
+  publish: (trace: SlpTraceContext) => Effect.Effect<void> = () => Effect.void,
+  resolveWorkspaceBase?: ThreadLaunchService["Service"]["resolveFrozenWorkspaceBase"],
+  captureArtifact?: SlpArtifactCapture,
+  resolvePreparedAssignment?: SlpPreparedAssignmentResolver,
+  prepareWorkspace?: SlpAssignmentPreparation,
+  reconcileCancelled?: (intentId: string) => Effect.Effect<void>,
+  verifyReviewHead?: (input: {
+    readonly projectId: string;
+    readonly missionId: string;
+    readonly generation: number;
+    readonly taskId: string;
+    readonly attemptId: string;
+    readonly assignmentId: string;
+    readonly engineerId: string;
+    readonly workspaceRef: string;
+    readonly baseCommit: string;
+    readonly commit: string;
+    readonly repository: string;
+  }) => Effect.Effect<boolean>,
+) {
+  const reviews = makeSlpMissionReviewStore(sql, intents, bindings);
+  const readProject = (projectId: string) => sql<{
+    readonly workspaceRoot: string;
+    readonly defaultModelSelection: string | null;
+  }>`
+    SELECT workspace_root AS workspaceRoot, default_model_selection_json AS defaultModelSelection
+    FROM projection_projects
+    WHERE project_id = ${projectId} AND deleted_at IS NULL AND archived_at IS NULL
+  `;
+  const checkProject = Effect.fn("SlpCommandUow.checkProject")(function* (
+    actor: SlpAuthenticatedContext,
+    expectedWorkspaceRoot?: string,
+  ) {
+    if (!actor.requireActiveProject && expectedWorkspaceRoot === undefined) return;
+    const [project] = yield* readProject(actor.projectId);
+    if (
+      !project ||
+      (expectedWorkspaceRoot !== undefined && project.workspaceRoot !== expectedWorkspaceRoot)
+    ) {
+      return yield* fail("SCOPE_DENIED");
+    }
+    return project;
+  });
+
+  const prepareAssignment = Effect.fn("SlpCommandUow.prepareAssignment")(function* (
+    input: SlpPrepareAssignmentInput,
+    actor: SlpAuthenticatedContext,
+  ) {
+    const { target, assignmentId, expectedVersion } = input;
+    const { projectId, missionId, generation } = target;
+    if (!actor.principalId || !actor.stableOperationOwnerId || actor.projectId !== projectId)
+      return yield* fail("SCOPE_DENIED");
+    if (actor.role !== "Lead") return yield* fail("ROLE_DENIED");
+    if (
+      gate.sql !== sql ||
+      reservations.sql !== sql ||
+      Option.isSome(yield* Effect.serviceOption(sql.transactionService))
+    )
+      return yield* fail("TRANSACTION_SCOPE");
+
+    return yield* gate.withMission(
+      projectId,
+      missionId,
+      Effect.gen(function* () {
+        const project = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const [project] = yield* readProject(projectId);
+              const [mission] = yield* sql<MissionRow>`
+          SELECT stable_owner_id AS stableOwnerId, version, generation, status
+          FROM slp_missions WHERE project_id = ${projectId} AND mission_id = ${missionId}
+        `;
+              if (!project || mission?.stableOwnerId !== actor.stableOperationOwnerId)
+                return yield* fail("SCOPE_DENIED");
+              if ((yield* reviews.completion(target)) !== null)
+                return yield* fail("MISSION_CLOSED");
+              if (
+                generation !== mission.generation ||
+                mission.status === "STOPPING" ||
+                mission.status === "STOPPED"
+              )
+                return yield* fail("STALE_GENERATION");
+              if (expectedVersion !== mission.version) return yield* fail("VERSION_CONFLICT");
+              yield* reviews.validateInitialAssignment(target, assignmentId);
+              return project;
+            }),
+          )
+          .pipe(Effect.mapError((error) => (isCommandError(error) ? error : fail("STORE_ERROR"))));
+        // Provider, filesystem and Git work stay outside SQLite while Stop is serialized by the gate.
+        if (prepareWorkspace !== undefined) return yield* prepareWorkspace(input, project);
+        return { state: "RETRYABLE", reason: "RESOURCE_UNAVAILABLE" } as const;
+      }),
+    );
+  });
+
+  const assign = Effect.fn("SlpCommandUow.assign")(function* (
+    command: Extract<SlpCommand, { readonly action: "slp.task.assign" }>,
+    operationId: string,
+    plan: SlpForwardPlan,
+    now: string,
+  ) {
+    const { projectId, missionId, taskId, attemptId, generation } = command.target;
+    const { assignmentId, engineerId, workspaceRef } = command.payload;
+    const workflowAgentKey = `slp-forward-v1:${operationId}:0`;
+    const ids = workflowAgentIds(workflowAgentKey);
+    const { input: nativeInput, ...frozenPlan } = plan;
+    const continued = nativeInput.thread !== undefined;
+    const intent: SlpIntentIdentity = {
+      intentId: `${operationId}:0`,
+      operationId,
+      missionId,
+      generation,
+      projectId: ProjectId.make(projectId),
+      bindingId: plan.bindingId,
+      environmentId: plan.environmentId,
+      sourceIntentId: plan.revision?.sourceIntentId ?? null,
+      action: continued ? "continue" : "start",
+      commandId: ids.commandId,
+      messageId: ids.messageId,
+      threadId: nativeInput.thread === undefined ? ids.threadId : ThreadId.make(nativeInput.thread),
+      relatedCommandId: continued ? null : CommandId.make(`${ids.commandId}:initial-message`),
+      runId: null,
+      input: { ...nativeInput, key: workflowAgentKey, environment: plan.environmentId },
+      plan: frozenPlan,
+    };
+
+    if (!continued) {
+      yield* sql`
+        INSERT INTO slp_tasks (project_id, mission_id, task_id, current_attempt_id, status)
+        VALUES (${projectId}, ${missionId}, ${taskId}, ${attemptId}, 'ASSIGNED')
+        ON CONFLICT (project_id, mission_id, task_id) DO NOTHING
+      `;
+    }
+    const [task] = yield* sql<{ readonly attemptId: string; readonly status: string }>`
+      SELECT current_attempt_id AS attemptId, status FROM slp_tasks
+      WHERE project_id = ${projectId} AND mission_id = ${missionId} AND task_id = ${taskId}
+    `;
+    if (task?.attemptId !== attemptId || task.status === "STOPPED") return yield* fail("VERSION_CONFLICT");
+    if (continued) {
+      const [assigned] = yield* sql`
+        SELECT assignment_id FROM slp_assignments
+        WHERE assignment_id = ${assignmentId} AND project_id = ${projectId} AND mission_id = ${missionId}
+          AND task_id = ${taskId} AND attempt_id = ${attemptId} AND engineer_id = ${engineerId}
+          AND workspace_ref = ${workspaceRef} AND generation = ${generation} AND active = 1
+      `;
+      if (assigned === undefined) return yield* fail("VERSION_CONFLICT");
+    } else {
+      yield* sql`
+        INSERT INTO slp_attempts (project_id, mission_id, task_id, attempt_id)
+        VALUES (${projectId}, ${missionId}, ${taskId}, ${attemptId}) ON CONFLICT DO NOTHING
+      `;
+      const [assigned] = yield* sql`
+        INSERT INTO slp_assignments (
+          assignment_id, project_id, mission_id, task_id, attempt_id, engineer_id,
+          workspace_ref, generation, active
+        ) VALUES (
+          ${assignmentId}, ${projectId}, ${missionId}, ${taskId}, ${attemptId}, ${engineerId},
+          ${workspaceRef}, ${generation}, 1
+        ) ON CONFLICT DO NOTHING RETURNING assignment_id
+      `;
+      if (assigned === undefined) return yield* fail("VERSION_CONFLICT");
+    }
+    if (
+      !(yield* reservations.bindInTransaction({
+        ...plan,
+        projectId,
+        missionId,
+        generation,
+        assignmentId,
+        engineerId,
+        taskId,
+        attemptId,
+      }))
+    )
+      return yield* fail("RESOURCE_UNAVAILABLE");
+    if (!(yield* bindings.plan(intent, assignmentId))) return yield* fail("VERSION_CONFLICT");
+    yield* intents.add(intent, now);
+    return intent.intentId;
+  });
+
+  const commit = Effect.fn("SlpCommandUow.commit")(function* (
+    input: unknown,
+    actor: SlpAuthenticatedContext,
+    plan?: SlpForwardPlan,
+  ) {
+    const decoded = yield* Effect.try({
+      try: () => decodeSlpCommand(input),
+      catch: () => fail("VALIDATION_ERROR"),
+    });
+    const { action, operationKey, target, payload, correlationId } = decoded;
+    const { projectId, missionId, taskId, attemptId } = target;
+    if (
+      actor.projectId !== projectId ||
+      actor.stableOperationOwnerId.length === 0 ||
+      actor.principalId.length === 0
+    )
+      return yield* fail("SCOPE_DENIED");
+    if (!canAct(action, actor.role)) {
+      return yield* fail("ROLE_DENIED");
+    }
+    if (
+      intents.sql !== sql ||
+      bindings.sql !== sql ||
+      gate.sql !== sql ||
+      reservations.sql !== sql ||
+      Option.isSome(yield* Effect.serviceOption(sql.transactionService))
+    ) {
+      return yield* fail("TRANSACTION_SCOPE");
+    }
+
+    const forwardPlan = yield* Effect.try({
+      try: () => (plan === undefined ? undefined : structuredClone(plan)),
+      catch: () => fail("VALIDATION_ERROR"),
+    });
+    if (forwardPlan?.revision !== undefined) return yield* fail("VALIDATION_ERROR");
+    const owner = actor.stableOperationOwnerId;
+    const operationId = `slp:op:${digest([projectId, owner, action, operationKey])}`;
+    const selection = forwardPlan?.skillSelection;
+    if (selection !== undefined && (action !== "slp.task.assign" || !isFrozenSkillSelection(selection))) {
+      return yield* fail("VALIDATION_ERROR");
+    }
+    const businessPayload = selection === undefined
+      ? [missionId, taskId, attemptId, payload]
+      : [missionId, taskId, attemptId, payload, frozenSkillSelectionKey(selection)];
+    const payloadHash = `sha256:${digest(businessPayload)}`;
+    const previousOperation = () => sql<{ readonly payloadHash: string; readonly receipt: string }>`
+      SELECT business_payload_hash AS payloadHash, receipt_json AS receipt
+      FROM slp_operations WHERE operation_id = ${operationId}
+    `;
+    const readMission = () => sql<MissionRow & { objective: string; scope: string }>`
+      SELECT stable_owner_id AS stableOwnerId, version, generation, status, objective, scope
+      FROM slp_missions
+      WHERE project_id = ${projectId} AND mission_id = ${missionId}
+    `;
+    let captured: CapturedSlpArtifact | undefined;
+    if (
+      action === "slp.task.handback" &&
+      captureArtifact !== undefined &&
+      decoded.payload.dirtyPatchDigest === undefined
+    ) {
+      const baseCommit = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* checkProject(actor);
+            const [mission] = yield* readMission();
+            if (
+              mission?.generation !== target.generation ||
+              mission.version !== decoded.expectedVersion ||
+              (mission.status !== "DRAFT" && mission.status !== "RUNNING") ||
+              (yield* previousOperation()).length !== 0
+            )
+              return undefined;
+            return yield* reviews.handbackBase(target, actor.principalId);
+          }),
+        )
+        .pipe(Effect.mapError((error) => (isCommandError(error) ? error : fail("STORE_ERROR"))));
+      if (baseCommit !== undefined) {
+        captured = yield* captureArtifact({
+          projectId,
+          baseCommit,
+          commit: decoded.payload.commit,
+        });
+      }
+    }
+    let frozenBase: string | undefined;
+    if (
+      action === "slp.task.assign" &&
+      forwardPlan !== undefined &&
+      forwardPlan.input.thread === undefined &&
+      resolveWorkspaceBase !== undefined
+    ) {
+      const workspace = forwardPlan.input.launch?.workspace;
+      if (
+        workspace?.type === "worktree" &&
+        workspace.baseRef === forwardPlan.workspaceBase &&
+        workspace.frozenBaseCommit === undefined &&
+        workspace.startFromOrigin !== true &&
+        (workspace.repositories?.length ?? 0) === 0 &&
+        forwardPlan.input.project === projectId
+      ) {
+        const [mission] = yield* readMission().pipe(Effect.mapError(() => fail("STORE_ERROR")));
+        if (
+          mission?.stableOwnerId === owner &&
+          mission.generation === target.generation &&
+          mission.version === decoded.expectedVersion &&
+          (mission.status === "DRAFT" || mission.status === "RUNNING") &&
+          (yield* previousOperation().pipe(Effect.mapError(() => fail("STORE_ERROR")))).length === 0
+        ) {
+          frozenBase = yield* resolveWorkspaceBase({
+            commandId: CommandId.make(decoded.commandId),
+            projectId: ProjectId.make(projectId),
+            baseRef: workspace.baseRef,
+          }).pipe(Effect.orElseSucceed(() => undefined));
+        }
+      }
+    }
+    let preparedAssignment: { repository: string; launch: PreparedAssignment } | undefined;
+    if (action === "slp.task.assign" && forwardPlan === undefined && resolvePreparedAssignment) {
+      const repository = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const [project] = yield* readProject(projectId);
+            const [mission] = yield* readMission();
+            if (
+              !project ||
+              mission?.stableOwnerId !== owner ||
+              mission.generation !== target.generation ||
+              mission.version !== decoded.expectedVersion ||
+              (mission.status !== "DRAFT" && mission.status !== "RUNNING") ||
+              (yield* previousOperation()).length !== 0 ||
+              (yield* reviews.completion(target)) !== null ||
+              (yield* reviews.prepareAssignment(decoded)) === undefined
+            )
+              return undefined;
+            return project.workspaceRoot;
+          }),
+        )
+        .pipe(Effect.mapError((error) => (isCommandError(error) ? error : fail("STORE_ERROR"))));
+      // Git readback runs outside SQLite and the Mission gate. Binding rechecks the lease in the transaction.
+      if (repository !== undefined) {
+        const launch = yield* resolvePreparedAssignment({ command: decoded, repository });
+        if (launch !== undefined) preparedAssignment = { repository, launch };
+      }
+    }
+    let checkedHead: string | undefined;
+    if (verifyReviewHead && (action === "slp.task.handback" || action === "slp.task.accept" ||
+        (action === "slp.task.revise" && decoded.payload.resumeThread))) {
+      // Do not run Git inside SQLite. Recheck the exact owner, version and assignment below.
+      const candidate = yield* sql.withTransaction(Effect.gen(function* () {
+        const [mission] = yield* readMission();
+        if (mission?.status !== "RUNNING" || mission.generation !== target.generation ||
+            mission.version !== decoded.expectedVersion ||
+            (action !== "slp.task.handback" && mission.stableOwnerId !== owner) ||
+            (yield* previousOperation()).length !== 0) return undefined;
+        const [project] = yield* readProject(projectId);
+        if (!project) return undefined;
+        const info = yield* reviews.reviewHead(decoded, actor.principalId);
+        return info && { ...info, repository: project.workspaceRoot };
+      })).pipe(Effect.mapError(() => fail("STORE_ERROR")));
+      if (candidate && (yield* verifyReviewHead(candidate))) checkedHead = JSON.stringify(candidate);
+    }
+    const result = yield* gate
+      .withMission(
+        projectId,
+        missionId,
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const activeProject = yield* checkProject(actor, captured?.workspaceRoot);
+            const [mission] = yield* readMission();
+            if (action === "slp.task.handback" || action === "slp.review.record") {
+              if (!mission || !(yield* reviews.participantCanCommit(decoded, actor.principalId))) {
+                return yield* fail("ROLE_DENIED");
+              }
+            } else if (mission !== undefined && mission.stableOwnerId !== owner) {
+              return yield* fail("SCOPE_DENIED");
+            }
+            const [previous] = yield* previousOperation();
+            if (previous !== undefined) {
+              if (previous.payloadHash !== payloadHash) return yield* fail("IDEMPOTENCY_CONFLICT");
+              return {
+                receipt: yield* decodeReceipt(previous.receipt),
+                committed: false,
+              };
+            }
+
+            const now = DateTime.formatIso(yield* DateTime.now);
+            const intentIds: Array<string> = [];
+            let cancelled: readonly { intentId: string }[] = [];
+            const version = (mission?.version ?? 0) + 1;
+            const fencesMission =
+              action === "slp.mission.stop" || action === "slp.mission.complete";
+            const generation = (mission?.generation ?? 0) + (fencesMission ? 1 : 0);
+
+            if (action === "slp.mission.create") {
+              if (
+                mission !== undefined ||
+                decoded.expectedVersion !== 0 ||
+                target.generation !== 0
+              ) {
+                return yield* fail("VERSION_CONFLICT");
+              }
+              yield* sql`
+            INSERT INTO slp_missions (
+              project_id, mission_id, stable_owner_id, objective, scope, version, generation, status
+            ) VALUES (
+              ${projectId}, ${missionId}, ${owner}, ${decoded.payload.objective},
+              ${decoded.payload.scope}, ${version}, ${generation}, 'DRAFT'
+            )
+          `;
+            } else {
+              if (mission === undefined) return yield* fail("SCOPE_DENIED");
+              if ((yield* reviews.completion(target)) !== null) {
+                return yield* fail("MISSION_CLOSED");
+              }
+              if (target.generation !== mission.generation) return yield* fail("STALE_GENERATION");
+              if (decoded.expectedVersion !== mission.version)
+                return yield* fail("VERSION_CONFLICT");
+              if (mission.status === "STOPPED" || mission.status === "STOPPING") {
+                return yield* fail("STALE_GENERATION");
+              }
+
+              if (verifyReviewHead && (action === "slp.task.handback" || action === "slp.task.accept" ||
+        (action === "slp.task.revise" && decoded.payload.resumeThread))) {
+                const info = yield* reviews.reviewHead(decoded, actor.principalId);
+                if (!checkedHead || !activeProject || !info ||
+                    JSON.stringify({ ...info, repository: activeProject.workspaceRoot }) !== checkedHead)
+                  return yield* fail("STALE_EVIDENCE");
+              }
+              let status: MissionRow["status"] = mission.status;
+              if (action === "slp.task.assign") {
+                const graphAttempt = yield* reviews.prepareAssignment(decoded);
+                let plan = forwardPlan;
+                if (
+                  plan === undefined &&
+                  preparedAssignment !== undefined &&
+                  graphAttempt !== undefined
+                ) {
+                  const project = activeProject ?? (yield* readProject(projectId))[0];
+                  if (project?.workspaceRoot !== preparedAssignment.repository)
+                    return yield* fail("RESOURCE_UNAVAILABLE");
+                  const { worktreePath, branch, selection, ...authority } =
+                    preparedAssignment.launch;
+                  const { runtimeMode, interactionMode, ...model } = selection;
+                  plan = {
+                    ...authority,
+                    bindingId: `${operationId}:binding`,
+                    input: {
+                      origin: { runId: operationId, workflow: "slp", step: "assign" },
+                      title: `Task ${graphAttempt.taskId}`,
+                      prompt: JSON.stringify(
+                        {
+                          objective: mission.objective,
+                          scope: mission.scope,
+                          taskId: graphAttempt.taskId,
+                          attemptId: graphAttempt.attemptId,
+                          contractVersion: graphAttempt.contractVersion,
+                          criterionVersion: graphAttempt.criterionVersion,
+                          criteria: graphAttempt.criteria,
+                          dependencies: graphAttempt.dependencies,
+                        },
+                        null,
+                        2,
+                      ),
+                      outputSchema: undefined,
+                      model,
+                      project: projectId,
+                      environment: authority.environmentId,
+                      thread: undefined,
+                      launch: {
+                        workspace: { type: "existing_worktree", worktreePath, branch },
+                        runtimeMode,
+                        interactionMode,
+                      },
+                    },
+                  };
+                }
+                if (plan === undefined) return yield* fail("RESOURCE_UNAVAILABLE");
+                if (
+                  plan.bindingId.length === 0 ||
+                  plan.environmentId.length === 0 ||
+                  plan.grantRevision < 0 ||
+                  !Number.isSafeInteger(plan.grantRevision) ||
+                  plan.accountUseGrantRef.length === 0 ||
+                  plan.resourceLeaseRef.length === 0 ||
+                  plan.requestedProfileRef.length === 0 ||
+                  plan.effectiveProfileRef.length === 0 ||
+                  typeof plan.workspaceBase !== "string" ||
+                  plan.input.issue !== undefined ||
+                  (plan.input.environment !== undefined &&
+                    plan.input.environment !== plan.environmentId) ||
+                  (plan.input.thread === undefined
+                    ? plan.input.project !== projectId ||
+                      plan.input.model === undefined ||
+                      plan.input.launch?.runtimeMode === undefined ||
+                      plan.input.launch.interactionMode === undefined
+                    : plan.input.launch !== undefined)
+                )
+                  return yield* fail("VALIDATION_ERROR");
+                const { input } = plan;
+                let baseCommit: string;
+                if (forwardPlan === undefined) {
+                  if (!isFrozenWorkspaceCommit(plan.workspaceBase))
+                    return yield* fail("RESOURCE_UNAVAILABLE");
+                  baseCommit = plan.workspaceBase;
+                  intentIds.push(yield* assign(decoded, operationId, plan, now));
+                } else if (input.thread === undefined) {
+                  const launch = input.launch;
+                  const workspace = launch?.workspace;
+                  if (
+                    workspace?.type !== "worktree" ||
+                    workspace.baseRef !== plan.workspaceBase ||
+                    workspace.frozenBaseCommit !== undefined ||
+                    workspace.startFromOrigin === true ||
+                    (workspace.repositories?.length ?? 0) > 0
+                  ) {
+                    return yield* invalidWorkspace(
+                      "The assignment requires a new single-repository worktree with a local Git base.",
+                    );
+                  }
+                  if (!isFrozenWorkspaceCommit(frozenBase)) {
+                    return yield* invalidWorkspace(
+                      "The workspace owner could not resolve the selected Git revision in a supported layout.",
+                    );
+                  }
+                  baseCommit = frozenBase;
+                  intentIds.push(
+                    yield* assign(
+                      decoded,
+                      operationId,
+                      {
+                        ...plan,
+                        workspaceBase: frozenBase,
+                        input: {
+                          ...input,
+                          launch: {
+                            ...launch,
+                            workspace: {
+                              type: "worktree",
+                              baseRef: frozenBase,
+                              frozenBaseCommit: frozenBase,
+                              ...(workspace.branch === undefined
+                                ? {}
+                                : { branch: workspace.branch }),
+                            },
+                          },
+                        },
+                      },
+                      now,
+                    ),
+                  );
+                } else {
+                  const originalPlan = yield* intents.getInitialAssignmentPlan({
+                    projectId,
+                    missionId,
+                    bindingId: plan.bindingId,
+                    threadId: input.thread,
+                  });
+                  if (
+                    originalPlan === undefined ||
+                    !isFrozenWorkspaceCommit(originalPlan.workspaceBase) ||
+                    plan.workspaceBase !== originalPlan.workspaceBase
+                  ) {
+                    return yield* invalidWorkspace(
+                      "A continuation requires the frozen Git revision from its original assignment.",
+                    );
+                  }
+                  if (frozenSkillSelectionKey(plan.skillSelection) !== frozenSkillSelectionKey(originalPlan.skillSelection)) {
+                    return yield* fail("VALIDATION_ERROR");
+                  }
+                  baseCommit = originalPlan.workspaceBase;
+                  intentIds.push(yield* assign(decoded, operationId, plan, now));
+                }
+                if (graphAttempt !== undefined)
+                  yield* reviews.recordAssignment(target, { ...graphAttempt, baseCommit });
+                status = "RUNNING";
+              } else if (
+                action === "slp.mission.stop" ||
+                action === "slp.task.stop" ||
+                action === "slp.mission.complete"
+              ) {
+                if (action === "slp.mission.complete") {
+                  const [pendingStop] = yield* sql`
+                    SELECT 1 FROM slp_dispatch_intents
+                    WHERE project_id = ${projectId} AND mission_id = ${missionId}
+                      AND action = 'stop' AND state <> 'ACCEPTED' LIMIT 1
+                  `;
+                  if (pendingStop) return yield* fail("ATTEMPT_ADMISSION_PENDING");
+                  yield* reviews.apply(decoded, operationId, actor.principalId, now);
+                }
+                const reason = action === "slp.mission.complete" ? "Mission completed" : decoded.payload.reason;
+                const targets = yield* intents.pendingStopTargets(
+                  projectId,
+                  missionId,
+                  target.generation,
+                  action === "slp.task.stop" ? decoded.payload.assignmentId : undefined,
+                );
+                if (action === "slp.task.stop") {
+                  const { assignmentId, engineerId } = decoded.payload;
+                  const stopped = yield* sql`
+                    UPDATE slp_assignments SET active = 0
+                    WHERE project_id = ${projectId} AND mission_id = ${missionId}
+                      AND generation = ${target.generation} AND task_id = ${taskId}
+                      AND attempt_id = ${attemptId} AND assignment_id = ${assignmentId}
+                      AND engineer_id = ${engineerId} AND active = 1
+                    RETURNING assignment_id
+                  `;
+                  if (stopped.length !== 1) return yield* fail("VERSION_CONFLICT");
+                  const changed = yield* sql`
+                    UPDATE slp_tasks SET status = 'STOPPED'
+                    WHERE project_id = ${projectId} AND mission_id = ${missionId}
+                      AND task_id = ${taskId} AND current_attempt_id = ${attemptId}
+                      AND status IN ('ASSIGNED', 'IN_PROGRESS')
+                    RETURNING task_id
+                  `;
+                  if (changed.length !== 1) return yield* fail("VERSION_CONFLICT");
+                  cancelled = yield* intents.cancelPrepared(projectId, missionId, generation, assignmentId);
+                  yield* bindings.revokeAssignment(projectId, missionId, generation, assignmentId);
+                  if (!(yield* reservations.fenceAssignmentInTransaction(
+                    projectId, missionId, generation, assignmentId,
+                  ))) return yield* fail("TRANSACTION_SCOPE");
+                } else {
+                  yield* intents.cancelPrepared(projectId, missionId, target.generation);
+                  yield* bindings.revoke(projectId, missionId, target.generation);
+                  if (!(yield* reservations.fenceMissionInTransaction(
+                    projectId, missionId, target.generation,
+                  ))) return yield* fail("TRANSACTION_SCOPE");
+                  yield* sql`
+                    UPDATE slp_assignments SET active = 0
+                    WHERE project_id = ${projectId} AND mission_id = ${missionId}
+                      AND generation = ${target.generation}
+                  `;
+                }
+                for (const previousIntent of targets) {
+                  const ordinal = intentIds.length;
+                  const intentId = `${operationId}:${ordinal}`;
+                  const ids = workflowAgentIds(`slp-forward-v1:${operationId}:${ordinal}`);
+                  yield* intents.add(
+                    {
+                      intentId,
+                      operationId,
+                      projectId: previousIntent.projectId,
+                      missionId,
+                      bindingId: previousIntent.bindingId,
+                      environmentId: previousIntent.environmentId,
+                      generation,
+                      action: "stop",
+                      commandId: ids.commandId,
+                      threadId: previousIntent.threadId,
+                      messageId: null,
+                      relatedCommandId: null,
+                      sourceIntentId: previousIntent.intentId,
+                      runId: previousIntent.nativeRunId,
+                      stopReason: reason,
+                    },
+                    now,
+                  );
+                  intentIds.push(intentId);
+                }
+                if (fencesMission) {
+                  const [pending] = yield* sql`
+                    SELECT 1 FROM slp_dispatch_intents
+                    WHERE project_id = ${projectId} AND mission_id = ${missionId}
+                      AND action = 'stop' AND state <> 'ACCEPTED' LIMIT 1
+                  `;
+                  status = pending ? "STOPPING" : "STOPPED";
+                }
+              } else {
+                const revision = yield* reviews.apply(decoded, operationId, actor.principalId, now, captured);
+                if (decoded.action === "slp.task.revise" && decoded.payload.resumeThread) {
+                  if (!revision || !checkedHead) return yield* fail("STALE_EVIDENCE");
+                  const { assignmentId, engineerId, workspaceRef, previousAttemptId, commit } = revision;
+                  const { taskId } = decoded.target;
+                  const source = yield* intents.revisionSource({ projectId, missionId, generation, assignmentId });
+                  const initial = source?.original;
+                  const plan = initial?.plan;
+                  if (!source || !initial || !plan || !initial.input?.model || plan.revision ||
+                      plan.environmentId !== initial.environmentId || plan.skillSelection !== undefined)
+                    return yield* fail("ATTEMPT_ADMISSION_PENDING");
+                  const attemptId = decoded.payload.newAttemptId;
+                  if (!(yield* reservations.moveAttemptInTransaction({
+                    ...plan, projectId, missionId, generation, assignmentId, engineerId, taskId, attemptId,
+                  }, previousAttemptId))) return yield* fail("RESOURCE_UNAVAILABLE");
+                  const followup: SlpForwardPlan = {
+                    ...plan,
+                    revision: {
+                      sourceIntentId: source.previousId, assignmentId, engineerId, taskId,
+                      workspaceRef, commit, nativeThreadId: source.nativeThreadId,
+                    },
+                    input: {
+                      origin: { runId: operationId, workflow: "slp", step: "revise" },
+                      title: `Revision ${taskId}`, thread: initial.threadId, project: undefined,
+                      environment: plan.environmentId, outputSchema: undefined, model: initial.input.model,
+                      prompt: JSON.stringify({
+                        objective: mission.objective, scope: mission.scope, taskId, attemptId,
+                        previousAttemptId, reviewedCommit: commit, reviewId: revision.reviewId,
+                        reason: decoded.payload.reason, findings: revision.findings,
+                        criteria: revision.criteria, dependencies: revision.dependencies,
+                      }, null, 2),
+                    },
+                  };
+                  intentIds.push(yield* assign({
+                    ...decoded, action: "slp.task.assign", target: { ...decoded.target, attemptId },
+                    payload: { assignmentId, engineerId, workspaceRef },
+                  }, operationId, followup, now));
+                }
+              }
+              yield* sql`
+            UPDATE slp_missions SET version = ${version}, generation = ${generation}, status = ${status}
+            WHERE project_id = ${projectId} AND mission_id = ${missionId}
+          `;
+            }
+
+            const [event] = yield* sql<{ readonly sequence: number }>`
+          INSERT INTO slp_events (
+            project_id, mission_id, operation_id, correlation_id, action, generation, occurred_at
+          ) VALUES (
+            ${projectId}, ${missionId}, ${operationId}, ${correlationId},
+            ${action}, ${generation}, ${now}
+          ) RETURNING sequence
+        `;
+            if (event === undefined) return yield* fail("STORE_ERROR");
+            const receipt = {
+              schemaVersion: 1,
+              operationId,
+              projectId,
+              missionId,
+              action,
+              version,
+              generation,
+              eventSequence: event.sequence,
+              intentIds,
+            } satisfies SlpOperationReceipt;
+            const receiptJson = yield* encodeReceipt(receipt);
+            yield* sql`
+          INSERT INTO slp_operations (
+            operation_id, project_id, mission_id, stable_owner_id, action, operation_key,
+            business_payload_hash, receipt_json
+          ) VALUES (
+            ${operationId}, ${projectId}, ${missionId}, ${owner}, ${action}, ${operationKey},
+            ${payloadHash}, ${receiptJson}
+          )
+        `;
+            return { receipt, committed: true, cancelled };
+          }),
+        ),
+      )
+      .pipe(Effect.mapError((error) => (isCommandError(error) ? error : fail("STORE_ERROR"))));
+    if (result.committed) {
+      if (reconcileCancelled && "cancelled" in result && result.cancelled) {
+        for (const item of result.cancelled) yield* reconcileCancelled(item.intentId);
+      }
+      yield* publish({ correlationId, operationId, generation: result.receipt.generation });
+    }
+    return result.receipt;
+  });
+
+  const readMission = Effect.fn("SlpCommandUow.readMission")(function* (
+    target: SlpMissionReadTarget,
+    actor: SlpAuthenticatedContext,
+  ) {
+    if (
+      actor.projectId !== target.projectId ||
+      !actor.principalId ||
+      !actor.stableOperationOwnerId
+    ) {
+      return yield* fail("SCOPE_DENIED");
+    }
+    return yield* sql
+      .withTransaction(
+        checkProject(actor).pipe(
+          Effect.andThen(
+            reviews.read(
+              target,
+              actor.principalId,
+              actor.stableOperationOwnerId,
+              actor.role === "Lead" || actor.role === "Human",
+            ),
+          ),
+        ),
+      )
+      .pipe(Effect.mapError((error) => (isCommandError(error) ? error : fail("STORE_ERROR"))));
+  });
+
+  const publishEvidence = Effect.fn("SlpCommandUow.publishEvidence")(function* (
+    input: unknown,
+    actor: SlpAuthenticatedContext,
+  ) {
+    const publication = yield* Effect.try({
+      try: () => decodeSlpEvidencePublication(input),
+      catch: () => fail("VALIDATION_ERROR"),
+    });
+    const { projectId, missionId, generation } = publication;
+    if (projectId !== actor.projectId || !actor.principalId || !actor.stableOperationOwnerId) {
+      return yield* fail("SCOPE_DENIED");
+    }
+    if (actor.role !== "TestController") return yield* fail("ROLE_DENIED");
+    if (gate.sql !== sql || Option.isSome(yield* Effect.serviceOption(sql.transactionService))) {
+      return yield* fail("TRANSACTION_SCOPE");
+    }
+    return yield* gate
+      .withMission(
+        projectId,
+        missionId,
+        sql.withTransaction(
+          Effect.gen(function* () {
+            yield* checkProject(actor);
+            const [mission] = yield* sql<MissionRow>`
+        SELECT stable_owner_id AS stableOwnerId, version, generation, status FROM slp_missions
+        WHERE project_id = ${projectId} AND mission_id = ${missionId}
+      `;
+            if (!mission) return yield* fail("SCOPE_DENIED");
+            if (
+              mission.stableOwnerId === actor.stableOperationOwnerId ||
+              mission.stableOwnerId === actor.principalId
+            )
+              return yield* fail("ROLE_DENIED");
+            if ((yield* reviews.completion(publication)) !== null)
+              return yield* fail("MISSION_CLOSED");
+            if (
+              generation !== mission.generation ||
+              mission.status === "STOPPING" ||
+              mission.status === "STOPPED"
+            ) {
+              return yield* fail("STALE_GENERATION");
+            }
+            return yield* reviews.publishEvidence(publication, actor.principalId);
+          }),
+        ),
+      )
+      .pipe(Effect.mapError((error) => (isCommandError(error) ? error : fail("STORE_ERROR"))));
+  });
+
+  return { commit, prepareAssignment, readMission, publishEvidence };
+}
+
+export class SlpCommandUow extends Context.Service<
+  SlpCommandUow,
+  ReturnType<typeof makeSlpCommandUow>
+>()("t3/slp/persistence/SlpCommandUow") {}
