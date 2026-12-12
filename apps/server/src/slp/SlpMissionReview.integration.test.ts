@@ -369,6 +369,7 @@ const fixture = Effect.gen(function* () {
   const make = (
     captureArtifact = capture,
     verifyHead?: Parameters<typeof makeSlpCommandUow>[11],
+    extensions?: Parameters<typeof makeSlpCommandUow>[12],
   ) =>
     makeSlpCommandUow(
       sql,
@@ -383,6 +384,7 @@ const fixture = Effect.gen(function* () {
       undefined,
       undefined,
       verifyHead,
+      extensions,
     );
   const uow = make();
   yield* sql.withTransaction(
@@ -395,7 +397,27 @@ it.effect(
   "R1 consumes the sixth lineage review exactly once and blocks revision or graph replacement",
   () =>
     Effect.gen(function* () {
-      const { sql, uow, gate, intents } = yield* fixture;
+      const { sql, make, gate, intents } = yield* fixture;
+      let waiting = false;
+      const uow = make(undefined, undefined, {
+        execute: () => Effect.succeed([]),
+        read: () =>
+          Effect.succeed({
+            incidents: waiting
+              ? [
+                  {
+                    incidentId: "incident:capacity",
+                    generation: 0,
+                    taskId: null,
+                    reason: "Supervisor awaits slot",
+                    state: "WAITING_FOR_CAPACITY",
+                    evidenceRefs: [],
+                    recommendation: null,
+                  },
+                ]
+              : [],
+          }),
+      });
       yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at)
       VALUES (${scope.projectId},'R1 project','/fixture','[]','now','now')`;
       const target = {
@@ -537,8 +559,66 @@ it.effect(
           assert.isFalse(JSON.stringify(view).includes("Other task private rule"));
         });
       yield* checkContract(boundEngineer);
+      // SLP runtime producer fixture: the real owner joins the slot, binding, grant and T3 run.
+      yield* sql`INSERT INTO slp_account_policies VALUES(${scope.projectId},'environment:fixture',1,'{}')`;
+      yield* sql`INSERT INTO slp_account_grants VALUES('grant:fixture',${scope.projectId},${target.missionId},'environment:fixture',0,${id("Engineer")},'codex',1,9999999999999,NULL,
+        '{"effective":{"instanceId":"codex","model":"fixture","runtimeMode":"approval-required","interactionMode":"default"}}')`;
+      yield* sql`UPDATE slp_runtime_bindings SET native_run_id='run:Engineer' WHERE binding_id=${binding.bindingId}`;
+      yield* sql`INSERT INTO slp_turn_slots VALUES(${scope.projectId},${target.missionId},0,${id("Engineer")},${binding.threadId},${binding.messageId},
+        'run:Engineer','session:Engineer','provider-session','codex',${binding.bindingId},'ENQUEUING',1000)`;
+      yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+        VALUES('run:Engineer',${binding.threadId},1,'codex','running','now','{}')`;
+      let runtime = (yield* ui.readMission(target)).runtime!;
+      assert.equal(runtime.holders[0]?.effective?.runtimeMode, "approval-required");
+      assert.equal(runtime.holders[0]?.effective?.model, "fixture");
+      assert.isEmpty(runtime.pausableWorkers);
+      const pause = {
+        ...command("slp.worker.pause", 3, {
+          assignmentId: "assignment:" + taskA,
+          runId: "run:Engineer",
+          reason: "operator pause",
+        }),
+        target: taskTargetA,
+      };
+      assert.equal((yield* Effect.flip(ui.commit(pause))).code, "SCOPE_DENIED");
+      yield* sql`UPDATE slp_turn_slots SET state='ENQUEUED' WHERE run_id='run:Engineer'`;
+      waiting = true;
+      runtime = (yield* ui.readMission(target)).runtime!;
+      assert.deepEqual(runtime.pausableWorkers, [
+        {
+          actorId: id("Engineer"),
+          threadId: binding.threadId,
+          runId: RunId.make("run:Engineer"),
+          generation: 0,
+          taskId: taskA,
+          attemptId: attempt1,
+          assignmentId: "assignment:" + taskA,
+        },
+      ]);
+      assert.isEmpty((yield* uow.readMission(taskTargetA, boundEngineer)).runtime!.pausableWorkers);
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status='completed',completed_at='now' WHERE run_id='run:Engineer'`;
+      assert.equal((yield* Effect.flip(ui.commit(pause))).code, "SCOPE_DENIED");
+      yield* sql`UPDATE slp_turn_slots SET state='RELEASED' WHERE run_id='run:Engineer'`;
+      waiting = false;
       const artifact = { ...handback(taskA, attempt1, 3), target: taskTargetA };
       yield* uow.commit(artifact, boundEngineer);
+      const diffInput = { ...taskTargetA, commit: commit1, artifactDigest: receipt1 };
+      const diff = yield* ui.readAttemptDiff(diffInput);
+      assert.deepEqual(Buffer.from(diff.patchBase64, "base64"), fixtureArtifact(commit1).patch);
+      assert.equal(diff.patchDigest, fixtureArtifact(commit1).manifest.patchDigest);
+      assert.equal(
+        (yield* Effect.flip(ui.readAttemptDiff({ ...diffInput, artifactDigest: receipt2 }))).code,
+        "STALE_EVIDENCE",
+      );
+      assert.equal(
+        (yield* Effect.flip(ui.readAttemptDiff({ ...diffInput, offset: diff.byteLength + 1 })))
+          .code,
+        "VALIDATION_ERROR",
+      );
+      assert.equal(
+        (yield* ui.readAttemptDiff({ ...diffInput, offset: diff.byteLength })).patchBase64,
+        "",
+      );
       // Seed five consumed previews; the concurrent sixth and its entire decision use domain commands.
       yield* sql`UPDATE slp_task_lineages SET review_rounds=5 WHERE mission_id=${target.missionId}`;
       const req = {
@@ -1961,7 +2041,8 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
     assert.isUndefined(yield* candidate);
     yield* sql`UPDATE slp_runtime_bindings SET revoked = 1`;
     yield* sql`
-      INSERT INTO slp_runtime_bindings
+      INSERT INTO slp_runtime_bindings(binding_id,project_id,mission_id,assignment_id,environment_id,thread_id,generation,
+        grant_revision,account_use_grant_ref,resource_lease_ref,native_run_id,revoked)
       SELECT 'other', project_id, mission_id, assignment_id, environment_id, 'thread:other', generation,
         grant_revision, account_use_grant_ref, 'lease:other', NULL, 0 FROM slp_runtime_bindings
     `;

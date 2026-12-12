@@ -277,6 +277,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.slpEvaluateEvidence]: "slp",
   [WS_METHODS.slpCommit]: "slp",
   [WS_METHODS.slpPrepareAssignment]: "slp",
+  [WS_METHODS.slpListMissions]: "slp",
+  [WS_METHODS.slpReadAttemptDiff]: "slp",
   [WS_METHODS.slpReadPromptConfig]: "slp",
   [WS_METHODS.slpSavePrompt]: "slp",
   [WS_METHODS.slpReadAccountPolicy]: "slp",

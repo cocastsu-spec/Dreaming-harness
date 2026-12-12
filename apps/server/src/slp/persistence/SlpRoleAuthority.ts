@@ -230,6 +230,7 @@ export function makeSlpRoleAuthority(sql: SqlClient) {
       WHERE ${inMission(scope)} AND execution_owner=1
         AND EXISTS(SELECT 1 FROM slp_missions WHERE ${inMission(scope)} AND generation=${fencedGeneration} AND status='STOPPED')
         AND NOT EXISTS(SELECT 1 FROM slp_resource_reservations WHERE ${inMission(scope)} AND state<>'RELEASED')
+        AND NOT EXISTS(SELECT 1 FROM slp_turn_slots WHERE ${inMission(scope)} AND state<>'RELEASED')
         AND NOT EXISTS(SELECT 1 FROM slp_dispatch_intents WHERE ${inMission(scope)} AND (
           state IN ('PREPARED','FORWARDED','UNCERTAIN') OR (action='stop' AND state<>'ACCEPTED')))
         AND NOT EXISTS(SELECT 1 FROM slp_role_launches l JOIN slp_role_actors a USING(actor_id)
@@ -268,6 +269,7 @@ export function makeSlpRoleAuthority(sql: SqlClient) {
         AND NOT EXISTS(SELECT 1 FROM slp_role_launches l LEFT JOIN orchestration_v2_projection_runs r
           ON r.run_id=l.run_id AND r.thread_id=l.thread_id WHERE l.actor_id=a.actor_id AND l.thread_id=a.thread_id
           AND (r.completed_at IS NULL OR r.status NOT IN ('completed','interrupted','failed','cancelled')))
+        AND NOT EXISTS(SELECT 1 FROM slp_turn_slots s WHERE s.thread_id=a.thread_id AND s.state<>'RELEASED')
         AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id=a.thread_id
           AND (r.completed_at IS NULL OR r.status NOT IN ('completed','interrupted','failed','cancelled')))
         AND NOT EXISTS(SELECT 1 FROM slp_dispatch_intents i LEFT JOIN slp_message_permits p ON p.intent_id=i.intent_id

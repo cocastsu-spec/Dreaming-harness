@@ -1002,6 +1002,19 @@ export function makeSlpMissionReviewStore(
     completion,
     handbackBase,
     reviewHead,
+    matchesIntegrationCommit: (
+      target: Scope & { generation: number },
+      evidenceRef: string,
+      commit: string,
+    ) =>
+      proofs
+        .read(target, evidenceRef)
+        .pipe(
+          Effect.map(
+            (r) =>
+              r?.subject.kind === "mission-integration" && r.execution.candidateCommit === commit,
+          ),
+        ),
     participantCanCommit,
     prepareAssignment,
     publishEvidence,

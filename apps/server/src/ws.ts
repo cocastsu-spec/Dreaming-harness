@@ -2126,6 +2126,9 @@ export const layerWsRpc = (
         [WS_METHODS.slpMemoryQuery]: memory.query,
         [WS_METHODS.slpMemoryRead]: memory.read,
         [WS_METHODS.slpCommit]: (input) => slpHandler?.commit(input) ?? slpUnavailable,
+        [WS_METHODS.slpListMissions]: (input) => slpHandler?.listMissions(input) ?? slpUnavailable,
+        [WS_METHODS.slpReadAttemptDiff]: (input) =>
+          slpHandler?.readAttemptDiff(input) ?? slpUnavailable,
         [WS_METHODS.slpSavePrompt]: (input) => slpHandler?.savePrompt(input) ?? slpUnavailable,
         [WS_METHODS.slpReadPromptConfig]: (input) =>
           slpHandler?.readPromptConfig(input) ?? slpUnavailable,
@@ -2186,20 +2189,27 @@ export const layerWsRpc = (
             Effect.andThen(
               startup
                 .enqueueCommand(
-                  (command.type === "prepared-run.retry"
-                    ? threadLaunch.retryPreparation(command)
-                    : ThreadMessageIntake.dispatchCommand(
-                        ThreadManagementService.withCreationProvenance(command, {
-                          createdBy: "user",
-                          creationSource:
-                            "creationSource" in command ? command.creationSource : "web",
-                        }),
-                        {
-                          managesProviders:
-                            currentSession.scopes.includes(AuthProvidersManageScope),
-                        },
-                      )
-                  ).pipe(Effect.provide(intakeContext)),
+                  (command.type === "runtime-request.respond" && slpHandler
+                    ? slpHandler.planResponse(command)
+                    : Effect.void
+                  ).pipe(
+                    Effect.andThen(
+                      command.type === "prepared-run.retry"
+                        ? threadLaunch.retryPreparation(command)
+                        : ThreadMessageIntake.dispatchCommand(
+                            ThreadManagementService.withCreationProvenance(command, {
+                              createdBy: "user",
+                              creationSource:
+                                "creationSource" in command ? command.creationSource : "web",
+                            }),
+                            {
+                              managesProviders:
+                                currentSession.scopes.includes(AuthProvidersManageScope),
+                            },
+                          ),
+                    ),
+                    Effect.provide(intakeContext),
+                  ),
                 )
                 .pipe(
                   Effect.tap((result) =>

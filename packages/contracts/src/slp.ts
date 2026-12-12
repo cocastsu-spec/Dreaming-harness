@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import { RuntimeMode, ProviderInteractionMode } from "./providerPolicy.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
 import { NonNegativeInt, PositiveInt, RunId, TrimmedNonEmptyString } from "./baseSchemas.ts";
@@ -568,7 +569,87 @@ export const SlpTaskContract = Schema.Struct({
 
 export type SlpTaskContract = typeof SlpTaskContract.Type;
 
+const MissionStatus = Schema.Literals(["DRAFT", "RUNNING", "STOPPING", "STOPPED", "COMPLETED"]);
+export const SlpMissionList = Schema.Struct({
+  missions: Schema.Array(
+    Schema.Struct({
+      missionId: SlpId,
+      objective: Text,
+      status: MissionStatus,
+      version: NonNegativeInt,
+      generation: NonNegativeInt,
+      updatedAt: Schema.NullOr(Schema.String),
+    }),
+  ),
+});
+export const SlpAttemptDiffTarget = Schema.Struct({
+  ...mission,
+  taskId: SlpId,
+  attemptId: SlpId,
+  commit: Commit,
+  artifactDigest: Digest,
+  offset: Schema.optionalKey(NonNegativeInt),
+}).annotate({ parseOptions: { onExcessProperty: "error" } });
+export type SlpAttemptDiffTarget = typeof SlpAttemptDiffTarget.Type;
+export const SlpAttemptDiff = Schema.Struct({
+  baseCommit: Commit,
+  commit: Commit,
+  artifactDigest: Digest,
+  patchDigest: Digest,
+  patchBase64: Schema.String,
+  byteLength: NonNegativeInt,
+  offset: NonNegativeInt,
+  nextOffset: Schema.NullOr(NonNegativeInt),
+});
+export const SlpIntegrationResult = Schema.Struct({
+  taskId: SlpId,
+  attemptId: SlpId,
+  branch: Text,
+  baseCommit: Commit,
+  commit: Commit,
+  artifactDigest: Digest,
+  runInstructions: Text,
+  acceptedHeads: Schema.Array(TaskPin),
+});
+export type SlpIntegrationResult = typeof SlpIntegrationResult.Type;
+const progress = {
+  status: Text,
+  waitingReason: Schema.NullOr(Text),
+  updatedAt: Schema.NullOr(Schema.String),
+};
+const holder = { actorId: SlpId, threadId: SlpId, runId: RunId, generation: NonNegativeInt };
+export const SlpEffectiveExecution = Schema.Struct({
+  providerInstanceId: ProviderInstanceId,
+  model: Text,
+  runtimeMode: RuntimeMode,
+  interactionMode: ProviderInteractionMode,
+  accountId: SlpId,
+  accountLabel: Schema.NullOr(Text),
+  workspaceMode: Schema.NullOr(Schema.Literal("local-worktree")),
+});
+export const SlpMissionRuntime = Schema.Struct({
+  participants: Schema.Array(Schema.Struct({ actorId: SlpId, ...progress })),
+  tasks: Schema.Array(Schema.Struct({ taskId: SlpId, ...progress })),
+  holders: Schema.Array(
+    Schema.Struct({
+      ...holder,
+      taskId: Schema.NullOr(SlpId),
+      attemptId: Schema.NullOr(SlpId),
+      assignmentId: Schema.NullOr(SlpId),
+      state: Schema.Literals(["ENQUEUING", "ENQUEUED"]),
+      updatedAt: Schema.String,
+      effective: Schema.NullOr(SlpEffectiveExecution),
+    }),
+  ),
+  pausableWorkers: Schema.Array(
+    Schema.Struct({ ...holder, taskId: SlpId, attemptId: SlpId, assignmentId: SlpId }),
+  ),
+});
+export type SlpMissionRuntime = typeof SlpMissionRuntime.Type;
+
 export const SlpMissionReadback = Schema.Struct({
+  runtime: Schema.optionalKey(SlpMissionRuntime),
+  integrationResult: Schema.optionalKey(SlpIntegrationResult),
   taskContract: Schema.optionalKey(SlpTaskContract),
   recovery: Schema.optionalKey(Schema.NullOr(SlpMissionRecovery)),
   authority: Schema.optionalKey(SlpMissionAuthority),
@@ -580,7 +661,7 @@ export const SlpMissionReadback = Schema.Struct({
     scope: Text,
     version: NonNegativeInt,
     generation: NonNegativeInt,
-    status: Schema.Literals(["DRAFT", "RUNNING", "STOPPING", "STOPPED", "COMPLETED"]),
+    status: MissionStatus,
   }),
   graph: Schema.NullOr(SlpMissionGraph),
   tasks: Schema.Array(Schema.Struct({ taskId: SlpId, currentAttemptId: SlpId, status: Text })),

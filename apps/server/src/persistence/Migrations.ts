@@ -143,6 +143,7 @@ import Migration0129 from "./Migrations/129_SlpBrowserSurface.ts";
 import Migration0130 from "./Migrations/130_SlpLearning.ts";
 import Migration0131 from "./Migrations/131_SlpSkillRegistry.ts";
 import Migration0132 from "./Migrations/132_SlpContributions.ts";
+import Migration0135 from "./Migrations/135_SlpMissionRuntime.ts";
 import Migration0134 from "./Migrations/134_SlpRoleAuthority.ts";
 import Migration0133 from "./Migrations/133_SlpLearningSessionPins.ts";
 
@@ -282,6 +283,7 @@ const migrationEntries = [
   [132, "SlpContributions", Migration0132],
   [133, "SlpLearningSessionPins", Migration0133],
   [134, "SlpRoleAuthority", Migration0134],
+  [135, "SlpMissionRuntime", Migration0135],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

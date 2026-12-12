@@ -318,11 +318,8 @@ export const layer = Layer.effectContext(
     const bindings = makeSlpRuntimeBindings(sql);
     const environment = yield* ServerEnvironment;
     const environmentId = yield* environment.getEnvironmentId;
-    const accounts = yield* makeSlpAccountAuthority(
-      sql,
-      yield* ProviderInstanceRegistry,
-      environmentId,
-    );
+    const registry = yield* ProviderInstanceRegistry;
+    const accounts = yield* makeSlpAccountAuthority(sql, registry, environmentId);
     const authority: SlpDispatchAuthority = Option.getOrUndefined(
       yield* Effect.serviceOption(SlpDispatchAuthorityService),
     ) ?? {
@@ -452,6 +449,13 @@ export const layer = Layer.effectContext(
           prepareAssignment,
           reconcileStop,
           (input) => runbox.verifyReviewHead({ ...input, environmentId }),
+          undefined,
+          (id) =>
+            registry.listInstances.pipe(
+              Effect.map(
+                (instances) => instances.find((i) => i.instanceId === id)?.displayName ?? null,
+              ),
+            ),
         ),
       ),
     );

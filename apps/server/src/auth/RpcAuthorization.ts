@@ -49,6 +49,8 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.slpPrepareAssignment]: AuthOrchestrationOperateScope,
   [WS_METHODS.slpPublishEvidence]: AuthOrchestrationOperateScope,
   [WS_METHODS.slpReadMission]: AuthOrchestrationReadScope,
+  [WS_METHODS.slpListMissions]: AuthOrchestrationReadScope,
+  [WS_METHODS.slpReadAttemptDiff]: AuthOrchestrationReadScope,
   [WS_METHODS.slpReadPromptConfig]: AuthOrchestrationReadScope,
   [WS_METHODS.slpReadIdentity]: AuthOrchestrationReadScope,
   [WS_METHODS.slpMemoryIngest]: AuthOrchestrationOperateScope,

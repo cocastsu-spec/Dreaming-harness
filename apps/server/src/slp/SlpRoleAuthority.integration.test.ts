@@ -8,6 +8,9 @@ import {
   AuthAdministrativeClientScopes,
   AuthSessionId,
   EnvironmentId,
+  CommandId,
+  RuntimeRequestId,
+  type OrchestrationV2Command,
   ProviderInstanceId,
   ThreadId,
   decodeSlpCommand,
@@ -112,7 +115,12 @@ it.effect(
         reason: "Interrupted native task",
       };
       let resumeCalls = 0;
+      let plannedResponses = 0;
       const { sql, roleStore, uow, ui } = yield* makeSetup({
+        planResponse: () =>
+          Effect.sync(() => {
+            plannedResponses++;
+          }),
         execute: (command: SlpRoleCommand) =>
           Effect.sync(() => {
             if (command.action === "slp.mission.resume") {
@@ -123,6 +131,7 @@ it.effect(
           }),
         read: (read) =>
           Effect.succeed({
+            runtimeUpdates: { participants: [], tasks: [] },
             recovery:
               read.missionId === target.missionId && read.generation === 0 ? scopedRecovery : null,
           }),
@@ -130,6 +139,20 @@ it.effect(
       const receipt = yield* ui.commit(create(target.missionId));
       const read = Schema.decodeUnknownSync(SlpMissionReadback)(yield* ui.readMission(target));
       const roster = read.authority!;
+      assert.deepEqual(
+        (yield* ui.listMissions({ projectId })).missions.map((m) => m.missionId),
+        [target.missionId],
+      );
+      assert.isTrue(read.runtime!.participants.every((p) => p.updatedAt !== null));
+      const otherOperator = makeSlpAuthenticatedHandler(
+        { ...session, sessionId: AuthSessionId.make("different-admin") },
+        uow,
+        () => Effect.succeed(true),
+        new Set(),
+        new Set(),
+        "environment:r1",
+      );
+      assert.isEmpty((yield* otherOperator.listMissions({ projectId })).missions);
       const lead = roster.actors.find((a) => a.role === "Lead")!;
       const supervisor = roster.actors.find((a) => a.role === "Supervisor")!;
       const pin = roster.promptPins.find((p) => p.role === "Supervisor")!;
@@ -161,6 +184,17 @@ it.effect(
           operationKey: t.taskId,
           payload: { reason: "An ownership conflict", evidenceRefs: [] },
         });
+      const response = {
+        type: "runtime-request.respond",
+        threadId: ThreadId.make("thread:lead"),
+        requestId: RuntimeRequestId.make("request:x"),
+        commandId: CommandId.make("cmd:response"),
+      } satisfies Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>;
+      assert.equal((yield* Effect.flip(otherOperator.planResponse(response))).code, "SCOPE_DENIED");
+      assert.equal(plannedResponses, 0);
+      yield* ui.planResponse(response);
+      yield* ui.planResponse({ ...response, threadId: ThreadId.make("unrelated-t3-thread") });
+      assert.equal(plannedResponses, 1);
       const first = yield* request(alpha, 1);
       const second = yield* request(beta, 2);
       const plan = (t: typeof alpha | typeof target, op: string) =>
@@ -621,6 +655,13 @@ it.effect(
         yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
           VALUES(${run},${credential.threadId},${ordinal + 1},'codex','completed','now','now','{}')`;
       }
+      // A queued native send can outlive its process before a launch manifest or T3 run is visible.
+      yield* sql`INSERT INTO slp_runtime_bindings(binding_id,project_id,mission_id,role_actor_id,environment_id,thread_id,generation,grant_revision,account_use_grant_ref,resource_lease_ref)
+        VALUES('binding:lead',${projectId},${target.missionId},${lead.actorId},'environment:r1',${credential.threadId},0,1,'grant','lease')`;
+      yield* sql`INSERT INTO slp_turn_slots VALUES(${projectId},${target.missionId},0,${lead.actorId},
+        ${credential.threadId},'msg:uncertain','run:uncertain','mcp-session','t3-session','codex','binding:lead','ENQUEUING',1000)`;
+      assert.isFalse(yield* roleStore.releaseExecution(target, stopped.generation));
+      yield* sql`UPDATE slp_turn_slots SET state='RELEASED' WHERE run_id='run:uncertain'`;
       assert.isTrue(yield* roleStore.releaseExecution(target, stopped.generation));
       yield* roleStore.planThread(
         other,

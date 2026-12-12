@@ -18,6 +18,8 @@ import {
   SlpId,
   type SlpEvidencePublication,
   type SlpMissionReadTarget,
+  type SlpAttemptDiffTarget,
+  type OrchestrationV2Command,
   type SlpRole,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -76,7 +78,13 @@ export function makeSlpAuthenticatedHandler(
     Partial<
       Pick<
         SlpCommandUow["Service"],
-        "operatorAccess" | "promptConfig" | "savePrompt" | "missionProtocol"
+        | "operatorAccess"
+        | "promptConfig"
+        | "savePrompt"
+        | "missionProtocol"
+        | "listMissions"
+        | "readAttemptDiff"
+        | "planResponse"
       >
     >,
   isLocalProject: (projectId: string) => Effect.Effect<boolean, SlpCommandError>,
@@ -180,20 +188,53 @@ export function makeSlpAuthenticatedHandler(
     return yield* deny("ROLE_DENIED");
   });
 
-  const readMission = Effect.fn("SlpAuthenticatedHandler.readMission")(function* (
+  const readActor = Effect.fn("SlpAuthenticatedHandler.readActor")(function* (
     target: SlpMissionReadTarget,
   ) {
     if (!session.scopes.includes(AuthOrchestrationReadScope)) return yield* deny("SCOPE_DENIED");
     if (yield* isLegacyMission(target))
-      return yield* uow.readMission(
-        target,
-        actor(target.projectId, isEnrolled(target.projectId) ? "Lead" : "Engineer"),
-      );
+      return actor(target.projectId, isEnrolled(target.projectId) ? "Lead" : "Engineer");
     const identity = yield* readIdentity(target);
     if (!identity.isEnrolled) return yield* deny("SCOPE_DENIED");
-    return yield* uow.readMission(target, actor(target.projectId, "Human"));
+    return actor(target.projectId, "Human");
   });
 
+  const readMission = Effect.fn("SlpAuthenticatedHandler.readMission")(function* (
+    target: SlpMissionReadTarget,
+  ) {
+    return yield* uow.readMission(target, yield* readActor(target));
+  });
+  const readAttemptDiff = Effect.fn("SlpAuthenticatedHandler.readAttemptDiff")(function* (
+    target: SlpAttemptDiffTarget,
+  ) {
+    if (!uow.readAttemptDiff) return yield* deny("RESOURCE_UNAVAILABLE");
+    return yield* uow.readAttemptDiff(target, yield* readActor(target));
+  });
+  const listMissions = Effect.fn("SlpAuthenticatedHandler.listMissions")(function* ({
+    projectId,
+  }: {
+    projectId: string;
+  }) {
+    const identity = yield* readIdentity({ projectId });
+    if (!identity.isEnrolled) return yield* deny("SCOPE_DENIED");
+    if (!uow.listMissions) return yield* deny("RESOURCE_UNAVAILABLE");
+    return yield* uow.listMissions(actor(projectId, "Human"), isEnrolled(projectId));
+  });
+  const planResponse = Effect.fn("SlpAuthenticatedHandler.planResponse")(function* (
+    command: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
+  ) {
+    if (!uow.planResponse) return yield* deny("RESOURCE_UNAVAILABLE");
+    return yield* uow.planResponse(command, (projectId) =>
+      Effect.gen(function* () {
+        if (
+          !session.scopes.includes(AuthOrchestrationOperateScope) ||
+          !(yield* operator(projectId))
+        )
+          return yield* deny("SCOPE_DENIED");
+        return actor(projectId, "Human");
+      }),
+    );
+  });
   const publishEvidence = Effect.fn("SlpAuthenticatedHandler.publishEvidence")(function* (
     input: SlpEvidencePublication,
   ) {
@@ -305,6 +346,9 @@ export function makeSlpAuthenticatedHandler(
     publishEvidence,
     readIdentity,
     readMission,
+    listMissions,
+    readAttemptDiff,
+    planResponse,
     readAccountPolicy,
     setAccountPolicy,
     readPromptConfig,

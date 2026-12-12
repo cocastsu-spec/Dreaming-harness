@@ -12,6 +12,10 @@ import {
   type SlpCommand,
   type SlpMissionReadTarget,
   type SlpMissionReadback,
+  type SlpMissionRuntime,
+  type SlpAttemptDiffTarget,
+  SlpIntegrationResult,
+  type OrchestrationV2Command,
   SlpOperationReceipt,
   type SlpPrepareAssignmentInput,
   type SlpPrepareAssignmentResult,
@@ -44,6 +48,7 @@ import {
   slpRoleCanAct,
   type SlpNativeCredential,
 } from "./SlpRoleAuthority.ts";
+import { makeSlpWorkspaceProjection } from "./SlpWorkspaceProjection.ts";
 import { makeSlpMissionReviewStore } from "./SlpMissionReviewStore.ts";
 import type { SlpResourceReservations } from "./SlpResourceReservations.ts";
 import type { SlpRuntimeBindings } from "./SlpRuntimeBindings.ts";
@@ -140,6 +145,14 @@ export function makeSlpCommandUow(
     readonly repository: string;
   }) => Effect.Effect<boolean>,
   extensions?: {
+    planResponse?(
+      command: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
+      actor: SlpAuthenticatedContext,
+    ): Effect.Effect<void, SlpCommandError>;
+    completionResult?(
+      target: SlpMissionReadTarget & { generation: number },
+      operationId: string,
+    ): Effect.Effect<SlpIntegrationResult, SlpCommandError>;
     // Runs in the existing owner's transaction. Native delivery belongs to the committed outbox.
     execute(
       command: SlpRoleCommand,
@@ -150,12 +163,16 @@ export function makeSlpCommandUow(
       target: SlpMissionReadTarget & { readonly generation: number; readonly version: number },
       actor: SlpAuthenticatedContext,
     ): Effect.Effect<
-      Pick<SlpMissionReadback, "messages" | "incidents" | "recovery">,
+      Pick<SlpMissionReadback, "messages" | "incidents" | "recovery"> & {
+        runtimeUpdates?: Pick<SlpMissionRuntime, "participants" | "tasks">;
+      },
       SlpCommandError
     >;
   },
+  accountLabel?: (id: string) => Effect.Effect<string | null>,
 ) {
   const roles = makeSlpRoleAuthority(sql);
+  const workspace = makeSlpWorkspaceProjection(sql, accountLabel);
   const reviews = makeSlpMissionReviewStore(sql, intents, bindings);
   const storeError = (error: unknown) => (isCommandError(error) ? error : fail("STORE_ERROR"));
   const nativeContext = Effect.fn("SlpCommandUow.nativeContext")(function* (
@@ -661,12 +678,18 @@ export function makeSlpCommandUow(
                   if (!recipient) return yield* fail("SCOPE_DENIED");
                 }
                 if (decoded.action === "slp.worker.pause") {
-                  const [run] =
-                    yield* sql`SELECT 1 FROM slp_runtime_bindings b JOIN slp_assignments a USING(assignment_id)
-                    WHERE b.project_id=${projectId} AND b.mission_id=${missionId} AND b.generation=${target.generation}
-                    AND b.revoked=0 AND a.active=1 AND a.task_id=${taskId} AND a.attempt_id=${attemptId}
-                    AND b.assignment_id=${decoded.payload.assignmentId} AND b.native_run_id=${decoded.payload.runId}`;
-                  if (!run) return yield* fail("SCOPE_DENIED");
+                  const snapshot = yield* readMissionForPause(target, actor);
+                  if (
+                    !snapshot.runtime?.pausableWorkers.some(
+                      (w) =>
+                        w.generation === target.generation &&
+                        w.taskId === taskId &&
+                        w.attemptId === attemptId &&
+                        w.assignmentId === decoded.payload.assignmentId &&
+                        w.runId === decoded.payload.runId,
+                    )
+                  )
+                    return yield* fail("SCOPE_DENIED");
                 }
                 if (
                   decoded.action === "slp.integration.assign" &&
@@ -686,6 +709,8 @@ export function makeSlpCommandUow(
                   )
                     return yield* fail("STALE_EVIDENCE");
                 }
+                if (decoded.action === "slp.integration.assign")
+                  yield* workspace.planIntegration(decoded, operationId);
                 const effects = yield* extensions.execute(decoded, actor, operationId);
                 intentIds.push(...effects);
               } else if (action === "slp.task.assign") {
@@ -847,6 +872,26 @@ export function makeSlpCommandUow(
                   `;
                   if (pendingStop) return yield* fail("ATTEMPT_ADMISSION_PENDING");
                   yield* reviews.apply(decoded, operationId, actor.principalId, now);
+                  if (r1) {
+                    if (!extensions?.completionResult) return yield* fail("PROOF_REQUIRED");
+                    const result = yield* extensions.completionResult(target, operationId);
+                    if (
+                      !Schema.is(SlpIntegrationResult)(result) ||
+                      !decoded.payload.integrationEvidence.length
+                    )
+                      return yield* fail("PROOF_REQUIRED");
+                    for (const evidence of decoded.payload.integrationEvidence) {
+                      if (
+                        !(yield* reviews.matchesIntegrationCommit(
+                          target,
+                          evidence.evidenceRef,
+                          result.commit,
+                        ))
+                      )
+                        return yield* fail("STALE_EVIDENCE");
+                    }
+                    yield* workspace.saveIntegration(target, result, operationId);
+                  }
                 }
                 const reason = action === "slp.mission.complete" ? "Mission completed" : decoded.payload.reason;
                 const targets = yield* intents.pendingStopTargets(
@@ -1088,7 +1133,7 @@ export function makeSlpCommandUow(
             broad,
             scopedObserver,
           );
-          const { recovery, ...communication } = extensions
+          const { recovery, runtimeUpdates, ...communication } = extensions
             ? yield* extensions.read(
                 { ...target, generation: view.mission.generation, version: view.mission.version },
                 actor,
@@ -1099,22 +1144,32 @@ export function makeSlpCommandUow(
             ...(communication.incidents ?? []),
             ...(yield* roles.blockedReviews(target, target.taskId)),
           ];
+          const authority = yield* roles.read(
+            target,
+            mission.owner,
+            broad ? undefined : actor.principalId,
+          );
+          const visible = { ...view, ...communication, incidents, authority };
+          const observation = yield* workspace.runtime(target, visible, authority, runtimeUpdates);
+          const runtime =
+            actor.role === "Human" ? observation : { ...observation, pausableWorkers: [] };
+          const integrationResult =
+            broad && target.taskId === null && view.completion
+              ? yield* workspace.integration(target)
+              : undefined;
           return {
-            ...view,
-            ...communication,
+            ...visible,
+            runtime,
+            ...(integrationResult ? { integrationResult } : {}),
             ...(canReadRecovery && recovery !== undefined ? { recovery } : {}),
-            incidents,
-            authority: yield* roles.read(
-              target,
-              mission.owner,
-              broad ? undefined : actor.principalId,
-            ),
           };
         }),
       )
       .pipe(Effect.mapError((error) => (isCommandError(error) ? error : fail("STORE_ERROR"))));
   });
 
+  const readMissionForPause = (target: SlpMissionReadTarget, actor: SlpAuthenticatedContext) =>
+    readMission({ ...target, taskId: null }, actor);
   const publishEvidence = Effect.fn("SlpCommandUow.publishEvidence")(function* (
     input: unknown,
     actor: SlpAuthenticatedContext,
@@ -1164,6 +1219,85 @@ export function makeSlpCommandUow(
       .pipe(Effect.mapError((error) => (isCommandError(error) ? error : fail("STORE_ERROR"))));
   });
 
+  const listMissions = Effect.fn("SlpCommandUow.listMissions")(function* (
+    actor: SlpAuthenticatedContext,
+    legacy: boolean,
+  ) {
+    if (actor.role !== "Human" || actor.principalId !== actor.stableOperationOwnerId)
+      return yield* fail("SCOPE_DENIED");
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          yield* checkProject({ ...actor, requireActiveProject: true });
+          if (!(yield* roles.enrolled(actor.projectId, actor.principalId)))
+            return yield* fail("SCOPE_DENIED");
+          return yield* workspace.list(actor.projectId, actor.principalId, legacy);
+        }),
+      )
+      .pipe(Effect.mapError(storeError));
+  });
+  const readAttemptDiff = Effect.fn("SlpCommandUow.readAttemptDiff")(function* (
+    target: SlpAttemptDiffTarget,
+    actor: SlpAuthenticatedContext,
+  ) {
+    return yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const view = yield* readMission(target, actor);
+          return yield* workspace.diff(
+            target,
+            view.attempts.find(
+              (a) => a.taskId === target.taskId && a.attemptId === target.attemptId,
+            ),
+          );
+        }),
+      )
+      .pipe(Effect.mapError(storeError));
+  });
+  const planResponse = Effect.fn("SlpCommandUow.planResponse")(function* (
+    command: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
+    authenticate: (projectId: string) => Effect.Effect<SlpAuthenticatedContext, SlpCommandError>,
+  ) {
+    const ownership = () => sql<{
+      projectId: string;
+      missionId: string;
+    }>`SELECT project_id AS projectId,mission_id AS missionId
+      FROM slp_role_actors WHERE thread_id=${command.threadId}
+      UNION SELECT a.project_id,a.mission_id FROM slp_role_launches l JOIN slp_role_actors a USING(actor_id) WHERE l.thread_id=${command.threadId}
+      UNION SELECT b.project_id,b.mission_id FROM slp_runtime_bindings b JOIN slp_mission_start_plans p USING(project_id,mission_id)
+        WHERE b.thread_id=${command.threadId}`;
+    const rows = yield* ownership().pipe(Effect.mapError(storeError));
+    if (!rows.length) return;
+    const scope = rows[0]!;
+    if (rows.length !== 1) return yield* fail("SCOPE_DENIED");
+    const actor = yield* authenticate(scope.projectId);
+    return yield* gate
+      .withMission(
+        scope.projectId,
+        scope.missionId,
+        sql.withTransaction(
+          Effect.gen(function* () {
+            yield* checkProject({ ...actor, requireActiveProject: true });
+            const [allowed] =
+              yield* sql`SELECT 1 FROM slp_role_actors a JOIN slp_missions m USING(project_id,mission_id,generation)
+        JOIN slp_project_operators op ON op.project_id=m.project_id AND op.principal_id=m.stable_owner_id
+        JOIN slp_mission_start_plans p USING(project_id,mission_id)
+        WHERE a.thread_id=${command.threadId} AND a.project_id=${scope.projectId} AND a.mission_id=${scope.missionId}
+        AND m.stable_owner_id=${actor.principalId} AND a.revoked=0 AND p.execution_owner=1 AND m.status IN ('RUNNING','DRAFT')`;
+            if (
+              !allowed ||
+              actor.role !== "Human" ||
+              actor.projectId !== scope.projectId ||
+              actor.stableOperationOwnerId !== actor.principalId
+            )
+              return yield* fail("SCOPE_DENIED");
+            if (!extensions?.planResponse) return yield* fail("RESOURCE_UNAVAILABLE");
+            yield* extensions.planResponse(command, actor);
+          }),
+        ),
+      )
+      .pipe(Effect.mapError(storeError));
+  });
   const operatorAccess = Effect.fn("SlpCommandUow.operatorAccess")(function* (
     projectId: string,
     principalId: string,
@@ -1226,6 +1360,9 @@ export function makeSlpCommandUow(
     publishEvidence,
     nativeContext,
     operatorAccess,
+    listMissions,
+    readAttemptDiff,
+    planResponse,
     missionProtocol: (scope: Pick<SlpMissionReadTarget, "projectId" | "missionId">) =>
       roles.protocol(scope).pipe(Effect.mapError(storeError)),
     promptConfig,
