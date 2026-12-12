@@ -1,39 +1,30 @@
 <p align="center">
-  <img src="./.github/readme/dreaming-harness.png" width="100%" alt="Dreaming Harness — một vầng trăng lưỡi liềm kéo con thuyền giấy qua biển mây" />
+  <img src="./.github/readme/dreaming-harness.png" width="100%" alt="Dreaming Harness — a crescent moon towing a paper boat through a sea of clouds" />
 </p>
 
-<p align="center"><em>Một giấc mơ tưởng như bất khả thi. Một cách làm phần mềm nhẹ nhàng hơn.</em></p>
+<p align="center"><strong>One workspace for a team of coding agents.</strong><br/>
+<em>An impossible dream, held together by a few fine threads.</em></p>
 
-**Dreaming Harness** là không gian làm việc để bạn giao việc cho nhiều AI lập trình, theo dõi những gì chúng thay đổi và quyết định khi nào có thể nhận kết quả.
+<p align="center">
+  <strong>English</strong> · <a href="./README.vi.md">Tiếng Việt</a>
+</p>
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#a-mission-in-practice">How it works</a> ·
+  <a href="#built-on-open-source">Integrations</a> ·
+  <a href="#inside-the-repo">Source map</a>
+</p>
 
-Dự án bắt đầu từ một câu hỏi nhỏ. Nếu một người có thể cùng một nhóm AI làm ra phần mềm mình hằng mơ tới, liệu người đó có phải dành cả ngày để chuyển lời giữa các cửa sổ chat?
+**Dreaming Harness** helps you split a feature across coding agents, see which tasks are waiting on others, and review the exact commit each agent submits. When a change needs another pass, you can send the finding back to the agent that wrote it.
 
-Mình muốn có thể gập máy vào buổi tối, sáng hôm sau mở lại và biết ngay việc nào đã xong, chỗ nào còn vướng và quyết định nào đang chờ mình. Đó là phần *Dreaming*. Còn *Harness* là những sợi dây nối mục tiêu, từng lượt làm việc và từng thay đổi trong mã nguồn lại với nhau.
+I wanted to close my laptop at night and come back to three clear answers in the morning. *What changed? What’s stuck? What needs my judgment?* The dream is to build something ambitious on your own without spending the day copying messages between chat windows.
 
-> **Dreaming đang trong giai đoạn thử nghiệm.** Đây là dự án độc lập lấy [T3 Code](https://github.com/pingdotgg/t3code) làm lõi. T3 Tools không phát triển, bảo trợ hay duy trì bản này.
+> [!NOTE]
+> **Experimental · D1.** Dreaming is an independent, unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code). It is not affiliated with, endorsed by, or maintained by T3 Tools. The full workflow is still being tested across providers.
 
-## Một lần làm việc cùng Dreaming
+## Quick start
 
-Giả sử bạn muốn thêm tính năng nhập danh bạ từ tệp CSV. Bạn tạo một **Mission** và ghi rõ một điều dễ bị bỏ sót. *“Nếu một dòng thiếu số điện thoại, vẫn phải giữ lại tên người đó.”*
-
-1. **Lead** chia việc. Một AI viết phần đọc CSV, một AI làm màn hình xem trước. Hai việc có thể chạy song song trong hai Git worktree riêng. Bước tích hợp chờ cả hai hoàn thành.
-2. **Engineer** nộp thay đổi kèm mã commit. **Reviewer** kiểm tra đúng phiên bản đó và phát hiện một liên hệ bị mất vì ô số điện thoại để trống.
-3. **Lead** gửi yêu cầu sửa về đúng Engineer. Nếu luồng AI ban đầu còn hợp lệ, Lead có thể chọn tiếp tục ngay trong luồng ấy mà không cần chép lại cuộc hội thoại.
-4. **Reviewer** kiểm tra lại dòng dữ liệu từng bị mất. **Lead** xem kết quả và quyết định có nhận bản sửa hay không.
-
-Đây là ví dụ về quy trình Dreaming hướng tới. Các phần giao việc, kiểm tra và sửa lại đang được hoàn thiện. Khả năng tiếp tục một phiên còn phụ thuộc vào công cụ AI bạn dùng.
-
-## Chính dự án này cũng là một thử nghiệm
-
-**Toàn bộ phần phát triển riêng của Dreaming được vibe code bằng AI.** Mình mô tả điều muốn làm, dùng thử, chỉ ra chỗ chưa ổn và quyết định giữ lại điều gì. AI viết mã, đọc lại thay đổi, chạy thử và sửa lỗi.
-
-Mình cũng muốn học từ những hệ thống cộng đồng đã xây dựng và dùng thành công. [T3 Code](https://github.com/pingdotgg/t3code) cung cấp nền tảng chạy các coding agent và quản lý hội thoại. [Git worktree](https://git-scm.com/docs/git-worktree) cho phép nhiều tác nhân làm việc trên cùng một dự án trong những thư mục riêng. [Agent Client Protocol](https://agentclientprotocol.com/) mở đường cho các công cụ khác nhau nói chuyện với cùng một giao diện.
-
-Phần Dreaming thêm vào là cách tổ chức những tác nhân ấy thành một nhóm cùng theo đuổi một mục tiêu, có người làm, người kiểm tra và người quyết định.
-
-## Chạy từ mã nguồn
-
-Cần có Git, Node.js `26.13.1` và pnpm `12.14.0`. Các phiên bản được khai báo trong [package.json](./package.json).
+Install Git, Node.js `26.13.1`, and pnpm `12.14.0`. The project pins both versions in [package.json](./package.json).
 
 ```sh
 git clone https://github.com/cocastsu-spec/Dreaming-harness.git
@@ -42,18 +33,69 @@ pnpm install
 pnpm dev:desktop
 ```
 
-Để phát triển giao diện web cùng máy chủ, dùng `pnpm dev` thay cho `pnpm dev:desktop`. Khi muốn giao việc thật, hãy cấu hình công cụ AI và đăng nhập trên máy của bạn. Nên bắt đầu với một dự án thử nghiệm.
+For the web client and server, run `pnpm dev` instead. To run an agent, configure a provider on the machine that runs the server. Start with a disposable Git project.
 
-## Đọc mã nguồn
+**Provider guides** · [Codex](./docs/user/providers-codex.md) · [Pi](./docs/user/providers-pi.md) · [ACP](./docs/user/providers-acp.md)
 
-| Bạn muốn tìm hiểu | Bắt đầu từ |
+## A mission in practice
+
+A **Mission** groups a goal, the tasks needed to reach it, and the checks that decide whether the work is ready. Imagine adding a CSV contact importer with one rule.
+
+> Keep every contact, even when the phone number is blank.
+
+```mermaid
+flowchart LR
+    M["Import contacts"] --> A["Parse CSV"]
+    M --> B["Build preview"]
+    A --> C["Check both together"]
+    B --> C
+    C --> D{"All contacts kept?"}
+    D -->|No| E["Return finding to author"]
+    E --> A
+    D -->|Yes| F["Lead accepts revision"]
+```
+
+| Role | What happens |
 | --- | --- |
-| Tạo Mission, chia việc và xem bản nộp | [Workspace](./apps/web/src/components/workspace) |
-| Giao việc, lưu trạng thái và kiểm tra kết quả | [Máy chủ Dreaming](./apps/server/src/slp) |
-| Các lệnh và kiểu dữ liệu dùng chung | [Hợp đồng giữa giao diện và máy chủ](./packages/contracts/src/slp.ts) |
-| Cách ứng dụng chạy trên máy tính | [Desktop](./apps/desktop) |
+| **Lead** | Assigns the parser and preview to separate Engineers. Integration waits for both tasks to be accepted. |
+| **Engineer** | Works in a dedicated Git worktree and submits a commit for review. |
+| **Reviewer** | Checks the submitted commit against a CSV with a blank phone number. One contact disappears. The Reviewer records the failing case and requests a change. |
+| **Lead** | Routes the finding back to the original Engineer. After the Reviewer checks the fix, the Lead decides whether to accept the new commit. |
 
-## Ghi công và giấy phép
+**Continuing a thread is optional.** If the provider can resume the original session and Dreaming can verify it, the Lead can request another AI turn in that thread. That turn may consume quota. Recording a revision alone does not start a turn.
 
-Cảm ơn những người đã xây dựng T3 Code và các [thư viện mã nguồn mở](./third-party-licenses) mà Dreaming dựa vào. Mã nguồn được phát hành theo [giấy phép MIT](./LICENSE). Tên, logo và các tài sản thương hiệu của T3 Tools có [quy định sử dụng riêng](./TRADEMARK.md).
+## Built on open source
 
+Dreaming adds Mission planning, task dependencies, assignments, and commit-specific review to an existing coding workspace. Here’s where the pieces come from.
+
+| Project | How it fits |
+| --- | --- |
+| [T3 Code](https://github.com/pingdotgg/t3code) | The upstream workspace, conversation history, and agent runtime. |
+| [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) | An optional, separately installed Windows app. Dreaming’s [desktop bridge](./apps/desktop/src/cockpit.ts) lists Codex accounts and cached quota windows and can open Cockpit for account management. |
+| [OpenAI Codex](https://github.com/openai/codex) and [Pi](https://pi.dev) | Coding agents connected through the [Codex app-server client](./packages/effect-codex-app-server) and [Pi adapter](./packages/provider-pi). |
+| [Agent Client Protocol](https://agentclientprotocol.com/) | A common interface for [other compatible agents](./packages/provider-acp). |
+| [Git worktrees](https://git-scm.com/docs/git-worktree) | Separate working directories let agents edit the same repository in parallel. |
+
+Seeing an account in Cockpit does **not** sign the workspace into that account. Sign in separately with your provider. Cached quota figures may lag behind actual usage.
+
+The desktop app uses [Electron](https://www.electronjs.org/), the UI uses [React](https://react.dev/) and [TanStack Router](https://tanstack.com/router), and the server uses [Effect](https://effect.website/) and [SQLite](https://sqlite.org/).
+
+## Inside the repo
+
+| Start here | What to look for |
+| --- | --- |
+| [Workspace UI](./apps/web/src/components/workspace) | Mission planning, task status, and review controls |
+| [Mission rules](./apps/server/src/slp/domain/missions) | Dependencies, evidence, and acceptance criteria |
+| [Server integrations](./apps/server/src/slp/integrations) | Agent dispatch, account access, and worktrees |
+| [Shared contracts](./packages/contracts/src/slp.ts) | Commands and data exchanged by the UI and server |
+| [Review tests](./apps/server/src/slp/SlpMissionReview.integration.test.ts) | Examples of rejected submissions, revisions, and acceptance |
+
+## How Dreaming is made
+
+**All Dreaming-specific code is vibe-coded with AI.** I describe what I want, try the result, and decide what to keep. AI agents write the code, review changes, run tests, and work through failures. The upstream code and libraries are the work of their respective contributors.
+
+Found a bug? [Open an issue](https://github.com/cocastsu-spec/Dreaming-harness/issues) with your OS, provider, the smallest steps that reproduce it, and what you expected. Remove credentials and private project data from logs before posting.
+
+## License
+
+[MIT](./LICENSE) · [Third-party notices](./third-party-licenses) · [Upstream trademark policy](./TRADEMARK.md)
