@@ -8,6 +8,17 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+mod selection;
+pub use selection::{Eligibility, RunProfileView};
+
+fn permission_mode(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Supervised => "supervised",
+        Mode::Ask => "ask",
+        Mode::FullAccess => "full_access",
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileService {
@@ -125,12 +136,7 @@ impl ProfileService {
                     }
                     .into(),
                     model: p.model.clone(),
-                    permission_mode: match p.mode {
-                        Mode::Supervised => "supervised",
-                        Mode::Ask => "ask",
-                        Mode::FullAccess => "full_access",
-                    }
-                    .into(),
+                    permission_mode: permission_mode(p.mode).into(),
                 })
             })
             .collect()
@@ -192,7 +198,10 @@ impl ProfileService {
         self.pin_local(id, version, Role::Supervisor)
     }
     fn pin_local(&self, id: &str, version: u64, role: Role) -> Result<ManifestPin, Error> {
-        let p = self.detail(id, version)?;
+        Self::local_pin_for(id, version, role, self.detail(id, version)?)
+    }
+
+    fn check_local(role: Role, p: &Profile) -> Result<(), Error> {
         require(p.role == role, Error::Denied)?;
         require(
             p.runtime == "planning"
@@ -206,7 +215,16 @@ impl ProfileService {
                 && p.environment == "project"
                 && !p.supervisor_default,
             Error::Unsupported,
-        )?;
+        )
+    }
+
+    fn local_pin_for(
+        id: &str,
+        version: u64,
+        role: Role,
+        p: &Profile,
+    ) -> Result<ManifestPin, Error> {
+        Self::check_local(role, p)?;
         let encoded = serde_json::to_vec(&("dreaming:planning:v1", id, version, p))
             .map_err(|_| Error::Invalid)?;
         Ok(ManifestPin {

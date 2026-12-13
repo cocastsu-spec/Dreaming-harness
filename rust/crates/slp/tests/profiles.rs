@@ -717,3 +717,153 @@ fn failed_io_fences_the_descriptor_instead_of_redriving() {
     assert!(broker.propose(&actor, "retry", operation, false).is_err());
     assert!(fs::read(&doc.0).unwrap().is_empty());
 }
+
+fn planning_mission(manifest: ManifestPin) -> Mission {
+    let mut mission = Mission::new(
+        "review%3A:project".into(),
+        "private objective".into(),
+        "local-lead".into(),
+        1,
+    )
+    .unwrap();
+    mission
+        .apply_as(Principal::Operator, 0, Action::Start { manifest })
+        .unwrap();
+    mission
+}
+
+#[test]
+fn selector_and_start_agree_and_never_substitute_native_models_or_disclose_policy() {
+    let mut svc = ProfileService::default();
+    assert_eq!(
+        serde_json::to_value(svc.eligibility(LOCAL_PLANNING, 1)).unwrap(),
+        json!({"canStart":true,"reason":"planning_only","runtime":"planning",
+        "requestedGrants":0,"requestedSkills":0})
+    );
+    assert_eq!(svc.eligibility(LOCAL_SUPERVISOR, 1).reason, "not_lead");
+    let (profiles, host) = fixture(Mode::FullAccess);
+    let mut native = profiles.current("p").unwrap().1.clone();
+    native.role = Role::Lead;
+    svc.apply(
+        "profile.create",
+        json!({"id":"native","name":"Native",
+        "profileVersion":0, "profile":native}),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(svc.eligibility("native", 1)).unwrap(),
+        json!({"canStart":false,"reason":"native_unbound","runtime":"codex",
+        "requestedGrants":2,"requestedSkills":2})
+    );
+    let native_pin = svc.resolve("native", 1, Role::Lead, &host).unwrap();
+    assert!(svc
+        .lead_view(&planning_mission(native_pin.pin().clone()))
+        .is_none());
+
+    let mut incompatible = svc.detail(LOCAL_PLANNING, 1).unwrap().clone();
+    incompatible.grants.insert(grant(Capability::Network));
+    svc.apply(
+        "profile.create",
+        json!({"id":"local-access","name":"Incompatible",
+        "profileVersion":0, "profile":incompatible}),
+    )
+    .unwrap();
+    assert_eq!(
+        svc.eligibility("local-access", 1).reason,
+        "unsupported_planning"
+    );
+    svc.apply(
+        "profile.duplicate",
+        json!({"id":LOCAL_PLANNING,"destination":"known-copy",
+        "name":"Copied plan","profileVersion":1}),
+    )
+    .unwrap();
+    for row in svc.rows() {
+        assert_eq!(
+            svc.eligibility(&row.id, row.version).can_start,
+            svc.pin(&row.id, row.version).is_ok()
+        );
+    }
+    for (id, version) in [
+        ("unknown", 1),
+        ("native", 0),
+        ("native", 2),
+        (LOCAL_PLANNING, u64::MAX),
+    ] {
+        assert_eq!(
+            serde_json::to_value(svc.eligibility(id, version)).unwrap(),
+            json!({"canStart":false,"reason":"unavailable","runtime":"",
+            "requestedGrants":0,"requestedSkills":0})
+        );
+    }
+}
+
+#[test]
+fn exact_pinned_revision_remains_distinct_from_the_current_profile_even_after_archival() {
+    let mut svc = ProfileService::default();
+    let pin = svc.pin(LOCAL_PLANNING, 1).unwrap();
+    assert_eq!(
+        pin.manifest_digest,
+        "sha256:c4205b9b44a14137c8a1646f07e05649b7aa8cc94d35b9f87c298f1fabd737ec"
+    );
+    let mission = planning_mission(pin.clone());
+    let mut expected = json!({"profileId":LOCAL_PLANNING,"profileVersion":1,
+        "manifestDigest":pin.manifest_digest,"runtime":"planning","provider":"local",
+        "model":"unavailable","permissionMode":"supervised","current":true});
+    assert_eq!(
+        serde_json::to_value(svc.lead_view(&mission)).unwrap(),
+        expected
+    );
+    let (profiles, _) = fixture(Mode::Ask);
+    let mut native = profiles.current("p").unwrap().1.clone();
+    native.role = Role::Lead;
+    svc.apply(
+        "profile.edit",
+        json!({"id":LOCAL_PLANNING,"name":"New private name",
+        "profileVersion":1,"profile":native}),
+    )
+    .unwrap();
+    expected["current"] = json!(false);
+    assert_eq!(
+        serde_json::to_value(svc.lead_view(&mission)).unwrap(),
+        expected
+    );
+    assert_eq!(svc.eligibility(LOCAL_PLANNING, 1).reason, "unavailable");
+    assert_eq!(svc.eligibility(LOCAL_PLANNING, 2).reason, "native_unbound");
+    svc.apply(
+        "profile.archive",
+        json!({"id":LOCAL_PLANNING,"profileVersion":2}),
+    )
+    .unwrap();
+    let bytes = serde_json::to_vec(&(svc, mission)).unwrap();
+    let (svc, mission): (ProfileService, Mission) = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        serde_json::to_value(svc.lead_view(&mission)).unwrap(),
+        expected
+    );
+    assert_eq!(svc.eligibility(LOCAL_PLANNING, 2).reason, "unavailable");
+    assert_eq!(serde_json::to_vec(&(svc, mission)).unwrap(), bytes);
+}
+
+#[test]
+fn an_unverified_pin_has_no_view_and_does_not_prevent_stop() {
+    let svc = ProfileService::default();
+    let draft = Mission::new("m".into(), "objective".into(), "lead".into(), 1).unwrap();
+    assert!(svc.lead_view(&draft).is_none());
+    let mut pin = svc.pin(LOCAL_PLANNING, 1).unwrap();
+    pin.manifest_digest = sha256(b"not a planning snapshot");
+    let mut unknown = pin.clone();
+    unknown.profile_id = "absent".into();
+    for bad in [
+        pin,
+        unknown,
+        svc.pin_supervisor(LOCAL_SUPERVISOR, 1).unwrap(),
+    ] {
+        let mut mission = planning_mission(bad);
+        assert!(svc.lead_view(&mission).is_none());
+        mission
+            .apply_as(Principal::Operator, mission.revision(), Action::Stop)
+            .unwrap();
+        assert_eq!(mission.status(), Status::Stopping);
+    }
+}
