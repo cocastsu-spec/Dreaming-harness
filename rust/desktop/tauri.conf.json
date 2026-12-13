@@ -10,6 +10,9 @@
   },
   "bundle": {
     "active": false,
-    "icon": ["../../assets/dreaming-slp/dreaming-slp.ico", "../../assets/dreaming-slp/icon-192x192.png"]
+    "icon": [
+      "../../assets/dreaming-slp/dreaming-slp.ico",
+      "../../assets/dreaming-slp/icon-192x192.png"
+    ]
   }
 }

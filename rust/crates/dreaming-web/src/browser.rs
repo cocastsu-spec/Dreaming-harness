@@ -166,8 +166,52 @@ fn submit(action: String, body: Option<String>) {
     });
 }
 
+// UI-only panel changes must not replace the composer, read feed.scrollTop,
+// reset selection/IME, or touch the authoritative workspace projection.
+fn update_inspector() -> Option<()> {
+    let shell = element("workspace")?;
+    let toggle = element("toggle-inspector")?;
+    let (visible, markup) = SESSION.with_borrow(|s| {
+        let workspace = s.data.as_ref()?;
+        Some((s.inspect, view::inspector(s, workspace).into_string()))
+    })?;
+    // No server transition on this path, so the private binding cannot change.
+    let draft = input_text("question").map(|e| e.value());
+    if let Some(prev) = element("inspector") {
+        prev.remove();
+    }
+    let value = if visible { "true" } else { "false" };
+    shell.set_attribute("data-inspect", value).ok()?;
+    shell.set_attribute("data-nav", "false").ok()?;
+    toggle.set_attribute("aria-expanded", value).ok()?;
+    if visible {
+        shell.insert_adjacent_html("beforeend", &markup).ok()?;
+        if let (Some(field), Some(question)) = (input_text("question"), draft) {
+            field.set_value(&question);
+        }
+        if let Some(active) = element("inspector")?
+            .query_selector("button[aria-pressed=true]")
+            .ok()?
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+        {
+            let _ = active.focus();
+        }
+    } else {
+        focus("toggle-inspector");
+    }
+    mark("dreaming:dom-commit");
+    Some(())
+}
+
 fn action(name: &str, id: Option<String>) {
     mark("dreaming:handler");
+    let panel_only = SESSION.with_borrow(|s| {
+        !s.menu
+            && (matches!(
+                name,
+                "tasks" | "supervisor" | "profiles" | "router" | "inspect"
+            ) || (name == "dismiss" && s.inspect && !s.nav))
+    });
     match name {
         "refresh" => return submit(name.into(), None),
         "pair" => {
@@ -212,7 +256,10 @@ fn action(name: &str, id: Option<String>) {
             }
             "nav" => s.nav = !s.nav,
             "palette" => s.menu = !s.menu,
-            "inspect" => s.inspect = !s.inspect,
+            "inspect" => {
+                s.inspect = !s.inspect;
+                s.nav = false;
+            }
             "dismiss" => {
                 if s.menu {
                     s.menu = false;
@@ -234,6 +281,9 @@ fn action(name: &str, id: Option<String>) {
             }
             _ => {}
         }),
+    }
+    if panel_only && update_inspector().is_some() {
+        return;
     }
     draw();
     if name == "palette" {

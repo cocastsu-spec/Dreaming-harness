@@ -122,7 +122,7 @@ fn supervisor(s: &Session, w: &Workspace) -> Html {
             article {
                 div.title { strong { (label(&p["conversationId"])) } button data-action=(action) disabled[!s.allowed(action)||(!active && (p["profileAvailable"]!=true || p["pendingCancellation"].as_u64()!=Some(0)))] { @if active { "Turn off" } @else { "Turn on" } } }
                 p.meta { "Source chat · " (label(&p["threadId"])) }
-                p { (label(&p["profile"]["profileId"])) " · " @if active { "Enabled" } @else { "Disabled" } }
+                p { (label(&p["profile"]["profileId"])) @if let Some(v)=p["profile"]["profileVersion"].as_u64(){ " · v" (v) } " · " @if active { "Enabled" } @else { "Disabled" } }
                 @if p["profileAvailable"]==false { p.warning { "The pinned profile is no longer available." } }
                 @if !s.allowed("supervisor.ask") { small { "Private chat is not available on this runtime." } }
                 @if p["pendingCancellation"].as_u64().unwrap_or(0)>0 { p.notice { "Waiting for cancellation" } }
@@ -160,8 +160,21 @@ fn supervisor(s: &Session, w: &Workspace) -> Html {
 fn router(w: &Workspace) -> Html {
     html! {
         h2 { "Cockpit" }
-        @if let Some(r)=&w.router {
-            p { (label(&r["instanceId"])) }
+        @if let Some(r)=w.router.as_ref().filter(|r|r["status"]!="unconfigured") {
+            @if let Some(reported)=r["status"].as_str() {
+                (status(&reported.replace('_'," ")))
+            }
+            @if let Some(instance)=r["instanceId"].as_str(){p { (instance) }}
+            @if r["pin"].is_object() {
+                @let run=&r["pin"];
+                article {
+                    strong { "Active run · " (label(&run["execution"])) }
+                    p { "Requested · " (label(&run["requested"])) }
+                    p { "Effective · " (label(&run["effective"])) }
+                    @if let Some(e)=run["reasoning"].as_str() { p { "Reasoning · " (e) } }
+                    @if let Some(at)=run["observedAt"].as_u64() { small { "Pinned · " (at) " UTC (s)" } }
+                }
+            }
             @if let Some(at)=r["refreshAt"].as_u64(){small { "Next refresh · " (at) " UTC (s)" }}
             @for key in ["catalog","quota","usage"] {
                 @let section=&r[key];
@@ -216,7 +229,7 @@ fn router(w: &Workspace) -> Html {
                     @if let Some(at)=section["observedAt"].as_u64() { small { "Observed · " (at) " UTC (s)" } }
                 }
             }
-        } @else { p { "No router connected. Model availability and quota are unknown." } }
+        } @else { p { "No Cockpit router configured. Model availability and quota are unknown." } }
     }
 }
 fn panel(s: &Session, w: &Workspace) -> Html {
@@ -236,6 +249,17 @@ fn panel(s: &Session, w: &Workspace) -> Html {
         }
     }
 }
+pub(crate) fn inspector(s: &Session, w: &Workspace) -> Html {
+    html! {
+        @if s.inspect {
+            aside #inspector aria-label="Details" {
+                div.title { strong { "Details" } button data-action="inspect" aria-label="Close details" { "×" } }
+                (panel(s,w))
+            }
+        }
+    }
+}
+
 pub fn page(s: &Session) -> Html {
     let Some(w) = &s.data else {
         return connect(s);
@@ -247,7 +271,7 @@ pub fn page(s: &Session) -> Html {
         .find(|p| !p.is_empty())
         .unwrap_or(&w.project_id);
     html! {
-        div.shell data-nav=(s.nav) data-inspect=(s.inspect) {
+        div.shell #workspace data-nav=(s.nav) data-inspect=(s.inspect) {
             nav aria-label="Project and missions" {
                 div.logo { img.mark alt="" src="/brand.png"; "Dreaming" }
                 button.new data-action="new" { span { "+ New mission" } kbd { "Alt N" } }
@@ -270,7 +294,7 @@ pub fn page(s: &Session) -> Html {
                     span.path title=(w.project_path) { (name) }
                     button data-action="refresh" aria-label="Refresh workspace" { "↻" }
                     button data-action="supervisor" { "Supervisor" }
-                    button data-action="inspect" aria-label="Toggle details" { "◫" }
+                    button #toggle-inspector data-action="inspect" aria-label="Toggle details" aria-expanded=(s.inspect) { "◫" }
                 }
                 div.feed #feed {
                     div.column {
@@ -299,12 +323,7 @@ pub fn page(s: &Session) -> Html {
                     p #busy role="status" aria-live="polite" {}
                 }
             }
-            @if s.inspect {
-                aside aria-label="Details" {
-                    div.title { strong { "Details" } button data-action="inspect" aria-label="Close details" { "×" } }
-                    (panel(s,w))
-                }
-            }
+            (inspector(s,w))
             @if s.menu {
                 dialog open aria-label="Mission search" {
                     div.title { strong { "Find a mission" } button data-action="palette" { "Esc" } }

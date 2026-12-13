@@ -421,4 +421,31 @@ mod tests {
         }
         assert!(!html.contains("Launch model"));
     }
+    #[test]
+    fn no_router_does_not_fabricate_telemetry_or_a_run() {
+        let mut s = state();
+        s.panel = Panel::Router;
+        s.inspect = true;
+        s.data.as_mut().unwrap().router = Some(
+            json!({"schemaVersion":1,"source":"cockpit-tools","status":"unconfigured","pin":null}),
+        );
+        let html = s.render();
+        assert!(html.contains("No Cockpit router configured"));
+        assert!(!html.contains("Active run"));
+        assert!(!html.contains("progress"));
+        assert!(!html.contains("<article>"));
+        s.data.as_mut().unwrap().router = Some(
+            json!({"status":"offline","instanceId":"a","pin":{"requested":"X","effective":"Y","execution":"router_api","reasoning":"high","observedAt":30}}),
+        );
+        let html = s.render();
+        for label in [
+            "offline",
+            "Active run",
+            "Requested · X",
+            "Effective · Y",
+            "Pinned · 30",
+        ] {
+            assert!(html.contains(label));
+        }
+    }
 }

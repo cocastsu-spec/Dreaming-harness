@@ -16,4 +16,27 @@ serde_json = "1"
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "=0.4.80"
 js-sys = "=0.3.107"
-web-sys = { version = "=0.3.107", features = ["Crypto","Document","Element","Event","EventTarget","Headers","HtmlElement","HtmlFormElement","HtmlInputElement","HtmlSelectElement","HtmlTextAreaElement","KeyboardEvent","Node","Performance","Request","RequestCache","RequestCredentials","RequestInit","RequestMode","RequestRedirect","Response","Window"] }
+web-sys = { version = "=0.3.107", features = [
+  "Crypto",
+  "Document",
+  "Element",
+  "Event",
+  "EventTarget",
+  "Headers",
+  "HtmlElement",
+  "HtmlFormElement",
+  "HtmlInputElement",
+  "HtmlSelectElement",
+  "HtmlTextAreaElement",
+  "KeyboardEvent",
+  "Node",
+  "Performance",
+  "Request",
+  "RequestCache",
+  "RequestCredentials",
+  "RequestInit",
+  "RequestMode",
+  "RequestRedirect",
+  "Response",
+  "Window",
+] }
