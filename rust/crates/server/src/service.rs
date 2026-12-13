@@ -167,6 +167,12 @@ impl Service {
                     })
                     .collect::<Result<_, Error>>()?;
                 Ok(MissionRow {
+                    supervisor: Some(snapshot.state.advisor.workspace(
+                        OWNER,
+                        &self.id,
+                        &snapshot.state.profiles,
+                        Some(mission),
+                    )?),
                     id: mission.id().to_owned(),
                     objective: mission.objective().to_owned(),
                     lead: mission.lead().to_owned(),
@@ -225,6 +231,7 @@ impl Service {
                 OWNER,
                 &self.id,
                 &snapshot.state.profiles,
+                None,
             )?),
         })
     }
@@ -302,10 +309,27 @@ impl Service {
                     if expected != snap.revision {
                         return Err(Error::Conflict);
                     }
-                    return snap
-                        .state
-                        .advisor
-                        .execute(OWNER, &self.id, &snap.state.profiles, &cmd);
+                    // The paired workspace owns all of its missions. Resolve here
+                    // in the same CAS transaction, never from the payload thread.
+                    // A missing requested mission is not the primary chat.
+                    let mission = cmd
+                        .mission_id
+                        .as_deref()
+                        .map(|id| {
+                            snap.state
+                                .missions
+                                .iter()
+                                .find(|m| m.id() == id)
+                                .ok_or(Error::Rejected("unknown Supervisor scope"))
+                        })
+                        .transpose()?;
+                    return snap.state.advisor.execute(
+                        OWNER,
+                        &self.id,
+                        &snap.state.profiles,
+                        mission,
+                        &cmd,
+                    );
                 }
                 if expected != snap.revision || cmd.mission_id.is_some() || cmd.generation.is_some()
                 {
@@ -348,9 +372,20 @@ impl Service {
                             .profiles
                             .apply(action, cmd.payload.clone())
                             .map_err(decision)?;
-                        snap.state
+                        // Revoke affected profile pins on every chat atomically.
+                        // Unrelated chats keep their own generation and identity.
+                        let state = &mut snap.state;
+                        state
                             .advisor
-                            .narrow(OWNER, &self.id, &snap.state.profiles)?;
+                            .narrow(OWNER, &self.id, &state.profiles, None)?;
+                        for mission in &state.missions {
+                            state.advisor.narrow(
+                                OWNER,
+                                &self.id,
+                                &state.profiles,
+                                Some(mission),
+                            )?;
+                        }
                     }
                     _ => return Err(Error::Rejected("unavailable action")),
                 }

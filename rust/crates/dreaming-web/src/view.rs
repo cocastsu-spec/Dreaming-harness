@@ -186,13 +186,24 @@ fn profiles(s: &Session, w: &Workspace) -> Html {
         p.meta { "Current runs keep their launch configuration. Your selection applies to a new mission only." }
     }
 }
-fn supervisor(s: &Session, w: &Workspace) -> Html {
+fn supervisor(s: &Session) -> Html {
     html! {
         h2 { "Supervisor" }
-        @if let Some(p) = &w.supervisor {
+        @let in_mission = s.supervisor_mission.is_some();
+        @let bound = s.mission().filter(|m|s.supervisor_mission.as_ref()==Some(&m.id));
+        div.scope-tabs role="group" aria-label="Supervisor scope" {
+            button #scope-primary data-action="scope-primary" aria-pressed=(!in_mission) { "Primary chat" }
+            button #scope-mission data-action="scope-mission" aria-pressed=(bound.is_some()) disabled[s.mission().is_none()] { "Current mission" }
+        }
+        @if let Some(m)=bound {
+            p.scope-title { (m.objective) }
+            details.identities { summary { "Mission identifier" } code { (m.id) } }
+        }
+        @if let Some(p) = s.advisor_panel() {
+            @if p["localOnly"]==true { p.meta { "Local attachment only. No live observation, messages or model execution." } }
             @if p["attached"] == false {
                 p.meta { "Source chat · " (label(&p["threadId"])) }
-                p { "No Supervisor attached. This is separate from a mission." }
+                p { @if in_mission { "No Supervisor attached to this mission." } @else { "No Supervisor attached to the primary chat." } }
                 @if s.allowed("supervisor.attach") {
                     form data-action="supervisor.attach" {
                         label for="adviser" { "Supervisor profile" }
@@ -212,15 +223,18 @@ fn supervisor(s: &Session, w: &Workspace) -> Html {
                 p.meta { "Source chat · " (label(&p["threadId"])) }
                 p { (label(&p["profile"]["profileId"])) @if let Some(v)=p["profile"]["profileVersion"].as_u64(){ " · v" (v) } " · " @if active { "Enabled" } @else { "Disabled" } }
                 @if p["profileAvailable"]==false { p.warning { "The pinned profile is no longer available." } }
-                @if !s.allowed("supervisor.ask") { small { "Private chat is not available on this runtime." } }
+                @if !in_mission && p["localOnly"]!=true && !s.allowed("supervisor.ask") { small { "Private chat is not available on this runtime." } }
                 @if p["pendingCancellation"].as_u64().unwrap_or(0)>0 { p.notice { "Waiting for cancellation" } }
+                @if p["localOnly"]!=true {
                 @for grant in p["grants"].as_array().into_iter().flatten() {
                     p { (label(&grant["target"]["agentId"])) " · "
                         @if grant["observe"] == true { "Observe " }
                         @if grant["send"] == true { "Send" }
                     }
                 }
+                }
             }
+            @if p["localOnly"]!=true {
             details {
                 summary { "Activity" }
                 @for event in p["observations"].as_array().into_iter().flatten() {
@@ -232,6 +246,7 @@ fn supervisor(s: &Session, w: &Workspace) -> Html {
                 article { small { (label(&entry["author"])) " · " (label(&entry["state"])) }
                     p { (label(&entry["text"])) } }
             }
+            }
             @if s.private_binding().is_some() {
                 form data-action="supervisor.ask" {
                     label for="question" { "Private question" }
@@ -241,7 +256,7 @@ fn supervisor(s: &Session, w: &Workspace) -> Html {
             }
             }
         } @else {
-            p { "No Supervisor attached to this chat." }
+            p.warning { "This Supervisor scope is unavailable. Refresh or select a chat." }
         }
     }
 }
@@ -331,7 +346,7 @@ fn panel(s: &Session, w: &Workspace) -> Html {
             @match s.panel {
                 Panel::Tasks => { (track(s)) }
                 Panel::Profiles => { (profiles(s,w)) }
-                Panel::Supervisor => { (supervisor(s,w)) }
+                Panel::Supervisor => { (supervisor(s)) }
                 Panel::Router => { (router(w)) }
             }
         }

@@ -65,6 +65,9 @@ pub struct MissionRow {
     pub lead: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_profile: Option<RunProfileView>,
+    /// Local-only advisory channel for this exact Mission, never the primary chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<Value>,
     pub status: String,
     pub generation: u64,
     pub revision: u64,
@@ -191,5 +194,26 @@ mod tests {
             to_value(from_value::<ProfileRow>(p.clone()).unwrap()).unwrap(),
             p
         );
+    }
+
+    #[test]
+    fn mission_advisory_is_optional_and_does_not_replace_primary() {
+        let mut wire = to_value(Workspace {
+            supervisor: Some(json!({"threadId":"primary"})),
+            missions: vec![MissionRow {
+                id: "m%3A".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(wire["missions"][0].get("supervisor").is_none());
+        let prior = from_value::<Workspace>(wire.clone()).unwrap();
+        assert!(prior.missions[0].supervisor.is_none());
+        wire["missions"][0]["supervisor"] =
+            json!({"threadId":"opaque:β","missionId":"m%3A","localOnly":true});
+        let current = from_value::<Workspace>(wire.clone()).unwrap();
+        assert_eq!(to_value(current).unwrap(), wire);
+        assert_eq!(wire["supervisor"]["threadId"], "primary");
     }
 }

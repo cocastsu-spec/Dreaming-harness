@@ -364,3 +364,145 @@ async fn editing_or_archiving_does_not_repin_a_mission_or_grant_native_start() {
     assert_eq!(ended.2["missions"][0]["status"], "stopped");
     assert_eq!(ended.2["missions"][0]["leadProfile"], pin);
 }
+
+fn advisor_command(ws: &Value, id: &str, idx: Option<usize>, action: &str) -> Value {
+    let scope = idx.map_or(ws, |n| &ws["missions"][n]);
+    let pane = &scope["supervisor"];
+    let mut command = json!({
+        "requestId":id,"projectId":ws["projectId"],"expectedRevision":ws["revision"],
+        "generation":pane["generation"].as_u64().unwrap_or(0),
+        "payload":{"threadId":pane["threadId"]},"action":action
+    });
+    if idx.is_some() {
+        command["missionId"] = scope["id"].clone();
+    }
+    if action == "supervisor.attach" {
+        command["payload"]["profileId"] = json!("local-supervisor");
+    }
+    command
+}
+
+async fn two_missions(app: &Router, cookie: &str) -> Value {
+    let ws = request(app, WS, None, cookie, HOST, "").await.2;
+    let first = start(&ws["projectId"]);
+    let mut second = first.clone();
+    let started = post(app, cookie, first).await;
+    assert_eq!(started.0, 200);
+    second["requestId"] = json!("第二 %3A");
+    second["expectedRevision"] = started.2["revision"].clone();
+    let next = post(app, cookie, second).await;
+    assert_eq!(next.0, 200);
+    next.2
+}
+
+#[tokio::test]
+async fn advisory_target_requires_cookie_project_workspace_revision_and_exact_mission() {
+    let (_dir, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let ws = two_missions(&app, &cookie).await;
+    let second = &ws["missions"][1];
+    let attach = advisor_command(&ws, "attach", Some(0), "supervisor.attach");
+    assert_eq!(post(&app, "", attach.clone()).await.0, 401);
+    let forged = [
+        ("projectId", json!("wrong"), 422),
+        ("missionId", json!("unknown"), 422),
+        ("missionId", second["id"].clone(), 422),
+        ("missionId", Value::Null, 422),
+        ("generation", json!(7), 409),
+        ("expectedRevision", json!(1), 409),
+        (
+            "payload",
+            json!({"threadId":ws["supervisor"]["threadId"],"profileId":"local-supervisor"}),
+            422,
+        ),
+    ];
+    for (key, value, code) in forged {
+        let mut request = attach.clone();
+        request[key] = value;
+        assert_eq!(post(&app, &cookie, request).await.0, code);
+    }
+    assert_eq!(request(&app, WS, None, &cookie, HOST, "").await.2, ws);
+    let saved = post(&app, &cookie, attach.clone()).await;
+    assert_eq!(saved.0, 200);
+    assert_eq!(post(&app, &cookie, attach).await.2, saved.2);
+    let stale = advisor_command(&ws, "different", Some(1), "supervisor.attach");
+    assert_eq!(post(&app, &cookie, stale).await.0, 409);
+    let current = &saved.2["missions"][0];
+    assert_eq!(current["supervisor"]["missionId"], current["id"]);
+    assert_eq!(current["supervisor"]["enabled"], true);
+    assert_eq!(current["revision"], ws["missions"][0]["revision"]);
+    assert_eq!(&saved.2["missions"][1], second);
+    assert_eq!(saved.2["supervisor"], ws["supervisor"]);
+}
+
+#[tokio::test]
+async fn three_advisors_keep_separate_identity_through_stop_restart_and_profile_archive() {
+    let (dir, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let mut ws = two_missions(&app, &cookie).await;
+    for (scope, id) in [(None, "main"), (Some(0), "A"), (Some(1), "B")] {
+        let cmd = advisor_command(&ws, id, scope, "supervisor.attach");
+        let saved = post(&app, &cookie, cmd).await;
+        assert_eq!(saved.0, 200);
+        ws = saved.2;
+    }
+    let a = &ws["missions"][0];
+    let b = &ws["missions"][1];
+    let descriptor = |scope: &Value| {
+        scope["supervisor"]["conversationId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let identities = [descriptor(&ws), descriptor(a), descriptor(b)];
+    assert_eq!(
+        identities
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
+    let disable = advisor_command(&ws, "disable", Some(1), "supervisor.disable");
+    let saved = post(&app, &cookie, disable).await;
+    assert_eq!(saved.0, 200);
+    assert_eq!(saved.2["missions"][1]["supervisor"]["enabled"], false);
+    let stop = json!({"action":"stop","requestId":"stop","projectId":ws["projectId"],
+        "missionId":a["id"],"expectedRevision":a["revision"],"generation":a["generation"],"payload":{}});
+    let stopped = post(&app, &cookie, stop).await;
+    assert_eq!(stopped.0, 200);
+    assert_eq!(stopped.2["missions"][0]["status"], "stopped");
+    assert_eq!(stopped.2["missions"][0]["supervisor"], a["supervisor"]);
+    assert_eq!(stopped.2["missions"][1]["status"], "planning");
+    assert_eq!(stopped.2["supervisor"], ws["supervisor"]);
+    drop(app);
+    let service = Service::open(&dir.path().join("data"), &dir.path().join("project")).unwrap();
+    let (app, code) = application(service, dir.path(), 39123).unwrap();
+    assert_eq!(request(&app, WS, None, &cookie, HOST, "").await.0, 401);
+    let cookie = pair(&app, &code).await;
+    let prior = request(&app, WS, None, &cookie, HOST, "").await.2;
+    assert_eq!(prior, stopped.2);
+    let enable = advisor_command(&prior, "resume-B", Some(1), "supervisor.enable");
+    let resumed = post(&app, &cookie, enable).await;
+    assert_eq!(resumed.0, 200);
+    let archive = json!({"requestId":"archive","action":"profile.archive",
+        "projectId":prior["projectId"],"expectedRevision":resumed.2["revision"],
+        "payload":{"id":"local-supervisor","profileVersion":1}});
+    let final_ws = post(&app, &cookie, archive).await;
+    assert_eq!(final_ws.0, 200);
+    for (n, scope) in [
+        &final_ws.2,
+        &final_ws.2["missions"][0],
+        &final_ws.2["missions"][1],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let panel = &scope["supervisor"];
+        assert_eq!(descriptor(scope), identities[n]);
+        assert_eq!(panel["enabled"], false);
+        assert_eq!(panel["profileAvailable"], false);
+        for key in ["ceiling", "grants", "observations", "history"] {
+            assert_eq!(panel[key], json!([]));
+        }
+    }
+}

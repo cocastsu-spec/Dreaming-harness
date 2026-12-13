@@ -226,6 +226,80 @@ def unobscured(target):
     }"""), "Target center covered by an overlay"
 
 
+def current_conversation(page, state):
+    pane = page.locator("#inspector article")
+    expect(pane).to_have_count(1)
+    expect(pane).to_contain_text(state)
+    expect(page.locator("#question")).to_have_count(0)
+    expect(page.locator("#inspector")).to_contain_text("No live observation")
+    key = pane.locator(".title strong").text_content()
+    assert key and key != "Unknown"
+    return key
+
+
+def attach_mission(page, args, objective, profile):
+    page.locator("#scope-mission").click()
+    expect(page.locator("#scope-mission")).to_be_focused()
+    expect(page.locator(".scope-title")).to_have_text(objective)
+    page.locator("#adviser").select_option(profile)
+    page.get_by_role("button", name="Attach Supervisor").click()
+    attached = current_conversation(page, "Enabled")
+    expect(page.locator("aside article")).to_contain_text(profile)
+    page.get_by_role("button", name="Turn off").click()
+    assert current_conversation(page, "Disabled") == attached
+    page.get_by_role("button", name="Turn on").click()
+    assert current_conversation(page, "Enabled") == attached
+    if profile == "local-supervisor":
+        expect(page.locator("main .status").first).to_have_text("planning")
+        page.screenshot(path=args.out / "mission-advisor.png")
+    return attached
+
+
+def switch_mission(page, objective, primary):
+    page.locator("nav .row").filter(has_text=objective).click()
+    expect(page.locator("main .objective")).to_have_text(objective)
+    page.locator('header [data-action="supervisor"]').click()
+    expect(page.locator("#scope-primary")).to_have_attribute("aria-pressed", "true")
+    assert current_conversation(page, "Enabled") == primary
+    expect(page.locator("main .status").first).to_have_text("stopped")
+
+
+def second_advisor(page, args, objective, second, primary, first):
+    page.set_viewport_size({"width": 1440, "height": 900})
+    switch_mission(page, objective, primary)
+    page.locator("#scope-mission").click()
+    assert current_conversation(page, "Enabled") == first
+    # Give only the second attachment a disposable local profile.
+    page.locator('aside [data-action="profiles"]').click()
+    page.locator("aside article").filter(has_text="Local advisory (no native execution)").get_by_text("Duplicate", exact=True).click()
+    modal = page.locator("#profile-editor")
+    modal.locator("#new-id").fill("qa-advisor")
+    modal.locator("#profile-name").fill("Backup adviser")
+    modal.locator('button[type="submit"]').click()
+    row = page.locator("aside article").filter(has_text="Backup adviser")
+    expect(row).to_contain_text("v1")
+    switch_mission(page, second, primary)
+    other = attach_mission(page, args, second, "qa-advisor")
+    assert len({primary, first, other}) == 3
+    expect(page.locator("main .status").first).to_have_text("stopped")
+    page.locator('aside [data-action="profiles"]').click()
+    row.get_by_text("Archive", exact=True).click()
+    modal.locator('button[type="submit"]').click()
+    expect(row).to_have_count(0)
+    page.locator('aside [data-action="supervisor"]').click()
+    assert current_conversation(page, "Disabled") == other
+    expect(page.get_by_role("button", name="Turn on")).to_be_disabled()
+    expect(page.locator("aside article")).to_contain_text("no longer available")
+    page.set_viewport_size({"width": 390, "height": 844})
+    for target in ("#scope-mission", "#scope-primary"):
+        unobscured(page.locator(target))
+    assert page.locator(".detail").evaluate("(e) => e.scrollWidth <= e.clientWidth")
+    page.screenshot(path=args.out / "mission-revoked-narrow.png")
+    page.locator("#scope-primary").click()
+    assert current_conversation(page, "Enabled") == primary
+    return other
+
+
 def keyboard(page, args, objective):
     # Add a second real persisted mission. Never mutate a test snapshot in JS.
     page.locator('header [data-action="supervisor"]').click()
@@ -279,6 +353,7 @@ def keyboard(page, args, objective):
     expect(page.locator("#objective")).to_be_focused()
     expect(page.locator("#inspector")).to_have_count(0)
     unobscured(page.locator("#objective"))
+    return second
 
 
 def check(args, browser, root):
@@ -357,6 +432,9 @@ def check(args, browser, root):
                     assert toggle.evaluate("(el) => el.offsetHeight <= 40 && el.scrollWidth <= el.clientWidth")
                     if width==390:
                         page.screenshot(path=args.out / "advisory-narrow.png")
+            if args.mission_advisor:
+                expect(page.locator("#scope-mission")).to_be_disabled()
+                primary_chat = current_conversation(page, "Enabled")
             steps.append("primary chat: attach → disable → re-enable; no mission or fabricated messages")
         page.locator('aside [data-action="inspect"]').click()
         expect(page.locator("#objective")).to_have_value(objective)
@@ -371,6 +449,13 @@ def check(args, browser, root):
         expect(page.locator("main .objective")).to_have_text(objective)
         expect(page.locator("main .status").first).to_have_text("planning")
         page.screenshot(path=args.out / "planning.png")
+        if args.mission_advisor:
+            page.locator('header [data-action="supervisor"]').click()
+            assert current_conversation(page, "Enabled") == primary_chat
+            first_chat = attach_mission(page, args, objective, "local-supervisor")
+            assert first_chat != primary_chat
+            page.locator('aside [data-action="inspect"]').click()
+            steps.append("primary and planning Mission use distinct local Supervisor conversations; toggling does not stop the Mission")
         page.keyboard.press("Alt+n")
         expect(page.locator("#objective")).to_be_focused()
         page.keyboard.press("Control+k")
@@ -430,9 +515,27 @@ def check(args, browser, root):
             expect(page.locator("#question")).to_have_count(0)
             steps.append("restart restored local advisory attachment without native chat")
         if args.keyboard:
-            keyboard(page, args, objective)
+            second = keyboard(page, args, objective)
+            if args.mission_advisor:
+                other_chat = second_advisor(page, args, objective, second, primary_chat, first_chat)
+                steps.append("Stop preserved first advisory; attaching to second stopped Mission and archiving its profile disables only that attachment")
             steps.append("modal search preserves selection; two persisted missions, arrow wrap and filtered Enter at narrow width")
     page.context.close()
+    if args.mission_advisor:
+        page = browser.new_page(viewport={"width":1440,"height":900}, color_scheme="dark")
+        page.on("pageerror", lambda exc: failures.append(exc.name))
+        with service(args, root) as (origin, code):
+            connect(page, origin, code)
+            expect(page.locator("nav .row")).to_have_count(2)
+            for mission, expected, state in ((second, other_chat, "Disabled"), (objective, first_chat, "Enabled")):
+                switch_mission(page, mission, primary_chat)
+                page.locator("#scope-mission").click()
+                expect(page.locator(".scope-title")).to_have_text(mission)
+                assert current_conversation(page, state) == expected
+                if state == "Disabled":
+                    expect(page.get_by_role("button", name="Turn on")).to_be_disabled()
+            steps.append("fresh browser and second service restart preserve primary and both Mission IDs, distinct controls and profile revocation")
+        page.context.close()
     assert not failures, failures
     return steps
 
@@ -441,6 +544,7 @@ def options():
     parser = argparse.ArgumentParser()
     for key in ("server", "dist", "chromium", "out"):
         parser.add_argument("--" + key, type=lambda s: Path(s).resolve(), required=True)
+    parser.add_argument("--mission-advisor", action="store_true", help="Require primary + two Mission Supervisor scopes")
     parser.add_argument("--eligibility", action="store_true", help="Require paired eligibility and Lead pins")
     parser.add_argument("--keyboard", action="store_true", help="Require keyboard palette and focus return")
     parser.add_argument("--profiles", action="store_true", help="Require authenticated profile editor")
@@ -449,6 +553,8 @@ def options():
     parser.add_argument("--revision", required=True)
     parser.add_argument("--profile", choices=["debug", "release"], required=True)
     args = parser.parse_args()
+    if args.mission_advisor and not (args.profiles and args.advisor and args.keyboard):
+        parser.error("--mission-advisor requires --profiles --advisor --keyboard")
     if args.eligibility and not args.profiles:
         parser.error("--eligibility requires --profiles")
     args.out.mkdir(parents=True, exist_ok=False)
@@ -463,7 +569,7 @@ def main():
                                     args=["--disable-background-networking"], env=isolated(root))
         try:
             steps = check(args, browser, root)
-            record = {"requirements": ["D02", "D19", "D22"] + (["D03"] if args.eligibility else []), "spec": "2026-12-13",
+            record = {"requirements": ["D02", "D19", "D22"] + (["D03"] if args.eligibility else []) + (["D10"] if args.mission_advisor else []), "spec": "2026-12-13",
                       "candidate": args.revision, "profile": args.profile, "os": platform.platform(),
                       "browser": browser.version, "serverSha256": digest(args.server),
                       "wasmSha256": digest(args.dist / "dreaming_web_bg.wasm"),

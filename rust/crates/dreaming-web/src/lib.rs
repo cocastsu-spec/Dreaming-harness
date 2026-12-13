@@ -21,6 +21,9 @@ pub struct Session {
     pub data: Option<Workspace>,
     pub selected: Option<String>,
     pub profile: Option<String>,
+    /// None is an explicit primary-chat selection. Never silently substitute a
+    /// different Mission when a bound readback no longer matches.
+    pub supervisor_mission: Option<String>,
     pub panel: Panel,
     pub notice: Option<String>,
     pub paired: bool,
@@ -57,9 +60,41 @@ impl Session {
         }
     }
 
+    pub fn advisor_panel(&self) -> Option<&Value> {
+        let w = self.data.as_ref()?;
+        match &self.supervisor_mission {
+            None => w.supervisor.as_ref().filter(|p| p["missionId"].is_null()),
+            Some(id) => {
+                let m = self.mission().filter(|m| &m.id == id)?;
+                let panel = m.supervisor.as_ref()?;
+                let thread = panel["threadId"].as_str()?;
+                if panel["missionId"].as_str() != Some(id)
+                    || panel["localOnly"] != true
+                    || thread.trim().is_empty()
+                    || w.supervisor
+                        .as_ref()
+                        .is_some_and(|p| p["threadId"] == thread)
+                    || w.missions.iter().any(|other| {
+                        other.id != *id
+                            && other
+                                .supervisor
+                                .as_ref()
+                                .is_some_and(|p| p["threadId"] == thread)
+                    })
+                {
+                    return None;
+                }
+                Some(panel)
+            }
+        }
+    }
+
     /// Do not carry text across permissions, source chats or supervisor generations.
     pub fn private_binding(&self) -> Option<(String, String, u64)> {
-        let p = self.data.as_ref()?.supervisor.as_ref()?;
+        let p = self.advisor_panel()?;
+        if self.supervisor_mission.is_some() || p["localOnly"] == true {
+            return None;
+        }
         if p["enabled"] != true
             || p["pendingCancellation"].as_u64()? != 0
             || !self.allowed("supervisor.ask")
@@ -158,9 +193,7 @@ impl Session {
 
     pub fn supervisor_profiles(&self) -> impl Iterator<Item = &ProfileRow> {
         let eligible = self
-            .data
-            .as_ref()
-            .and_then(|w| w.supervisor.as_ref())
+            .advisor_panel()
             .and_then(|p| p["availableProfileIds"].as_array());
         self.data
             .iter()
@@ -212,7 +245,8 @@ impl Session {
                 command.expected_revision = Some(m.revision);
             }
             "supervisor.attach" => {
-                let pane = workspace.supervisor.as_ref().ok_or("No chat selected.")?;
+                let pane = self.advisor_panel().ok_or("No chat selected.")?;
+                command.mission_id = self.supervisor_mission.clone();
                 if pane["attached"] != false {
                     return Err("Another Supervisor is already attached.");
                 }
@@ -225,10 +259,11 @@ impl Session {
                 command.payload = json!({"threadId":thread,"profileId":profile.id});
             }
             "supervisor.ask" | "supervisor.enable" | "supervisor.disable" => {
-                let pane = workspace
-                    .supervisor
-                    .as_ref()
-                    .ok_or("No supervisor is attached.")?;
+                let pane = self.advisor_panel().ok_or("No supervisor is attached.")?;
+                if pane["attached"] == false {
+                    return Err("No supervisor is attached.");
+                }
+                command.mission_id = self.supervisor_mission.clone();
                 let thread = pane["threadId"].as_str().ok_or("No thread grant.")?;
                 command.generation =
                     Some(pane["generation"].as_u64().ok_or("Missing generation.")?);
@@ -652,5 +687,84 @@ mod tests {
         assert!(html.contains("&amp;digest") && !html.contains("lead@1 · v9"));
         assert!(html.contains("No provider, tool grants or prompt delivery"));
         assert!(s.command("r".into(), "stop", "").is_ok());
+    }
+
+    #[test]
+    fn mission_advisor_uses_its_own_binding_and_never_falls_back() {
+        let mut s = state();
+        s.panel = Panel::Supervisor;
+        s.inspect = true;
+        let w = s.data.as_mut().unwrap();
+        w.capabilities.extend(
+            [
+                "supervisor.attach",
+                "supervisor.enable",
+                "supervisor.disable",
+                "supervisor.ask",
+            ]
+            .map(String::from),
+        );
+        w.profiles.push(ProfileRow {
+            id: "local-advice".into(),
+            role: "supervisor".into(),
+            ..Default::default()
+        });
+        w.supervisor = Some(
+            json!({"attached":true,"threadId":"primary","conversationId":"private-primary","enabled":true,"pendingCancellation":0,"generation":7}),
+        );
+        let id = w.missions[0].id.clone();
+        w.missions[0].supervisor = Some(
+            json!({"missionId":id,"threadId":"opaque%3Aβ","localOnly":true,"attached":false,"availableProfileIds":["local-advice"]}),
+        );
+        assert!(s.private_binding().is_some());
+        assert!(s
+            .command("p".into(), "supervisor.disable", "")
+            .unwrap()
+            .mission_id
+            .is_none());
+        s.supervisor_mission = Some(id.clone());
+        let c = s
+            .command("a".into(), "supervisor.attach", "local-advice")
+            .unwrap();
+        assert_eq!(c.mission_id.as_ref(), Some(&id));
+        assert_eq!((c.expected_revision, c.generation), (Some(12), Some(0)));
+        assert_eq!(
+            c.payload,
+            json!({"threadId":"opaque%3Aβ","profileId":"local-advice"})
+        );
+        assert!(!s.render().contains("private-primary"));
+        let active = json!({"missionId":id,"threadId":"opaque%3Aβ","localOnly":true,"attached":true,"enabled":true,
+            "conversationId":"mission-advice","generation":11,"pendingCancellation":0,"profileAvailable":true});
+        s.data.as_mut().unwrap().missions[0].supervisor = Some(active.clone());
+        assert!(s.private_binding().is_none());
+        assert!(s
+            .command("p".into(), "supervisor.ask", "Not a provider")
+            .is_err());
+        let c = s.command("d".into(), "supervisor.disable", "").unwrap();
+        assert_eq!(c.mission_id.as_ref(), Some(&id));
+        assert_eq!((c.expected_revision, c.generation), (Some(12), Some(11)));
+        assert_eq!(c.payload, json!({"threadId":"opaque%3Aβ"}));
+        assert_eq!(
+            s.command("s".into(), "stop", "").unwrap().generation,
+            Some(4)
+        );
+        for (key, value) in [
+            ("missionId", json!("other")),
+            ("threadId", json!("primary")),
+            ("localOnly", json!(false)),
+        ] {
+            let mut wrong = active.clone();
+            wrong[key] = value;
+            s.data.as_mut().unwrap().missions[0].supervisor = Some(wrong);
+            assert!(s.command("d".into(), "supervisor.disable", "").is_err());
+            assert!(!s.render().contains("mission-advice"));
+            assert!(!s.render().contains("private-primary"));
+        }
+        let mut next = s.data.clone().unwrap();
+        next.missions[0].id = "new".into();
+        next.revision += 1;
+        assert!(s.receive(next));
+        assert!(s.advisor_panel().is_none());
+        assert!(s.command("d".into(), "supervisor.disable", "").is_err());
     }
 }
