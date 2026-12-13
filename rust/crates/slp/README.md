@@ -91,3 +91,23 @@ review additionally requires a complete set of per-task criterion checks rerun
 on the staged artifact. Preserve them across recovery and recheck at completion.
 Mission::apply remains the core deterministic transition for already validated
 events, not a public API route. Tests of these types are contract evidence only.
+
+### D08/D09 Git readback
+
+The host supplies the trusted absolute Git binary and canonical registered
+repository/worktree paths plus actor, intent, Mission and current generation.
+Use Checkout::capture for an exact task or independent review checkout and
+Checkout::staging for a nonempty authoritative map of all accepted heads.
+Retain patches privately. No arbitrary commands or ref expressions are accepted.
+The patch format, 8 MiB cap and ordered v1 manifest mirror SlpGitArtifact.ts.
+The scoped receipt additionally binds parent IDs, checkout, identity and inputs.
+Only registered clean worktrees qualify; ignored files are not evidence. Sparse,
+submodule or filter-dependent checkouts are unsupported. The broker never
+commits, merges, stashes, checks out, removes or cleans the supplied repository.
+
+This is a bounded observation before/after readback, not a Git transaction lock.
+Require a trusted local repository with a separately enforced exclusive lease
+covering worktree, metadata and refs through admission. If that is unavailable,
+fail closed rather than claiming R1 live ref fencing. Run on a blocking worker
+outside the database transaction. The domain still requires current independent
+verification and per-task check receipts on the integrated candidate.
