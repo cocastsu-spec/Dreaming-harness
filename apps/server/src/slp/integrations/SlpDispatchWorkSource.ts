@@ -49,6 +49,8 @@ import { makeSlpNativeSendGate, SlpNativeSendGate } from "./SlpNativeSendGate.ts
 import { makeSlpGitArtifactCapture, makeSlpIntegrationGitVerifier } from "./SlpGitArtifact.ts";
 import { makeSlpNativeRecoveryObserver, makeSlpRestart } from "./SlpRestart.ts";
 import { makeSlpAssignmentPreparation } from "./SlpAssignmentPreparation.ts";
+import { makeSlpMissionOrchestration } from "./SlpMissionOrchestration.ts";
+import { makeSlpStageProducer } from "./SlpStageProducer.ts";
 import {
   makeSlpT3AdmissionBridge,
   type SlpAdmissionBridge,
@@ -496,6 +498,22 @@ export const layer = Layer.effectContext(
         ),
     );
     yield* restart.startup(recovered, runbox, observe, environmentId);
+    const prepareAssignment = yield* makeSlpAssignmentPreparation(
+      accountManagement, reservations, runbox, git, environmentId, hostResources.read, runbox.readAvailableDiskMiB,
+    );
+    const rolePreparation = Object.assign(prepareAssignment.role, {
+      retire: makeRoleRetirement(sql, gate, runbox, environmentId),
+      selectProfile: prepareAssignment.selectProfile,
+    });
+    const store = makeSlpIntentStore(sql, { serverEpoch, bindings });
+    const outbox = yield* EffectOutboxV2;
+    const verifyReviewHead: NonNullable<Parameters<typeof makeSlpCommandUow>[11]> =
+      (input) => runbox.verifyReviewHead({ ...input, environmentId });
+    const stage = makeSlpStageProducer(sql, gate, verifyReviewHead, store, bindings);
+    const orchestration = makeSlpMissionOrchestration(
+      sql, store, bindings, gate, reservations, rolePreparation, environmentId, outbox.notifyAvailable(), stage,
+    );
+    yield* orchestration.scanPending;
     // The existing server scope owns the heartbeat. Idle logical roles retain their workspace without a model turn.
     yield* Effect.gen(function* () {
       yield* accountManagement.renewBoundLeases();
@@ -503,8 +521,10 @@ export const layer = Layer.effectContext(
         projectId: string;
         missionId: string;
       }>`SELECT DISTINCT project_id AS projectId,mission_id AS missionId FROM slp_turn_slots WHERE state<>'RELEASED'`;
-      for (const scope of scopes)
-        yield* gate.withMission(scope.projectId, scope.missionId, gate.slots.reconcile(scope));
+      for (const scope of scopes) {
+        const released = yield* gate.withMission(scope.projectId, scope.missionId, gate.slots.reconcile(scope));
+        yield* orchestration.onSlotsReleased(scope, released);
+      }
     }).pipe(
       Effect.catchCause((cause) => Effect.logWarning("SLP runtime maintenance failed", cause)),
       Effect.andThen(
@@ -512,21 +532,11 @@ export const layer = Layer.effectContext(
           Effect.catchCause((cause) => Effect.logWarning("SLP lifecycle reconciliation is pending", cause)),
         ),
       ),
+      Effect.andThen(orchestration.scanPending),
       Effect.delay("15 seconds"),
       Effect.forever,
       Effect.forkScoped,
     );
-    const prepareAssignment = yield* makeSlpAssignmentPreparation(
-      accountManagement,
-      reservations,
-      runbox,
-      git,
-      environmentId,
-      hostResources.read,
-      runbox.readAvailableDiskMiB,
-    );
-    const store = makeSlpIntentStore(sql, { serverEpoch, bindings });
-    const outbox = yield* EffectOutboxV2;
     const launches = yield* ThreadLaunchService;
     const bridge = makeSlpT3AdmissionBridge(
       yield* WorkflowAgents,
@@ -602,15 +612,9 @@ export const layer = Layer.effectContext(
     );
     const captureArtifact = yield* makeSlpGitArtifactCapture;
     const verifyGit = yield* makeSlpIntegrationGitVerifier;
-    return Context.make(SlpDispatchWorkSource, source).pipe(
+    return Context.make(SlpDispatchWorkSource, orchestration.schedule(source)).pipe(
       Context.add(SlpNativeSendGate, gate),
-      Context.add(
-        SlpRolePreparation,
-        Object.assign(prepareAssignment.role, {
-          retire: makeRoleRetirement(sql, gate, runbox, environmentId),
-          selectProfile: prepareAssignment.selectProfile,
-        }),
-      ),
+      Context.add(SlpRolePreparation, rolePreparation),
       Context.add(SlpAccountAuthority, accountManagement),
       Context.add(SlpResourceReservations, reservations),
       Context.add(SlpRunbox, runbox),
@@ -628,13 +632,11 @@ export const layer = Layer.effectContext(
           makeSlpPreparedAssignmentResolver(runbox, makeSlpAccountGrants(sql), environmentId),
           prepareAssignment,
           reconcileStop,
-          (input) => runbox.verifyReviewHead({ ...input, environmentId }),
+          verifyReviewHead,
           {
+            ...orchestration.extensions,
             refreshRecovery: (target) => restart.refresh(target, environmentId, runbox, observe)
               .pipe(Effect.mapError(() => new SlpCommandError({ code: "STALE_EVIDENCE" }))),
-            planResponse: gate.responses.plan,
-            execute: () => Effect.fail(new SlpCommandError({ code: "RESOURCE_UNAVAILABLE" })),
-            read: () => Effect.succeed({}),
           },
           (id) =>
             registry.listInstances.pipe(

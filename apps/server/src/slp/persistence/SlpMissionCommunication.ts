@@ -110,6 +110,12 @@ export function makeSlpMissionCommunication(sql: SqlClient, integration?: SlpInt
       );
     }
     if (action === "slp.task.handback" || action === "slp.review.record") {
+      if (action === "slp.task.handback") {
+        const [submitted] = yield* sql`SELECT 1 FROM slp_mission_review_attempts
+          WHERE project_id=${target.projectId} AND mission_id=${target.missionId} AND task_id=${target.taskId}
+            AND attempt_id=${target.attemptId} AND json_extract(handback_json,'$.handbackId')=${operationId}`;
+        if (!submitted) return;
+      }
       yield* queueRole(
         target,
         operationId,
