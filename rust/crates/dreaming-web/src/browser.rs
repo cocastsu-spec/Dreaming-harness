@@ -1,3 +1,4 @@
+mod editor_dom;
 use super::*;
 use std::cell::{Cell, RefCell};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
@@ -161,7 +162,17 @@ fn submit(action: String, body: Option<String>) {
                 if let Some(input)=input_text("question"){input.set_value("");}
             }
         });
-        draw();
+        let problem = SESSION.with_borrow(|s| s.notice.clone().filter(|_| s.paired));
+        if let Some(message) = problem
+            .filter(|_| action.starts_with("profile.") && element("profile-editor").is_some())
+        {
+            editor_dom::report(&message);
+            if let Some(busy) = element("busy") {
+                busy.set_text_content(None);
+            }
+        } else {
+            draw();
+        }
         mark("dreaming:readback-dom");
     });
 }
@@ -214,6 +225,21 @@ fn action(name: &str, id: Option<String>) {
     });
     match name {
         "refresh" => return submit(name.into(), None),
+        "close-editor" => return editor_dom::close(),
+        "add-grant" | "add-skill" => {
+            let (list, markup) = if name == "add-grant" {
+                ("grant-items", editor::grant(&Value::Null))
+            } else {
+                ("skill-items", editor::skill(&Value::Null))
+            };
+            if let Some(items) = element(list) {
+                let _ = items.insert_adjacent_html("beforeend", &markup.into_string());
+            }
+            return;
+        }
+        "profile.create" | "profile.edit" | "profile.archive" | "profile.duplicate" => {
+            return editor_dom::open(name, id.as_deref().unwrap_or_default());
+        }
         "pair" => {
             if let Some(e) = element("token").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
                 let token = e.value();
@@ -316,7 +342,13 @@ pub fn mount() -> Result<(), JsValue> {
         if let Ok(Some(button)) = target.closest("button[data-action]") {
             if let Some(name) = button.get_attribute("data-action") {
                 ev.prevent_default();
-                action(&name, button.get_attribute("data-id"));
+                if name == "remove-entry" {
+                    if let Ok(Some(row)) = button.closest("fieldset") {
+                        row.remove();
+                    }
+                } else {
+                    action(&name, button.get_attribute("data-id"));
+                }
             }
         }
     })?;
@@ -327,7 +359,11 @@ pub fn mount() -> Result<(), JsValue> {
             .and_then(|e| e.dyn_into::<Element>().ok())
             .and_then(|e| e.get_attribute("data-action"))
         {
-            action(&name, None);
+            if name.starts_with("profile.") {
+                editor_dom::save(&name);
+            } else {
+                action(&name, None);
+            }
         }
     })?;
     on("change", |ev| {
@@ -340,6 +376,14 @@ pub fn mount() -> Result<(), JsValue> {
         }
     })?;
     on("input", |ev| {
+        if let Some(prompt) = ev
+            .target()
+            .and_then(|e| e.dyn_into::<HtmlTextAreaElement>().ok())
+            .filter(|e| e.id() == "profile-prompt")
+        {
+            let _ = prompt.set_attribute("data-edited", "true");
+            return;
+        }
         if let Some(input) = ev
             .target()
             .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
@@ -367,6 +411,13 @@ pub fn mount() -> Result<(), JsValue> {
             return;
         };
         if key.is_composing() || key.repeat() || !SESSION.with_borrow(|s| s.paired) {
+            return;
+        }
+        if element("profile-editor").is_some() {
+            if key.key() == "Escape" {
+                ev.prevent_default();
+                editor_dom::close();
+            }
             return;
         }
         let name = match key.key().as_str() {
