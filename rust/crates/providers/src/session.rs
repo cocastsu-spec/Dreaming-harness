@@ -1,4 +1,6 @@
+mod launch;
 use crate::{protocol, valid, Binding, Dispatch, Provider, ProviderError as Error, SendPermit};
+pub use launch::{LaunchInput, PreparedTurn};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -43,6 +45,10 @@ pub struct ProviderSession {
     phase: Phase,
     turn_id: Option<String>,
     approvals: Vec<Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch: Option<launch::LaunchPin>,
+    #[serde(default)]
+    handoff_attempted: bool,
 }
 
 impl ProviderSession {
@@ -56,17 +62,19 @@ impl ProviderSession {
         permit: &SendPermit,
     ) -> Result<(Self, Dispatch), Error> {
         let frame = crate::dispatch(kind, intent_id, generation, payload, permit)?;
-        Ok((
-            Self {
-                binding: permit.binding.clone(),
-                intent_id: intent_id.to_owned(),
-                generation,
-                phase: Phase::Starting,
-                turn_id: None,
-                approvals: vec![],
-            },
-            frame,
-        ))
+        Ok((Self::starting(permit), frame))
+    }
+    fn starting(permit: &SendPermit) -> Self {
+        Self {
+            binding: permit.binding.clone(),
+            intent_id: permit.intent_id.clone(),
+            generation: permit.generation,
+            phase: Phase::Starting,
+            turn_id: None,
+            approvals: vec![],
+            launch: None,
+            handoff_attempted: false,
+        }
     }
 
     pub fn phase(&self) -> &Phase {

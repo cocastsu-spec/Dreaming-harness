@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// A selection taken from an already claimed, server-owned launch. Not a request DTO.
+#[derive(Clone, Eq, PartialEq)]
 pub struct SendPermit {
     pub intent_id: String,
     pub generation: u64,
@@ -61,16 +62,12 @@ pub(crate) fn pinned_digest(s: &str) -> bool {
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
-/// Translate an admitted lead intent to a native continuation on its bound thread.
-/// Caller MUST take `payload` unchanged from the authoritative outbox, not from a client.
-/// No command string is parsed, and absent/unknown provider capabilities are not emulated.
-pub fn dispatch(
-    kind: &str,
+pub(crate) fn validate(
     intent_id: &str,
     generation: u64,
     payload: &Value,
     permit: &SendPermit,
-) -> Result<Dispatch, Error> {
+) -> Result<(), Error> {
     if !valid(intent_id)
         || !valid(&permit.actor)
         || !valid(&permit.mission_id)
@@ -86,6 +83,22 @@ pub fn dispatch(
     {
         return Err(Error::Stale);
     }
+    Ok(())
+}
+
+/// Low-level projection for an already populated context; never a replacement
+/// for begin_with_context on a new, resumed or reset native session.
+/// Translate an admitted lead intent to a native continuation on its bound thread.
+/// Caller MUST take `payload` unchanged from the authoritative outbox, not from a client.
+/// No command string is parsed, and absent/unknown provider capabilities are not emulated.
+pub fn dispatch(
+    kind: &str,
+    intent_id: &str,
+    generation: u64,
+    payload: &Value,
+    permit: &SendPermit,
+) -> Result<Dispatch, Error> {
+    validate(intent_id, generation, payload, permit)?;
     if kind != "lead.plan" {
         return Err(Error::Unsupported);
     }
