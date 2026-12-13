@@ -177,7 +177,7 @@ function EnvironmentPanel({
       return (
         <>
           <p>
-            <T>Provider skills are listed separately from Mission skill pins.</T>
+            <T>Provider skills are listed below. Mission skill pins are unavailable.</T>
           </p>
           {!providers?.length && (
             <p>
@@ -198,7 +198,7 @@ function EnvironmentPanel({
                   {provider.skills.map((skill) => (
                     <li key={skill.path}>
                       {skill.displayName ?? skill.name} ·{" "}
-                      {skill.enabled ? <T>Enabled</T> : <T>Disabled</T>}
+                      {skill.enabled ? <T>Enabled in provider</T> : <T>Disabled in provider</T>}
                       <p className="text-muted-foreground">
                         {skill.shortDescription ?? skill.description}
                       </p>

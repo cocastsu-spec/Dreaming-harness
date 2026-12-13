@@ -32,6 +32,7 @@ const valid = Schema.is(SlpId);
 function participation(snapshot: SlpMissionReadback, scope: Scope, taskId: string) {
   const { mission, tasks, attempts } = snapshot;
   if (
+    snapshot.authority !== undefined ||
     mission.projectId !== scope.projectId ||
     mission.missionId !== scope.missionId ||
     tasks.length !== 1 ||

@@ -1,4 +1,5 @@
 import type {
+  EnvironmentId,
   SlpMissionReadback,
   SlpMissionGraph,
   SlpOperationReceipt,
@@ -8,6 +9,7 @@ import { T, useMessages } from "gt-react";
 
 import { LeadReview, type LeadReviewAccess } from "./LeadReview";
 import { TaskPlanning, type TaskPlanningAccess } from "./TaskPlanning";
+import { MissionDiff } from "./MissionDiff";
 import { TaskStop, type TaskStopAccess } from "./TaskStop";
 import { workspaceLabels } from "./WorkspaceNavigation";
 
@@ -141,6 +143,7 @@ export function MissionDetails({
   view,
   receipt,
   stop,
+  diffAccess,
   lead,
 }: {
   snapshot: SlpMissionReadback;
@@ -148,6 +151,9 @@ export function MissionDetails({
   receipt: SlpOperationReceipt | null;
   stop?: (TaskStopAccess & TaskPlanningAccess) | null;
   lead?: LeadReviewAccess | null;
+  diffAccess?:
+    | { environmentId: EnvironmentId; principalId: string; connection: string }
+    | undefined;
 }) {
   const messages = useMessages();
   const { mission, graph, attempts, tasks, completion, completionDrain, outputManifest } = snapshot;
@@ -213,6 +219,7 @@ export function MissionDetails({
           </div>
         ))}
       {view === "Tasks" &&
+        !snapshot.authority &&
         stop &&
         (mission.status === "DRAFT" || mission.status === "RUNNING") &&
         (graph ? eligible.length > 0 : tasks.length === 0 && attempts.length === 0) && (
@@ -228,6 +235,7 @@ export function MissionDetails({
         ) : (
           <ul className="grid gap-2">
             {tasks.map((task) => {
+              const runtime = snapshot.runtime?.tasks.find((item) => item.taskId === task.taskId);
               const contract = graph?.tasks.find((item) => item.taskId === task.taskId);
               const attempt = current.find(
                 (item) => item.taskId === task.taskId && item.attemptId === task.currentAttemptId,
@@ -236,11 +244,22 @@ export function MissionDetails({
                 <li key={task.taskId}>
                   <details className="rounded-md border border-border p-3">
                     <summary className="cursor-pointer font-medium">
-                      {task.taskId} · {task.status}
+                      {task.taskId} · {runtime?.status ?? task.status}
                     </summary>
                     <p>
                       <T>Current attempt</T> · {task.currentAttemptId}
                     </p>
+                    {runtime?.waitingReason && (
+                      <p>
+                        <T>Waiting</T> · {runtime.waitingReason}
+                      </p>
+                    )}
+                    {runtime?.updatedAt && (
+                      <p>
+                        <T>Updated</T> ·{" "}
+                        <time dateTime={runtime.updatedAt}>{runtime.updatedAt}</time>
+                      </p>
+                    )}
                     {contract && (
                       <p>
                         <T>Criteria</T> · {contract.criteriaIds.join(", ")}
@@ -291,7 +310,7 @@ export function MissionDetails({
           {created && (
             <details className="rounded-md border border-border p-3">
               <summary className="cursor-pointer">
-                <T>Draft creation receipt</T> · {created.operationId}
+                <T>Mission creation receipt</T> · {created.operationId}
               </summary>
               <p>
                 <T>Mission ID</T> · {created.missionId}
@@ -424,6 +443,24 @@ export function MissionDetails({
                       <T>Artifact digest</T> · <code>{attempt.handback.artifactDigest}</code>
                     </p>
                     {view === "Review" &&
+                      diffAccess &&
+                      (!attempt.review ||
+                        (attempt.review.reviewedCommit === attempt.handback.commit &&
+                          attempt.review.artifactDigest === attempt.handback.artifactDigest)) && (
+                        <MissionDiff
+                          key={attempt.handback.artifactDigest}
+                          {...diffAccess}
+                          target={{
+                            projectId: mission.projectId,
+                            missionId: mission.missionId,
+                            taskId: attempt.taskId,
+                            attemptId: attempt.attemptId,
+                            commit: attempt.handback.commit,
+                            artifactDigest: attempt.handback.artifactDigest,
+                          }}
+                        />
+                      )}
+                    {view === "Review" &&
                       attempt.handback.evidence.map((item, index) => (
                         <p key={index}>
                           <T>Handback evidence</T> · {item.evidenceRef} · {item.environmentRef} ·{" "}
@@ -481,6 +518,7 @@ export function MissionDetails({
                   </p>
                 )}
                 {view === "Review" &&
+                  !snapshot.authority &&
                   lead &&
                   currentAttempt &&
                   entry?.started &&

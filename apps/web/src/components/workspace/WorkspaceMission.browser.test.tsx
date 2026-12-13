@@ -2,11 +2,13 @@ import { BearerConnectionTarget } from "@t3tools/client-runtime/connection";
 import {
   EnvironmentId,
   ProjectId,
+  ThreadId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
-  type SlpMissionGraph,
+  AuthSettingsWriteScope,
   type SlpMissionReadback,
+  type SlpMissionGraph,
   type SlpOperationReceipt,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -15,7 +17,8 @@ import { userEvent } from "vite-plus/test/browser";
 
 import { makeFixtureStore } from "../../../test/fixture-store";
 import { act, render } from "../../../test/render";
-import { useProjects, useQuietThreadShells } from "../../state/entities";
+import { makeThreadFixture } from "../../test-fixtures";
+import { useProjects, useQuietThreadShells, useThreadShell } from "../../state/entities";
 import {
   type EnvironmentPresentation,
   useEnvironmentProviders,
@@ -24,10 +27,14 @@ import {
 import { useEnvironmentShellHasSnapshot, useEnvironmentShellStatus } from "../../state/shell";
 import { useEnvironmentScope } from "../../state/session";
 import { MissionDetails } from "./MissionDetails";
+import { MissionOperator, type PendingOperatorCommand } from "./MissionOperator";
 import { WorkspaceOverviewPage } from "./WorkspaceOverviewPage";
 import {
   commitWorkspaceMission,
+  listWorkspaceMissions,
   prepareWorkspaceAssignment,
+  readWorkspacePrompts,
+  saveWorkspacePrompt,
   saveProjectProfile,
   readWorkspaceMission,
   readWorkspaceMissionIdentity,
@@ -90,6 +97,11 @@ async function selectProject(screen: Screen, environmentId: EnvironmentId, targe
 
 async function fillMission(screen: Screen) {
   await screen.getByRole("textbox", { name: "Mission objective" }).fill(objective);
+  const form = screen
+    .getByRole("textbox", { name: "Mission objective" })
+    .element()
+    .closest("form")!;
+  await act(() => form.querySelector("summary")!.click());
   await screen.getByRole("textbox", { name: "Mission scope" }).fill(scope);
 }
 
@@ -166,8 +178,11 @@ beforeEach(() => {
   vi.mocked(saveProjectProfile).mockReset();
   vi.mocked(useEnvironmentProviders).mockReturnValue(new Map());
   vi.mocked(commitWorkspaceMission).mockReset();
+  vi.mocked(listWorkspaceMissions).mockResolvedValue({ status: "ok", value: { missions: [] } });
+  vi.mocked(readWorkspacePrompts).mockReset();
   vi.mocked(prepareWorkspaceAssignment).mockReset();
-  vi.mocked(readWorkspaceMission).mockReset();
+  vi.mocked(saveWorkspacePrompt).mockReset();
+  vi.mocked(readWorkspaceMission).mockReset().mockResolvedValue({ status: "rejected" });
   vi.mocked(readWorkspaceMissionIdentity).mockReset();
   accessState.set(access("1:fixture-session"));
   vi.mocked(useWorkspaceMissionAccess).mockImplementation(accessState.useValue);
@@ -210,7 +225,7 @@ describe("Workspace Mission drafts", () => {
       await using screen = await render(<WorkspaceOverviewPage />);
       await selectProject(screen, local);
       await fillMission(screen);
-      await screen.getByRole("button", { name: "Create Mission draft" }).click();
+      await screen.getByRole("button", { name: "Start Mission" }).click();
       await expect.element(screen.getByText("receipt-1", { exact: true })).toBeVisible();
       await expect.element(screen.getByText("DRAFT", { exact: true })).toBeVisible();
       await expect.element(screen.getByText(objective, { exact: true })).toBeVisible();
@@ -236,7 +251,7 @@ describe("Workspace Mission drafts", () => {
     vi.mocked(readWorkspaceMission).mockClear();
     await using reopened = await render(<WorkspaceOverviewPage />);
     await selectProject(reopened, local);
-    await reopened.getByRole("button", { name: "Open Mission" }).click();
+
     await expect.element(reopened.getByText(objective, { exact: true })).toBeVisible();
     expect(drafts.size).toBe(1);
     expect(readWorkspaceMission).toHaveBeenCalledOnce();
@@ -255,6 +270,7 @@ describe("Workspace Mission drafts", () => {
       vi.mocked(readWorkspaceMissionIdentity).mockReturnValueOnce(promise);
       await using screen = await render(<WorkspaceOverviewPage />);
       await selectProject(screen, local);
+      await screen.getByText("Open by Mission ID").click();
       const field = screen.getByRole("textbox", { name: "Mission ID" });
       await expect.element(field).toHaveValue("");
       await expect.element(screen.getByRole("button", { name: "Open Mission" })).toBeDisabled();
@@ -273,7 +289,13 @@ describe("Workspace Mission drafts", () => {
       await expect.element(field).toHaveValue("mission-other");
       await act(() => accessState.set(access("3:owner")));
       await expect.element(field).toHaveValue("mission-owner");
-      expect(readWorkspaceMission).not.toHaveBeenCalled();
+      expect(readWorkspaceMission).not.toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          target: expect.objectContaining({ missionId: "typed-private-id" }),
+        }),
+        expect.anything(),
+      );
     } finally {
       localStorage.removeItem(savedKey(other));
       localStorage.removeItem(savedKey(principalId));
@@ -291,13 +313,18 @@ describe("Workspace Mission drafts", () => {
     );
     await selectProject(screen, local);
     await fillMission(screen);
-    await screen.getByRole("button", { name: "Create Mission draft" }).click();
+    await screen.getByRole("button", { name: "Start Mission" }).click();
     await expect.element(screen.getByText("receipt-1", { exact: true })).toBeVisible();
     expect(vi.mocked(commitWorkspaceMission).mock.calls[0]?.[1].command.target.projectId).toBe(
       projectId,
     );
     const second = "manual-second-mission";
     drafts.set(second, draftFixture(second));
+    await screen
+      .getByRole("group")
+      .filter({ hasText: "Open by Mission ID" })
+      .getByText("Open by Mission ID")
+      .click();
     await screen.getByRole("textbox", { name: "Mission ID" }).fill(second);
     await screen.getByRole("button", { name: "Open Mission" }).click();
     await expect.element(screen.getByText(second, { exact: true })).toBeVisible();
@@ -312,21 +339,19 @@ describe("Workspace Mission drafts", () => {
     await using screen = await render(<WorkspaceOverviewPage />);
     await selectProject(screen, local);
     await fillMission(screen);
-    await screen.getByRole("button", { name: "Create Mission draft" }).click();
+    await screen.getByRole("button", { name: "Start Mission" }).click();
     const field = screen.getByRole("textbox", { name: "Mission objective" });
     await expect.element(field).toHaveAttribute("readonly");
-    await screen.getByRole("button", { name: "Retry Mission draft" }).click();
+    await screen.getByRole("button", { name: "Retry Mission start" }).click();
     await expect
       .element(screen.getByRole("alert"))
-      .toHaveTextContent("The server rejected this Mission draft. Check the objective and scope.");
+      .toHaveTextContent("The server rejected this Mission. Check the objective and scope.");
     const calls = vi.mocked(commitWorkspaceMission).mock.calls;
     expect(calls).toHaveLength(2);
     expect(calls[1]?.[1].command).toEqual(calls[0]?.[1].command);
     await field.fill("Revised objective");
     await expect.element(field).toHaveValue("Revised objective");
-    await expect
-      .element(screen.getByRole("button", { name: "Create Mission draft" }))
-      .toBeEnabled();
+    await expect.element(screen.getByRole("button", { name: "Start Mission" })).toBeEnabled();
     expect(commitWorkspaceMission).toHaveBeenCalledTimes(2);
   });
 
@@ -335,22 +360,22 @@ describe("Workspace Mission drafts", () => {
     await using screen = await render(<WorkspaceOverviewPage />);
     await selectProject(screen, local);
     await fillMission(screen);
-    await screen.getByRole("button", { name: "Create Mission draft" }).click();
+    await screen.getByRole("button", { name: "Start Mission" }).click();
     await expect
       .element(screen.getByRole("alert"))
       .toHaveTextContent(
-        "The server could not confirm this Mission draft. Retry to reuse the same operation.",
+        "The server could not confirm this Mission. Retry to reuse the same operation.",
       );
     await expect.element(screen.getByRole("textbox", { name: "Mission scope" })).toHaveValue(scope);
 
     await act(() => accessState.set(access(null)));
 
     await expect
-      .element(screen.getByRole("button", { name: "Retry Mission draft" }))
+      .element(screen.getByRole("button", { name: "Retry Mission start" }))
       .toBeDisabled();
     await act(() => accessState.set(access("2:fixture-session")));
 
-    await screen.getByRole("button", { name: "Retry Mission draft" }).click();
+    await screen.getByRole("button", { name: "Retry Mission start" }).click();
 
     await expect.element(screen.getByText("DRAFT", { exact: true })).toBeVisible();
     expect(drafts.size).toBe(1);
@@ -374,9 +399,7 @@ describe("Workspace Mission drafts", () => {
     await expect
       .element(screen.getByRole("textbox", { name: "Mission objective" }))
       .toHaveValue(objective);
-    await expect
-      .element(screen.getByRole("button", { name: "Create Mission draft" }))
-      .toBeDisabled();
+    await expect.element(screen.getByRole("button", { name: "Start Mission" })).toBeDisabled();
     expect(commitWorkspaceMission).not.toHaveBeenCalled();
   });
 
@@ -385,11 +408,11 @@ describe("Workspace Mission drafts", () => {
     await using screen = await render(<WorkspaceOverviewPage />);
     await selectProject(screen, local);
     await fillMission(screen);
-    await screen.getByRole("button", { name: "Create Mission draft" }).click();
+    await screen.getByRole("button", { name: "Start Mission" }).click();
     await expect
       .element(screen.getByRole("alert"))
       .toHaveTextContent(
-        "The server could not confirm this Mission draft. Retry to reuse the same operation.",
+        "The server could not confirm this Mission. Retry to reuse the same operation.",
       );
 
     await selectProject(screen, remote);
@@ -405,12 +428,12 @@ describe("Workspace Mission drafts", () => {
     await selectProject(screen, local);
     await expect
       .element(screen.getByRole("alert"))
-      .toHaveTextContent("Return to the original sign-in to submit this Mission draft.");
+      .toHaveTextContent("Return to the original sign-in to submit this Mission.");
     await expect
       .element(screen.getByRole("textbox", { name: "Mission objective" }))
       .toHaveValue("");
     await expect
-      .element(screen.getByRole("button", { name: "Retry Mission draft" }))
+      .element(screen.getByRole("button", { name: "Retry Mission start" }))
       .toBeDisabled();
     expect(commitWorkspaceMission).toHaveBeenCalledOnce();
 
@@ -431,8 +454,8 @@ describe("Workspace Mission drafts", () => {
     await using screen = await render(<WorkspaceOverviewPage />);
     await selectProject(screen, local);
     await fillMission(screen);
-    await screen.getByRole("button", { name: "Create Mission draft" }).click();
-    await expect.element(screen.getByRole("status")).toHaveTextContent("Submitting Mission draft");
+    await screen.getByRole("button", { name: "Start Mission" }).click();
+    await expect.element(screen.getByRole("status")).toHaveTextContent("Starting Mission");
     expect(drafts.size).toBe(1);
 
     const firstCall = vi.mocked(commitWorkspaceMission).mock.calls[0];
@@ -450,9 +473,9 @@ describe("Workspace Mission drafts", () => {
     await expect
       .element(screen.getByRole("alert"))
       .toHaveTextContent(
-        "The server could not confirm this Mission draft. Retry to reuse the same operation.",
+        "The server could not confirm this Mission. Retry to reuse the same operation.",
       );
-    await screen.getByRole("button", { name: "Retry Mission draft" }).click();
+    await screen.getByRole("button", { name: "Retry Mission start" }).click();
     await expect.element(screen.getByText("DRAFT", { exact: true })).toBeVisible();
     expect(drafts.size).toBe(1);
     expect(commitWorkspaceMission).toHaveBeenCalledTimes(2);
@@ -471,13 +494,13 @@ describe("Workspace navigation and profiles", () => {
     await userEvent.keyboard("{Enter}");
     await expect.element(tasks).toHaveAttribute("aria-pressed", "true");
     await expect
-      .element(screen.getByText("Open a Mission by ID or create a draft in Overview."))
+      .element(screen.getByText("Choose a project Mission or start one in Overview."))
       .toBeVisible();
     await nav.getByRole("button", { name: "Overview" }).click();
     await expect.element(screen.getByRole("textbox", { name: "Mission scope" })).toHaveValue(scope);
-    await screen.getByRole("button", { name: "Create Mission draft" }).click();
+    await screen.getByRole("button", { name: "Start Mission" }).click();
     await screen.getByRole("button", { name: "View activity" }).click();
-    await screen.getByText(/Draft creation receipt.*receipt-1/).click();
+    await screen.getByText(/Mission creation receipt.*receipt-1/).click();
     await expect.element(screen.getByText(/Event sequence.*1/)).toBeVisible();
     for (const [name, empty] of [
       ["Agents", "No current Engineer assignments."],
@@ -490,7 +513,7 @@ describe("Workspace navigation and profiles", () => {
     }
     await nav.getByRole("button", { name: "Activity" }).click();
     await selectProject(screen, remote);
-    await expect.element(screen.getByText(/Draft creation receipt/)).not.toBeInTheDocument();
+    await expect.element(screen.getByText(/Mission creation receipt/)).not.toBeInTheDocument();
     expect(commitWorkspaceMission).toHaveBeenCalledOnce();
   });
 
@@ -525,6 +548,7 @@ describe("Workspace navigation and profiles", () => {
       .mockResolvedValueOnce({ status: "ok", value: { instanceId, model: "fixture" } });
     await using screen = await render(<WorkspaceOverviewPage />);
     await selectProject(screen, local);
+    await screen.getByText("Project model settings").click();
     const apply = screen.getByRole("button", { name: "Apply project default" });
     await expect.element(apply).toBeDisabled();
     const picker = screen.getByRole("combobox", { name: "Project provider and model" });
@@ -792,6 +816,7 @@ describe("Workspace Lead review", () => {
     });
     await screen.getByRole("button", { name: "Review", exact: true }).click();
     await selectProject(screen, local);
+    await screen.getByText("Open by Mission ID").click();
     await screen.getByRole("textbox", { name: "Mission ID" }).fill(missionId);
     await screen.getByRole("textbox", { name: "Assigned task ID" }).fill(taskId);
     await screen.getByRole("button", { name: "Open assigned task" }).click();
@@ -951,6 +976,7 @@ describe("Workspace Lead review", () => {
     vi.mocked(readWorkspaceMission).mockResolvedValue({ status: "ok", value });
     await screen.getByRole("button", { name: "Review", exact: true }).click();
     await selectProject(screen, local);
+    await screen.getByText("Open by Mission ID").click();
     await screen.getByRole("textbox", { name: "Mission ID" }).fill(missionId);
     await screen.getByRole("button", { name: "Open Mission" }).click();
     await screen.getByText(/(handback:one|review:current).*task:review/).click();
@@ -1076,7 +1102,9 @@ describe("Workspace Lead review", () => {
   it("D03 confirms one same-thread turn and retries the exact revision after a lost reply", async () => {
     await using screen = await render(<WorkspaceOverviewPage />);
     const confirm = await prepareRevision(screen, true);
-    await expect.element(screen.getByText(/Assignment.*assignment:one.*workspace:one/)).toBeVisible();
+    await expect
+      .element(screen.getByText(/Assignment.*assignment:one.*workspace:one/))
+      .toBeVisible();
     await expect.element(screen.getByText(/Resume from reviewed commit.*b{40}/)).toBeVisible();
     await expect
       .element(screen.getByText(/Task.*task:review.*Attempt.*attempt:first/))
@@ -1215,7 +1243,6 @@ describe("Workspace Lead review", () => {
     await expect.element(accept).not.toBeInTheDocument();
     vi.mocked(readWorkspaceMission).mockResolvedValue({ status: "ok", value: snapshot("pass") });
     await screen.getByRole("button", { name: "Refresh Mission" }).click();
-    await screen.getByText(/review:current.*REVIEWING/).click();
     await accept.click();
     await expect.element(confirm).toBeVisible();
     await act(() => accessState.set(access(null)));
@@ -1286,6 +1313,7 @@ describe("Workspace task planning", () => {
     vi.mocked(readWorkspaceMission).mockResolvedValue({ status: "ok", value: snapshot });
     await screen.getByRole("button", { name: "Tasks", exact: true }).click();
     await selectProject(screen, local);
+    await screen.getByText("Open by Mission ID").click();
     await screen.getByRole("textbox", { name: "Mission ID" }).fill(missionId);
     await screen.getByRole("button", { name: "Open Mission" }).click();
   }
@@ -1679,6 +1707,7 @@ describe("Workspace Engineer Stop", () => {
   async function openTasks(screen: Screen) {
     await screen.getByRole("button", { name: "Tasks", exact: true }).click();
     await selectProject(screen, local);
+    await screen.getByText("Open by Mission ID").click();
     await screen.getByRole("textbox", { name: "Mission ID" }).fill(missionId);
     await screen.getByRole("button", { name: "Open Mission" }).click();
     await screen.getByText(/task:one.*ASSIGNED/).click();
@@ -1885,3 +1914,405 @@ describe("Workspace Engineer Stop", () => {
     expect(readWorkspaceMission).toHaveBeenCalledTimes(2);
   });
 });
+
+it("preserves a Mission prompt pin while saving a new project default", async () => {
+  vi.mocked(useEnvironmentScope).mockImplementation(
+    (_id, scope) => scope === AuthSettingsWriteScope,
+  );
+  const pin = {
+    role: "Lead",
+    version: 1,
+    digest: "sha256:" + "a".repeat(64),
+    instruction: "Plan the work.",
+  } as const;
+  vi.mocked(readWorkspacePrompts).mockResolvedValue({
+    status: "ok",
+    value: { projectId, templates: [pin] },
+  });
+  vi.mocked(saveWorkspacePrompt).mockResolvedValue({
+    status: "ok",
+    value: {
+      ...pin,
+      version: 2,
+      digest: "sha256:" + "b".repeat(64),
+      instruction: "Keep the exact commit.",
+    },
+  });
+  vi.mocked(listWorkspaceMissions).mockResolvedValue({
+    status: "ok",
+    value: {
+      missions: [
+        {
+          missionId: "mission-pins",
+          objective: "Review pinned work",
+          status: "RUNNING",
+          version: 3,
+          generation: 0,
+          updatedAt: timestamp,
+        },
+      ],
+    },
+  });
+  vi.mocked(readWorkspaceMission).mockResolvedValue({
+    status: "ok",
+    value: {
+      ...draftFixture("mission-pins"),
+      authority: {
+        contractVersion: 1,
+        operatorId: principalId,
+        startPlan: {
+          operationId: "planned",
+          ownsExecution: true,
+          requestedProfileId: null,
+          policyRevision: null,
+        },
+        actors: [],
+        participants: [],
+        lineages: [],
+        launches: [],
+        promptPins: [pin],
+      },
+    },
+  });
+  await using screen = await render(<WorkspaceOverviewPage />);
+  await selectProject(screen, local);
+  await screen.getByRole("combobox", { name: "Project Missions" }).selectOptions("mission-pins");
+  await screen.getByText("Pinned role instructions").click();
+  await screen.getByText("Role prompt defaults").click();
+  await screen
+    .getByText(/Lead · Version 1/)
+    .first()
+    .click();
+  await screen.getByRole("textbox", { name: "Lead instructions" }).fill("Keep the exact commit.");
+  await screen.getByRole("button", { name: "Save Lead template" }).click();
+  await expect.element(screen.getByText("Saved version 2")).toBeVisible();
+  expect(saveWorkspacePrompt).toHaveBeenCalledWith(
+    local,
+    expect.objectContaining({
+      principalId,
+      payload: {
+        projectId,
+        role: "Lead",
+        expectedVersion: 1,
+        operationKey: expect.any(String),
+        instruction: "Keep the exact commit.",
+      },
+    }),
+    expect.any(AbortSignal),
+  );
+  const pinned = screen.getByText("Pinned role instructions").element().closest("details")!;
+  expect(pinned.textContent).toContain(pin.digest);
+  expect(pinned.textContent).not.toContain("b".repeat(64));
+});
+
+it("routes Human messages by stable recipient and catches up after a remote change", async () => {
+  const missionId = "mission-chat";
+  const shells = ["eng-2", "eng-1"].map((id, index) =>
+    makeThreadFixture({
+      environmentId: local,
+      projectId,
+      id: ThreadId.make("native-" + id),
+      hasPendingApprovals: index === 0,
+      hasPendingUserInput: index === 1,
+    }),
+  );
+  vi.mocked(useThreadShell).mockImplementation(
+    (ref) =>
+      shells.find(
+        (thread) => thread.id === ref?.threadId && thread.environmentId === ref.environmentId,
+      ) ?? null,
+  );
+  const authority = {
+    contractVersion: 1 as const,
+    operatorId: principalId,
+    startPlan: {
+      operationId: "planned",
+      ownsExecution: true,
+      requestedProfileId: null,
+      policyRevision: null,
+    },
+    actors: shells.map((shell, index) => ({
+      actorId: index === 0 ? "eng-2" : "eng-1",
+      ordinal: index === 0 ? 2 : 1,
+      role: "Engineer" as const,
+      threadId: shell.id,
+      taskId: null,
+      attemptId: null,
+      assignmentId: null,
+      generation: 0,
+      plannedOperationId: null,
+    })),
+    participants: [
+      { role: "Engineer" as const, actorId: "eng-2", ordinal: 2 },
+      { role: "Engineer" as const, actorId: "eng-1", ordinal: 1 },
+    ],
+    lineages: [],
+    launches: [],
+    promptPins: [],
+  };
+  const snapshot = { ...draftFixture(missionId), authority };
+  vi.mocked(listWorkspaceMissions).mockResolvedValue({
+    status: "ok",
+    value: {
+      missions: [
+        {
+          missionId,
+          objective,
+          status: "RUNNING",
+          version: 1,
+          generation: 0,
+          updatedAt: timestamp,
+        },
+      ],
+    },
+  });
+  vi.mocked(readWorkspaceMission).mockResolvedValue({ status: "ok", value: snapshot });
+  const receipt: SlpOperationReceipt = {
+    schemaVersion: 1,
+    projectId,
+    missionId,
+    action: "slp.message.send",
+    operationId: "sent-receipt",
+    generation: 0,
+    version: 2,
+    eventSequence: 2,
+    intentIds: [],
+    actor: {
+      actorId: principalId,
+      role: "Human",
+      taskId: null,
+      attemptId: null,
+      threadId: null,
+      providerInstanceId: null,
+      providerSessionId: null,
+    },
+  };
+  vi.mocked(commitWorkspaceMission)
+    .mockResolvedValueOnce({
+      status: "ok",
+      value: { ...receipt, operationId: "unrelated-later-message", version: 6 },
+    })
+    .mockResolvedValueOnce({ status: "ok", value: receipt });
+  await using screen = await render(<WorkspaceOverviewPage />);
+  await selectProject(screen, local);
+  await screen.getByRole("combobox", { name: "Project Missions" }).selectOptions(missionId);
+  await expect
+    .element(screen.getByRole("link", { name: "Respond to Engineer 2 approval" }))
+    .toHaveAttribute("href", "/" + local + "/native-eng-2");
+  await expect
+    .element(screen.getByRole("link", { name: "Answer Engineer 1 request" }))
+    .toHaveAttribute("href", "/" + local + "/native-eng-1");
+  const recipient = screen.getByRole("combobox", { name: "Recipient" });
+  await recipient.selectOptions("eng-2");
+  await screen
+    .getByRole("textbox", { name: "Message", exact: true })
+    .fill("Inspect the second worktree.");
+  const send = screen.getByRole("button", { name: "Send message" });
+  (send.element() as HTMLButtonElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(screen.getByText(/receipt is unconfirmed/)).toBeVisible();
+  await expect.element(screen.getByText(/Recorded by the server/)).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("textbox", { name: "Message", exact: true }))
+    .toHaveValue("Inspect the second worktree.");
+  await screen.getByRole("button", { name: "Retry slp.message.send" }).click();
+  await expect
+    .element(screen.getByRole("textbox", { name: "Message", exact: true }))
+    .toHaveValue("");
+  await expect
+    .element(screen.getByRole("button", { name: "Retry slp.message.send" }))
+    .not.toBeInTheDocument();
+  await expect.element(screen.getByText(/Recorded by the server.*sent-receipt/)).toBeVisible();
+  const calls = vi.mocked(commitWorkspaceMission).mock.calls;
+  expect(calls[0]?.[1].command).toEqual(calls[1]?.[1].command);
+  expect(calls[0]?.[1].command.payload).toEqual({
+    recipientId: "eng-2",
+    text: "Inspect the second worktree.",
+  });
+  vi.mocked(readWorkspaceMission).mockResolvedValue({
+    status: "ok",
+    value: {
+      ...snapshot,
+      mission: { ...snapshot.mission, version: 3 },
+      authority: { ...authority, participants: authority.participants.toReversed() },
+      incidents: [
+        {
+          incidentId: "incident",
+          generation: 0,
+          taskId: null,
+          reason: "Waiting for approval",
+          state: "OPEN",
+          recommendation: null,
+          evidenceRefs: [],
+        },
+      ],
+    },
+  });
+  await act(() => window.dispatchEvent(new Event("focus")));
+  await expect.element(screen.getByText(/Waiting for approval/)).toBeVisible();
+  await expect.element(recipient).toHaveValue("eng-2");
+  await screen.getByRole("button", { name: "Review", exact: true }).click();
+  await expect
+    .element(screen.getByRole("textbox", { name: "Assigned task ID" }))
+    .not.toBeInTheDocument();
+  await screen.getByRole("button", { name: "Tasks", exact: true }).click();
+  await expect
+    .element(screen.getByText(/Prepare assignment|Plan task graph/))
+    .not.toBeInTheDocument();
+});
+
+it("offers a scoped Stop in STOPPING only if the current recovery allows it", async () => {
+  const missionId = "mission-recovery";
+  const snapshot = draftFixture(missionId);
+  const props = {
+    environmentId: local,
+    principalId,
+    connection: "1:scope",
+    view: "Overview" as const,
+    retries: { current: new Map() },
+    refresh: vi.fn(),
+  };
+  const renderRecovery = (
+    ref: string | null,
+    allowedActions: readonly ("stop" | "resume")[],
+    canWrite = true,
+  ) => (
+    <MissionOperator
+      {...props}
+      canWrite={canWrite}
+      snapshot={{
+        ...snapshot,
+        mission: { ...snapshot.mission, status: "STOPPING", version: 4, generation: 2 },
+        recovery: ref
+          ? { recoveryRef: ref, reason: "Worker termination unconfirmed", allowedActions }
+          : null,
+      }}
+    />
+  );
+  const stopLabel = { name: "Stop Mission", exact: true } as const;
+  const confirmLabel = { name: "Confirm Mission Stop", exact: true } as const;
+  await using screen = await render(renderRecovery(null, []));
+  await expect.element(screen.getByRole("button", stopLabel)).not.toBeInTheDocument();
+  await screen.rerender(renderRecovery("recovery:1", ["resume"]));
+  await expect.element(screen.getByRole("button", stopLabel)).not.toBeInTheDocument();
+  await screen.rerender(renderRecovery("recovery:1", ["stop"], false));
+  await expect.element(screen.getByRole("button", stopLabel)).not.toBeInTheDocument();
+  await screen.rerender(renderRecovery("recovery:1", ["stop"]));
+  await expect.element(screen.getByText("Worker termination unconfirmed")).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Resume Mission" }))
+    .not.toBeInTheDocument();
+  (screen.getByRole("button", stopLabel).element() as HTMLButtonElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(screen.getByRole("button", confirmLabel)).toBeVisible();
+  await screen.rerender(renderRecovery("recovery:2", ["stop"]));
+  await expect.element(screen.getByRole("button", confirmLabel)).not.toBeInTheDocument();
+  expect(commitWorkspaceMission).not.toHaveBeenCalled();
+  await screen.getByRole("button", stopLabel).click();
+  vi.mocked(commitWorkspaceMission).mockResolvedValue({ status: "denied" });
+  (screen.getByRole("button", confirmLabel).element() as HTMLButtonElement).focus();
+  await userEvent.keyboard("{Enter}");
+  expect(commitWorkspaceMission).toHaveBeenCalledExactlyOnceWith(
+    local,
+    {
+      connection: "1:scope",
+      principalId,
+      command: expect.objectContaining({
+        action: "slp.mission.stop",
+        expectedVersion: 4,
+        target: { projectId, missionId, taskId: null, attemptId: null, generation: 2 },
+      }),
+    },
+    expect.any(AbortSignal),
+  );
+  await expect.element(screen.getByText(/server declined this action/)).toBeVisible();
+  await expect.element(screen.getByText(/Recorded by the server/)).not.toBeInTheDocument();
+});
+
+it.each([
+  { start: "RUNNING", afterReconnect: "STOPPING", wrongFence: 2, expectedFence: 3 },
+  { start: "STOPPING", afterReconnect: "STOPPED", wrongFence: 3, expectedFence: 2 },
+] as const)(
+  "keeps the original $start Stop fence on replay after reconnect",
+  async ({ start, afterReconnect, wrongFence, expectedFence }) => {
+    const missionId = "mission-scoped-stop";
+    const snapshot = draftFixture(missionId);
+    const retries = { current: new Map<string, PendingOperatorCommand>() };
+    const panel = (status: "RUNNING" | "STOPPING" | "STOPPED", connection: string) => (
+      <MissionOperator
+        key={connection}
+        environmentId={local}
+        principalId={principalId}
+        connection={connection}
+        view="Overview"
+        canWrite
+        retries={retries}
+        refresh={() => {}}
+        snapshot={{
+          ...snapshot,
+          mission: {
+            ...snapshot.mission,
+            status,
+            generation: connection === "initial" ? 2 : expectedFence,
+            version: connection === "initial" ? 4 : 5,
+          },
+          recovery:
+            status === "STOPPING"
+              ? {
+                  recoveryRef: "recovery:current",
+                  reason: "Worker still draining",
+                  allowedActions: ["stop"],
+                }
+              : null,
+        }}
+      />
+    );
+    const reply = (generation: number): SlpOperationReceipt => ({
+      schemaVersion: 1,
+      projectId,
+      missionId,
+      action: "slp.mission.stop",
+      operationId: "operation:stop",
+      generation,
+      version: 5,
+      eventSequence: 6,
+      intentIds: [],
+      actor: {
+        actorId: principalId,
+        role: "Human",
+        taskId: null,
+        attemptId: null,
+        threadId: null,
+        providerInstanceId: null,
+        providerSessionId: null,
+      },
+    });
+    vi.mocked(commitWorkspaceMission)
+      .mockResolvedValueOnce({ status: "ok", value: reply(wrongFence) })
+      .mockResolvedValueOnce({ status: "ok", value: reply(wrongFence) })
+      .mockResolvedValueOnce({ status: "ok", value: reply(expectedFence) });
+    await using screen = await render(panel(start, "initial"));
+    await screen.getByRole("button", { name: "Stop Mission", exact: true }).click();
+    await screen.getByRole("button", { name: "Confirm Mission Stop", exact: true }).click();
+    const retry = screen.getByRole("button", { name: "Retry slp.mission.stop" });
+    const confirmed = screen.getByText(/Recorded by the server/);
+    await expect.element(retry).toBeVisible();
+    await expect.element(confirmed).not.toBeInTheDocument();
+    await screen.rerender(panel(afterReconnect, "reconnected"));
+    await retry.click();
+    await expect.element(screen.getByText(/receipt is unconfirmed/)).toBeVisible();
+    await expect.element(confirmed).not.toBeInTheDocument();
+    await retry.click();
+    await expect.element(confirmed).toHaveTextContent("Recorded by the server · operation:stop");
+    await expect.element(retry).not.toBeInTheDocument();
+    const calls = vi.mocked(commitWorkspaceMission).mock.calls;
+    expect(calls.map(([, input]) => input.connection)).toEqual([
+      "initial",
+      "reconnected",
+      "reconnected",
+    ]);
+    expect(calls[0]?.[1].command).toMatchObject({ expectedVersion: 4, target: { generation: 2 } });
+    expect(calls[1]?.[1].command).toEqual(calls[0]?.[1].command);
+    expect(calls[2]?.[1].command).toEqual(calls[0]?.[1].command);
+  },
+);
