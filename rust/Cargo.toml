@@ -1,4 +1,14 @@
 [workspace]
-members = ["crates/server", "crates/dreaming-web", "crates/store", "crates/slp", "crates/providers", "crates/supervisor", "crates/cockpit", "crates/ui-contract"]
+members = [
+  "crates/plan-text",
+  "crates/server",
+  "crates/dreaming-web",
+  "crates/store",
+  "crates/slp",
+  "crates/providers",
+  "crates/supervisor",
+  "crates/cockpit",
+  "crates/ui-contract",
+]
 exclude = ["desktop"]
 resolver = "2"
