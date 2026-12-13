@@ -10,6 +10,20 @@ pub(super) fn toggle() {
         }
         restore_selection(&dialog);
         dialog.remove();
+        // The viewport may have narrowed since the palette opened.
+        if overlays_main()
+            && SESSION.with_borrow(|s| s.inspect && !s.nav)
+            && !document()
+                .active_element()
+                .is_some_and(|el| el.closest("#inspector").ok().flatten().is_some())
+        {
+            if let Ok(Some(tab)) = document().query_selector("#inspector button[aria-pressed=true]")
+            {
+                if let Some(tab) = tab.dyn_ref::<HtmlElement>() {
+                    let _ = tab.focus();
+                }
+            }
+        }
     } else {
         let markup =
             SESSION.with_borrow(|s| s.data.as_ref().map(|w| view::palette(w).into_string()));

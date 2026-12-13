@@ -216,6 +216,15 @@ fn update_inspector() -> Option<()> {
     Some(())
 }
 
+// Mirrors the overlay breakpoint in app.css. A docked inspector can stay open;
+// an overlay must not steal the selected mission or the new composer's focus.
+fn overlays_main() -> bool {
+    web_sys::window()
+        .and_then(|w| w.inner_width().ok())
+        .and_then(|n| n.as_f64())
+        .is_some_and(|w| w <= 980.0)
+}
+
 fn action(name: &str, id: Option<String>) {
     mark("dreaming:handler");
     let panel_only = SESSION.with_borrow(|s| {
@@ -282,6 +291,9 @@ fn action(name: &str, id: Option<String>) {
                 s.drafting = name == "new";
                 s.menu = false;
                 s.nav = false;
+                if overlays_main() {
+                    s.inspect = false;
+                }
             }
             "nav" => s.nav = !s.nav,
             "inspect" => {

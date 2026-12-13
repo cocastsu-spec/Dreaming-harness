@@ -137,9 +137,21 @@ def profiles(page):
     expect(row.get_by_text("Edit", exact=True)).to_be_focused()
 
 
+def unobscured(target):
+    assert target.evaluate("""(el) => {
+      const b = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+      return hit !== null && el.contains(hit);
+    }"""), "Target center covered by an overlay"
+
+
 def keyboard(page, args, objective):
     # Add a second real persisted mission. Never mutate a test snapshot in JS.
+    page.locator('header [data-action="supervisor"]').click()
     page.keyboard.press("Alt+n")
+    # At wide widths the inspector stays docked beside the composer.
+    expect(page.locator("#inspector")).to_be_visible()
+    unobscured(page.locator("#objective"))
     second = "Compare interfaces · thứ hai"
     page.locator("#objective").fill(second)
     page.keyboard.press("Control+Enter")
@@ -174,6 +186,18 @@ def keyboard(page, args, objective):
     expect(page.locator("#mission-search")).to_have_count(0)
     expect(page.locator("main .objective")).to_have_text(objective)
     expect(page.locator("#feed")).to_be_focused()
+    expect(page.locator("#inspector")).to_have_count(0)
+    unobscured(page.locator("main .objective"))
+    page.screenshot(path=args.out / "selected-narrow.png")
+    page.locator('header [data-action="supervisor"]').click()
+    expect(page.locator("#inspector")).to_be_visible()
+    page.keyboard.press("Control+k")
+    page.keyboard.press("Escape")
+    unobscured(page.locator(":focus"))
+    page.keyboard.press("Alt+n")
+    expect(page.locator("#objective")).to_be_focused()
+    expect(page.locator("#inspector")).to_have_count(0)
+    unobscured(page.locator("#objective"))
 
 
 def check(args, browser, root):
