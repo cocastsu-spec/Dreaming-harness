@@ -1,0 +1,99 @@
+//! The public projection is not the persisted domain model. Never return
+//! provider credentials, raw tool data, or ungranted conversations here.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Workspace {
+    pub project_id: String,
+    pub project_path: String,
+    pub revision: u64,
+    pub profiles: Vec<ProfileRow>,
+    pub missions: Vec<MissionRow>,
+    /// Actions available for presentation. The server rechecks every request.
+    pub capabilities: Vec<String>,
+    pub router: Option<Value>,
+    pub supervisor: Option<Value>,
+    pub notice: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRow {
+    pub id: String,
+    pub name: String,
+    pub version: u64,
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    pub permission_mode: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MissionRow {
+    pub id: String,
+    pub objective: String,
+    pub lead: String,
+    pub status: String,
+    pub generation: u64,
+    pub revision: u64,
+    pub tasks: Vec<TaskRow>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRow {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub owner: Option<String>,
+    pub worktree: Option<String>,
+    pub review_rounds: Option<u8>,
+    pub candidate: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Command {
+    pub request_id: String,
+    pub action: String,
+    pub project_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    pub payload: Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn command_preserves_opaque_ids_and_exact_receipt_scope() {
+        let wire = json!({"requestId":"r/42", "projectId":"p%3A1", "action":"stop",
+            "missionId":"工作 %3A", "generation":2, "expectedRevision":7,"payload":{}});
+        let command = from_value::<Command>(wire.clone()).unwrap();
+        assert_eq!(to_value(command).unwrap(), wire);
+    }
+
+    #[test]
+    fn rejects_spoofed_authority_on_command_envelope() {
+        let wire = json!({"requestId":"r", "projectId":"p", "action":"start",
+            "actor":"owner", "payload":{}});
+        assert!(from_value::<Command>(wire).is_err());
+    }
+
+    #[test]
+    fn unavailable_telemetry_is_neither_zero_nor_a_live_device() {
+        let data = to_value(Workspace::default()).unwrap();
+        assert!(data["router"].is_null());
+        assert!(data["supervisor"].is_null());
+        assert_eq!(data["capabilities"], json!([]));
+    }
+}
