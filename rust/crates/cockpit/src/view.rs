@@ -116,13 +116,13 @@ impl RouterView {
         }
         let snapshot = router.snapshot(now);
         let status = ViewStatus::from_snapshot(&snapshot);
-        let pin = match status {
-            ViewStatus::AuthorizationRequired
-            | ViewStatus::Forbidden
-            | ViewStatus::Disabled
-            | ViewStatus::ServiceChanged => None,
-            _ => active.map(|run| run.pin.clone()),
-        };
+        // A denial or changed service clears the authorized observation. Later
+        // transport failures cannot restore that authorization; a successful read can.
+        // The active run stays pinned even when its model disappears from a fresh list.
+        let pin = snapshot
+            .catalog
+            .observed_at
+            .and_then(|_| active.map(|run| run.pin.clone()));
         Ok(Self {
             status,
             snapshot: Some(snapshot),

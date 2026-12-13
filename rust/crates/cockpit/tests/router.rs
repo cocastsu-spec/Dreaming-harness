@@ -515,3 +515,28 @@ fn workspace_preserves_the_run_not_the_latest_model_and_suppresses_denied_data()
     assert!(expired["pin"].is_null() && expired["catalog"]["data"].is_null());
     assert!(expired["quota"]["data"].is_null() && expired["usage"]["data"].is_null());
 }
+
+#[test]
+fn denied_pin_stays_hidden_through_offline_until_reauthorized() {
+    let mut transport = Replay::default();
+    transport.pass(ID, 100);
+    transport.read(Resource::Connection, 401, Value::Null);
+    transport.read(Resource::Connection, 503, Value::Null);
+    transport.pass("new", 190);
+    let mut router = transport.router();
+    router.refresh(100);
+    let pin = router.pin(100, ID, None, &codex()).unwrap();
+    for (at, status) in [(160, "authorization_required"), (175, "offline")] {
+        router.refresh(at);
+        let view = read_view(&router, at, Some(&pin));
+        assert_eq!(view["status"], status);
+        assert!(
+            view["catalog"]["data"].is_null() && view["pin"].is_null(),
+            "{status}"
+        );
+    }
+    router.refresh(190);
+    let restored = read_view(&router, 190, Some(&pin));
+    assert_eq!(restored["pin"]["effective"], ID);
+    assert_eq!(restored["catalog"]["data"][0]["id"], "new");
+}
