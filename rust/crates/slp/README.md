@@ -221,3 +221,15 @@ This is a cooperating-host lock on a trusted local filesystem, not distributed
 coordination or isolation from other Git programs. The host must protect Git
 metadata and refs from independent writers and exclude unsupported filesystems.
 No native process containment, Windows execution or force-cleanup claim.
+
+### D08 revision handback
+
+For a Lead revision, set Observation::Dispatch.candidate from a **fresh**
+broker read of the retained rejected artifact, not from the command, pending
+intent or serialized Mission. Keep custody through admission. The commit and
+artifact digest must still match the last independent request for changes on
+this attempt; also verify the assigned Engineer, checkout, manifest and exact
+dependency pins. This preserves SlpMissionReviewStore's revision admission
+check. Stale or missing proof emits no intent and consumes no review round.
+A normal wait/resume has no handback and must still use candidate = None.
+The host remains responsible for process fencing and session continuity.
