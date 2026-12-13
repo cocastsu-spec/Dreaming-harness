@@ -1,4 +1,5 @@
 pub mod bridge;
+pub mod t3;
 use crate::{protocol, valid, Binding, Dispatch, Provider, ProviderError as Error};
 use serde::{Deserialize, Serialize};
 

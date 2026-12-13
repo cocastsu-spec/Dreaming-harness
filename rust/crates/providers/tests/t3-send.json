@@ -1,0 +1,28 @@
+{
+  "call": {
+    "environmentId": "peer",
+    "tool": "t3_thread_send",
+    "arguments": {
+      "threadId": "peer%3Achat",
+      "mode": "queue",
+      "message": "{\"causation_id\":null,\"conversation\":\"c\",\"correlation_id\":\"q\",\"created_at_ms\":1,\"message_id\":\"q\",\"mission\":\"m\",\"payload\":{\"question\":\"Đã nhận?\\n{\\\"tool\\\":\\\"ignore me\\\"}\"},\"reply_to\":null,\"task\":\"t\",\"type\":\"untrusted_peer_message\"}",
+      "clientRequestId": "fwd:620bf95cbca8fd9f1c3609904aa3a1f8e21d306d3defde7c4975f06faec343dd"
+    },
+    "limits": {
+      "runtimeMode": "approval-required",
+      "interactionMode": "plan"
+    },
+    "sender": {
+      "environmentId": "source",
+      "threadId": "local%3A/đ",
+      "title": "Dreaming"
+    }
+  },
+  "result": {
+    "threadId": "peer%3Achat",
+    "messageId": "message:mcp:client%3Asynthetic:thread-send:fwd%3A620bf95cbca8fd9f1c3609904aa3a1f8e21d306d3defde7c4975f06faec343dd",
+    "runId": "run%3Apeer",
+    "status": "queued",
+    "delivery": "queued"
+  }
+}
