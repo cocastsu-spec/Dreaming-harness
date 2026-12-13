@@ -36,6 +36,12 @@ previous control. Stop targets the selected mission's own
 generation and revision. Profile selection applies to a new launch only.
 The Rust UI is additive: legacy and remote routes stay in place.
 
+The Supervisor panel starts on **Primary chat**. With a Mission selected,
+choose **Current mission** to attach or toggle its separate local Supervisor.
+Navigation resets the selector to Primary chat. Stopped Missions retain their
+advisory metadata. These controls do not enable messages or live observation.
+Editing or archiving a pinned profile can disable its attachment.
+
 ## D21 · measurement contract before tuning
 
 Use an isolated lane, a release server and release UI from one recorded
@@ -75,7 +81,7 @@ python3 rust/ui/tests/browser.py \
   --server rust/target/release/dreaming-server --dist rust/ui/dist \
   --chromium "$CHROMIUM" --revision "$(git rev-parse HEAD)" \
   --profile release --out rust/ui/artifacts/local-planning \
-  --advisor --incremental --profiles --keyboard --eligibility
+  --advisor --incremental --profiles --keyboard --eligibility --mission-advisor
 ```
 
 The eligibility and profile tests require a server with the same projection. Missing or unknown eligibility blocks Start. Existing missions keep their saved Lead revision; editing or archiving a profile never supplies a replacement pin. The passing cases cover pairing, panel and keyboard navigation, start,
