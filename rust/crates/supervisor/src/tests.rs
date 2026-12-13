@@ -426,3 +426,136 @@ fn active_heartbeats_neither_delay_nor_rearm_a_stall_after_restart() {
     assert_eq!(r.cursor(&key(), 4, &target()), Ok(250));
     assert!(r.due(&key(), 4, 3000).unwrap().is_empty());
 }
+
+fn scope(c: &Context) -> Scope<'_> {
+    Scope {
+        context: c,
+        thread_id: "原点%3A1",
+    }
+}
+
+#[test]
+fn workspace_attach_uses_server_chat_and_round_trips_in_one_registry() {
+    let mut r = Registry::default();
+    let c = ctx("call", 0);
+    let detached = to_value(r.workspace(scope(&c), None, 25).unwrap()).unwrap();
+    assert_eq!(detached["attached"], false);
+    assert_eq!(detached["threadId"], key().thread_id);
+    assert_eq!(detached["ceiling"], to_value(&c.grant_ceiling).unwrap());
+    let wrong = Scope {
+        thread_id: "different",
+        ..scope(&c)
+    };
+    assert_eq!(r.execute(wrong, attach()), Err(Error::Denied));
+    assert!(r.panel(&key()).is_none());
+    r.execute(scope(&c), attach()).unwrap();
+    let mut r = reopen(&r);
+    r.execute(scope(&c), attach()).unwrap();
+    let attached = to_value(r.workspace(scope(&c), None, 25).unwrap()).unwrap();
+    assert_eq!(attached["attached"], true);
+    assert_eq!(attached["threadId"], key().thread_id);
+    assert_eq!(attached["generation"], 1);
+    assert_eq!(attached["profile"]["profileVersion"], 2);
+    assert_eq!(attached["history"], json!([]));
+    assert_eq!(attached["next"], json!(null));
+    assert_eq!(r.read(wrong, None, 25), Err(Error::NotAttached));
+    assert_eq!(r.read(scope(&c), None, 101), Err(Error::Invalid));
+}
+
+#[test]
+fn server_revoke_narrows_each_right_and_fences_pending_delivery_across_restarts() {
+    let mut r = init();
+    r.execute(scope(&ctx("open", 1)), config(vec![grant(peer())]))
+        .unwrap();
+    let event = Observation {
+        target: peer(),
+        ..fact(4, Activity::Progress)
+    };
+    r.observe(&key(), 2, event.clone()).unwrap();
+    r.execute(scope(&ctx("s", 2)), send()).unwrap();
+    r.execute(scope(&ctx("q", 2)), ask()).unwrap();
+    r.admit(&ctx("q", 2), &key().thread_id, "q").unwrap();
+    let mut change = ctx("policy", 2);
+    change.grant_ceiling[1].send = false;
+    assert_eq!(r.read(scope(&change), None, 10), Err(Error::Denied));
+    assert_eq!(r.narrow(scope(&change)), Ok(true));
+    let mut r = reopen(&r);
+    assert_eq!(r.narrow(scope(&change)), Err(Error::StaleGeneration));
+    change.generation = 3;
+    assert_eq!(r.narrow(scope(&change)), Ok(false));
+    let panel = r.read(scope(&change), None, 10).unwrap().panel;
+    assert_eq!(panel.pending_cancellation, 1);
+    assert_eq!(panel.observations, vec![event]);
+    assert_eq!(panel.history.len(), 1);
+    assert_eq!(panel.history[0].state, Delivery::Cancelling);
+    assert_eq!(
+        r.admit(&ctx("s", 2), &key().thread_id, "s"),
+        Err(Error::StaleGeneration)
+    );
+    assert_eq!(r.narrow(scope(&ctx("expanded", 3))), Ok(false));
+    assert_eq!(
+        r.execute(scope(&ctx("sendagain", 3)), send()),
+        Err(Error::Denied)
+    );
+    r.confirm_cancelled(&key(), 2, "q").unwrap();
+
+    // Losing profile authority disables and clears all observation sources.
+    change.approved_profile = None;
+    assert_eq!(r.narrow(scope(&change)), Ok(true));
+    let panel = r.read(scope(&change), None, 10).unwrap().panel;
+    assert!(!panel.enabled);
+    assert_eq!(panel.generation, 4);
+    assert!(panel.observations.is_empty() && panel.grants.is_empty());
+    assert_eq!(panel.history[0].state, Delivery::Cancelled);
+    assert_eq!(
+        r.execute(scope(&change), enable()),
+        Err(Error::ProfileMismatch)
+    );
+    assert_eq!(r.due(&key(), 4, 5000), Err(Error::Disabled));
+}
+
+#[test]
+fn pages_are_anchored_across_appends_and_invalidate_after_scope_changes() {
+    let mut r = init();
+    let c = ctx("read", 1);
+    for i in 1..=5 {
+        r.execute(scope(&ctx(&format!("q{i}"), 1)), ask()).unwrap();
+        if i <= 3 {
+            r.observe(&key(), 1, fact(i, Activity::Chat)).unwrap();
+        }
+    }
+    let p = r.read(scope(&c), None, 2).unwrap();
+    assert_eq!(p.panel.history[0].message_id, "q4");
+    assert_eq!(p.panel.observations[0].cursor, 2);
+    let mark: PageCursor = from_value(to_value(p.next.unwrap()).unwrap()).unwrap();
+    let mut r = reopen(&r);
+    r.execute(scope(&ctx("q6", 1)), ask()).unwrap();
+    r.observe(&key(), 1, fact(4, Activity::Chat)).unwrap();
+    let p = r.read(scope(&c), Some(&mark), 2).unwrap();
+    assert_eq!(p.panel.history[0].message_id, "q2");
+    assert_eq!(p.panel.history[1].message_id, "q3");
+    assert_eq!(p.panel.observations, vec![fact(1, Activity::Chat)]);
+    let end = r.read(scope(&c), p.next.as_ref(), 2).unwrap();
+    assert_eq!(end.panel.history[0].message_id, "q1");
+    assert!(end.panel.observations.is_empty());
+    assert!(end.next.is_none());
+    r.execute(scope(&ctx("policy", 1)), config(vec![])).unwrap();
+    assert_eq!(
+        r.read(scope(&ctx("read", 2)), Some(&mark), 2),
+        Err(Error::StaleCursor)
+    );
+}
+
+#[test]
+fn observation_page_fails_explicitly_when_the_requested_source_window_was_evicted() {
+    let mut r = init();
+    let c = ctx("read", 1);
+    for i in 1..=5 {
+        r.observe(&key(), 1, fact(i, Activity::Chat)).unwrap();
+    }
+    let mark = r.read(scope(&c), None, 2).unwrap().next.unwrap();
+    for i in 6..=270 {
+        r.observe(&key(), 1, fact(i, Activity::Chat)).unwrap();
+    }
+    assert_eq!(r.read(scope(&c), Some(&mark), 2), Err(Error::StaleCursor));
+}
