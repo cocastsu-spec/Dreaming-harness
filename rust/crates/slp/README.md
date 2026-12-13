@@ -39,3 +39,30 @@ must reach the persistent decision state and outstanding dispatch permits.
 The domain tests check deterministic transitions with synthetic actor names,
 receipts and model catalog values; they are not native, filesystem sandbox,
 process, broker, browser, MCP or network qualification.
+
+### Broker contract: D03–D05
+
+Use one private ProfileService per authenticated workspace owner. Commit apply
+under workspace expectedRevision and a namespaced idempotency key. Payloads:
+profile.create/edit {id, name, profileVersion, profile} (0 only for create);
+profile.duplicate {id, name, destination, profileVersion}; profile.archive
+{id, profileVersion}. The nested Profile uses its strict snake_case schema.
+Use rows for lists; detail is owner-only. Do not log raw commands or expose the
+service snapshot. Store provider instance/model references, not credentials.
+
+The default local-planning profile has no native model, grants, network, or
+provider. Its pin is only for staging a planning record, never a dispatch.
+For native work, resolve the exact current profile, role, and trusted host
+snapshot and persist the manifest with the intended run. The provider name
+must match the adapter runtime (codex or claude). Before first work or any
+continuation/recovery, bind the actual actor, provider session and generation
+to LaunchScope, set host.context_id to scope.context_id(), reload skill bytes,
+and prepare_launch using the saved pin, not the latest profile. Check the
+live fence/owner and actual enforcement before every send. A changed session
+or context epoch invalidates previous delivery. Send additional_context()
+as separate additional-context data via the native protocol, never as argv
+or a claimed system prompt. Call receipt only for a confirmed write of those
+exact bytes. Without provider acknowledgment, record None, not success. If
+the outcome is unknown, reconcile rather than retrying blindly. If context
+retention is unknown, force a fresh epoch and redeliver before new work.
+This module intentionally supplies no claimed system-level channel.
