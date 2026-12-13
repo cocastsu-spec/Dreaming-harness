@@ -36,6 +36,15 @@ previous control. Stop targets the selected mission's own
 generation and revision. Profile selection applies to a new launch only.
 The Rust UI is additive: legacy and remote routes stay in place.
 
+For a saved Codex or Claude Lead, select its profile in **New mission**
+and click **Check Lead setup**. This records a diagnostic for the exact
+version, not permission to start. Expand the result for the workspace
+revision, scope and transport reasons. Unknown grant and skill counts are
+not zero. A missing operator binding blocks native work even when a CLI is
+installed. Editing, archiving or duplicating a profile does not transfer
+the check. **Profiles** shows the last matching check after restart.
+A successful recheck still cannot start a model in this planning-only host.
+
 The Supervisor panel starts on **Primary chat**. With a Mission selected,
 choose **Current mission** to attach or toggle its separate local Supervisor.
 Navigation resets the selector to Primary chat. Stopped Missions retain their
@@ -88,7 +97,7 @@ python3 rust/ui/tests/browser.py \
   --server rust/target/release/dreaming-server --dist rust/ui/dist \
   --chromium "$CHROMIUM" --revision "$(git rev-parse HEAD)" \
   --profile release --out rust/ui/artifacts/local-planning \
-  --advisor --incremental --profiles --keyboard --eligibility --mission-advisor --events
+  --advisor --incremental --profiles --keyboard --eligibility --mission-advisor --events --preflight
 ```
 
 The eligibility and profile tests require a server with the same projection. Missing or unknown eligibility blocks Start. Existing missions keep their saved Lead revision; editing or archiving a profile never supplies a replacement pin. The passing cases cover pairing, panel and keyboard navigation, start,

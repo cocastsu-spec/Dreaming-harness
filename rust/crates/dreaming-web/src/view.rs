@@ -63,6 +63,7 @@ pub(crate) fn start_info(s: &Session) -> Html {
             Ok(_) => { small { "Local planning only. No provider, tool grants or prompt delivery." } }
             Err(reason) => { small.warning { (reason) } }
         }
+        (preflight::controls(s))
     }
 }
 fn lead_pin(m: &MissionRow) -> Html {
@@ -173,6 +174,9 @@ fn profiles(s: &Session, w: &Workspace) -> Html {
                 }
                 @if p.role.eq_ignore_ascii_case("lead") {
                     small { @if eligible(p) { "Local planning only" } @else { "Start unavailable" } }
+                }
+                @if s.allowed("profile.preflight") {
+                    (preflight::receipt(p,w.revision))
                 }
                 div.profile-actions {
                     @for (name,label) in [("profile.edit","Edit"),("profile.duplicate","Duplicate"),("profile.archive","Archive")] {

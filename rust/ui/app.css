@@ -690,3 +690,28 @@ dialog input {
   margin-bottom: 8px;
   font-weight: 600;
 }
+
+.preflight {
+  margin-top: 5px;
+}
+.preflight button {
+  border: 1px solid var(--line);
+  background: var(--card);
+  flex-shrink: 0;
+}
+.check-log {
+  font-size: 12px;
+  line-height: 1.5;
+  margin-block: 6px;
+  overflow-wrap: anywhere;
+}
+.preflight .check-log {
+  max-height: 22dvh;
+  overflow: auto;
+}
+.check-log summary {
+  color: var(--text);
+}
+.check-log p {
+  margin-top: 4px;
+}

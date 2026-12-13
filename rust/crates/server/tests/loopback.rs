@@ -509,3 +509,6 @@ async fn three_advisors_keep_separate_identity_through_stop_restart_and_profile_
 
 #[path = "loopback/events.rs"]
 mod events;
+
+#[path = "loopback/preflight.rs"]
+mod preflight;

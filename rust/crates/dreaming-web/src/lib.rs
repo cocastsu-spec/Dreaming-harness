@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 #[cfg(target_arch = "wasm32")]
 mod browser;
 pub mod editor;
+mod preflight;
 mod view;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +255,15 @@ impl Session {
             payload: json!({}),
         };
         match action {
+            "profile.preflight" => {
+                let p = self
+                    .checkable_lead()
+                    .ok_or("Select a saved Codex or Claude Lead.")?;
+                if self.start_stale {
+                    return Err("Refresh the workspace before checking this Lead.");
+                }
+                command.payload = json!({"profileId":p.id,"profileVersion":p.version});
+            }
             "start" => {
                 let p = self.start_profile()?;
                 if text.trim().is_empty() {

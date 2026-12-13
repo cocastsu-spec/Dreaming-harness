@@ -110,7 +110,84 @@ def stale_readback(tab):
     tab.close()
 
 
-def profiles(page, args):
+def check_lead(page, profile, version):
+    draft = page.locator("#objective")
+    saved = draft.input_value()
+    draft.evaluate("(e) => e.setSelectionRange(1,7,'backward')")
+    diagnostics = page.locator("#lead-check")
+    check = diagnostics.get_by_role("button", name="Check Lead setup")
+    expect(check).to_be_enabled()
+    expect(diagnostics.locator(".check-log")).to_have_count(0)
+    with page.expect_request(lambda r: urlparse(r.url).path == "/api/v1/commands") as request:
+        check.click()
+    command = request.value.post_data_json
+    assert command["action"] == "profile.preflight"
+    assert command["payload"] == {"profileId":profile,"profileVersion":version}
+    assert set(command) == {"action","projectId","expectedRevision","requestId","payload"}
+    log = diagnostics.locator(".check-log")
+    expect(log.locator("summary")).to_contain_text(f"Blocked · v{version}")
+    expect(check).to_be_focused()
+    log.locator("summary").click()
+    expect(log).to_contain_text("No trusted operator binding")
+    expect(log).to_contain_text("Scope: operator_unbound")
+    expect(log).to_contain_text(re.compile("Transport: not_(detected|approved)"))
+    expect(log).to_contain_text("Effective grants: Unknown")
+    expect(log).to_contain_text("Skills resolved: Unknown")
+    expect(log).to_contain_text("No mission, permission grant or model delivery")
+    expect(log.locator("p").first).to_have_text(f"Last check · workspace revision {command['expectedRevision']+1}")
+    expect(log).to_contain_text(profile)
+    expect(log).to_contain_text("requested%3A-model")
+    expect(page.locator("#lead")).to_have_value(profile)
+    expect(page.locator(".composer button.primary")).to_be_disabled()
+    expect(page.locator("nav .row")).to_have_count(0)
+    expect(draft).to_have_value(saved)
+    assert draft.evaluate("(e) => e.selectionStart===1 && e.selectionEnd===7 && e.selectionDirection==='backward'")
+    return log.locator("p").first.text_content()
+
+
+def preflight(page, args, failures):
+    observer = page.context.new_page()
+    observer.on("pageerror", lambda exc: failures.append(exc.name))
+    observer.goto(page.url, wait_until="domcontentloaded")
+    expect(observer.locator("#updates")).to_have_attribute("data-channel","connected")
+    observer.locator("#lead").select_option("qa-copy")
+    peer_check = observer.get_by_role("button",name="Check Lead setup")
+    expect(peer_check).to_be_enabled()
+    initial = check_lead(page, "qa-copy", 2)
+    expect(peer_check).to_be_disabled()
+    expect(observer.locator("#lead-check .check-log")).to_have_count(0)
+    observer.locator("#updates button").click()
+    expect(observer.locator("#lead-check .check-log p").first).to_have_text(initial)
+    expect(peer_check).to_be_enabled()
+    observer.close()
+    # A duplicate gets no diagnostic until explicitly checked itself.
+    copy = page.locator("aside article").filter(has_text="QA Copy")
+    copy.get_by_text("Duplicate", exact=True).click()
+    modal = page.locator("#profile-editor")
+    modal.locator("#new-id").fill("qa-native")
+    modal.locator("#profile-name").fill("Native launch diagnostic")
+    modal.locator('button[type="submit"]').click()
+    native = page.locator("aside article").filter(has_text="Native launch diagnostic")
+    expect(native).to_contain_text("v1")
+    expect(native.locator(".check-log")).to_have_count(0)
+    page.locator("#lead").select_option("qa-native")
+    checked = check_lead(page, "qa-native", 1)
+    assert checked != initial
+    page.screenshot(path=args.out / "lead-check.png")
+    page.locator('aside [data-action="inspect"]').click()
+    page.set_viewport_size({"width":390,"height":844})
+    unobscured(page.get_by_role("button", name="Check Lead setup"))
+    assert page.locator("#lead-check").evaluate("(el) => el.scrollWidth <= el.clientWidth")
+    page.screenshot(path=args.out / "lead-check-narrow.png")
+    page.set_viewport_size({"width":1440,"height":900})
+    page.locator("#lead").select_option("qa-copy")
+    page.locator('nav [data-action="profiles"]').click()
+    expect(copy.locator(".check-log p").first).to_have_text(initial)
+    return checked
+
+
+def profiles(page, args, failures):
+    checked = None
     panel = page.locator("aside")
     modal = page.locator("#profile-editor")
     primary = modal.locator('button[type="submit"]')
@@ -173,11 +250,16 @@ def profiles(page, args):
         page.remove_listener("request", count_command)
         assert not sent
         page.screenshot(path=args.out / "start-blocked.png")
+        if args.preflight:
+            checked = preflight(page, args, failures)
     copy.get_by_text("Edit", exact=True).click()
     expect(modal.locator("#profile-prompt")).to_have_value("\nUpdated instructions β\nLine two <safe>.")
     modal.locator("[data-field=profile-role]").select_option("engineer")
     primary.click()
     expect(copy).to_contain_text("v3")
+    if args.preflight:
+        expect(copy.locator(".check-log")).to_have_count(0)
+        expect(page.locator("#lead-check")).to_have_count(0)
     expect(page.locator("#lead")).to_have_value("local-planning")
     copy.get_by_text("Archive", exact=True).click()
     primary.click()
@@ -196,6 +278,7 @@ def profiles(page, args):
         primary.click()
         expect(panel.locator("article").filter(has_text="QA Local Plan")).to_contain_text("v1")
         expect(page.locator("#lead")).to_have_value("local-planning")
+    return checked
 
 
 def archived_pin(page, args, failures):
@@ -501,7 +584,9 @@ def check(args, browser, root):
                 peer_tab.route("**/api/v1/events", lambda route: route.abort("blockedbyclient"))
                 peer_tab.goto(origin, wait_until="domcontentloaded")
                 expect(peer_tab.locator(".composer button.primary")).to_be_enabled()
-            profiles(page, args)
+            diagnostic = profiles(page, args, failures)
+            if args.preflight:
+                steps.append("saved native Lead check only: exact version, operator unbound, no mission; stale peer blocked, duplicate starts unchecked, edited version clears result")
             if args.eligibility:
                 stale_readback(peer_tab)
                 steps.append("two-tab HTTP 409 blocks Start and keyboard resubmit until refreshed; draft retained")
@@ -618,6 +703,16 @@ def check(args, browser, root):
             steps.append("exact planning Lead ID, version and manifest survive profile archival and service restart")
         if args.profiles:
             page.locator('nav [data-action="profiles"]').click()
+            if args.preflight:
+                row = page.locator("aside article").filter(has_text="Native launch diagnostic")
+                log = row.locator(".check-log")
+                expect(log.locator("summary")).to_contain_text("Blocked · v1")
+                log.locator("summary").click()
+                expect(log.locator("p").first).to_have_text(diagnostic)
+                expect(log).to_contain_text("Scope: operator_unbound")
+                expect(log).to_contain_text("qa-native")
+                expect(page.locator("nav .row")).to_have_count(1)
+                steps.append("fresh paired session restores the exact blocked check and revision without creating a native Mission")
             row = page.locator("aside article").filter(has_text="QA Engineer β")
             expect(row).to_contain_text("v2")
             row.get_by_text("Edit", exact=True).click()
@@ -665,6 +760,7 @@ def options():
     parser = argparse.ArgumentParser()
     for key in ("server", "dist", "chromium", "out"):
         parser.add_argument("--" + key, type=lambda s: Path(s).resolve(), required=True)
+    parser.add_argument("--preflight", action="store_true", help="Require scoped native Lead diagnostics, not execution")
     parser.add_argument("--events", action="store_true", help="Require live events and draft-safe two-tab readback")
     parser.add_argument("--mission-advisor", action="store_true", help="Require primary + two Mission Supervisor scopes")
     parser.add_argument("--eligibility", action="store_true", help="Require paired eligibility and Lead pins")
@@ -677,6 +773,8 @@ def options():
     args = parser.parse_args()
     if args.mission_advisor and not (args.profiles and args.advisor and args.keyboard):
         parser.error("--mission-advisor requires --profiles --advisor --keyboard")
+    if args.preflight and not args.events:
+        parser.error("--preflight requires --events")
     if args.events and not (args.eligibility and args.mission_advisor):
         parser.error("--events requires --eligibility --mission-advisor")
     if args.eligibility and not args.profiles:

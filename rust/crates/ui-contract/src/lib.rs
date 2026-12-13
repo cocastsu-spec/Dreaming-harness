@@ -30,6 +30,24 @@ pub struct ProfileRow {
     pub permission_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eligibility: Option<Eligibility>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<PreflightRow>,
+}
+
+/// Owner-requested diagnostics for a specific saved Lead. These values are
+/// historical observations, never an authorization, launch, or delivery.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightRow {
+    pub profile_id: String,
+    pub profile_version: u64,
+    pub checked_revision: u64,
+    pub decision: String,
+    pub scope: String,
+    pub transport: String,
+    pub manifest_digest: Option<String>,
+    pub effective_grants: Option<usize>,
+    pub loaded_skills: Option<usize>,
 }
 
 /// Read-only eligibility for the Start action, not a provider or tool grant.
@@ -215,5 +233,23 @@ mod tests {
         let current = from_value::<Workspace>(wire.clone()).unwrap();
         assert_eq!(to_value(current).unwrap(), wire);
         assert_eq!(wire["supervisor"]["threadId"], "primary");
+    }
+    #[test]
+    fn preflight_is_optional_and_unknown_counts_are_not_zero() {
+        let mut p = to_value(ProfileRow::default()).unwrap();
+        assert!(p.get("preflight").is_none());
+        assert!(from_value::<ProfileRow>(p.clone())
+            .unwrap()
+            .preflight
+            .is_none());
+        p["preflight"] = json!({"profileId":"pilot%3Aβ","profileVersion":2,"checkedRevision":19,"decision":"blocked",
+            "scope":"operator_unbound","transport":"not_approved","manifestDigest":null,"effectiveGrants":null,"loadedSkills":null});
+        let d = from_value::<ProfileRow>(p.clone()).unwrap();
+        assert!(d.preflight.as_ref().unwrap().effective_grants.is_none());
+        assert_eq!(to_value(d).unwrap(), p);
+        p["preflight"]["effectiveGrants"] = json!(0);
+        let d = from_value::<ProfileRow>(p.clone()).unwrap();
+        assert_eq!(d.preflight.as_ref().unwrap().effective_grants, Some(0));
+        assert_eq!(to_value(d).unwrap(), p);
     }
 }

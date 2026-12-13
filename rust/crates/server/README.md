@@ -42,3 +42,21 @@ There are four stream slots per host, independent of command admission. Extra
 subscribers get HTTP 429. Streams end at the original session deadline; they
 do not extend the eight-hour session. Keep the project and pairing isolated
 as described above. The stream is not intended for cross-origin access.
+
+Native diagnostics: profile.preflight accepts only profileId and profileVersion
+inside a normal owner command with workspace expectedRevision. It records
+one historical check per current native Lead profile. A rejected diagnostic is
+not a failed HTTP transaction: a valid request stores a blocked result under
+CAS. A stale, forged or wrong-project command changes nothing. Duplicate request
+IDs do not re-check. Use a fresh request to check again. Editing or archiving a
+profile invalidates the old result.
+
+The checked revision, role/configuration scope and transport status describe
+the time of the check. Counts describe host-validated inputs, not delivery.
+No decision grants Start, creates a Mission, sends bytes, changes a planning
+profile or schedules a native effect. Even ready_for_recheck requires separate
+admission and revalidation at actual handoff. The local launcher installs no
+native witness. It must return blocked. An embedded host, not HTTP, may provide
+a non-persistent DiagnosticBinding and an existing authenticated writer under
+an independently held exclusive lease. Clear the binding before releasing that
+lease. Restart preserves check history but not the live host binding.

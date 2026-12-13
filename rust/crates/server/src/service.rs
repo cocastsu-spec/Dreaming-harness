@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 
+mod preflight;
+pub use preflight::DiagnosticBinding;
+
 const OWNER: &str = "local-owner";
 
 #[derive(Serialize, Deserialize, Default)]
@@ -17,6 +20,8 @@ struct Project {
     profiles: ProfileService,
     #[serde(default)]
     advisor: crate::supervisor::Advisor,
+    #[serde(default)]
+    checks: preflight::Checks,
     missions: Vec<Mission>,
 }
 
@@ -41,6 +46,7 @@ pub struct Service {
     revisions: tokio::sync::watch::Sender<u64>,
     store: Store,
     clients: dreaming_providers::NativeClients,
+    probe: Option<DiagnosticBinding>,
     id: String,
     path: String,
 }
@@ -108,6 +114,7 @@ impl Service {
             id,
             path,
             clients: dreaming_providers::NativeClients::default(),
+            probe: None,
         };
         service.revisions.send_replace(service.view()?.revision);
         Ok(service)
@@ -127,6 +134,7 @@ impl Service {
             .map(|p| {
                 let status = snapshot.state.profiles.eligibility(&p.id, p.version);
                 ProfileRow {
+                    preflight: snapshot.state.checks.row(&p.id, p.version),
                     eligibility: Some(Eligibility {
                         can_start: status.can_start,
                         reason: status.reason,
@@ -219,6 +227,7 @@ impl Service {
                 "stop",
                 "profile.create",
                 "profile.detail",
+                "profile.preflight",
                 "supervisor.attach",
                 "supervisor.enable",
                 "supervisor.disable",
@@ -373,6 +382,15 @@ impl Service {
                         )?;
                         snap.state.missions.push(mission);
                     }
+                    "profile.preflight" => {
+                        preflight::record(
+                            snap,
+                            &self.id,
+                            cmd.payload.clone(),
+                            self.probe.as_ref(),
+                            &self.clients,
+                        )?;
+                    }
                     action if action.starts_with("profile.") => {
                         snap.state
                             .profiles
@@ -381,6 +399,7 @@ impl Service {
                         // Revoke affected profile pins on every chat atomically.
                         // Unrelated chats keep their own generation and identity.
                         let state = &mut snap.state;
+                        state.checks.retain_current(&state.profiles);
                         state
                             .advisor
                             .narrow(OWNER, &self.id, &state.profiles, None)?;
