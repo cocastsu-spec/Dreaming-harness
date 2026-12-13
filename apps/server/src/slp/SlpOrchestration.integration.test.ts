@@ -16,7 +16,7 @@ import { makeSlpRoleDispatch } from "./integrations/SlpRoleDispatch.ts";
 import { makeSlpCommandUow } from "./persistence/SlpCommandUow.ts";
 import { makeSlpIntentStore } from "./persistence/SlpIntentStore.ts";
 import { makeSlpAccountGrants } from "./persistence/SlpAccountGrants.ts";
-import { makeSlpMissionCommunication } from "./persistence/SlpMissionCommunication.ts";
+import { makeSlpMissionCommunication, slpCommunicationError } from "./persistence/SlpMissionCommunication.ts";
 import { makeSlpResourceReservations } from "./persistence/SlpResourceReservations.ts";
 import { makeSlpRoleAuthority, slpInstructionDigest } from "./persistence/SlpRoleAuthority.ts";
 import { makeSlpRuntimeBindings } from "./persistence/SlpRuntimeBindings.ts";
@@ -281,7 +281,7 @@ it.effect(
                 yield* f.sql`UPDATE projection_projects SET default_model_selection_json=NULL WHERE project_id=${projectId}`;
               }
               return "codex";
-            }),
+            }).pipe(Effect.orDie),
           reconcile: () => Effect.succeed([]),
           slots: () => Effect.succeed([]),
           prepare: ({ roleActorId, plannedOperationId, target: logical }) =>
@@ -423,7 +423,7 @@ it.effect("routes a fresh staging task to its producer and requires its own init
           assert.isTrue(Option.isSome(yield* Effect.serviceOption(f.sql.transactionService)));
           yield* f.sql`INSERT INTO slp_tasks VALUES(${projectId},${stage.missionId},${stage.taskId},${stage.attemptId},'ASSIGNED')`;
           return ["unrelated:dispatch"];
-        }),
+        }).pipe(Effect.mapError(slpCommunicationError)),
       completionResult: () =>
         Effect.succeed({
           taskId: stage.taskId,
