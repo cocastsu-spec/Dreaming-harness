@@ -21,6 +21,10 @@ import * as CommandReceiptStore from "../../../orchestration-v2/CommandReceiptSt
 import { slpProofDigest } from "../missions/MissionProof.ts";
 import * as EventStore from "../../../orchestration-v2/EventStore.ts";
 import * as Projections from "../../../orchestration-v2/ProjectionStore.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { GitVcsDriver } from "../../../vcs/GitVcsDriver.ts";
+import * as ProviderEventIngestor from "../../../orchestration-v2/ProviderEventIngestor.ts";
+import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
 import * as ProviderReplayHarness from "../../../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -54,7 +58,7 @@ import {
   codexContinuationIdentity,
   resolveCodexHomeLayout,
 } from "../../../provider/Drivers/CodexHomeLayout.ts";
-import type { ProviderInstanceRegistry } from "../../../provider/ProviderInstanceRegistry.ts";
+import { ProviderInstanceRegistry } from "../../../provider/ProviderInstanceRegistry.ts";
 import { makeSlpAccountAuthority } from "../../integrations/accounts/SlpAccountAuthority.ts";
 import { makeSlpNativeSendGate } from "../../integrations/SlpNativeSendGate.ts";
 import { makeSlpRuntimeBindings } from "../../persistence/SlpRuntimeBindings.ts";
@@ -882,7 +886,7 @@ const liveRole = Effect.fn(function* () {
       });
       return { requestId, itemId };
     });
-    return { ...role, event, providerSessionId, projections, question };
+    return { ...role, event, providerSessionId, providerTurnId, driver, projections, question };
 });
 
 it.effect.each(["revoked grant", "replaced policy", "expired lease", "fenced host", "changed native request", "stopped run", "changed actor session", "revoked operator"] as const)(
@@ -958,7 +962,16 @@ it.effect.each(["revocation", "uncertain enqueue"] as const)(
     assert.strictEqual(attempts, outcome === "revocation" ? 0 : 1);
     const [permit] = yield* sql<{state: string}>`SELECT state FROM slp_runtime_response_permits WHERE command_id=${command.commandId}`;
     assert.strictEqual(permit?.state, outcome === "revocation" ? "PLANNED" : "ENQUEUING");
-    assert.isTrue(yield* gate.responses.plan({ ...command, commandId: CommandId.make("another-click") }).pipe(Effect.isFailure));
+    const retry = { ...command, commandId: CommandId.make("another-click") };
+    if (outcome === "revocation") {
+      assert.isTrue(yield* gate.responses.plan(retry).pipe(Effect.isFailure));
+    } else {
+      const canonical = yield* gate.responses.plan(retry);
+      assert.strictEqual(canonical, command.commandId);
+      assert.isTrue((yield* orchestrator.dispatch({ ...retry, commandId: canonical! })).replayed);
+      assert.strictEqual(attempts, 1);
+    }
+    assert.isTrue(yield* gate.responses.plan({ ...retry, decision: "decline" }).pipe(Effect.isFailure));
     yield* orchestrator.dispatch({ type: "runtime-request.delivery.fail", commandId: CommandId.make(command.commandId + ":delivery-failed"), threadId, requestId });
     assert.strictEqual((yield* projections.getRuntimeRequest(threadId, requestId))?.status, "pending");
     assert.strictEqual((yield* projections.getTurnItem({ threadId, itemId }))?.status, "waiting");
@@ -968,6 +981,86 @@ it.effect.each(["revocation", "uncertain enqueue"] as const)(
     }).pipe(Effect.isFailure));
     assert.strictEqual((yield* projections.getRuntimeRequest(threadId, requestId))?.status, "pending");
   }).pipe(Effect.provide(responseFixture)),
+);
+
+const terminalFixture = ProviderEventIngestor.layer.pipe(
+  Layer.provideMerge(Layer.mergeAll(
+    responseFixture,
+    Layer.mock(ProviderInstanceRegistry)({}),
+    Layer.mock(GitVcsDriver)({}),
+    ThreadCommandExecutor.layer,
+    IdAllocator.layer,
+  )),
+);
+
+it.effect.each(["before offer", "during offer", "after offer", "after confirmation", "interrupted"] as const)(
+  "settles a native user-input card truthfully when the provider finishes %s",
+  (order) => Effect.gen(function* () {
+    const { gate, sql, event, threadId, providerSessionId, providerTurnId, driver, projections, question } = yield* liveRole();
+    const { requestId, itemId } = yield* question(0, "user_input");
+    const other = yield* question(1, "user_input");
+    const command = {
+      type: "runtime-request.respond" as const, commandId: CommandId.make("human/answer"), threadId, requestId,
+      answers: { choice: { answers: ["blue"] } },
+    };
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+    yield* gate.responses.plan(command);
+    yield* orchestrator.dispatch(command);
+    const confirmation = {
+      ...command, type: "runtime-request.delivery.confirm" as const, sourceCommandId: command.commandId,
+      commandId: CommandId.make(command.commandId + ":delivery-confirmed"), answers: { choice: ["blue"] },
+    };
+    const prepared = yield* gate.responses.prepare(command, providerSessionId);
+    const terminal = Effect.fn(function* () {
+      const status = order === "interrupted" ? "interrupted" as const : "completed" as const;
+      const current = yield* projections.getRunProviderRecords(threadId, event.runId, event.nodeId);
+      const turn = current.providerTurns.find((t) => t.id === providerTurnId)!;
+      const source = { threadId, providerSessionId, providerInstanceId: event.providerInstanceId, runId: event.runId };
+      // Codex can publish both the terminal control and the final provider-turn snapshot.
+      const settled = yield* ingestor.ingestNormalized({ ...source, event: {
+        type: "turn.terminal", driver, providerTurnId, providerThreadId: turn.providerThreadId, status,
+        failure: null, runOrdinal: 1, threadDisposition: "reusable",
+      }});
+      yield* ingestor.ingestNormalized({ ...source, event: {
+        type: "provider_turn.updated", driver, providerTurn: { ...turn, status, completedAt: event.occurredAt },
+      }});
+      return settled;
+    });
+    let offers = 0;
+    const offer = Effect.sync(() => { offers++; });
+    if (order === "before offer") {
+      yield* terminal();
+      assert.isTrue(yield* prepared.send(offer).pipe(Effect.isFailure));
+      assert.isTrue(yield* orchestrator.dispatch(confirmation).pipe(Effect.isFailure));
+    } else {
+      if (order === "during offer") {
+        yield* prepared.send(offer.pipe(Effect.andThen(terminal())));
+      } else {
+        yield* prepared.send(offer);
+      }
+      if (order === "after confirmation") yield* orchestrator.dispatch(confirmation);
+      if (order !== "during offer") yield* terminal();
+      if (order !== "after confirmation") yield* orchestrator.dispatch(confirmation);
+    }
+    const cancelled = order === "before offer" || order === "interrupted";
+    const request = yield* projections.getRuntimeRequest(threadId, requestId);
+    assert.strictEqual(request?.status, cancelled ? "cancelled" : "resolved");
+    assert.deepEqual(request?.answers, cancelled ? undefined : { choice: ["blue"] });
+    const item = yield* projections.getTurnItem({ threadId, itemId });
+    const { node } = yield* projections.getRuntimeResponseContext(threadId, requestId);
+    assert.strictEqual(node?.status, cancelled ? "cancelled" : "completed");
+    assert.strictEqual(item?.status, cancelled ? "cancelled" : "completed");
+    assert.strictEqual((yield* projections.getRuntimeRequest(threadId, other.requestId))?.status, "cancelled");
+    assert.strictEqual((yield* projections.getTurnItem({ threadId, itemId: other.itemId }))?.status, "cancelled");
+    assert.strictEqual(offers, order === "before offer" ? 0 : 1);
+    const [count] = yield* sql<{n: number}>`SELECT COUNT(*) AS n FROM orchestration_v2_effect_outbox
+      WHERE thread_id=${threadId} AND effect_type='runtime-request.respond'`;
+    assert.strictEqual(count?.n, 1);
+    const retry = { ...command, commandId: CommandId.make("lost-ack"), answers: {choice: ["blue"]} };
+    if (cancelled) assert.isTrue(yield* gate.responses.plan(retry).pipe(Effect.isFailure));
+    else assert.strictEqual(yield* gate.responses.plan(retry), command.commandId);
+  }).pipe(Effect.provide(terminalFixture)),
 );
 
 it.effect("resumes a legacy accepted answer only against its recorded native request", () =>
@@ -1090,7 +1183,23 @@ it.effect("binds one Human response to its native request, and rechecks Stop at 
       const [queued] = yield* sql<{payload: string}>`SELECT payload_json AS payload FROM orchestration_v2_effect_outbox
         WHERE command_id=${command.commandId}`;
       assert.isTrue(JSON.parse(queued!.payload).resolveOnDelivery);
-      assert.isTrue(yield* gate.responses.plan({ ...command, commandId: CommandId.make("overtake/" + ordinal) }).pipe(Effect.isFailure));
+      const replay = Effect.fn(function* () {
+        for (const commandId of [command.commandId, CommandId.make("fresh-click/" + ordinal)]) {
+          const click = { ...command, commandId };
+          const original = yield* gate.responses.plan(click);
+          assert.strictEqual(original, command.commandId);
+          const result = yield* orchestrator.dispatch({ ...click, commandId: original! });
+          assert.isTrue(result.replayed);
+        }
+        const [effects] = yield* sql<{count: number}>`SELECT COUNT(*) AS count FROM orchestration_v2_effect_outbox
+          WHERE thread_id=${threadId} AND effect_type='runtime-request.respond' AND json_extract(payload_json,'$.requestId')=${requestId}`;
+        assert.strictEqual(effects?.count, 1);
+        const changed = kind === "user_input"
+          ? { ...command, answers: { question: ["red"] } }
+          : { ...command, decision: command.decision === "accept" ? "decline" as const : "accept" as const };
+        assert.isTrue(yield* gate.responses.plan(changed).pipe(Effect.isFailure));
+      });
+      yield* replay();
       assert.isTrue(yield* gate.responses.prepare(command, "wrong-session").pipe(Effect.isFailure));
       const permitted = yield* gate.responses.prepare(command, providerSessionId);
       assert.isFalse(permitted.delivered);
@@ -1111,9 +1220,12 @@ it.effect("binds one Human response to its native request, and rechecks Stop at 
         assert.isTrue(yield* orchestrator.dispatch(confirmation).pipe(Effect.isFailure));
       } else {
         yield* permitted.send(Effect.sync(() => responses++));
+        yield* replay();
+        assert.strictEqual(yield* readStatus(), "pending");
         assert.isTrue((yield* gate.responses.prepare(command, providerSessionId)).delivered);
         yield* orchestrator.dispatch(confirmation);
         assert.strictEqual(yield* readStatus(), "resolved");
+        yield* replay();
         assert.strictEqual((yield* projections.getTurnItem({ threadId, itemId }))?.status, ordinal === 1 ? "cancelled" : "completed");
         assert.isFalse(yield* checkSlpResponseCommand(sql, command, kind));
         assert.isEmpty(yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox WHERE command_id=${confirmation.commandId}`);

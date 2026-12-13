@@ -6,6 +6,8 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
   OrchestrationV2StoredEvent,
+  type ProviderInstanceId,
+  type ProviderSessionId,
   ProviderThreadId,
   RunAttemptId,
   RunId,
@@ -15,7 +17,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import type { OrchestrationV2Command } from "@t3tools/contracts";
-import { confirmedSlpResponse, slpResponseAdmission } from "../slp/persistence/SlpRuntimeResponses.ts";
+import { confirmedSlpResponse, hasSlpUserInputOffer, slpResponseAdmission } from "../slp/persistence/SlpRuntimeResponses.ts";
 import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as Context from "effect/Context";
@@ -92,6 +94,11 @@ const projectedThreadIds = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =
       : [event.threadId],
   );
 
+type UserInputCancellationGuard = boolean | {
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly providerSessionId: ProviderSessionId;
+};
+
 export interface EventSinkV2Shape {
   readonly runtimeResponseAdmission: (
     command: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
@@ -121,7 +128,7 @@ export interface EventSinkV2Shape {
       OrchestrationV2ProviderThread,
       "driver" | "providerInstanceId" | "appThreadId" | "nativeThreadRef"
     >;
-    readonly guardPendingUserInputCancellations?: boolean;
+    readonly guardPendingUserInputCancellations?: UserInputCancellationGuard;
     readonly commandId?: CommandId;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
@@ -135,13 +142,13 @@ export interface EventSinkV2Shape {
       OrchestrationV2ProviderThread,
       "driver" | "providerInstanceId" | "appThreadId" | "nativeThreadRef"
     >;
-    readonly guardPendingUserInputCancellations?: boolean;
+    readonly guardPendingUserInputCancellations?: UserInputCancellationGuard;
     readonly commandId?: CommandId;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
   readonly writeIfRunCurrent: (input: {
-    readonly guardPendingUserInputCancellations?: boolean;
+    readonly guardPendingUserInputCancellations?: UserInputCancellationGuard;
     readonly commandId?: CommandId;
     readonly threadId: ThreadId;
     readonly runId: RunId;
@@ -163,7 +170,7 @@ export interface EventSinkV2Shape {
   >;
   /** Commits only if the expected attempt and ordinal still own the provider thread, protecting newer attempts. */
   readonly writeIfProviderThreadOwner: (input: {
-    readonly guardPendingUserInputCancellations?: boolean;
+    readonly guardPendingUserInputCancellations?: UserInputCancellationGuard;
     readonly commandId?: CommandId;
     readonly providerThreadId: ProviderThreadId;
     readonly runId: RunId;
@@ -366,7 +373,7 @@ const layerBase: Layer.Layer<
     // Recheck inside the write transaction so stale cleanup cannot erase answers.
     const guardUserInputCancellations =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
-      Effect.fnUntraced(function* (events: ReadonlyArray<OrchestrationV2DomainEvent>) {
+      Effect.fnUntraced(function* (events: ReadonlyArray<OrchestrationV2DomainEvent>, guard: UserInputCancellationGuard) {
         const staleRequests = new Set<RuntimeRequestId>();
         const staleNodes = new Set<NodeId>();
         for (const event of events) {
@@ -384,7 +391,8 @@ const layerBase: Layer.Layer<
             current?.status !== "pending" ||
             current.kind !== "user_input" ||
             current.providerTurnId !== event.payload.providerTurnId ||
-            current.responseCapability.type === "message"
+            current.responseCapability.type === "message" ||
+            (typeof guard === "object" && (yield* hasSlpUserInputOffer(sql, event.threadId, current, guard)))
           ) {
             staleRequests.add(event.payload.id);
             staleNodes.add(event.payload.nodeId);
@@ -527,8 +535,8 @@ const layerBase: Layer.Layer<
             ? yield* updateDelegatedCompletionOnly(input.events, () => true)
             : input.events;
           const normalized = yield* normalizeEvents(
-            input.guardPendingUserInputCancellations === true
-              ? yield* guardUserInputCancellations(events)
+            input.guardPendingUserInputCancellations
+              ? yield* guardUserInputCancellations(events, input.guardPendingUserInputCancellations)
               : events,
           );
           const committed = yield* eventStore.append({
@@ -605,8 +613,8 @@ const layerBase: Layer.Layer<
             }
 
             const normalized = yield* normalizeEvents(
-              input.guardPendingUserInputCancellations === true
-                ? yield* guardUserInputCancellations(input.events)
+              input.guardPendingUserInputCancellations
+                ? yield* guardUserInputCancellations(input.events, input.guardPendingUserInputCancellations)
                 : input.events,
             );
             const storedEvents = yield* eventStore.append({
@@ -671,8 +679,8 @@ const layerBase: Layer.Layer<
           }
 
           const normalized = yield* normalizeEvents(
-            input.guardPendingUserInputCancellations === true
-              ? yield* guardUserInputCancellations(input.events)
+            input.guardPendingUserInputCancellations
+              ? yield* guardUserInputCancellations(input.events, input.guardPendingUserInputCancellations)
               : input.events,
           );
           const storedEvents = yield* eventStore.append({

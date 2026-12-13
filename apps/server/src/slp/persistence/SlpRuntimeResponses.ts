@@ -1,6 +1,10 @@
 import {
   CommandId,
   MessageId,
+  ProviderUserInputAnswers,
+  type OrchestrationV2RuntimeRequest,
+  type ProviderInstanceId,
+  type ProviderSessionId,
   SlpCommandError,
   type OrchestrationV2Command,
   type ThreadId,
@@ -8,6 +12,7 @@ import {
 import type { SqlClient } from "effect/sql/SqlClient";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { slpProofDigest } from "../domain/missions/MissionProof.ts";
 import { makeSlpAccountGrants, type AccountLaunchSelection } from "./SlpAccountGrants.ts";
 import {
@@ -180,6 +185,40 @@ export const confirmedSlpResponse = Effect.fn("SlpRuntimeResponses.confirmed")(f
     (receipt.status === "resolved" && receipt.digest === digest(receipt.kind, response))) ? receipt : undefined;
 });
 
+const decodeUserInput = Schema.decodeUnknownEffect(Schema.fromJsonString(ProviderUserInputAnswers));
+
+// A successful terminal notification can arrive while the native callback is still returning.
+// Keep that exact card pending for the worker. Only ENQUEUED can publish the confirmed answer.
+export const hasSlpUserInputOffer = Effect.fn("SlpRuntimeResponses.hasUserInputOffer")(function* (
+  sql: SqlClient,
+  threadId: ThreadId,
+  request: OrchestrationV2RuntimeRequest,
+  source: { readonly providerInstanceId: ProviderInstanceId; readonly providerSessionId: ProviderSessionId },
+) {
+  if (request.responseCapability.type !== "live" || request.responseCapability.providerSessionId !== source.providerSessionId)
+    return false;
+  const [offer] = yield* sql<{ commandId: string; identity: string; hash: string; answers: string }>`
+    SELECT p.command_id AS commandId,${requestIdentity(sql)} AS identity,p.response_digest AS hash,
+      json_extract(e.payload_json,'$.answers') AS answers
+    FROM slp_runtime_response_permits p
+    JOIN orchestration_v2_projection_runtime_requests q ON q.thread_id=p.thread_id AND q.runtime_request_id=p.request_id
+    JOIN orchestration_v2_projection_nodes n ON n.thread_id=q.thread_id AND n.node_id=q.node_id AND n.run_id=p.run_id
+    JOIN orchestration_command_receipts r ON r.command_id=p.command_id AND r.aggregate_kind='thread'
+      AND r.aggregate_id=p.thread_id AND r.command_type='runtime-request.respond' AND r.status='accepted'
+    JOIN orchestration_v2_effect_outbox e ON e.command_id=p.command_id AND e.thread_id=p.thread_id AND e.effect_type='runtime-request.respond'
+      AND json_extract(e.payload_json,'$.resolveOnDelivery')=1 AND json_extract(e.payload_json,'$.requestId')=p.request_id
+      AND json_extract(e.payload_json,'$.providerSessionId')=p.provider_session_id
+    WHERE p.thread_id=${threadId} AND p.request_id=${request.id} AND p.state IN ('ENQUEUING','ENQUEUED')
+      AND q.kind='user_input' AND q.status='pending' AND q.provider_turn_id=${request.providerTurnId}
+      AND p.provider_session_id=${source.providerSessionId} AND p.provider_instance_id=${source.providerInstanceId}`;
+  if (!offer) return false;
+  const answers = yield* decodeUserInput(offer.answers);
+  const hash = boundDigest({ kind: "user_input", identity: offer.identity }, {
+    commandId: CommandId.make(offer.commandId), threadId, requestId: request.id, answers,
+  });
+  return offer.hash.startsWith(hash + ".");
+});
+
 export function makeSlpRuntimeResponses(
   bindings: SlpRuntimeBindings,
   authorize: (permit: SlpSendPermit, selection?: AccountLaunchSelection) => Effect.Effect<boolean>,
@@ -212,17 +251,31 @@ export function makeSlpRuntimeResponses(
       if (response.attachmentsByQuestionId && Object.keys(response.attachmentsByQuestionId).length)
         return yield* deny();
       const now = yield* Clock.currentTimeMillis;
-      const [canonical] = yield* sql<{ commandId: string; kind: string; identity: string; authority: string; hash: string }>`
-        SELECT p.command_id AS commandId,q.kind,${requestIdentity(sql)} AS identity,${authorityIdentity(sql)} AS authority,p.response_digest AS hash FROM slp_runtime_response_permits p
-        JOIN orchestration_v2_projection_runtime_requests q ON q.thread_id=p.thread_id AND q.runtime_request_id=p.request_id AND q.status='resolved'
+      // The receipt acknowledges one operator decision. A retry can replay it before the worker finishes delivery.
+      const [canonical] = yield* sql<{
+        commandId: string; kind: string; identity: string; authority: string; hash: string; state: string; status: string;
+      }>`
+        SELECT p.command_id AS commandId,q.kind,${requestIdentity(sql)} AS identity,
+          ${authorityIdentity(sql)} AS authority,p.response_digest AS hash,p.state,q.status
+        FROM slp_runtime_response_permits p
+        JOIN orchestration_v2_projection_runtime_requests q ON q.thread_id=p.thread_id AND q.runtime_request_id=p.request_id
         JOIN slp_turn_slots s ON s.run_id=p.run_id AND s.thread_id=p.thread_id AND s.generation=p.generation
         ${currentAuthority(sql, now)}
         JOIN orchestration_command_receipts r ON r.command_id=p.command_id AND r.status='accepted'
           AND r.aggregate_kind='thread' AND r.aggregate_id=p.thread_id AND r.command_type='runtime-request.respond'
-        WHERE p.thread_id=${response.threadId} AND p.request_id=${response.requestId} AND p.state='ENQUEUED'
+        WHERE p.thread_id=${response.threadId} AND p.request_id=${response.requestId}
+          AND (q.status='pending' OR (q.status='resolved' AND p.state='ENQUEUED'))
           AND NOT EXISTS(SELECT 1 FROM orchestration_command_receipts another WHERE another.command_id=${response.commandId} AND another.command_id<>p.command_id)`;
       if (canonical) {
-        if (!canonical.hash.startsWith(scopedDigest(canonical, response) + ".") && canonical.hash !== digest(canonical.kind, response)) return yield* deny();
+        if (canonical.state === "PLANNED") {
+          const live = yield* target(sql, response);
+          if (!live || canonical.hash !== plannedDigest(live, response)) return yield* deny();
+        } else {
+          // The provider may finish the turn before its queue callback returns. Replay has no send authority.
+          const scoped = canonical.hash.startsWith(scopedDigest(canonical, response) + ".");
+          const legacy = canonical.status === "resolved" && canonical.hash === digest(canonical.kind, response);
+          if (!scoped && !legacy) return yield* deny();
+        }
         return CommandId.make(canonical.commandId);
       }
       const row = yield* target(sql, response);

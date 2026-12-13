@@ -788,10 +788,16 @@ export const layer: Layer.Layer<
                 eventCount: events.length,
                 cause,
               });
+            const completed =
+              (input.event.type === "turn.terminal" && input.event.status === "completed") ||
+              (input.event.type === "provider_turn.updated" && input.event.providerTurn.status === "completed");
+            const guardPendingUserInputCancellations = completed
+              ? { providerInstanceId: input.providerInstanceId, providerSessionId: input.providerSessionId }
+              : true;
             if (input.writeIfProviderThreadOwner !== undefined) {
               const ownerResult = yield* eventSink
                 .writeIfProviderThreadOwner({
-                  guardPendingUserInputCancellations: true,
+                  guardPendingUserInputCancellations,
                   ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
                   ...input.writeIfProviderThreadOwner,
                   events,
@@ -802,7 +808,7 @@ export const layer: Layer.Layer<
             if (input.writeIfRunCurrent === undefined) {
               return yield* eventSink
                 .write({
-                  guardPendingUserInputCancellations: true,
+                  guardPendingUserInputCancellations,
                   ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
                   events,
                 })
@@ -810,7 +816,7 @@ export const layer: Layer.Layer<
             }
             const result = yield* eventSink
               .writeIfRunCurrent({
-                guardPendingUserInputCancellations: true,
+                guardPendingUserInputCancellations,
                 ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
                 threadId: input.threadId,
                 ...input.writeIfRunCurrent,
