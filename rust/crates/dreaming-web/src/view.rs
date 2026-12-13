@@ -20,7 +20,7 @@ fn connect(s: &Session) -> Html {
     html! {
         main.center {
             div.connection {
-                div.logo { span.mark aria-hidden="true" { "◒" } " Dreaming" }
+                div.logo { img.mark alt="" src="/brand.png"; " Dreaming" }
                 @if !s.ready {
                     p role="status" { "Checking workspace…" }
                 } @else if !s.paired {
@@ -56,9 +56,16 @@ fn track(s: &Session) -> Html {
         @if let Some(m) = s.mission() {
             div.title { h2 { "Mission" } (status(&m.status)) }
             p.objective { (m.objective) }
-            div.meta { "Lead · " (m.lead) " / Generation " (m.generation) " / Revision " (m.revision) }
+            div.meta { "Generation " (m.generation) " · Revision " (m.revision) }
+            details.identities { summary { "Mission identifiers" }
+                p { "Mission " code { (m.id) } }
+                p { "Lead " code { (m.lead) } }
+            }
             @if m.tasks.is_empty() {
-                div.empty { p { "No tasks yet" } small { "Tasks appear after a verified plan is received." } }
+                div.empty {
+                    @if m.status=="stopped" { p { "Stopped before any tasks were created." } }
+                    @else { p { "No tasks yet" } small { "Tasks appear after a verified plan is received." } }
+                }
             }
             ol.tasks {
                 @for task in &m.tasks {
@@ -72,7 +79,7 @@ fn track(s: &Session) -> Html {
                 }
             }
         } @else {
-            div.empty { span.mark aria-hidden="true" { "◒" } h1 { "New mission" }
+            div.empty { img.mark alt="" src="/brand.png"; h1 { "New mission" }
                 p { "What would you like the team to accomplish?" } }
         }
     }
@@ -95,11 +102,29 @@ fn supervisor(s: &Session, w: &Workspace) -> Html {
     html! {
         h2 { "Supervisor" }
         @if let Some(p) = &w.supervisor {
+            @if p["attached"] == false {
+                p.meta { "Source chat · " (label(&p["threadId"])) }
+                p { "No Supervisor attached. This is separate from a mission." }
+                @if s.allowed("supervisor.attach") {
+                    form data-action="supervisor.attach" {
+                        label for="adviser" { "Supervisor profile" }
+                        select #adviser required {
+                            @for row in s.supervisor_profiles() {
+                                option value=(row.id) { (row.name) " · v" (row.version) }
+                            }
+                        }
+                        button.primary disabled[s.supervisor_profiles().next().is_none()] { "Attach Supervisor" }
+                    }
+                }
+            } @else {
             @let active = p["enabled"].as_bool() == Some(true);
             @let action = if active { "supervisor.disable" } else { "supervisor.enable" };
             article {
-                div.title { strong { (label(&p["conversationId"])) } button data-action=(action) disabled[!s.allowed(action)] { @if active { "Turn off" } @else { "Turn on" } } }
+                div.title { strong { (label(&p["conversationId"])) } button data-action=(action) disabled[!s.allowed(action)||(!active && (p["profileAvailable"]!=true || p["pendingCancellation"].as_u64()!=Some(0)))] { @if active { "Turn off" } @else { "Turn on" } } }
                 p.meta { "Source chat · " (label(&p["threadId"])) }
+                p { (label(&p["profile"]["profileId"])) " · " @if active { "Enabled" } @else { "Disabled" } }
+                @if p["profileAvailable"]==false { p.warning { "The pinned profile is no longer available." } }
+                @if !s.allowed("supervisor.ask") { small { "Private chat is not available on this runtime." } }
                 @if p["pendingCancellation"].as_u64().unwrap_or(0)>0 { p.notice { "Waiting for cancellation" } }
                 @for grant in p["grants"].as_array().into_iter().flatten() {
                     p { (label(&grant["target"]["agentId"])) " · "
@@ -126,6 +151,7 @@ fn supervisor(s: &Session, w: &Workspace) -> Html {
                     button.primary { "Send" }
                 }
             }
+            }
         } @else {
             p { "No Supervisor attached to this chat." }
         }
@@ -135,6 +161,8 @@ fn router(w: &Workspace) -> Html {
     html! {
         h2 { "Cockpit" }
         @if let Some(r)=&w.router {
+            p { (label(&r["instanceId"])) }
+            @if let Some(at)=r["refreshAt"].as_u64(){small { "Next refresh · " (at) " UTC (s)" }}
             @for key in ["catalog","quota","usage"] {
                 @let section=&r[key];
                 article {
@@ -143,12 +171,28 @@ fn router(w: &Workspace) -> Html {
                     @let data=&section["data"];
                     @if data.is_null() { p.meta { "Unknown" } }
                     @else if key=="catalog" {
+                        @if data.as_array().is_some_and(Vec::is_empty) { p.meta { "No models advertised." } }
                         @for model in data.as_array().into_iter().flatten() {
-                            p { (label(&model["displayName"])) } code { (label(&model["id"])) }
+                            details {
+                                summary { (model["displayName"].as_str().unwrap_or_else(||label(&model["id"]))) }
+                                code { (label(&model["id"])) }
+                                p { "Upstream · " (label(&model["ownedBy"])) }
+                                @for (field,caption) in [("capabilities","Capabilities"),("reasoningEfforts","Reasoning")] {
+                                    @if let Some(values)=model[field].as_array().filter(|a|!a.is_empty()) {
+                                        p { (caption) ": " (values.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")) }
+                                    }
+                                }
+                                @if let Some(n)=model["contextLength"].as_u64() { small { "Context · " (n) } }
+                            }
                         }
+                        small { "Advertised models do not establish native compatibility." }
                     }
                     @else if key=="quota" {
                         p.meta { (label(&data["scope"])) }
+                        @for (field,caption) in [("accountCount","Accounts"),("availableAccountCount","Available"),("missingAccountCount","Missing accounts")] {
+                            @if let Some(n)=data[field].as_u64(){small { (caption) ": " (n) }}
+                        }
+                        @if let Some(at)=data["updatedAt"].as_u64(){small { "Updated · " (at) " UTC (s)" }}
                         @for (key,name) in [("fiveHour","5 hours"),("weekly","Week")] {
                             div.title { (name)
                                 @if let Some(basis)=data[key]["remainingBasisPoints"].as_u64().filter(|n|*n<=10000) {
@@ -156,10 +200,17 @@ fn router(w: &Workspace) -> Html {
                                     progress value=(basis) max="10000" {}
                                 } @else { "Unknown" }
                             }
+                            @if let (Some(n),Some(d))=(data[key]["remainingPercent"].as_u64(),data[key]["capacityPercent"].as_u64()) {
+                                small { (n) " of " (d) " percentage points" }
+                            }
                         }
+                        small { "Pool reset time unavailable." }
                     } @else {
-                        p.meta { (label(&data["scope"])) }
-                        @if let Some(tokens)=data["totalTokens"].as_u64() { p { (tokens) " tokens" } }
+                        p.meta { (label(&data["scope"])) " · " (label(&data["range"])) }
+                        @if let Some(at)=data["updatedAtMs"].as_u64(){small { "Updated · " (at) " UTC (ms)" }}
+                        @for (field,caption) in [("requestCount","requests"),("totalTokens","tokens"),("inputTokens","input tokens"),("outputTokens","output tokens")] {
+                            @if let Some(n)=data[field].as_u64(){p { (n) " " (caption) }}
+                        }
                         @if let Some(usd)=data["estimatedCostUsd"].as_f64() { p { (format!("Estimated cost: ${usd:.2}")) } }
                     }
                     @if let Some(at)=section["observedAt"].as_u64() { small { "Observed · " (at) " UTC (s)" } }
@@ -190,10 +241,15 @@ pub fn page(s: &Session) -> Html {
         return connect(s);
     };
     let m = s.mission();
+    let name = w
+        .project_path
+        .rsplit(['/', '\\'])
+        .find(|p| !p.is_empty())
+        .unwrap_or(&w.project_id);
     html! {
         div.shell data-nav=(s.nav) data-inspect=(s.inspect) {
             nav aria-label="Project and missions" {
-                div.logo { span.mark aria-hidden="true" { "◒" } "Dreaming" }
+                div.logo { img.mark alt="" src="/brand.png"; "Dreaming" }
                 button.new data-action="new" { span { "+ New mission" } kbd { "Alt N" } }
                 button data-action="palette" { "Search" kbd { "Ctrl K" } }
                 h3 { "Project" }
@@ -211,7 +267,7 @@ pub fn page(s: &Session) -> Html {
             main {
                 header {
                     button.mobile data-action="nav" aria-label="Toggle project list" { "☰" }
-                    span.path title=(w.project_path) { (w.project_path) }
+                    span.path title=(w.project_path) { (name) }
                     button data-action="refresh" aria-label="Refresh workspace" { "↻" }
                     button data-action="supervisor" { "Supervisor" }
                     button data-action="inspect" aria-label="Toggle details" { "◫" }

@@ -105,6 +105,21 @@ impl Session {
             .find(|profile| &profile.id == id)
     }
 
+    pub fn supervisor_profiles(&self) -> impl Iterator<Item = &ProfileRow> {
+        let eligible = self
+            .data
+            .as_ref()
+            .and_then(|w| w.supervisor.as_ref())
+            .and_then(|p| p["availableProfileIds"].as_array());
+        self.data
+            .iter()
+            .flat_map(|w| &w.profiles)
+            .filter(move |row| {
+                row.role == "supervisor"
+                    && eligible.is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(&row.id)))
+            })
+    }
+
     pub fn allowed(&self, action: &str) -> bool {
         self.data
             .as_ref()
@@ -148,6 +163,19 @@ impl Session {
                 command.generation = Some(m.generation);
                 command.expected_revision = Some(m.revision);
             }
+            "supervisor.attach" => {
+                let pane = workspace.supervisor.as_ref().ok_or("No chat selected.")?;
+                if pane["attached"] != false {
+                    return Err("Another Supervisor is already attached.");
+                }
+                let thread = pane["threadId"].as_str().ok_or("No authorized chat.")?;
+                let profile = self
+                    .supervisor_profiles()
+                    .find(|row| row.id == text)
+                    .ok_or("Choose a Supervisor profile first.")?;
+                command.generation = Some(0);
+                command.payload = json!({"threadId":thread,"profileId":profile.id});
+            }
             "supervisor.ask" | "supervisor.enable" | "supervisor.disable" => {
                 let pane = workspace
                     .supervisor
@@ -157,6 +185,13 @@ impl Session {
                 command.generation =
                     Some(pane["generation"].as_u64().ok_or("Missing generation.")?);
                 command.payload = json!({"threadId":thread});
+                if action == "supervisor.enable" && pane["profileAvailable"] != true {
+                    return Err("The attached Supervisor profile is no longer current.");
+                }
+                if action == "supervisor.enable" && pane["pendingCancellation"].as_u64() != Some(0)
+                {
+                    return Err("Waiting for the previous generation to stop.");
+                }
                 if action == "supervisor.ask" {
                     self.private_binding()
                         .ok_or("This Supervisor is unavailable or still cancelling.")?;
@@ -316,5 +351,74 @@ mod tests {
             assert_ne!(before, s.private_binding());
         }
         assert!(s.command("r".into(), "supervisor.ask", "Private").is_err());
+    }
+    #[test]
+    fn supervisor_is_not_a_mission_and_uses_only_granted_chat_and_profile() {
+        let mut s = state();
+        s.panel = Panel::Supervisor;
+        s.inspect = true;
+        let w = s.data.as_mut().unwrap();
+        w.supervisor = Some(
+            json!({"threadId":"%3Aβ","attached":false,"ceiling":[],"availableProfileIds":["advisor"]}),
+        );
+        w.profiles.push(ProfileRow {
+            id: "advisor".into(),
+            name: "Local advisory".into(),
+            role: "supervisor".into(),
+            ..Default::default()
+        });
+        w.capabilities.push("supervisor.attach".into());
+        assert!(s
+            .command("r".into(), "supervisor.attach", "lead@1")
+            .is_err());
+        let c = s
+            .command("r".into(), "supervisor.attach", "advisor")
+            .unwrap();
+        assert_eq!(c.payload, json!({"threadId":"%3Aβ","profileId":"advisor"}));
+        assert_eq!((c.generation, c.mission_id), (Some(0), None));
+        assert!(s.render().contains("Attach Supervisor"));
+        s.data.as_mut().unwrap().supervisor = Some(
+            json!({"attached":true,"threadId":"A","generation":2,"enabled":false,"pendingCancellation":1,"profileAvailable":true}),
+        );
+        s.data
+            .as_mut()
+            .unwrap()
+            .capabilities
+            .push("supervisor.enable".into());
+        assert!(s.command("r".into(), "supervisor.enable", "").is_err());
+        assert!(!s.render().contains("Attach Supervisor"));
+    }
+
+    #[test]
+    fn catalog_shows_evidence_not_an_inferred_native_launch() {
+        let mut s = state();
+        s.panel = Panel::Router;
+        s.inspect = true;
+        s.data.as_mut().unwrap().router = Some(json!({
+            "instanceId":"router-01","refreshAt":90,
+            "catalog":{"data":[{"id":"m<&","displayName":null,"ownedBy":"donor","capabilities":["text"],"reasoningEfforts":["high"],"contextLength":2048}]},
+            "quota":{"data":{"scope":"api_key_account_pool","updatedAt":82,"missingAccountCount":2,"weekly":{"remainingPercent":152,"capacityPercent":300,"remainingBasisPoints":5066}}},
+            "usage":{"data":{"range":"week","updatedAtMs":81500,"inputTokens":44,"outputTokens":23}}}));
+        let html = s.render();
+        for label in [
+            "router-01",
+            "90",
+            "m&lt;&amp;",
+            "donor",
+            "text",
+            "high",
+            "2048",
+            "82",
+            "Missing accounts: 2",
+            "152 of 300",
+            "50.66%",
+            "week",
+            "81500",
+            "44",
+            "23",
+        ] {
+            assert!(html.contains(label), "missing {label}");
+        }
+        assert!(!html.contains("Launch model"));
     }
 }

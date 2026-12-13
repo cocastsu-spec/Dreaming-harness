@@ -1,0 +1,184 @@
+"""Real release/diagnostic GUI check. No mock HTTP, provider credentials or live home."""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import queue
+import shutil
+import subprocess
+import tempfile
+import threading
+from urllib.parse import urlparse
+
+from playwright.sync_api import sync_playwright, expect
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def isolated(home):
+    env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT") if k in os.environ}
+    env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home / "appdata"),
+               LOCALAPPDATA=str(home / "local"), TEMP=str(home), TMP=str(home), TMPDIR=str(home),
+               XDG_CACHE_HOME=str(home / "cache"), XDG_CONFIG_HOME=str(home / "config"),
+               LANG="C.UTF-8", TZ="UTC")
+    return env
+
+
+@contextlib.contextmanager
+def service(args, root):
+    data, project = root / "data", root / "Dreaming demo β"
+    project.mkdir(exist_ok=True)
+    assets = root / "assets"
+    if not assets.exists():
+        shutil.copytree(args.dist, assets)
+    env = isolated(root)
+    if not (project / ".git").is_dir():
+        subprocess.run(["git", "init", "-q", str(project)], check=True, env=env)
+    proc = subprocess.Popen([str(args.server), str(data), str(project), str(assets)],
+                            env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            encoding="utf-8")
+    try:
+        lines = queue.Queue()
+        threading.Thread(target=lambda: lines.put(proc.stdout.readline()), daemon=True).start()
+        try:
+            startup = json.loads(lines.get(timeout=10))
+        except (ValueError, queue.Empty):
+            raise RuntimeError(f"No service startup record, exit code {proc.poll()}") from None
+        url = startup["url"]
+        parsed = urlparse(url)
+        if (parsed.scheme, parsed.hostname) != ("http", "127.0.0.1") or not parsed.port:
+            raise RuntimeError("Expected an explicit local service origin")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+            raise RuntimeError("Unexpected service origin")
+        yield url, startup["token"]
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(5)
+        proc.stdout.close()
+
+
+def connect(page, origin, code):
+    page.goto(origin, wait_until="domcontentloaded")
+    page.locator("#token").wait_for(timeout=8000)
+    # No test traces, request bodies, screenshots or unredacted errors while pairing.
+    try:
+        page.locator("#token").fill(code)
+        page.get_by_role("button", name="Connect", exact=True).click()
+        page.locator("nav").wait_for(timeout=8000)
+    except Exception:
+        raise AssertionError("Pairing did not result in a visible workspace") from None
+
+
+def check(args, browser, root):
+    context = browser.new_context(viewport={"width": 1440, "height": 900},
+                                  color_scheme="dark", reduced_motion="reduce")
+    page = context.new_page()
+    failures, steps = [], []
+    page.on("pageerror", lambda exc: failures.append(exc.name))
+    objective = "Use the project brief to plan a change · Dự án β <safe>"
+    with service(args, root) as (origin, code):
+        connect(page, origin, code)
+        expect(page.locator("#objective")).to_be_editable()
+        expect(page.locator("header")).to_contain_text("Dreaming demo β")
+        assert not page.evaluate("document.cookie"), "Session must be HttpOnly"
+        steps.append("pair → authenticated empty workspace")
+        for theme in ("dark", "light"):
+            page.emulate_media(color_scheme=theme)
+            page.screenshot(path=args.out / f"workspace-{theme}.png")
+        page.locator("#objective").fill(objective)
+        page.keyboard.press("Control+k")
+        expect(page.locator("#search")).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(page.locator("#objective")).to_have_value(objective)
+        page.locator('nav [data-action="profiles"]').click()
+        expect(page.locator("aside article")).not_to_have_count(0)
+        page.locator('aside [data-action="router"]').click()
+        expect(page.locator("aside h2")).to_have_text("Cockpit")
+        page.locator('aside [data-action="supervisor"]').click()
+        expect(page.locator("aside h2")).to_have_text("Supervisor")
+        page.locator('aside [data-action="inspect"]').click()
+        expect(page.locator("#objective")).to_have_value(objective)
+        steps.append("keyboard search, profiles, router and Supervisor preserve draft")
+        page.locator("#objective").focus()
+        page.keyboard.press("Control+Enter")
+        expect(page.locator("main .objective")).to_have_text(objective)
+        expect(page.locator("main .status").first).to_have_text("planning")
+        page.screenshot(path=args.out / "planning.png")
+        page.keyboard.press("Alt+n")
+        expect(page.locator("#objective")).to_be_focused()
+        page.keyboard.press("Control+k")
+        page.locator("#search").fill("dự án")
+        page.locator("#matches button").click()
+        expect(page.locator("main .objective")).to_have_text(objective)
+        page.locator('button[data-action="stop"]').click()
+        expect(page.locator("main .status").first).to_have_text("stopped")
+        page.reload(wait_until="domcontentloaded")
+        expect(page.locator("main .status").first).to_have_text("stopped")
+        expect(page.locator('button[data-action="stop"]')).to_have_count(0)
+        steps.append("start → planning; select through search; stop → stopped; reload")
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.locator("header .mobile").click()
+        expect(page.locator("nav")).to_be_visible()
+        page.locator("nav .row").click()
+        expect(page.locator("nav")).not_to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.screenshot(path=args.out / "narrow-stopped.png")
+        steps.append("narrow layout, project list, no viewport overflow")
+    context.close()
+    # New process, new pairing, same data root. No browser cache can reconstruct the mission.
+    page = browser.new_page(viewport={"width": 1440, "height": 900}, color_scheme="dark")
+    with service(args, root) as (origin, code):
+        connect(page, origin, code)
+        expect(page.locator("main .objective")).to_have_text(objective)
+        expect(page.locator("main .status").first).to_have_text("stopped")
+        steps.append("fresh browser session and service restart retain stopped mission")
+        page.screenshot(path=args.out / "restart.png")
+    page.context.close()
+    assert not failures, failures
+    return steps
+
+
+def options():
+    parser = argparse.ArgumentParser()
+    for key in ("server", "dist", "chromium", "out"):
+        parser.add_argument("--" + key, type=lambda s: Path(s).resolve(), required=True)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--profile", choices=["debug", "release"], required=True)
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=False)
+    return args
+
+
+def main():
+    args = options()
+    with tempfile.TemporaryDirectory(prefix="dreaming-gui-") as folder, sync_playwright() as p:
+        root = Path(folder)
+        browser = p.chromium.launch(executable_path=args.chromium, headless=True, chromium_sandbox=True,
+                                    args=["--disable-background-networking"], env=isolated(root))
+        try:
+            steps = check(args, browser, root)
+            record = {"requirements": ["D02", "D19", "D22"], "spec": "2026-12-13",
+                      "candidate": args.revision, "profile": args.profile, "os": platform.platform(),
+                      "browser": browser.version, "serverSha256": digest(args.server),
+                      "wasmSha256": digest(args.dist / "dreaming_web_bg.wasm"),
+                      "service": "Rust, isolated local planning; no provider execution",
+                      "stepsPassed": steps, "scope": "listed cases only, not full acceptance",
+                      "screenshots": {path.name: digest(path) for path in sorted(args.out.glob("*.png"))}}
+            (args.out / "cases.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+            print(json.dumps(record, indent=2))
+        finally:
+            browser.close()
+
+
+if __name__ == "__main__":
+    main()
