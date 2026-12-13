@@ -8,7 +8,9 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+mod preflight;
 mod selection;
+pub use preflight::{PreflightDenial, PreflightLease};
 pub use selection::{Eligibility, RunProfileView};
 
 fn permission_mode(mode: Mode) -> &'static str {

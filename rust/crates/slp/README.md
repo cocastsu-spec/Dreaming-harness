@@ -182,3 +182,17 @@ there is no model, provider dispatch, tool grant or skill delivery. Do not
 substitute a current profile, mark a model active or hide Stop when a saved
 snapshot is missing or unsupported. Current indicates whether the original
 revision is still selectable, not whether the Mission is currently running.
+
+### Preflight is a diagnostic, not a launch
+
+ProfileService::preflight checks a current Lead revision against an independently
+bound Codex or Claude host and a project-specific exclusive checkout. It uses the
+same grant intersection, skill digests and content checks as launch, but refuses
+a reduced grant set. A valid diagnostic does not grant Start, upgrade a local
+plan, create a Mission, deliver context or authorize execution.
+
+The owner must recheck current identity, lease lifetime, isolated enforcement,
+transport, provider/model binding and any separate operator authorization.
+Never accept a host or lease from the UI, infer one from PATH, or serialize the
+manifest into a public view. A service may report only a safe diagnostic code
+or the pin digest. Fresh authorization and resolution are required at dispatch.

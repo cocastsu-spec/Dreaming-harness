@@ -867,3 +867,216 @@ fn an_unverified_pin_has_no_view_and_does_not_prevent_stop() {
         assert_eq!(mission.status(), Status::Stopping);
     }
 }
+
+const PROJECT: &str = "project%3A:độc lập";
+
+fn diagnostic(mode: Mode, runtime: &str) -> (ProfileService, LaunchContext, PreflightLease) {
+    let (base, mut host) = fixture(mode);
+    let mut profile = base.current("p").unwrap().1.clone();
+    profile.role = Role::Lead;
+    profile.runtime = runtime.to_string();
+    host.runtime = runtime.to_string();
+    let mut svc = ProfileService::default();
+    svc.apply(
+        "profile.create",
+        json!({"id":"lead", "name":"Lead", "profileVersion":0,"profile":profile}),
+    )
+    .unwrap();
+    let lease = PreflightLease {
+        project_id: PROJECT.into(),
+        worktree: host.worktree.clone(),
+        environment: host.environment.clone(),
+        exclusive: true,
+    };
+    (svc, host, lease)
+}
+
+fn inspect(
+    svc: &ProfileService,
+    host: &LaunchContext,
+    lease: &PreflightLease,
+) -> Result<Manifest, PreflightDenial> {
+    svc.preflight("lead", 1, PROJECT, Some(host), Some(lease))
+}
+
+#[test]
+fn diagnostic_is_exact_and_does_not_grant_start_even_after_a_successful_check() {
+    for runtime in ["codex", "claude"] {
+        let (mut svc, host, lease) = diagnostic(Mode::Ask, runtime);
+        let before = serde_json::to_vec(&svc).unwrap();
+        let resolved = svc.resolve("lead", 1, Role::Lead, &host).unwrap();
+        let checked = inspect(&svc, &host, &lease).unwrap();
+        assert_eq!(checked, resolved);
+        assert_eq!(checked.snapshot().omitted_optional, ["design"]);
+        assert_eq!(checked.snapshot().requested, checked.snapshot().effective);
+        assert_eq!(checked.snapshot().runtime, runtime);
+        assert!(!svc.eligibility("lead", 1).can_start);
+        assert_eq!(svc.pin("lead", 1), Err(Error::Unsupported));
+        assert!(svc.pin(LOCAL_PLANNING, 1).is_ok());
+        assert_eq!(serde_json::to_vec(&svc).unwrap(), before);
+
+        let mut p = svc.detail("lead", 1).unwrap().clone();
+        p.system_prompt = "Different instructions".into();
+        svc.apply(
+            "profile.edit",
+            json!({"id":"lead","name":"Edited","profileVersion":1,"profile":p}),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect(&svc, &host, &lease),
+            Err(PreflightDenial::StaleProfile)
+        );
+        let new = svc
+            .preflight("lead", 2, PROJECT, Some(&host), Some(&lease))
+            .unwrap();
+        assert_ne!(new.pin().manifest_digest, checked.pin().manifest_digest);
+        svc.apply("profile.archive", json!({"id":"lead","profileVersion":2}))
+            .unwrap();
+        assert_eq!(
+            svc.preflight("lead", 2, PROJECT, Some(&host), Some(&lease)),
+            Err(PreflightDenial::ProfileUnavailable)
+        );
+    }
+}
+
+#[test]
+fn diagnostic_requires_current_authority_native_lead_and_exact_runtime() {
+    use PreflightDenial::*;
+    let (svc, mut h, l) = diagnostic(Mode::Supervised, "codex");
+    assert_eq!(
+        svc.preflight(LOCAL_PLANNING, 1, PROJECT, None, None),
+        Err(UnsupportedRuntime)
+    );
+    assert_eq!(
+        svc.preflight(LOCAL_SUPERVISOR, 1, PROJECT, None, None),
+        Err(NotLead)
+    );
+    let (worker, wh, _, _) = launch_setup();
+    assert_eq!(
+        worker.preflight("worker", 1, PROJECT, Some(&wh), Some(&l)),
+        Err(NotLead)
+    );
+    let (unknown, uh, ul) = diagnostic(Mode::Ask, "unknown");
+    assert_eq!(inspect(&unknown, &uh, &ul), Err(UnsupportedRuntime));
+    assert_eq!(
+        svc.preflight("lead", 1, PROJECT, None, Some(&l)),
+        Err(OperatorUnbound)
+    );
+    h.runtime = "claude".into();
+    assert_eq!(inspect(&svc, &h, &l), Err(RuntimeMismatch));
+    h.runtime = "codex".into();
+    let old = h.provider_instance.clone();
+    h.provider_instance = "other".into();
+    assert_eq!(inspect(&svc, &h, &l), Err(RuntimeMismatch));
+    h.provider_instance = old;
+    h.reasoning = None;
+    assert_eq!(inspect(&svc, &h, &l), Err(ModelUnavailable));
+    h.reasoning = Some("high".into());
+    h.model = "replacement".into();
+    assert_eq!(inspect(&svc, &h, &l), Err(ModelUnavailable));
+    h.model = "model-r".into();
+    h.injection = Injection::System;
+    assert_eq!(inspect(&svc, &h, &l), Err(UnsupportedContext));
+    h.context_id.clear();
+    assert_eq!(
+        inspect(&svc, &h, &l).unwrap_err().code(),
+        "operator_unbound"
+    );
+}
+
+#[test]
+fn diagnostic_cannot_reuse_a_lease_for_another_checkout_or_downgrade_requested_access() {
+    use PreflightDenial::*;
+    let (svc, mut h, mut l) = diagnostic(Mode::Ask, "codex");
+    assert_eq!(
+        svc.preflight("lead", 1, PROJECT, Some(&h), None),
+        Err(CheckoutUnbound)
+    );
+    l.exclusive = false;
+    assert_eq!(inspect(&svc, &h, &l), Err(CheckoutUnbound));
+    l.exclusive = true;
+    assert_eq!(
+        svc.preflight("lead", 1, "other-project", Some(&h), Some(&l)),
+        Err(CheckoutMismatch)
+    );
+    l.worktree = "elsewhere".into();
+    assert_eq!(inspect(&svc, &h, &l), Err(CheckoutMismatch));
+    h.worktree = l.worktree.clone();
+    assert_eq!(inspect(&svc, &h, &l), Err(CheckoutMismatch));
+    h.worktree = "worktree-1".into();
+    l.worktree = h.worktree.clone();
+    h.environment = "other".into();
+    assert_eq!(inspect(&svc, &h, &l), Err(CheckoutMismatch));
+    h.environment = l.environment.clone();
+    h.approvals_supported = false;
+    assert_eq!(inspect(&svc, &h, &l), Err(GrantsUnenforced));
+    h.approvals_supported = true;
+    h.operator.remove(&grant(Capability::Write));
+    assert_eq!(inspect(&svc, &h, &l), Err(GrantsUnenforced));
+    h.enforced.remove(&grant(Capability::Write));
+    assert!(svc.resolve("lead", 1, Role::Lead, &h).is_ok());
+    assert_eq!(inspect(&svc, &h, &l).unwrap_err().code(), "grants_reduced");
+}
+
+#[test]
+fn diagnostic_checks_skill_bytes_and_never_reports_private_bodies() {
+    let (mut svc, mut h, l) = diagnostic(Mode::FullAccess, "claude");
+    let key = ("lint".into(), "1".into());
+    h.skill_bodies.clear();
+    assert_eq!(inspect(&svc, &h, &l).unwrap_err().code(), "missing_skill");
+    h.skill_bodies
+        .insert(key.clone(), b"private changed bytes".to_vec());
+    assert_eq!(inspect(&svc, &h, &l).unwrap_err().code(), "stale_skill");
+    let invalid = vec![0xff, 0];
+    let mut p = svc.detail("lead", 1).unwrap().clone();
+    p.skills[0].digest = sha256(&invalid);
+    svc.apply(
+        "profile.edit",
+        json!({"id":"lead","name":"Lead","profileVersion":1,"profile":p}),
+    )
+    .unwrap();
+    h.skill_bodies.insert(key, invalid);
+    assert!(svc.resolve("lead", 2, Role::Lead, &h).is_ok());
+    assert_eq!(
+        svc.preflight("lead", 2, PROJECT, Some(&h), Some(&l))
+            .unwrap_err()
+            .code(),
+        "unsupported_context"
+    );
+}
+
+#[test]
+fn matching_host_labels_do_not_make_placeholders_or_ambiguous_selections_valid() {
+    for (instance, model, result) in [
+        ("instance", "Default", "model_unavailable"),
+        ("instance", "UNAVAILABLE", "model_unavailable"),
+        ("instance", "padded ", "model_unavailable"),
+        ("instance", "-option", "model_unavailable"),
+        ("instance", "line\nbreak", "model_unavailable"),
+        (" leading", "exact", "runtime_mismatch"),
+        ("inner\tcontrol", "exact", "runtime_mismatch"),
+        ("native%3A:💡", "model%3A:東京", "exact"),
+    ] {
+        let (mut svc, mut host, lease) = diagnostic(Mode::Ask, "codex");
+        let mut p = svc.detail("lead", 1).unwrap().clone();
+        host.provider_instance = instance.into();
+        p.provider_instance = instance.into();
+        host.model = model.into();
+        p.model = model.into();
+        svc.apply(
+            "profile.edit",
+            json!({"id":"lead","name":"New version","profileVersion":1,"profile":p}),
+        )
+        .unwrap();
+        let checked = svc.preflight("lead", 2, PROJECT, Some(&host), Some(&lease));
+        let code = match checked {
+            Ok(manifest) => {
+                assert_eq!(manifest.snapshot().effective_model, model);
+                assert_eq!(manifest.snapshot().provider_instance, instance);
+                "exact"
+            }
+            Err(reason) => reason.code(),
+        };
+        assert_eq!(code, result);
+    }
+}
