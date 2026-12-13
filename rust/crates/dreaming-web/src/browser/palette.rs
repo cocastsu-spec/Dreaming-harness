@@ -8,6 +8,7 @@ pub(super) fn toggle() {
         if let Some(el) = dialog.dyn_ref::<HtmlDialogElement>() {
             el.close();
         }
+        restore_selection(&dialog);
         dialog.remove();
     } else {
         let markup =
@@ -22,10 +23,46 @@ pub(super) fn toggle() {
     mark("dreaming:dom-commit");
 }
 
+// Chromium returns focus after a native dialog but resets textarea selection.
+// Retain only numeric offsets on this modal, never the draft or an old DOM node.
+fn save_selection(dialog: &Element) -> Option<()> {
+    let field = document()
+        .active_element()?
+        .dyn_into::<HtmlTextAreaElement>()
+        .ok()?;
+    dialog.set_attribute("data-origin", &field.id()).ok()?;
+    dialog
+        .set_attribute("data-start", &field.selection_start().ok()??.to_string())
+        .ok()?;
+    dialog
+        .set_attribute("data-end", &field.selection_end().ok()??.to_string())
+        .ok()?;
+    dialog
+        .set_attribute("data-direction", &field.selection_direction().ok()??)
+        .ok()
+}
+
+fn restore_selection(dialog: &Element) -> Option<()> {
+    let origin = dialog.get_attribute("data-origin")?;
+    let field = document()
+        .active_element()?
+        .dyn_into::<HtmlTextAreaElement>()
+        .ok()?;
+    if field.id() != origin {
+        return None;
+    }
+    let start = dialog.get_attribute("data-start")?.parse().ok()?;
+    let end = dialog.get_attribute("data-end")?.parse().ok()?;
+    field
+        .set_selection_range_with_direction(start, end, &dialog.get_attribute("data-direction")?)
+        .ok()
+}
+
 pub(super) fn activate() {
     if let Some(dialog) =
         element("mission-search").and_then(|d| d.dyn_into::<HtmlDialogElement>().ok())
     {
+        save_selection(&dialog);
         if dialog.show_modal().is_ok() {
             focus("search");
             filter("");
