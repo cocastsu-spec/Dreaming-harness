@@ -185,6 +185,7 @@ fn submit(action: String, body: Option<String>) {
                     if s.receive(snapshot) {
                         if let Some(id) = started {
                             s.drafting=false;
+                            s.supervisor_mission=None;
                             s.selected=Some(id);
                         }
                         if s.drafting { s.selected=None; }
@@ -225,7 +226,7 @@ fn update_inspector() -> Option<()> {
         let workspace = s.data.as_ref()?;
         Some((s.inspect, view::inspector(s, workspace).into_string()))
     })?;
-    // No server transition on this path, so the private binding cannot change.
+    // The caller discarded private input if a local scope switch changed its binding.
     let draft = input_text("question").map(|e| e.value());
     if let Some(prev) = element("inspector") {
         prev.remove();
@@ -264,11 +265,18 @@ fn overlays_main() -> bool {
 
 fn action(name: &str, id: Option<String>) {
     mark("dreaming:handler");
+    let binding = SESSION.with_borrow(Session::private_binding);
     let panel_only = SESSION.with_borrow(|s| {
         !s.menu
             && (matches!(
                 name,
-                "tasks" | "supervisor" | "profiles" | "router" | "inspect"
+                "tasks"
+                    | "supervisor"
+                    | "profiles"
+                    | "router"
+                    | "inspect"
+                    | "scope-primary"
+                    | "scope-mission"
             ) || (name == "dismiss" && s.inspect && !s.nav))
     });
     match name {
@@ -323,7 +331,14 @@ fn action(name: &str, id: Option<String>) {
             }
         }
         _ => SESSION.with_borrow_mut(|s| match name {
+            "scope-primary" => s.supervisor_mission = None,
+            "scope-mission" => {
+                if let Some(m) = s.mission() {
+                    s.supervisor_mission = Some(m.id.clone());
+                }
+            }
             "mission" | "new" => {
+                s.supervisor_mission = None;
                 s.selected = id;
                 s.drafting = name == "new";
                 s.menu = false;
@@ -362,7 +377,15 @@ fn action(name: &str, id: Option<String>) {
     if name == "start" && composer_warning() {
         return;
     }
+    if binding != SESSION.with_borrow(Session::private_binding) {
+        if let Some(input) = input_text("question") {
+            input.set_value("");
+        }
+    }
     if panel_only && update_inspector().is_some() {
+        if matches!(name, "scope-primary" | "scope-mission") {
+            focus(name);
+        }
         return;
     }
     draw();

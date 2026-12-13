@@ -662,3 +662,21 @@ dialog input {
   color: var(--text);
   margin-block: 5px;
 }
+
+.scope-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  margin: 12px 0;
+}
+.scope-tabs button {
+  font-size: 12px;
+  padding: 4px;
+}
+.scope-title {
+  margin-bottom: 8px;
+  font-weight: 600;
+}
