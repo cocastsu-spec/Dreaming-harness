@@ -1622,7 +1622,10 @@ interface PendingCodexSubagentTurnStarted {
   readonly startedAt: DateTime.Utc;
 }
 
-type PendingCodexRuntimeRequest =
+type PendingCodexRuntimeRequest = {
+  readonly registerBoundary: typeof CodexClient.CodexResponseBoundary.Service;
+  readonly protectedTurn: boolean;
+} & (
   | {
       readonly type: "approval";
       readonly requestKind: ProviderRequestKind;
@@ -1631,7 +1634,8 @@ type PendingCodexRuntimeRequest =
   | {
       readonly type: "user_input";
       readonly answers: Deferred.Deferred<ProviderUserInputAnswers, never>;
-    };
+    }
+);
 
 type CodexWebSearchItem = {
   readonly id: string;
@@ -1721,6 +1725,7 @@ function codexThreadRuntimeParams(input: {
   readonly threadId: ThreadId | null;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly stdioMcpServers?: ReadonlyArray<string>;
+  readonly slpRoleThread?: true;
   readonly modelSelection?: { readonly model: string };
   readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
 }): {
@@ -1742,6 +1747,20 @@ function codexThreadRuntimeParams(input: {
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      ...(input.slpRoleThread
+        ? {
+            "features.multi_agent": false,
+            "features.multi_agent_v2": false,
+            "features.plugins": false,
+            "features.apps": false,
+            "computer_use.default_app_access": "deny",
+            ...Object.fromEntries(
+              (input.stdioMcpServers ?? [])
+                .filter((name) => !CODEX_T3_MCP_SERVERS.has(name))
+                .map((name) => [`mcp_servers.${name}.enabled`, false]),
+            ),
+          }
+        : {}),
       // One app-server serves many threads, so the id goes in per-thread shell config, not its env.
       ...(input.threadId === null
         ? {}
@@ -1761,13 +1780,17 @@ function codexThreadRuntimeParams(input: {
             // Override only T3's servers so launch-argument MCP servers survive.
             [`mcp_servers.${CODEX_T3_MCP_SERVER}`]: {
               ...t3Server,
-              disabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS,
+              ...(input.slpRoleThread
+                ? { enabled_tools: ["t3_slp_read", "t3_slp_commit", "t3_slp_prepare_assignment"] }
+                : { disabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS }),
             },
             // Code Mode runs a blocking wait or delegate wait as a nested call, and the model
             // keeps polling it. A second, direct-only registration makes it a plain tool call.
             [`mcp_servers.${CODEX_T3_DIRECT_MCP_SERVER}`]: {
               ...t3Server,
-              enabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS,
+              ...(input.slpRoleThread
+                ? { enabled: false }
+                : { enabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS }),
               omit_tools_from: ["code_mode", "deferred"],
             },
           }),
@@ -2324,7 +2347,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }),
             );
         // Read per thread: a workspace's project config can add its own servers.
-        const readStdioMcpServers = (cwd: string | null | undefined) =>
+        const readStdioMcpServers = (cwd: string | null | undefined, slpRole = false) =>
           ensureInitialized.pipe(
             Effect.andThen(
               client.request("config/read", {
@@ -2332,11 +2355,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 includeLayers: false,
               }),
             ),
-            Effect.map((response) => codexStdioMcpServerNames(response.config.mcp_servers)),
-            Effect.catch(() =>
-              Effect.logDebug("Codex config read failed.").pipe(
-                Effect.as<ReadonlyArray<string>>([]),
-              ),
+            Effect.map((response) => {
+              const servers = response.config.mcp_servers;
+              if (!slpRole) return codexStdioMcpServerNames(servers);
+              const names = servers && typeof servers === "object" ? Object.keys(servers) : [];
+              if (names.some((name) => name.includes(".")))
+                throw new Error("Unaddressable MCP server in SLP role configuration");
+              return names;
+            }),
+            Effect.catch((cause) =>
+              slpRole
+                ? Effect.fail(cause)
+                : Effect.logDebug("Codex config read failed.").pipe(
+                    Effect.as<ReadonlyArray<string>>([]),
+                  ),
             ),
             withAppServerDeadline("config/read"),
           );
@@ -6372,9 +6404,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               reason: payload.reason,
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
+            const registerBoundary = yield* CodexClient.CodexResponseBoundary;
             yield* Ref.update(pendingRuntimeRequests, (current) => {
               const updated = new Map(current);
               updated.set(String(artifacts.request.id), {
+                registerBoundary,
+                protectedTurn: context.input.sendBoundary !== undefined,
                 type: "approval",
                 requestKind: "command",
                 decision,
@@ -6445,9 +6480,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               reason: payload.reason,
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
+            const registerBoundary = yield* CodexClient.CodexResponseBoundary;
             yield* Ref.update(pendingRuntimeRequests, (current) => {
               const updated = new Map(current);
               updated.set(String(artifacts.request.id), {
+                registerBoundary,
+                protectedTurn: context.input.sendBoundary !== undefined,
                 type: "approval",
                 requestKind: "file-change",
                 decision,
@@ -6509,9 +6547,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               reason: payload.reason,
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
+            const registerBoundary = yield* CodexClient.CodexResponseBoundary;
             yield* Ref.update(pendingRuntimeRequests, (current) => {
               const updated = new Map(current);
               updated.set(String(artifacts.request.id), {
+                registerBoundary,
+                protectedTurn: context.input.sendBoundary !== undefined,
                 type: "approval",
                 requestKind,
                 decision,
@@ -6609,9 +6650,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               options: described.options,
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
+            const registerBoundary = yield* CodexClient.CodexResponseBoundary;
             yield* Ref.update(pendingRuntimeRequests, (current) => {
               const updated = new Map(current);
               updated.set(String(artifacts.request.id), {
+                registerBoundary,
+                protectedTurn: context.input.sendBoundary !== undefined,
                 type: "approval",
                 requestKind: "mcp-elicitation",
                 decision,
@@ -6688,9 +6732,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               reason: payload.reason,
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
+            const registerBoundary = yield* CodexClient.CodexResponseBoundary;
             yield* Ref.update(pendingRuntimeRequests, (current) => {
               const updated = new Map(current);
               updated.set(String(artifacts.request.id), {
+                registerBoundary,
+                protectedTurn: context.input.sendBoundary !== undefined,
                 type: "approval",
                 requestKind: "command",
                 decision,
@@ -6757,9 +6804,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               reason: payload.reason,
             });
             const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
+            const registerBoundary = yield* CodexClient.CodexResponseBoundary;
             yield* Ref.update(pendingRuntimeRequests, (current) => {
               const updated = new Map(current);
               updated.set(String(artifacts.request.id), {
+                registerBoundary,
+                protectedTurn: context.input.sendBoundary !== undefined,
                 type: "approval",
                 requestKind: "file-change",
                 decision,
@@ -6818,9 +6868,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               questions: payload.questions,
             });
             const answers = yield* Deferred.make<ProviderUserInputAnswers, never>();
+            const registerBoundary = yield* CodexClient.CodexResponseBoundary;
             yield* Ref.update(pendingRuntimeRequests, (current) => {
               const updated = new Map(current);
               updated.set(String(artifacts.request.id), {
+                registerBoundary,
+                protectedTurn: context.input.sendBoundary !== undefined,
                 type: "user_input",
                 answers,
               });
@@ -8548,7 +8601,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               Effect.andThen(
                 Effect.all([
                   mcpSessions.read(threadInput.threadId),
-                  readStdioMcpServers(threadInput.runtimePolicy.cwd),
+                  readStdioMcpServers(threadInput.runtimePolicy.cwd, threadInput.slpRoleThread),
                 ]),
               ),
               Effect.flatMap(([mcpSession, stdioMcpServers]) =>
@@ -8557,6 +8610,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     threadId: threadInput.threadId,
                     mcpSession,
                     stdioMcpServers,
+                    ...(threadInput.slpRoleThread ? { slpRoleThread: true as const } : {}),
                     modelSelection: threadInput.modelSelection,
                     runtimePolicy: threadInput.runtimePolicy,
                   }),
@@ -8601,7 +8655,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ...codexThreadRuntimeParams({
                   threadId: appThreadId,
                   mcpSession: yield* readMcpSession(appThreadId),
-                  stdioMcpServers: yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
+                  stdioMcpServers: yield* readStdioMcpServers(
+                    threadInput.runtimePolicy?.cwd,
+                    threadInput.slpRoleThread,
+                  ),
+                  ...(threadInput.slpRoleThread ? { slpRoleThread: true as const } : {}),
                   ...(threadInput.modelSelection === undefined
                     ? {}
                     : { modelSelection: threadInput.modelSelection }),
@@ -8671,15 +8729,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 new Map(current).set(threadId, { turnInput }),
               );
               // Clear on interruption; a late turn/started must not be adopted after an interrupted start.
-              yield* client.request("thread/compact/start", { threadId }, enqueueTurn(turnInput)).pipe(
-                Effect.onError(() =>
-                  Ref.update(pendingRootTurns, (current) => {
-                    const next = new Map(current);
-                    next.delete(threadId);
-                    return next;
-                  }),
-                ),
-              );
+              yield* client
+                .request("thread/compact/start", { threadId }, enqueueTurn(turnInput))
+                .pipe(
+                  Effect.onError(() =>
+                    Ref.update(pendingRootTurns, (current) => {
+                      const next = new Map(current);
+                      next.delete(threadId);
+                      return next;
+                    }),
+                  ),
+                );
             },
             (effect, turnInput) =>
               effect.pipe(
@@ -8727,15 +8787,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               turnInput.restartContinuationOfRunId !== undefined || turnInput.resume === true;
             const goalCommand = !continuation ? parseGoalCommand(turnInput.message) : null;
             if (goalCommand !== null) {
-              if (turnInput.sendBoundary !== undefined) return Effect.fail(
-                new ProviderAdapter.ProviderAdapterTurnStartError({
-                  driver: CODEX_PROVIDER, threadId: turnInput.threadId,
-                  providerThreadId: turnInput.providerThread.id, runId: turnInput.runId,
-                  cause: new ProviderAdapter.ProviderAdapterProtocolError({
-                    driver: CODEX_PROVIDER, detail: "Native goal changes require a separate SLP permit.",
+              if (turnInput.sendBoundary !== undefined)
+                return Effect.fail(
+                  new ProviderAdapter.ProviderAdapterTurnStartError({
+                    driver: CODEX_PROVIDER,
+                    threadId: turnInput.threadId,
+                    providerThreadId: turnInput.providerThread.id,
+                    runId: turnInput.runId,
+                    cause: new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver: CODEX_PROVIDER,
+                      detail: "Native goal changes require a separate SLP permit.",
+                    }),
                   }),
-                }),
-              );
+                );
               return runGoalCommand(turnInput, goalCommand);
             }
             const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
@@ -9380,6 +9444,41 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ),
                 });
               }
+              const boundary = requestInput.responseBoundary;
+              if (pending.protectedTurn !== (boundary !== undefined)) {
+                return yield* toProtocolError(
+                  "This response does not match the native turn authority.",
+                );
+              }
+              const offered = yield* Deferred.make<
+                void,
+                ProviderAdapter.ProviderAdapterProtocolError
+              >();
+              if (
+                boundary &&
+                !pending.registerBoundary?.((offer) =>
+                  boundary(
+                    offer.pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new ProviderAdapter.ProviderAdapterProtocolError({
+                            driver: CODEX_PROVIDER,
+                            detail: "Codex response transport failed.",
+                            cause,
+                          }),
+                      ),
+                    ),
+                  ).pipe(
+                    Effect.onExit((exit) => Deferred.done(offered, exit)),
+                    // A fenced question must not terminate the shared app-server or answer the request.
+                    Effect.ignore,
+                  ),
+                )
+              ) {
+                return yield* toProtocolError(
+                  "The exact native response queue is unavailable or already claimed.",
+                );
+              }
               if (pending.type === "user_input") {
                 if (requestInput.answers === undefined) {
                   return yield* new ProviderAdapter.ProviderAdapterRuntimeRequestResponseError({
@@ -9391,6 +9490,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   });
                 }
                 yield* Deferred.succeed(pending.answers, requestInput.answers);
+                if (boundary) yield* Deferred.await(offered).pipe(Effect.timeout("15 seconds"));
                 return;
               }
               if (requestInput.decision === undefined) {
@@ -9403,6 +9503,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 });
               }
               yield* Deferred.succeed(pending.decision, requestInput.decision);
+              if (boundary) yield* Deferred.await(offered).pipe(Effect.timeout("15 seconds"));
             },
             (effect, requestInput) =>
               effect.pipe(

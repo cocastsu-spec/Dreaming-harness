@@ -462,11 +462,32 @@ export function makeSlpIntentStore(
                 WHERE o.operation_id = intent.operation_id AND o.action = 'slp.task.stop')
             )
           )) OR
-          (intent.action <> 'stop' AND binding.revoked = 0 AND mission.status = 'RUNNING'
+          (intent.action <> 'stop' AND binding.revoked = 0 AND (mission.status = 'RUNNING' OR
+            (mission.status='DRAFT' AND binding.assignment_id IS NULL AND EXISTS(
+              SELECT 1 FROM slp_mission_start_plans p JOIN slp_role_actors a USING(project_id,mission_id)
+              WHERE p.project_id=intent.project_id AND p.mission_id=intent.mission_id AND p.execution_owner=1
+                AND a.role='Lead' AND a.planned_operation_id=p.operation_id AND a.actor_id=binding.role_actor_id AND a.thread_id=intent.thread_id AND a.generation=intent.generation AND a.revoked=0)))
             AND intent.generation = mission.generation)
         )
     `;
     return rows.length === 1;
+  });
+
+  const deferForCapacity = Effect.fn("SlpIntentStore.deferForCapacity")(function* (claim:SlpClaim) {
+    const now=yield* DateTime.now;
+    return yield* sql.withTransaction(Effect.gen(function* () {
+      if (claim.intent.action==="stop" || claim.intent.reconcileOnly || !(yield* canForward(claim))) return false;
+      const rows=yield* sql`UPDATE slp_dispatch_intents SET state='PREPARED',claim_owner=NULL,server_epoch=NULL,
+        last_error='WAITING_FOR_CAPACITY',available_at=${DateTime.formatIso(DateTime.add(now,{milliseconds:claimDeadlineMs}))}
+        WHERE intent_id=${claim.intent.intentId} AND state='FORWARDED' AND claim_owner=${claim.workerId}
+          AND server_epoch=${serverEpoch} AND claim_attempt=${claim.attempt} AND native_receipt_ref IS NULL
+          AND EXISTS (SELECT 1 FROM slp_message_permits p WHERE p.intent_id=slp_dispatch_intents.intent_id AND p.enqueue_state IS NULL)
+        RETURNING intent_id`;
+      if (!rows.length) return false;
+      yield* sql`UPDATE slp_dispatch_attempts SET state='WAITING_FOR_CAPACITY' WHERE intent_id=${claim.intent.intentId}
+        AND claim_attempt=${claim.attempt}`;
+      return true;
+    }));
   });
 
   const settle = Effect.fn("SlpIntentStore.settle")(function* (
@@ -535,6 +556,7 @@ export function makeSlpIntentStore(
     claim,
     claimIsCurrent,
     canForward,
+    deferForCapacity,
     settle,
     requestReconciliation,
     nextClaimableAt,

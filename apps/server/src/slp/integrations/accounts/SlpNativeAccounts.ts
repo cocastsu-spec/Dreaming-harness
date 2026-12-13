@@ -45,7 +45,7 @@ export function makeSlpNativeAccounts(
     return "sha256:" + Crypto.createHash("sha256").update(resolved.toLowerCase()).digest("hex");
   }, Effect.orElseSucceed(() => undefined));
 
-  return Effect.fn("SlpNativeAccounts.observe")(function* (accountId: string) {
+  return Effect.fn("SlpNativeAccounts.observe")(function* (accountId: string, refresh = false) {
     if (!isProviderInstanceId(accountId)) return { state: "UNKNOWN" as const };
     const id = accountId;
     const instance = yield* registry.getInstance(id);
@@ -55,7 +55,7 @@ export function makeSlpNativeAccounts(
     if (!instance.enabled || instance.orchestrationAdapter.instanceId !== id || instance.orchestrationAdapter.driver !== driver)
       return { state: "UNKNOWN" as const };
 
-    const current = yield* instance.snapshot.getSnapshot.pipe(Effect.timeoutOption("1 second"));
+    const current = yield* (refresh ? instance.snapshot.refresh : instance.snapshot.getSnapshot).pipe(Effect.timeoutOption(refresh ? "12 seconds" : "1 second"));
     if (Option.isNone(current)) return { state: "UNKNOWN" as const };
     const snapshot = current.value;
     const now = yield* Clock.currentTimeMillis;
@@ -92,6 +92,7 @@ export function makeSlpNativeAccounts(
       homeRef: instance.continuationIdentity?.driverKind === driver
         ? yield* homeRef(instance.continuationIdentity.continuationKey)
         : undefined,
+      sharedSession: reported.sessions.supportsMultipleProviderThreadsPerSession,
       observedAt: snapshot.checkedAt,
       version: snapshot.version,
       models: snapshot.modelsRetained || snapshot.modelsIncomplete ? [] : snapshot.models,

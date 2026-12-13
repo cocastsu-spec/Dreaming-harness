@@ -2,6 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   ModelSelection,
+  ProviderInstanceId,
   type HostResourcesSnapshot,
   type SlpPrepareAssignmentResult,
 } from "@t3tools/contracts";
@@ -15,6 +16,7 @@ import * as Schema from "effect/Schema";
 import type { GitVcsDriver } from "../../vcs/GitVcsDriver.ts";
 import {
   initialAssignmentPreparationPhase,
+  rolePreparationPhase,
   type HostBudget,
 } from "../domain/allocations/ResourceAdmission.ts";
 import type { SlpAssignmentPreparation } from "../persistence/SlpCommandUow.ts";
@@ -27,7 +29,7 @@ const leaseDurationMs = 10 * 60_000;
 const sampleMaxAgeMs = 10_000;
 const bytesPerMiB = 2 ** 20;
 const capacityNeeded = { cpuUnits: 1, ramMiB: 256, diskMiB: 256, pids: 4, gpuSlots: 0 };
-const digest = (parts: readonly (string | number)[]) =>
+const digest = (parts: readonly (string | number | null)[]) =>
   "sha256:" + createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 const retry = (reason: Extract<SlpPrepareAssignmentResult, { state: "RETRYABLE" }>["reason"]) =>
   ({ state: "RETRYABLE", reason }) as const;
@@ -46,17 +48,35 @@ export const makeSlpAssignmentPreparation = Effect.fn("SlpAssignmentPreparation.
   const os = yield* Effect.context<
     FileSystem.FileSystem | ChildProcessSpawner.ChildProcessSpawner
   >();
-  return Effect.fn("SlpAssignmentPreparation.prepare")(
+  const prepare = Effect.fn("SlpAssignmentPreparation.prepare")(
     function* (
-      { target, assignmentId, engineerId }: Parameters<SlpAssignmentPreparation>[0],
+      input:
+        | Parameters<SlpAssignmentPreparation>[0]
+        | {
+            roleActorId: string;
+            plannedOperationId: string;
+            target: {
+              projectId: string;
+              missionId: string;
+              generation: number;
+              taskId: string | null;
+              attemptId: string | null;
+            };
+            baseCommit?: string;
+          },
       project: Parameters<SlpAssignmentPreparation>[1],
     ) {
-      const { projectId, missionId, generation, taskId, attemptId } = target;
+      const role = "roleActorId" in input;
+      const engineerId = role ? input.roleActorId : input.engineerId;
+      const assignmentId = role ? input.roleActorId : input.assignmentId;
+      const phase = role ? rolePreparationPhase : initialAssignmentPreparationPhase;
+      const { projectId, missionId, generation, taskId, attemptId } = input.target;
       const repository = project.workspaceRoot;
       const scope = { projectId, missionId, generation, environmentId };
       const accountScope = { ...scope, principal: engineerId };
       const operationKey = digest([
-        initialAssignmentPreparationPhase,
+        phase,
+        ...(role ? [input.plannedOperationId, input.baseCommit ?? "HEAD"] : []),
         projectId,
         missionId,
         environmentId,
@@ -72,6 +92,7 @@ export const makeSlpAssignmentPreparation = Effect.fn("SlpAssignmentPreparation.
         operationKey,
         taskId,
         assignmentId,
+        phase,
       );
       if (existing.kind === "conflict") return retry("RESOURCE_UNAVAILABLE");
       if (existing.kind === "exact") {
@@ -84,7 +105,12 @@ export const makeSlpAssignmentPreparation = Effect.fn("SlpAssignmentPreparation.
             engineerId,
             repository,
           );
-          if (workspace !== undefined) return prepared(workspace.workspaceRef, operationKey);
+          if (workspace !== undefined)
+            return {
+              ...prepared(workspace.workspaceRef, operationKey),
+              lease: existing.lease,
+              manifest: workspace,
+            };
         }
         yield* accounts.abandonAssignmentPreparation(scope, existing.lease);
         return retry("OUTCOME_UNCERTAIN");
@@ -92,15 +118,29 @@ export const makeSlpAssignmentPreparation = Effect.fn("SlpAssignmentPreparation.
 
       const selection = yield* Effect.option(decodeSelection(project.defaultModelSelection));
       if (Option.isNone(selection)) return retry("ACCOUNT_UNAVAILABLE");
+      const rolePlan = yield* accounts.roleProfile(accountScope);
+      if (
+        role &&
+        (!rolePlan?.active ||
+          rolePlan.operationId !== input.plannedOperationId ||
+          !rolePlan.actorId)
+      )
+        return retry("ACCOUNT_UNAVAILABLE");
+      const instanceId = rolePlan?.profile ?? selection.value.instanceId;
       const policy = yield* accounts.getPolicy(scope);
-      const driver = yield* accounts.getNativeDriver(selection.value.instanceId);
+      if (!Schema.is(ProviderInstanceId)(instanceId)) return retry("ACCOUNT_UNAVAILABLE");
+      const driver = yield* accounts.getNativeDriver(instanceId);
       if (policy === undefined || (driver !== "codex" && driver !== "pi"))
         return retry("ACCOUNT_UNAVAILABLE");
 
       const head = yield* git
-        .resolveCommit({ cwd: repository, revision: "HEAD" })
+        .resolveCommit({ cwd: repository, revision: role ? (input.baseCommit ?? "HEAD") : "HEAD" })
         .pipe(Effect.option);
-      if (Option.isNone(head)) return retry("RESOURCE_UNAVAILABLE");
+      if (
+        Option.isNone(head) ||
+        (role && input.baseCommit && head.value.commitSha !== input.baseCommit)
+      )
+        return retry("RESOURCE_UNAVAILABLE");
       const [sample, diskMiB, hostEpoch] = yield* Effect.all([
         readHost,
         readDiskMiB,
@@ -143,8 +183,11 @@ export const makeSlpAssignmentPreparation = Effect.fn("SlpAssignmentPreparation.
             policyRevision: policy.revision,
             expiresAt,
             driver: driver === "codex" ? "codex" : "pi",
+            roleExecution: true,
+            ...(role ? { plannedOperationId: input.plannedOperationId } : {}),
             requested: {
               ...selection.value,
+              instanceId,
               runtimeMode: "approval-required",
               interactionMode: "default",
             },
@@ -158,7 +201,7 @@ export const makeSlpAssignmentPreparation = Effect.fn("SlpAssignmentPreparation.
                 missionId,
                 taskId,
                 attemptId,
-                phase: initialAssignmentPreparationPhase,
+                phase,
                 baseCommit: head.value.commitSha,
                 candidateDigest: operationKey,
                 jobGeneration: generation,
@@ -170,11 +213,16 @@ export const makeSlpAssignmentPreparation = Effect.fn("SlpAssignmentPreparation.
                   profile: "WORKTREE",
                   capabilities: [],
                   capacity: capacityNeeded,
-                  resourceKeys: [
-                    "slp-assignment-task:" +
-                      digest([projectId, missionId, environmentId, generation, taskId]),
-                    "slp-assignment-id:" + digest([assignmentId]),
-                  ],
+                  resourceKeys: role
+                    ? [
+                        "slp-role-workspace:" +
+                          digest([projectId, missionId, generation, engineerId]),
+                      ]
+                    : [
+                        "slp-assignment-task:" +
+                          digest([projectId, missionId, environmentId, generation, taskId]),
+                        "slp-assignment-id:" + digest([assignmentId]),
+                      ],
                 },
               },
             },
@@ -206,7 +254,7 @@ export const makeSlpAssignmentPreparation = Effect.fn("SlpAssignmentPreparation.
             );
             if (verified?.workspaceRef !== manifest.workspaceRef)
               return yield* new SlpRunboxError({ reason: "OUTCOME_UNCERTAIN" });
-            return prepared(verified.workspaceRef, operationKey);
+            return { ...prepared(verified.workspaceRef, operationKey), lease, manifest: verified };
           }).pipe(
             Effect.onError(() =>
               accounts.abandonAssignmentPreparation(scope, lease).pipe(Effect.ignore),
@@ -218,5 +266,18 @@ export const makeSlpAssignmentPreparation = Effect.fn("SlpAssignmentPreparation.
     Effect.scoped,
     Effect.provide(os),
     Effect.orElseSucceed(() => retry("OUTCOME_UNCERTAIN")),
-  ) satisfies SlpAssignmentPreparation;
+  );
+  // Keep the authenticated preparation receipt small; other roles consume the server-only lease and manifest.
+  const assignment: SlpAssignmentPreparation = (input, project) =>
+    prepare(input, project).pipe(
+      Effect.map((result) =>
+        result.state === "PREPARED" ? prepared(result.workspaceRef, result.operationKey) : result,
+      ),
+    );
+  return Object.assign(assignment, {
+    role: (
+      input: Extract<Parameters<typeof prepare>[0], { roleActorId: string }>,
+      project: Parameters<typeof prepare>[1],
+    ) => prepare(input, project),
+  });
 });

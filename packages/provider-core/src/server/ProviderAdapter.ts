@@ -577,6 +577,7 @@ export interface ProviderAdapterV2OpenSessionInput {
 }
 
 export interface ProviderAdapterV2EnsureThreadInput {
+  readonly slpRoleThread?: true;
   readonly threadId: ThreadId;
   readonly title?: string;
   readonly modelSelection: ModelSelection;
@@ -664,6 +665,9 @@ export interface ProviderAdapterV2InterruptInput {
 }
 
 export interface ProviderAdapterV2RuntimeRequestResponseInput {
+  readonly responseBoundary?: (
+    enqueue: Effect.Effect<void, ProviderAdapterProtocolError>,
+  ) => Effect.Effect<void, ProviderAdapterProtocolError>;
   readonly requestId: RuntimeRequestId;
   readonly decision?: ProviderApprovalDecision;
   readonly feedback?: string;
@@ -829,6 +833,7 @@ export interface ProviderAdapterV2SessionRuntime {
     readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
     /** Accept an exact loaded thread without asking the native provider to reopen it. */
     readonly requireLoadedThread?: true;
+    readonly slpRoleThread?: true;
     /** The native session is the only copy of the thread's imported history: fail when it is gone. */
     readonly importedNativeSession?: boolean;
   }) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;

@@ -28,6 +28,8 @@ import {
   type AccountUseScope,
 } from "../../persistence/SlpAccountGrants.ts";
 import type { SlpDispatchIntent } from "../../persistence/SlpIntentStore.ts";
+import { slpProofDigest } from "../../domain/missions/MissionProof.ts";
+import { rolePreparationPhase } from "../../domain/allocations/ResourceAdmission.ts";
 import type { SlpSendPermit } from "../../persistence/SlpRuntimeBindings.ts";
 import type { SlpNativeSendGate } from "../SlpNativeSendGate.ts";
 import { makeSlpNativeAccounts, optionsAreKnown } from "./SlpNativeAccounts.ts";
@@ -62,12 +64,48 @@ export const makeSlpAccountAuthority = Effect.fn("SlpAccountAuthority.make")(fun
   const withPolicy = <A, E, R>(scope: AccountPoolPolicy["scope"], action: Effect.Effect<A, E, R>) =>
     policyLock.withLock(JSON.stringify([scope.projectId, scope.environmentId]), action);
 
+  const roleProfile = Effect.fn("SlpAccountAuthority.roleProfile")(function* (
+    scope: AccountUseScope,
+  ) {
+    const [plan] = yield* sql<{
+      profile: string | null;
+      revision: number | null;
+      active: number;
+      actorId: string | null;
+      operationId: string | null;
+    }>`
+      SELECT p.requested_profile_id AS profile,p.policy_revision AS revision,p.execution_owner AS active,a.actor_id AS actorId,a.planned_operation_id AS operationId
+      FROM slp_mission_start_plans p LEFT JOIN slp_role_actors a ON a.project_id=p.project_id AND a.mission_id=p.mission_id
+        AND a.generation=${scope.generation} AND a.actor_id=${scope.principal} AND a.revoked=0
+      WHERE p.project_id=${scope.projectId} AND p.mission_id=${scope.missionId}`;
+    return plan;
+  });
+  const writerKey = (account: {
+    sharedSession: boolean;
+    homeRef: string | undefined;
+    identityRef: string;
+    version: string;
+    observation: { providerInstanceId: string };
+  }) =>
+    account.sharedSession && account.homeRef
+      ? "provider-writer:" +
+        slpProofDigest(
+          JSON.stringify([
+            account.observation.providerInstanceId,
+            account.homeRef,
+            account.identityRef,
+            account.version,
+          ]),
+        )
+      : undefined;
   const chooseGrant = Effect.fn("SlpAccountAuthority.chooseGrant")(function* (
     input: AccountUseScope & {
       readonly grantId: string;
       readonly policyRevision: number;
       readonly expiresAt: number;
       readonly driver: AccountUseGrant["driver"];
+      readonly roleExecution?: boolean;
+      readonly plannedOperationId?: string;
       readonly requested: AccountLaunchSelection;
     },
     held: readonly HeldProfile[] = [],
@@ -79,10 +117,22 @@ export const makeSlpAccountAuthority = Effect.fn("SlpAccountAuthority.make")(fun
     const policy = yield* grants.getPolicy(input);
     if (policy?.revision !== input.policyRevision)
       return { kind: "waiting", reason: "policy-changed" } as const;
+    const plan = input.roleExecution ? yield* roleProfile(input) : undefined;
+    if (
+      plan &&
+      (!plan.active ||
+        !plan.actorId ||
+        (plan.revision !== null && plan.revision !== policy.revision) ||
+        (plan.profile !== null && plan.profile !== input.requested.instanceId) ||
+        (input.plannedOperationId !== undefined && plan.operationId !== input.plannedOperationId) ||
+        input.driver !== "codex")
+    )
+      return { kind: "waiting", reason: "pinned-role-profile-unavailable" } as const;
     const candidates = [];
     for (const id of new Set(policy.orderedIds)) {
-      if (policy.excludedIds.includes(id)) continue;
-      const account = yield* observe(id);
+      if (policy.excludedIds.includes(id) || (plan && id !== input.requested.instanceId)) continue;
+      let account = yield* observe(id);
+      if (plan && account.state === "UNKNOWN") account = yield* observe(id, true);
       if (
         account.state !== "VERIFIED" ||
         account.driver !== input.driver ||
@@ -94,8 +144,14 @@ export const makeSlpAccountAuthority = Effect.fn("SlpAccountAuthority.make")(fun
     }
     const now = yield* Clock.currentTimeMillis;
     const available = candidates.filter(
-      ({ observation, driver, homeRef }) =>
-        !profileBusy(held, observation.providerInstanceId, driver, homeRef),
+      (account) =>
+        !profileBusy(
+          held,
+          account.observation.providerInstanceId,
+          account.driver,
+          account.homeRef,
+          plan ? writerKey(account) : undefined,
+        ),
     );
     const select = (pool: typeof available) =>
       selectEligibleAccount(
@@ -124,6 +180,7 @@ export const makeSlpAccountAuthority = Effect.fn("SlpAccountAuthority.make")(fun
       effective: { ...input.requested, instanceId: eligibility.accountId },
       expiresAt,
       identityRef: account.identityRef,
+      ...(plan && writerKey(account) ? { writerKey: writerKey(account)! } : {}),
       ...(account.homeRef === undefined ? {} : { homeRef: account.homeRef }),
     };
     return { kind: "selected", grant } as const;
@@ -153,6 +210,7 @@ export const makeSlpAccountAuthority = Effect.fn("SlpAccountAuthority.make")(fun
   const accountReadiness = Effect.fn("SlpAccountAuthority.accountReadiness")(function* (
     grant: AccountUseGrant,
     selection: AccountLaunchSelection,
+    refreshed?: Effect.Success<ReturnType<typeof observe>>,
   ) {
     if (grant.environmentId !== environmentId || !sameSelection(grant.effective, selection))
       return "revoked" as const;
@@ -165,11 +223,12 @@ export const makeSlpAccountAuthority = Effect.fn("SlpAccountAuthority.make")(fun
       !policy.allowedModels.includes(selection.model)
     )
       return "revoked" as const;
-    const account = yield* observe(grant.accountId);
+    const account = refreshed ?? (yield* observe(grant.accountId));
     if (account.state !== "VERIFIED") return "waiting" as const;
     if (account.driver !== grant.driver || account.identityRef !== grant.identityRef)
       return "revoked" as const;
     if (grant.homeRef !== undefined && grant.homeRef !== account.homeRef) return "revoked" as const;
+    if (grant.writerKey && grant.writerKey !== writerKey(account)) return "revoked" as const;
     if (account.capabilities.start !== "SUPPORTED") return "waiting" as const;
     const model = account.models.find((item) => item.slug === selection.model);
     if (!model || !optionsAreKnown(model, selection)) return "waiting" as const;
@@ -255,9 +314,13 @@ export const makeSlpAccountAuthority = Effect.fn("SlpAccountAuthority.make")(fun
               ...offer.request.requirements,
               resourceKeys: [
                 ...offer.request.requirements.resourceKeys.filter(
-                  (key) => !key.startsWith("provider-profile:") && !key.startsWith("provider-home:"),
+                  (key) =>
+                    !key.startsWith("provider-profile:") &&
+                    !key.startsWith("provider-home:") &&
+                    !key.startsWith("provider-writer:"),
                 ),
                 `provider-profile:${grant.accountId}`,
+                ...(grant.writerKey ? [grant.writerKey] : []),
                 ...(grant.homeRef ? [`provider-home:${grant.homeRef}`] : []),
               ],
             },
@@ -278,6 +341,48 @@ export const makeSlpAccountAuthority = Effect.fn("SlpAccountAuthority.make")(fun
       observe,
       issue,
       getPolicy: grants.getPolicy,
+      roleProfile,
+      renewBoundLeases: Effect.fn("SlpAccountAuthority.renewBoundLeases")(function* () {
+        const due = yield* reservations.dueRenewals();
+        const refreshed = new Map<string, Effect.Success<ReturnType<typeof observe>>>();
+        for (const permit of due) {
+          const grant = yield* grants.bindingGrant(permit);
+          if (!grant) continue;
+          const account = refreshed.get(grant.accountId) ?? (yield* observe(grant.accountId, true));
+          refreshed.set(grant.accountId, account);
+          if (account.state !== "VERIFIED") continue;
+          yield* gate.withMission(
+            permit.projectId,
+            permit.missionId,
+            withPolicy(
+              permit,
+              sql
+                .withTransaction(
+                  Effect.gen(function* () {
+                    const current = yield* grants.bindingGrant(permit);
+                    if (
+                      !current ||
+                      !(yield* reservations.canDispatch(permit)) ||
+                      (yield* accountReadiness(current, current.effective, account)) !== "intact"
+                    )
+                      return;
+                    const until = Date.parse(account.observedAt) + ACCOUNT_QUOTA_MAX_AGE_MS;
+                    if (until > current.expiresAt && !(yield* grants.extend(current, until)))
+                      return;
+                    if (!(yield* reservations.renewBound(permit)))
+                      return yield* Effect.fail("renewal-raced" as const);
+                  }),
+                )
+                .pipe(
+                  Effect.catchIf(
+                    (e) => e === "renewal-raced",
+                    () => Effect.void,
+                  ),
+                ),
+            ),
+          );
+        }
+      }),
       policyModels: Effect.fn("SlpAccountAuthority.policyModels")(function* (id: string) {
         if (!isProviderInstanceId(id)) return undefined;
         const instance = yield* registry.getInstance(id);
@@ -285,11 +390,17 @@ export const makeSlpAccountAuthority = Effect.fn("SlpAccountAuthority.make")(fun
           return undefined;
         const snapshot = yield* instance.snapshot.getSnapshot;
         if (
-          snapshot.instanceId !== id || snapshot.driver !== instance.driverKind ||
-          !snapshot.enabled || !snapshot.installed || snapshot.status !== "ready" ||
-          snapshot.auth.status !== "authenticated" || snapshot.availability === "unavailable" ||
-          snapshot.modelsIncomplete || snapshot.modelsRetained
-        ) return undefined;
+          snapshot.instanceId !== id ||
+          snapshot.driver !== instance.driverKind ||
+          !snapshot.enabled ||
+          !snapshot.installed ||
+          snapshot.status !== "ready" ||
+          snapshot.auth.status !== "authenticated" ||
+          snapshot.availability === "unavailable" ||
+          snapshot.modelsIncomplete ||
+          snapshot.modelsRetained
+        )
+          return undefined;
         return snapshot.models.map((model) => model.slug);
       }),
       getNativeDriver: (instanceId: ProviderInstanceId) =>
@@ -323,7 +434,12 @@ export const makeSlpAccountAuthority = Effect.fn("SlpAccountAuthority.make")(fun
         withPolicy(
           input,
           Effect.gen(function* () {
-            const selected = yield* chooseGrant(input, yield* reservations.heldProfiles(host.hostId));
+            if (offer.request.phase === rolePreparationPhase && !input.roleExecution)
+              return scopeDenied;
+            const selected = yield* chooseGrant(
+              input,
+              yield* reservations.heldProfiles(host.hostId),
+            );
             if (selected.kind !== "selected")
               return selected.reason === "profile-busy" ? busy : scopeDenied;
             const { grant } = selected;
@@ -340,7 +456,10 @@ export const makeSlpAccountAuthority = Effect.fn("SlpAccountAuthority.make")(fun
               .withTransaction(
                 Effect.gen(function* () {
                   const held = yield* reservations.heldProfiles(host.hostId);
-                  if (profileBusy(held, grant.accountId, grant.driver, grant.homeRef)) return busy;
+                  if (
+                    profileBusy(held, grant.accountId, grant.driver, grant.homeRef, grant.writerKey)
+                  )
+                    return busy;
                   if (!(yield* grants.issue(grant))) return scopeDenied;
                   const decision = yield* reserveWithGrant(grant, {
                     offer: immediateOffer,

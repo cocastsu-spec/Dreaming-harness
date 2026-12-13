@@ -7,9 +7,15 @@ import * as Option from "effect/Option";
 import { SqlClient } from "effect/sql/SqlClient";
 
 import type { ProviderRoleLaunch } from "@t3tools/provider-core/server/ProviderAdapter";
+import { makeSlpRuntimeResponses } from "../persistence/SlpRuntimeResponses.ts";
+import { makeSlpTurnSlots } from "../persistence/SlpTurnSlots.ts";
 import { makeSlpRoleAuthority } from "../persistence/SlpRoleAuthority.ts";
 import type { AccountLaunchSelection } from "../persistence/SlpAccountGrants.ts";
-import { makeSlpRuntimeBindings, type SlpRuntimeBindings, type SlpSendPermit } from "../persistence/SlpRuntimeBindings.ts";
+import {
+  makeSlpRuntimeBindings,
+  type SlpRuntimeBindings,
+  type SlpSendPermit,
+} from "../persistence/SlpRuntimeBindings.ts";
 
 export class SlpSendDenied extends Schema.TaggedError<SlpSendDenied>()("SlpSendDenied", {
   reason: Schema.String,
@@ -19,7 +25,9 @@ type SlpSendTarget =
   | { readonly ownership: "native"; readonly threadId?: ThreadId }
   | {
       readonly ownership: "slp";
-      readonly launch?: (ProviderRoleLaunch & { readonly runId: string }) | undefined;
+      readonly launch?:
+        | (ProviderRoleLaunch & { readonly runId: string; readonly nativeSessionId?: string })
+        | undefined;
       readonly threadId: ThreadId;
       readonly messageId: MessageId;
       readonly selection?: AccountLaunchSelection | undefined;
@@ -28,9 +36,16 @@ type SlpSendTarget =
 
 export const makeSlpNativeSendGate = Effect.fn("SlpNativeSendGate.make")(function* (
   bindings: SlpRuntimeBindings,
-  authorize: (permit: SlpSendPermit, selection?: AccountLaunchSelection) => Effect.Effect<boolean> = () => Effect.succeed(false),
-  withPolicy: <A, E, R>(permit: SlpSendPermit, action: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R> = (_permit, action) => action,
+  authorize: (
+    permit: SlpSendPermit,
+    selection?: AccountLaunchSelection,
+  ) => Effect.Effect<boolean> = () => Effect.succeed(false),
+  withPolicy: <A, E, R>(
+    permit: SlpSendPermit,
+    action: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R> = (_permit, action) => action,
 ) {
+  const slots = makeSlpTurnSlots(bindings.sql);
   const roles = makeSlpRoleAuthority(bindings.sql);
   const instruction = (threadId: ThreadId) =>
     roles
@@ -55,9 +70,9 @@ export const makeSlpNativeSendGate = Effect.fn("SlpNativeSendGate.make")(functio
       );
 
   const ownsThread = (threadId: ThreadId) =>
-    bindings.ownsThread(threadId).pipe(
-      Effect.mapError(() => new SlpSendDenied({ reason: "SLP ownership is unavailable" })),
-    );
+    bindings
+      .ownsThread(threadId)
+      .pipe(Effect.mapError(() => new SlpSendDenied({ reason: "SLP ownership is unavailable" })));
 
   const currentPermit = Effect.fn("SlpNativeSendGate.currentPermit")(function* (
     threadId: ThreadId,
@@ -73,11 +88,14 @@ export const makeSlpNativeSendGate = Effect.fn("SlpNativeSendGate.make")(functio
       current.enqueueState !== null ||
       !(yield* authorize(current, selection))
     ) {
-      return yield* new SlpSendDenied({ reason: "SLP send authority is missing, revoked, or consumed" });
+      return yield* new SlpSendDenied({
+        reason: "SLP send authority is missing, revoked, or consumed",
+      });
     }
     if (current.skillSelection !== undefined) {
       return yield* new SlpSendDenied({
-        reason: "The frozen SLP skill requires verified source authority and a qualified private native profile",
+        reason:
+          "The frozen SLP skill requires verified source authority and a qualified private native profile",
       });
     }
     return current;
@@ -168,9 +186,42 @@ export const makeSlpNativeSendGate = Effect.fn("SlpNativeSendGate.make")(functio
                     }),
                 ),
               );
-          if (!(yield* record("ENQUEUING"))) {
-            return yield* new SlpSendDenied({ reason: "SLP send permit is already consumed" });
-          }
+          const turn =
+            pin && launch && launch.nativeSessionId
+              ? {
+                  actorId: pin.actorId,
+                  threadId,
+                  messageId,
+                  runId: launch.runId,
+                  providerInstanceId: launch.providerInstanceId,
+                  mcpSessionId: launch.providerSessionId,
+                  providerSessionId: launch.nativeSessionId,
+                }
+              : undefined;
+          if (pin && !turn)
+            return yield* new SlpSendDenied({
+              reason: "Missing T3 provider session at the native boundary",
+            });
+          yield* bindings.sql
+            .withTransaction(
+              Effect.gen(function* () {
+                if (turn && !(yield* slots.claim(permit, turn))) {
+                  return yield* new SlpSendDenied({ reason: "Native turn capacity unavailable" });
+                }
+                if (!(yield* record("ENQUEUING"))) {
+                  return yield* new SlpSendDenied({
+                    reason: "SLP send permit is already consumed",
+                  });
+                }
+              }),
+            )
+            .pipe(
+              Effect.mapError((cause) =>
+                cause instanceof SlpSendDenied
+                  ? cause
+                  : new SlpSendDenied({ reason: "Could not durably acquire native turn capacity" }),
+              ),
+            );
           const result = yield* enqueue;
           yield* bindings.sql
             .withTransaction(
@@ -187,7 +238,7 @@ export const makeSlpNativeSendGate = Effect.fn("SlpNativeSendGate.make")(functio
                     launch.injectionMode,
                   );
                 }
-                if (!(yield* record("ENQUEUED")))
+                if ((turn && !(yield* slots.enqueued(turn))) || !(yield* record("ENQUEUED")))
                   return yield* new SlpSendDenied({
                     reason: "The SLP send outcome needs reconciliation",
                   });
@@ -204,7 +255,17 @@ export const makeSlpNativeSendGate = Effect.fn("SlpNativeSendGate.make")(functio
     );
   });
 
-  return { sql: bindings.sql, withMission, ownsThread, prepare, send, instruction };
+  const responses = makeSlpRuntimeResponses(bindings, authorize, withMission, withPolicy);
+  return {
+    sql: bindings.sql,
+    withMission,
+    ownsThread,
+    prepare,
+    send,
+    instruction,
+    slots,
+    responses,
+  };
 });
 
 export class SlpNativeSendGate extends Context.Service<
@@ -218,7 +279,8 @@ export const makeSlpThreadOwnership = Effect.gen(function* () {
   const sql = yield* Effect.serviceOption(SqlClient);
   if (Option.isNone(sql)) return (_threadId: ThreadId) => Effect.succeed(false);
   const bindings = makeSlpRuntimeBindings(sql.value);
-  return (threadId: ThreadId) => bindings.ownsThread(threadId).pipe(
-    Effect.mapError(() => new SlpSendDenied({ reason: "SLP ownership is unavailable" })),
-  );
+  return (threadId: ThreadId) =>
+    bindings
+      .ownsThread(threadId)
+      .pipe(Effect.mapError(() => new SlpSendDenied({ reason: "SLP ownership is unavailable" })));
 });

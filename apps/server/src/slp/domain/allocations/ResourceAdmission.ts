@@ -11,6 +11,7 @@ type IsolationCapability = (typeof capabilities)[number];
 const priorities = ["high", "normal", "background"] as const;
 type Priority = (typeof priorities)[number];
 
+export const rolePreparationPhase = "SLP_ROLE_PREPARATION";
 export const initialAssignmentPreparationPhase = "SLP_INITIAL_ASSIGNMENT_PREPARATION";
 
 interface ResourceRequirements {
@@ -33,8 +34,8 @@ export interface AccountGrantRef {
 export interface ResourceRequest {
   readonly jobId: string;
   readonly missionId: string;
-  readonly taskId: string;
-  readonly attemptId: string;
+  readonly taskId: string | null;
+  readonly attemptId: string | null;
   readonly phase: string;
   readonly baseCommit: string;
   readonly candidateDigest: string;
@@ -57,6 +58,7 @@ export interface ResourceAuthority {
     readonly ref: AccountGrantRef;
     readonly expiresAt: number;
     readonly maxConcurrent: number;
+    readonly writerKey?: string;
   };
 }
 
@@ -173,7 +175,8 @@ function requiredCapabilities(request: ResourceRequest): readonly IsolationCapab
   const { requirements, accountGrantRef } = request;
   // The Worktree grant authorizes a later native handoff. It supplies no Runbox credentials.
   const nativeHandoff =
-    request.phase === initialAssignmentPreparationPhase && requirements.profile === "WORKTREE";
+    [initialAssignmentPreparationPhase, rolePreparationPhase].includes(request.phase) &&
+    requirements.profile === "WORKTREE";
   return [
     ...requirements.capabilities,
     ...(requirements.profile === "DESKTOP_GUEST" ? (["desktop-input"] as const) : []),
@@ -192,11 +195,14 @@ function validRequest(request: ResourceRequest): boolean {
     [
       request.jobId,
       request.missionId,
-      request.taskId,
-      request.attemptId,
+      ...(request.phase === rolePreparationPhase &&
+      request.taskId === null &&
+      request.attemptId === null
+        ? []
+        : [request.taskId, request.attemptId]),
       request.phase,
       request.operationKey,
-    ].every(isKey) &&
+    ].every((key) => key !== null && isKey(key)) &&
     isCommit(request.baseCommit) &&
     isDigest(request.candidateDigest) &&
     isNonNegativeInt(request.jobGeneration) &&
@@ -204,7 +210,7 @@ function validRequest(request: ResourceRequest): boolean {
     isPositiveInt(request.deadline) &&
     priorities.includes(request.priority) &&
     profiles.includes(requirements.profile) &&
-    (request.phase !== initialAssignmentPreparationPhase ||
+    (![initialAssignmentPreparationPhase, rolePreparationPhase].includes(request.phase) ||
       (requirements.profile === "WORKTREE" && accountGrantRef !== undefined)) &&
     requirements.capabilities.every((capability) => capabilities.includes(capability)) &&
     (requirements.enforceLimits ?? []).every((key) => capacityKeys.includes(key)) &&
@@ -361,10 +367,21 @@ function expiryAt(
 }
 
 function sharesResource(held: ResourceRequirements, requested: ResourceRequirements): boolean {
+  const writer = held.resourceKeys.find((key) => key.startsWith("provider-writer:"));
+  const sameWriter = writer !== undefined && requested.resourceKeys.includes(writer);
   return (
     held.hostExclusive === true ||
     requested.hostExclusive === true ||
-    held.resourceKeys.some((key) => requested.resourceKeys.includes(key)) ||
+    held.resourceKeys.some(
+      (key) =>
+        requested.resourceKeys.includes(key) &&
+        !(
+          sameWriter &&
+          (key === writer ||
+            key.startsWith("provider-profile:") ||
+            key.startsWith("provider-home:"))
+        ),
+    ) ||
     (held.portRange !== undefined &&
       requested.portRange !== undefined &&
       held.portRange[0] <= requested.portRange[1] &&
@@ -427,6 +444,12 @@ export function planResourceAdmission(snapshot: AdmissionSnapshot): AdmissionDec
   }
 
   const { requirements, accountGrantRef } = request;
+  const writerKeys = requirements.resourceKeys.filter((key) => key.startsWith("provider-writer:"));
+  const shared =
+    writerKeys.length === 1 &&
+    writerKeys[0] === authority.accountGrant?.writerKey &&
+    [initialAssignmentPreparationPhase, rolePreparationPhase].includes(request.phase);
+  if (writerKeys.length && !shared) return { state: "BLOCKED", reason: "SCOPE_DENIED" };
   const requestedCapabilities = requiredCapabilities(request);
   const requestedLimits = requiredLimits(requirements);
   const probe = host.probes.find(
@@ -470,7 +493,8 @@ export function planResourceAdmission(snapshot: AdmissionSnapshot): AdmissionDec
           host.capacity[key] - host.reservedForUser[key],
         ),
     ) ||
-    (accountGrantRef !== undefined &&
+    (!shared &&
+      accountGrantRef !== undefined &&
       authority.accountGrant !== undefined &&
       held.filter((lease) => lease.request.accountGrantRef?.accountId === accountGrantRef.accountId)
         .length >= authority.accountGrant.maxConcurrent)
@@ -617,11 +641,17 @@ export function renewLease(
   authority: ResourceAuthority,
   handle: LeaseHandle,
   now: number,
+  boundAssignment = false,
 ): ResourceLease | undefined {
   if (!canUseLease(lease, authority, handle, now) || now <= lease.heartbeatAt) return undefined;
   return {
     ...lease,
-    expiry: expiryAt(now, lease.leaseDurationMs, lease.request, authority),
+    expiry:
+      boundAssignment &&
+      authority.accountGrant &&
+      [initialAssignmentPreparationPhase, rolePreparationPhase].includes(lease.request.phase)
+        ? Math.min(now + lease.leaseDurationMs, authority.accountGrant.expiresAt)
+        : expiryAt(now, lease.leaseDurationMs, lease.request, authority),
     lastAuthorityAt: now,
     heartbeatAt: now,
   };

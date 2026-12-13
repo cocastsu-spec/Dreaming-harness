@@ -505,6 +505,7 @@ export const layerExecutor: Layer.Layer<
             const requestId = effect.request.requestId;
             return runtimeRequests
               .respond({
+                commandId: effect.commandId,
                 threadId: effect.threadId,
                 providerSessionId: effect.request.providerSessionId,
                 requestId: effect.request.requestId,

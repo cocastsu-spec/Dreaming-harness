@@ -28,18 +28,27 @@ export interface SlpSendPermit {
 export function makeSlpRuntimeBindings(sql: SqlClient) {
   const plan = Effect.fn("SlpRuntimeBindings.plan")(function* (
     intent: SlpIntentIdentity,
-    assignmentId: string,
+    owner: string | { readonly roleActorId: string },
   ) {
+    const roleActorId = typeof owner === "string" ? null : owner.roleActorId;
+    const assignmentId = typeof owner === "string" ? owner : null;
     const forward = intent.plan;
     if (forward === undefined || intent.messageId === null) {
       return yield* Effect.die("A dispatch permit requires a frozen plan and message ID");
+    }
+    if (roleActorId) {
+      const [planned] =
+        yield* sql`SELECT 1 FROM slp_role_actors WHERE actor_id=${roleActorId} AND role<>'Engineer'
+        AND thread_id=${intent.threadId} AND project_id=${intent.projectId} AND mission_id=${intent.missionId}
+        AND generation=${intent.generation} AND revoked=0`;
+      if (!planned) return false;
     }
     const rows =
       intent.action === "continue"
         ? yield* sql`
           SELECT binding_id FROM slp_runtime_bindings
           WHERE binding_id = ${intent.bindingId} AND project_id = ${intent.projectId}
-            AND assignment_id = ${assignmentId}
+            AND assignment_id IS ${assignmentId} ${roleActorId ? sql`AND role_actor_id=${roleActorId}` : sql``}
             AND mission_id = ${intent.missionId} AND thread_id = ${intent.threadId}
             AND generation = ${intent.generation} AND grant_revision = ${forward.grantRevision}
             AND account_use_grant_ref = ${forward.accountUseGrantRef}
@@ -49,11 +58,11 @@ export function makeSlpRuntimeBindings(sql: SqlClient) {
         : yield* sql`
           INSERT INTO slp_runtime_bindings (
             binding_id, project_id, mission_id, assignment_id, environment_id, thread_id,
-            generation, grant_revision, account_use_grant_ref, resource_lease_ref
+            generation, grant_revision, account_use_grant_ref, resource_lease_ref ${roleActorId ? sql`,role_actor_id` : sql``}
           ) VALUES (
             ${intent.bindingId}, ${intent.projectId}, ${intent.missionId}, ${assignmentId},
             ${forward.environmentId}, ${intent.threadId}, ${intent.generation}, ${forward.grantRevision},
-            ${forward.accountUseGrantRef}, ${forward.resourceLeaseRef}
+            ${forward.accountUseGrantRef}, ${forward.resourceLeaseRef} ${roleActorId ? sql`,${roleActorId}` : sql``}
           ) ON CONFLICT DO NOTHING
           RETURNING binding_id
         `;
@@ -76,7 +85,9 @@ export function makeSlpRuntimeBindings(sql: SqlClient) {
     threadId: ThreadId,
     messageId: MessageId,
   ) {
-    const [row] = yield* sql<SlpSendPermit & { readonly frozenJson: string; readonly frozenDigest: string }>`
+    const [row] = yield* sql<
+      SlpSendPermit & { readonly frozenJson: string; readonly frozenDigest: string }
+    >`
       SELECT binding.binding_id AS bindingId, intent.intent_id AS intentId,
         binding.project_id AS projectId, binding.mission_id AS missionId,
         binding.environment_id AS environmentId, binding.grant_revision AS grantRevision,

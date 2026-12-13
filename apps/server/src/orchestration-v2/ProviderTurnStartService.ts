@@ -35,7 +35,11 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
-import { makeSlpThreadOwnership, SlpNativeSendGate, SlpSendDenied } from "../slp/integrations/SlpNativeSendGate.ts";
+import {
+  makeSlpThreadOwnership,
+  SlpNativeSendGate,
+  SlpSendDenied,
+} from "../slp/integrations/SlpNativeSendGate.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -749,9 +753,13 @@ export const layer: Layer.Layer<
       const slpOwned = yield* (
         slpSendGate === undefined
           ? slpOwnsThread(run.threadId).pipe(
-              Effect.flatMap((owned) => owned
-                ? Effect.fail(new SlpSendDenied({ reason: "SLP native send gate is unavailable" }))
-                : Effect.succeed(false)),
+              Effect.flatMap((owned) =>
+                owned
+                  ? Effect.fail(
+                      new SlpSendDenied({ reason: "SLP native send gate is unavailable" }),
+                    )
+                  : Effect.succeed(false),
+              ),
             )
           : slpSendGate.prepare(run.threadId, message.id, {
               ...run.modelSelection,
@@ -761,7 +769,10 @@ export const layer: Layer.Layer<
       ).pipe(Effect.mapError((cause) => new ProviderTurnStartError({ runId, cause })));
       if (slpOwned && unsentResumeMessage !== undefined) {
         return yield* new ProviderTurnStartError({
-          runId, cause: new SlpSendDenied({ reason: "Recovery of an earlier message requires its own SLP permit" }),
+          runId,
+          cause: new SlpSendDenied({
+            reason: "Recovery of an earlier message requires its own SLP permit",
+          }),
         });
       }
       const settleStartFailure = Effect.fn("ProviderTurnStartService.settleStartFailure")(
@@ -802,25 +813,28 @@ export const layer: Layer.Layer<
         });
       const handleSessionOpenFailure = Effect.fn(
         "ProviderTurnStartService.handleSessionOpenFailure",
-      )(
-        function* (failure: ProviderSessionManager.ProviderSessionManagerV2Error) {
-          const requiresSignIn =
-            "cause" in failure &&
-            isProviderAdapterOpenSessionError(failure.cause) &&
-            failure.cause.requiresSignIn === true;
-          if (input.willRetry === true && !requiresSignIn) return yield* failure;
-          yield* settleStartFailure({
-            signal: "provider-session-open-failure",
-            title: "Provider session failed to open",
-            error: failure,
-          });
-        },
-      );
+      )(function* (failure: ProviderSessionManager.ProviderSessionManagerV2Error) {
+        const requiresSignIn =
+          "cause" in failure &&
+          isProviderAdapterOpenSessionError(failure.cause) &&
+          failure.cause.requiresSignIn === true;
+        if (input.willRetry === true && !requiresSignIn) return yield* failure;
+        yield* settleStartFailure({
+          signal: "provider-session-open-failure",
+          title: "Provider session failed to open",
+          error: failure,
+        });
+      });
       if (slpOwned && nativeForkTransfer !== undefined) {
         return yield* settleRecoveryRequired(
           "A separate SLP permit is required to fork the native conversation.",
         );
       }
+      const rolePin = slpOwned
+        ? yield* slpSendGate!
+            .instruction(run.threadId)
+            .pipe(Effect.mapError((cause) => new ProviderTurnStartError({ runId, cause })))
+        : undefined;
       const boundNativeThread = slpOwned && providerThread.nativeThreadRef !== null;
       // Reopening persisted provider state can start work before the explicit turn enqueue.
       if (
@@ -1190,12 +1204,17 @@ export const layer: Layer.Layer<
         return yield* handleSessionOpenFailure(sessionResult.failure);
       }
       const session = sessionResult.success;
-      if (slpOwned && (
-        session.instanceId !== run.modelSelection.instanceId ||
-        (session.driver !== "codex" && session.driver !== "pi")
-      )) return yield* new ProviderTurnStartError({
-        runId, cause: new SlpSendDenied({ reason: "Native session differs from the granted provider instance" }),
-      });
+      if (
+        slpOwned &&
+        (session.instanceId !== run.modelSelection.instanceId ||
+          (session.driver !== "codex" && session.driver !== "pi"))
+      )
+        return yield* new ProviderTurnStartError({
+          runId,
+          cause: new SlpSendDenied({
+            reason: "Native session differs from the granted provider instance",
+          }),
+        });
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const cutTurn = unsettledStoppedProviderTurn(
         { runs: projection.runs, providerTurns },
@@ -1746,6 +1765,7 @@ export const layer: Layer.Layer<
           });
           const loaded = yield* loadFromProvider(
             session.ensureThread({
+              ...(rolePin ? { slpRoleThread: true as const } : {}),
               threadId: projection.thread.id,
               title: projection.thread.title,
               modelSelection: run.modelSelection,
@@ -1835,6 +1855,7 @@ export const layer: Layer.Layer<
           // Pass the stored provider row for adoption; adapter-minted duplicates make activeProviderThreadId flap.
           return yield* loadFromProvider(
             session.ensureThread({
+              ...(rolePin ? { slpRoleThread: true as const } : {}),
               threadId: projection.thread.id,
               title: projection.thread.title,
               modelSelection: run.modelSelection,
@@ -1948,6 +1969,7 @@ export const layer: Layer.Layer<
                 }),
               )
             : session.resumeThread({
+                ...(rolePin ? { slpRoleThread: true as const } : {}),
                 providerThread,
                 threadId: projection.thread.id,
                 modelSelection: run.modelSelection,
@@ -2038,6 +2060,7 @@ export const layer: Layer.Layer<
         });
         const replacement = yield* loadFromProvider(
           session.ensureThread({
+            ...(rolePin ? { slpRoleThread: true as const } : {}),
             threadId: projection.thread.id,
             title: projection.thread.title,
             modelSelection: run.modelSelection,
@@ -2529,11 +2552,6 @@ export const layer: Layer.Layer<
       const delivery = carriesPendingContext
         ? makeDeliverySession(session, startWithHandoffs)
         : session;
-      const rolePin = slpOwned
-        ? yield* slpSendGate!
-            .instruction(run.threadId)
-            .pipe(Effect.mapError((cause) => new ProviderTurnStartError({ runId, cause })))
-        : undefined;
       const bindSend = <
         T extends Pick<
           ProviderAdapter.ProviderAdapterV2TurnInput,
@@ -2549,7 +2567,11 @@ export const layer: Layer.Layer<
                 ownership: "slp",
                 threadId: run.threadId,
                 messageId: message.id,
-                launch: launch && { ...launch, runId: run.id },
+                launch: launch && {
+                  ...launch,
+                  runId: run.id,
+                  nativeSessionId: session.providerSessionId,
+                },
                 selection: {
                   ...turn.modelSelection,
                   runtimeMode: turn.runtimePolicy.runtimeMode,
@@ -2579,8 +2601,12 @@ export const layer: Layer.Layer<
         ? {
             ...delivery,
             startTurn: (turn) => delivery.startTurn(bindSend(turn)),
-            ...(delivery.resumeTurn === undefined ? {} : { resumeTurn: (turn) => delivery.resumeTurn!(bindSend(turn)) }),
-            ...(delivery.compactThread === undefined ? {} : { compactThread: (turn) => delivery.compactThread!(bindSend(turn)) }),
+            ...(delivery.resumeTurn === undefined
+              ? {}
+              : { resumeTurn: (turn) => delivery.resumeTurn!(bindSend(turn)) }),
+            ...(delivery.compactThread === undefined
+              ? {}
+              : { compactThread: (turn) => delivery.compactThread!(bindSend(turn)) }),
           }
         : delivery;
       return runExecution.startRootRun({

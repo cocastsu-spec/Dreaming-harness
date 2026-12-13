@@ -109,6 +109,8 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { SqlClient } from "effect/sql/SqlClient";
+import { checkSlpResponseCommand } from "../slp/persistence/SlpRuntimeResponses.ts";
 import * as Exit from "effect/Exit";
 import * as FiberSet from "effect/FiberSet";
 import * as FileSystem from "effect/FileSystem";
@@ -1664,6 +1666,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
+  const slpSql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient));
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
   const nextTurnItemOrdinal = (
     projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
@@ -11638,6 +11641,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: command.type,
           cause: `Runtime request ${command.requestId} was not found.`,
         });
+      }
+      if (slpSql && !(yield* checkSlpResponseCommand(slpSql,command,runtimeRequest.kind).pipe(Effect.orElseSucceed(() => false)))) {
+        return yield* new OrchestratorDispatchError({commandId:command.commandId,commandType:command.type,
+          cause:"An authenticated operator must authorize this SLP runtime request."});
       }
       if (runtimeRequest.status !== "pending") {
         return yield* new OrchestratorDispatchError({

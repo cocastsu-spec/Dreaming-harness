@@ -1,4 +1,5 @@
 import {
+  type CommandId,
   ProviderApprovalDecision,
   ProviderSessionId,
   ProviderUserInputAnswers,
@@ -11,7 +12,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { makeSlpThreadOwnership } from "../slp/integrations/SlpNativeSendGate.ts";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import {
+  makeSlpThreadOwnership,
+  SlpNativeSendGate,
+} from "../slp/integrations/SlpNativeSendGate.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
@@ -54,6 +59,7 @@ const isRuntimeRequestResponseExecutionError = Schema.is(RuntimeRequestResponseE
 
 export interface RuntimeRequestServiceV2Shape {
   readonly respond: (input: {
+    readonly commandId?: CommandId;
     readonly threadId: ThreadId;
     readonly providerSessionId: ProviderSessionId;
     readonly requestId: RuntimeRequestId;
@@ -77,12 +83,14 @@ export const layer: Layer.Layer<
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const slpGate = Option.getOrUndefined(yield* Effect.serviceOption(SlpNativeSendGate));
     const slpOwnsThread = yield* makeSlpThreadOwnership;
 
     return RuntimeRequestServiceV2.of({
       respond: Effect.fn("RuntimeRequestService.respond")(
         function* (input) {
-          if (yield* slpOwnsThread(input.threadId)) {
+          const owned = yield* slpOwnsThread(input.threadId);
+          if (owned && (!input.commandId || !slpGate)) {
             return yield* new RuntimeRequestResponseExecutionError({
               reason: "slp-permit-required",
               threadId: input.threadId,
@@ -119,6 +127,21 @@ export const layer: Layer.Layer<
               requestId: input.requestId,
             });
           }
+          const permit =
+            owned && slpGate && input.commandId
+              ? yield* slpGate.responses
+                  .prepare({ ...input, commandId: input.commandId }, input.providerSessionId)
+                  .pipe(
+                    Effect.mapError(
+                      () =>
+                        new RuntimeRequestResponseExecutionError({
+                          ...input,
+                          reason: "slp-permit-required",
+                        }),
+                    ),
+                  )
+              : undefined;
+          if (permit?.delivered) return;
           const session = yield* sessions.get(input.providerSessionId);
           if (Option.isNone(session)) {
             return yield* new RuntimeRequestResponseExecutionError({
@@ -128,7 +151,29 @@ export const layer: Layer.Layer<
               requestId: input.requestId,
             });
           }
+          if (permit && session.value.driver !== "codex")
+            return yield* new RuntimeRequestResponseExecutionError({
+              ...input,
+              reason: "slp-permit-required",
+            });
           yield* session.value.respondToRuntimeRequest({
+            ...(permit
+              ? {
+                  responseBoundary: (
+                    enqueue: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>,
+                  ) =>
+                    permit.send(enqueue).pipe(
+                      Effect.mapError(
+                        (cause) =>
+                          new ProviderAdapter.ProviderAdapterProtocolError({
+                            driver: session.value.driver,
+                            detail: "SLP runtime response was fenced",
+                            cause,
+                          }),
+                      ),
+                    ),
+                }
+              : {}),
             requestId: input.requestId,
             ...(input.decision === undefined ? {} : { decision: input.decision }),
             ...(input.feedback === undefined ? {} : { feedback: input.feedback }),

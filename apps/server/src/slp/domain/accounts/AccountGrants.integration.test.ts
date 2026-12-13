@@ -1,9 +1,38 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { CodexSettings, ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import {
+  CodexSettings,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+} from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
+import * as Clock from "effect/Clock";
+import * as Sqlite from "../../../persistence/Sqlite.ts";
+import { makeSlpRoleAuthority } from "../../persistence/SlpRoleAuthority.ts";
+import { makeSlpIntentStore } from "../../persistence/SlpIntentStore.ts";
+import type { SlpIntentIdentity } from "../../persistence/SlpIntentStore.ts";
+import { makeSlpDispatchWorkSource } from "../../integrations/SlpDispatchWorkSource.ts";
+import * as DateTime from "effect/DateTime";
+import * as Projections from "../../../orchestration-v2/ProjectionStore.ts";
+import { checkSlpResponseCommand } from "../../persistence/SlpRuntimeResponses.ts";
+import {
+  CommandId,
+  EventId,
+  NodeId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
+  RuntimeRequestId,
+  MessageId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
+import { rolePreparationPhase } from "../allocations/ResourceAdmission.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -13,7 +42,10 @@ import { SqlClient } from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import { CodexProviderCapabilitiesV2 } from "../../../orchestration-v2/Adapters/CodexAdapterV2.ts";
-import { codexContinuationIdentity, resolveCodexHomeLayout } from "../../../provider/Drivers/CodexHomeLayout.ts";
+import {
+  codexContinuationIdentity,
+  resolveCodexHomeLayout,
+} from "../../../provider/Drivers/CodexHomeLayout.ts";
 import type { ProviderInstanceRegistry } from "../../../provider/ProviderInstanceRegistry.ts";
 import { makeSlpAccountAuthority } from "../../integrations/accounts/SlpAccountAuthority.ts";
 import { makeSlpNativeSendGate } from "../../integrations/SlpNativeSendGate.ts";
@@ -21,8 +53,15 @@ import { makeSlpRuntimeBindings } from "../../persistence/SlpRuntimeBindings.ts"
 import migrateCore from "../../../persistence/Migrations/120_SlpCore.ts";
 import migrateResources from "../../../persistence/Migrations/121_SlpResourceReservations.ts";
 import migrateAccounts from "../../../persistence/Migrations/123_SlpAccountGrants.ts";
-import { makeSlpResourceReservations, profileBusy } from "../../persistence/SlpResourceReservations.ts";
-import { initialAssignmentPreparationPhase, type HostBudget, type ResourceRequest } from "../allocations/ResourceAdmission.ts";
+import {
+  makeSlpResourceReservations,
+  profileBusy,
+} from "../../persistence/SlpResourceReservations.ts";
+import {
+  initialAssignmentPreparationPhase,
+  type HostBudget,
+  type ResourceRequest,
+} from "../allocations/ResourceAdmission.ts";
 import { makeSlpAccountGrants, type AccountUseGrant } from "../../persistence/SlpAccountGrants.ts";
 
 const scope = {
@@ -55,9 +94,11 @@ const grant: AccountUseGrant = {
 
 const setup = Effect.gen(function* () {
   const sql = yield* SqlClient;
-  yield* migrateCore;
-  yield* migrateResources;
-  yield* migrateAccounts;
+  if (!(yield* sql`SELECT 1 FROM sqlite_master WHERE name='slp_missions'`).length) {
+    yield* migrateCore;
+    yield* migrateResources;
+    yield* migrateAccounts;
+  }
   yield* sql`
     INSERT INTO slp_missions (project_id, mission_id, stable_owner_id, objective, scope, version, generation, status)
     VALUES (${scope.projectId}, ${scope.missionId}, 'owner:fixture', 'fixture', 'fixture', 1, 0, 'RUNNING')
@@ -196,7 +237,12 @@ const nativePool = Effect.gen(function* () {
     const provider = (instanceId: ProviderInstanceId, file: string, kind = driver) => ({
       instanceId, driverKind: kind, enabled: true,
       continuationIdentity: roots.get(file),
-      snapshot: { getSnapshot: snapshots(instanceId, file, kind) },
+      snapshot: {
+        getSnapshot: snapshots(instanceId, file, kind),
+        refresh: snapshots(instanceId, file, kind).pipe(Effect.flatMap(snapshot =>
+          Clock.currentTimeMillis.pipe(Effect.map(now => ({...snapshot, checkedAt: new Date(now).toISOString(),
+            usageLimits: {...snapshot.usageLimits, checkedAt: new Date(now).toISOString()} }))))),
+      },
       orchestrationAdapter: { instanceId, driver: kind, getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2) },
     }) as unknown as ProviderInstance;
     const instances = new Map([
@@ -214,7 +260,7 @@ const nativePool = Effect.gen(function* () {
     const resources = makeSlpResourceReservations(sql, "epoch:fixture", gate.withMission, authority.reservationGrant);
     const service = authority.management(resources, gate);
     const offer = { ...request, driver: "codex", policyRevision: 2, expiresAt: 10000, requested: { ...selection, instanceId: accountA } } as const;
-    return { store, service, resources, accountA, accountB, pi, offer, files, pathA, pathB,
+    return { sql, authority, store, service, resources, accountA, accountB, pi, offer, files, pathA, pathB,
       setFixture, untouched, instances, provider };
 });
 
@@ -282,7 +328,7 @@ for (const maxConcurrent of [1, 2]) {
       if (first.state !== "RESERVED") return assert.fail("First profile was not reserved");
       assert.include(first.lease.resourceKeys, "provider-profile:" + accountA);
       assert.notInclude(JSON.stringify(first.lease), pathA);
-      const busy = { state: "QUEUED", reason: "RESOURCE_UNAVAILABLE" };
+      const busy = { state: "QUEUED", reason: "RESOURCE_UNAVAILABLE" } as const;
       instances.set(accountB, provider(accountB, pathA));
       assert.deepEqual(yield* reserve("b"), busy);
       const isolated = provider(accountB, pathB);
@@ -321,3 +367,616 @@ for (const maxConcurrent of [1, 2]) {
     }).pipe(Effect.provide(Layer.merge(NodeSqliteClient.layer({ filename: ":memory:" }), NodeServices.layer))),
   );
 }
+
+const boundRole = Effect.gen(function* () {
+  const { sql, authority, service, resources, store, accountA, pathA, setFixture, offer } =
+    yield* nativePool;
+  const roles = makeSlpRoleAuthority(sql),
+    bindings = makeSlpRuntimeBindings(sql);
+  const intents = makeSlpIntentStore(sql, { serverEpoch: "epoch:fixture", bindings });
+  const gate = yield* makeSlpNativeSendGate(
+    bindings,
+    (permit, selection) =>
+      authority
+        .authorizeSend(permit, selection)
+        .pipe(
+          Effect.flatMap((ok) =>
+            ok
+              ? resources
+                  .canDispatch({ ...permit, generation: permit.expectedGeneration })
+                  .pipe(Effect.orElseSucceed(() => false))
+              : Effect.succeed(false),
+          ),
+        ),
+    authority.withPolicy,
+  );
+  yield* setFixture(pathA, "same-verified-role-account", 10);
+  assert.isTrue(
+    yield* store.setPolicy({ ...policy, revision: 2, orderedIds: [accountA], maxConcurrent: 2 }, 1),
+  );
+  const operationId = "op/lead";
+  yield* sql`INSERT INTO slp_operations VALUES(${operationId},${scope.projectId},${scope.missionId},'human','slp.mission.create','key','hash','{}')`;
+  yield* roles.create(scope, operationId, scope.environmentId, accountA);
+  const [actor] = yield* sql<{
+    id: string;
+  }>`SELECT actor_id AS id FROM slp_role_actors WHERE role='Lead'`;
+  const actorId = actor!.id,
+    threadId = ThreadId.make("thread:lead"),
+    bindingId = "binding/lead",
+    leaseId = "lease/lead",
+    grantId = "grant/lead";
+  yield* roles.planThread(
+    { ...scope, taskId: null, attemptId: null },
+    actorId,
+    operationId,
+    null,
+    threadId,
+    accountA,
+  );
+  const capacity = { cpuUnits: 1, ramMiB: 64, diskMiB: 16, pids: 1, gpuSlots: 0 };
+  const host: HostBudget = {
+    hostId: "host",
+    hostEpoch: 1,
+    observedAt: 0,
+    validUntil: 99,
+    leaseDurationMs: 100,
+    maxBackgroundLeases: 0,
+    probes: [],
+    capacity: { cpuUnits: 6, ramMiB: 1024, diskMiB: 1024, pids: 10, gpuSlots: 0 },
+    reservedForUser: { cpuUnits: 0, ramMiB: 0, diskMiB: 0, pids: 0, gpuSlots: 0 },
+  };
+  const auth = { hostEpoch: 1, principal: actorId, jobGeneration: 0, authorityRevision: 2 };
+  const base = "a".repeat(40),
+    manifest = "sha256:" + "c".repeat(64);
+  const reserve = (principal: string, suffix: string) =>
+    service.issueAndReserveImmediately({
+      ...offer,
+      expiresAt: 100,
+      roleExecution: true,
+      principal,
+      grantId: "grant/" + suffix,
+      host,
+      authority: auth,
+      offer: {
+        leaseId: "lease/" + suffix,
+        allocationId: "allocation/" + suffix,
+        request: {
+          jobId: principal,
+          taskId: null,
+          attemptId: null,
+          missionId: scope.missionId,
+          phase: rolePreparationPhase,
+          operationKey: "prepare/" + suffix,
+          jobGeneration: 0,
+          authorityRevision: 2,
+          priority: "normal",
+          baseCommit: base,
+          candidateDigest: manifest,
+          deadline: 100,
+          requirements: { profile: "WORKTREE", capacity, capabilities: [], resourceKeys: [] },
+        },
+      },
+    });
+  const admitted = yield* reserve(actorId, "lead");
+  if (admitted.state !== "RESERVED") throw new Error(JSON.stringify(admitted));
+  const handle = {
+    leaseId,
+    allocationId: admitted.lease.allocationId,
+    hostEpoch: 1,
+    fencingToken: admitted.lease.fencingToken,
+  };
+  assert.isDefined(yield* resources.beginProvisioning(scope, handle, auth));
+  assert.strictEqual(
+    (yield* resources.activate(
+      scope,
+      {
+        ...handle,
+        profile: "WORKTREE",
+        manifestDigest: manifest,
+        enforcementProbeDigest: null,
+        effectiveCapabilities: [],
+        effectiveLimits: {},
+      },
+      auth,
+    )).state,
+    "ACTIVE",
+  );
+  const plan = {
+    bindingId,
+    grantRevision: 2,
+    accountUseGrantRef: grantId,
+    resourceLeaseRef: leaseId,
+    environmentId: scope.environmentId,
+    requestedProfileRef: "WORKTREE",
+    effectiveProfileRef: manifest,
+    workspaceBase: base,
+  };
+  const enqueue = Effect.fn(function* (action: "start" | "continue", ordinal: number) {
+    const intent: SlpIntentIdentity = {
+      ...scope,
+      projectId: ProjectId.make(scope.projectId),
+      threadId,
+      operationId,
+      bindingId,
+      action,
+      intentId: "intent/" + ordinal,
+      commandId: CommandId.make("command/" + ordinal),
+      messageId: MessageId.make("message/" + ordinal),
+      relatedCommandId: null,
+      sourceIntentId: null,
+      runId: null,
+      input:{
+        key:"fixture/"+ordinal,origin:{runId:"workflow",workflow:"slp",step:action},title:"Role",prompt:"Read the scoped task.",
+        outputSchema:undefined,model:{instanceId:accountA,model:selection.model},project:scope.projectId,
+        environment:scope.environmentId,thread: action==="continue" ? threadId : undefined,
+        ...(action==="start" ? {launch:{workspace:{type:"worktree",baseRef:base,frozenBaseCommit:base},runtimeMode:"approval-required",interactionMode:"default"}} : {}),
+      },
+      plan,
+    };
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        assert.isTrue(yield* bindings.plan(intent, { roleActorId: actorId }));
+        assert.isTrue(
+          yield* resources.bindRoleInTransaction({ ...scope, ...plan, roleActorId: actorId }),
+        );
+        yield* intents.add(intent, "1970-01-01T00:00:00.000Z");
+      }),
+    );
+    const claim = yield* intents.claim("worker", "normal");
+    assert.strictEqual(claim?.intent.intentId, intent.intentId);
+    if (action === "start") {
+      yield* sql`UPDATE slp_missions SET status=\'DRAFT\' WHERE mission_id=${scope.missionId}`;
+      assert.isTrue(yield* intents.canForward(claim!));
+      yield* sql`UPDATE slp_mission_start_plans SET execution_owner=0 WHERE mission_id=${scope.missionId}`;
+      assert.isFalse(yield* intents.canForward(claim!));
+      yield* sql`UPDATE slp_mission_start_plans SET execution_owner=1 WHERE mission_id=${scope.missionId}`;
+      yield* sql`UPDATE slp_missions SET status=\'RUNNING\' WHERE mission_id=${scope.missionId}`;
+    }
+    const pin = yield* roles.instruction(threadId);
+    return {
+      ownership: "slp" as const,
+      threadId,
+      messageId: intent.messageId!,
+      selection: { ...selection, instanceId: accountA },
+      launch: {
+        providerInstanceId: accountA,
+        providerSessionId: "mcp/lead",
+        nativeSessionId: "session/shared",
+        instruction: pin!.instruction,
+        injectionMode: "codex.turn/start.additionalContext.application" as const,
+        runId: "run/" + ordinal,
+      },
+    };
+  });
+  return {
+    sql,
+    service,
+    resources,
+    store,
+    gate,
+    actorId,
+    threadId,
+    leaseId,
+    grantId,
+    enqueue,
+    reserve,
+    accountA,
+    intents,
+    bindings,
+    roles,
+    authority,
+    plan,
+    auth,
+    manifest,
+  };
+});
+
+it.effect("renews a bound role more than twice past its original preparation deadline", () =>
+  Effect.gen(function* () {
+    const { sql, gate, service, store, resources, leaseId, grantId, actorId, enqueue, reserve } =
+      yield* boundRole;
+    const [other] = yield* sql<{
+      id: string;
+    }>`SELECT actor_id AS id FROM slp_role_actors WHERE role='Supervisor'`;
+    assert.strictEqual((yield* reserve(other!.id, "supervisor")).state, "RESERVED");
+    assert.strictEqual((yield* reserve("unknown-actor", "foreign")).state, "BLOCKED");
+    const first = yield* enqueue("start", 1);
+    let wire = 0;
+    yield* gate.send(
+      first,
+      Effect.sync(() => wire++),
+    );
+    assert.lengthOf(yield* gate.slots.holders(scope), 1);
+    assert.isEmpty(yield* gate.slots.reconcile(scope));
+    for (const now of [60, 120, 180]) {
+      yield* TestClock.setTime(now);
+      yield* service.renewBoundLeases();
+      const lease = yield* resources.inspectOwned(scope, leaseId, actorId);
+      assert.strictEqual(lease?.expiry, now + 100);
+      assert.strictEqual(lease?.request.deadline, 100);
+      const fresh = yield* store.current({ ...scope, principal: actorId }, grantId, 2);
+      assert.isAbove(fresh!.expiresAt, now + 100);
+    }
+    const next = yield* enqueue("continue", 2);
+    assert.isTrue(yield* gate.prepare(next.threadId, next.messageId, next.selection));
+    assert.isTrue(
+      yield* gate
+        .send(
+          next,
+          Effect.sync(() => wire++),
+        )
+        .pipe(Effect.isFailure),
+    );
+    assert.strictEqual(wire, 1);
+    yield* projectNativeRun(first, "completed");
+    assert.lengthOf(yield* gate.slots.reconcile(scope), 1);
+    yield* gate.send(
+      next,
+      Effect.sync(() => wire++),
+    );
+    assert.strictEqual(wire, 2);
+    assert.isTrue(yield* service.revoke({ ...scope, principal: actorId }, grantId, 2));
+    assert.isTrue(
+      yield* gate.prepare(next.threadId, next.messageId, next.selection).pipe(Effect.isFailure),
+    );
+    assert.strictEqual((yield* resources.inspectOwned(scope, leaseId, actorId))?.state, "DRAINING");
+    assert.lengthOf(yield* gate.slots.holders(scope), 1);
+  }).pipe(Effect.provide(runtimeFixture)),
+);
+
+const runtimeFixture = Layer.merge(
+  NodeServices.layer,
+  Projections.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+);
+type TestLaunch = Effect.Success<ReturnType<Effect.Success<typeof boundRole>["enqueue"]>>;
+const projectNativeRun = Effect.fn(function* (launch: TestLaunch, status: "running" | "completed") {
+  const projections = yield* Projections.ProjectionStoreV2;
+  const now = yield* DateTime.now,
+    threadId = launch.threadId,
+    runId = RunId.make(launch.launch.runId);
+  const providerInstanceId = ProviderInstanceId.make(launch.launch.providerInstanceId);
+  const providerSessionId = ProviderSessionId.make(launch.launch.nativeSessionId),
+    driver = ProviderDriverKind.make("codex");
+  const nodeId = NodeId.make(runId + "/root"),
+    providerThreadId = ProviderThreadId.make(threadId + "/provider");
+  const attemptId = RunAttemptId.make(runId + "/attempt"),
+    providerTurnId = ProviderTurnId.make(runId + "/turn");
+  const event = { threadId, runId, nodeId, providerInstanceId, occurredAt: now };
+  const completedAt = status === "completed" ? now : null;
+  yield* projections.apply({
+    ...event,
+    id: EventId.make("p/" + status + runId),
+    type: "provider-thread.updated",
+    driver,
+    payload: {
+      id: providerThreadId,
+      driver,
+      providerInstanceId,
+      providerSessionId,
+      appThreadId: threadId,
+      ownerNodeId: null,
+      nativeThreadRef: { driver, nativeId: "native/" + threadId, strength: "strong" },
+      nativeConversationHeadRef: null,
+      status: "active",
+      firstRunOrdinal: 1,
+      lastRunOrdinal: 1,
+      handoffIds: [],
+      forkedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+    },
+  });
+  yield* projections.apply({
+    ...event,
+    id: EventId.make("r/" + status + runId),
+    type: "run.updated",
+    payload: {
+      id: runId,
+      threadId,
+      ordinal: 1,
+      providerInstanceId,
+      modelSelection: { instanceId: providerInstanceId, model: selection.model },
+      providerThreadId,
+      userMessageId: launch.messageId,
+      rootNodeId: nodeId,
+      activeAttemptId: attemptId,
+      status,
+      requestedAt: now,
+      startedAt: now,
+      completedAt,
+      checkpointId: null,
+      contextHandoffId: null,
+    },
+  });
+  yield* projections.apply({
+    ...event,
+    id: EventId.make("a/" + status + runId),
+    type: "run-attempt.updated",
+    driver,
+    payload: {
+      id: attemptId,
+      runId,
+      attemptOrdinal: 1,
+      rootNodeId: nodeId,
+      providerInstanceId,
+      providerThreadId,
+      providerTurnId,
+      reason: "initial",
+      status,
+      startedAt: now,
+      completedAt,
+    },
+  });
+  yield* projections.apply({
+    ...event,
+    id: EventId.make("n/" + status + runId),
+    type: "node.updated",
+    payload: {
+      id: nodeId,
+      threadId,
+      runId,
+      parentNodeId: null,
+      rootNodeId: nodeId,
+      kind: "root_turn",
+      status,
+      countsForRun: true,
+      providerThreadId,
+      providerTurnId,
+      nativeItemRef: null,
+      runtimeRequestId: null,
+      checkpointScopeId: null,
+      startedAt: now,
+      completedAt,
+    },
+  });
+  yield* projections.apply({
+    ...event,
+    id: EventId.make("t/" + status + runId),
+    type: "provider-turn.updated",
+    driver,
+    payload: {
+      id: providerTurnId,
+      providerThreadId,
+      nodeId,
+      runAttemptId: attemptId,
+      nativeTurnRef: { driver, nativeId: "native/" + providerTurnId, strength: "strong" },
+      ordinal: 1,
+      status,
+      startedAt: now,
+      completedAt,
+    },
+  });
+  return { event, providerSessionId, driver, providerTurnId };
+});
+
+it.effect("binds one Human response to its native request, and rechecks Stop at the wire", () =>
+  Effect.gen(function* () {
+    const { gate, enqueue, sql, threadId } = yield* boundRole;
+    const turn = yield* enqueue("start", 1);
+    yield* gate.send(turn, Effect.void);
+    const { event, providerSessionId, driver, providerTurnId } = yield* projectNativeRun(
+      turn,
+      "running",
+    );
+    const projections = yield* Projections.ProjectionStoreV2;
+    let responses = 0;
+    let replayAfterFence = Effect.void;
+    for (const [ordinal, kind] of ["command", "file-change", "user_input", "command"].entries()) {
+      const requestId = RuntimeRequestId.make("request/" + ordinal);
+      const project = (status: "resolved" | "pending") =>
+        projections.apply({
+          ...event,
+          id: EventId.make(requestId + status),
+          type: "runtime-request.updated",
+          payload: {
+            id: requestId,
+            nodeId: event.nodeId,
+            providerTurnId,
+            nativeRequestRef: { driver, nativeId: "native/" + ordinal, strength: "strong" },
+            kind: kind as "command" | "file-change" | "user_input",
+            status,
+            responseCapability: { type: "live", providerSessionId },
+            createdAt: event.occurredAt,
+            resolvedAt: status === "pending" ? null : event.occurredAt,
+          },
+        });
+      yield* project("pending");
+      const command = {
+        type: "runtime-request.respond" as const,
+        commandId: CommandId.make("human/" + ordinal),
+        threadId,
+        requestId,
+        ...(kind === "user_input"
+          ? { answers: { question: ["blue"] } }
+          : { decision: ordinal === 1 ? ("decline" as const) : ("accept" as const) }),
+      };
+      assert.isFalse(yield* checkSlpResponseCommand(sql, command, kind));
+      yield* gate.responses.plan(command);
+      assert.isTrue(yield* checkSlpResponseCommand(sql, command, kind));
+      assert.isFalse(
+        yield* checkSlpResponseCommand(
+          sql,
+          { ...command, commandId: CommandId.make("foreign") },
+          kind,
+        ),
+      );
+      assert.isFalse(
+        yield* checkSlpResponseCommand(sql, { ...command, feedback: "changed response" }, kind),
+      );
+      yield* project("resolved");
+      assert.isTrue(yield* gate.responses.prepare(command, "wrong-session").pipe(Effect.isFailure));
+      const permitted = yield* gate.responses.prepare(command, providerSessionId);
+      assert.isFalse(permitted.delivered);
+      if (ordinal === 3) {
+        yield* gate.withMission(
+          scope.projectId,
+          scope.missionId,
+          sql`UPDATE slp_missions SET generation=1,status='STOPPING' WHERE mission_id=${scope.missionId}`,
+        );
+        assert.isTrue(yield* permitted.send(Effect.sync(() => responses++)).pipe(Effect.isFailure));
+      } else {
+        yield* permitted.send(Effect.sync(() => responses++));
+        assert.isTrue((yield* gate.responses.prepare(command, providerSessionId)).delivered);
+        yield* gate.responses.plan(command);
+        replayAfterFence = gate.responses.prepare(command, providerSessionId).pipe(Effect.map(p => assert.isTrue(p.delivered)), Effect.orDie);
+      }
+    }
+    yield* replayAfterFence;
+    assert.strictEqual(responses, 3);
+  }).pipe(Effect.provide(runtimeFixture)),
+);
+
+it.effect(
+  "queues the third native role without consuming an outbox send and preserves a Stop fence",
+  () =>
+    Effect.gen(function* () {
+      const {
+        sql,
+        gate,
+        enqueue,
+        reserve,
+        accountA,
+        resources,
+        intents,
+        bindings,
+        roles,
+        authority,
+        plan,
+        auth,
+        manifest,
+      } = yield* boundRole;
+      const first = yield* enqueue("start", 1);
+      yield* gate.send(first, Effect.void);
+      const base = yield* intents.get("intent/1");
+      if (!base) throw new Error("Missing original intent");
+      const nativeTarget = Effect.fn(function* (role: "Supervisor" | "Reviewer") {
+        const [actor] = yield* sql<{
+          id: string;
+        }>`SELECT actor_id AS id FROM slp_role_actors WHERE role=${role}`;
+        const id = actor!.id,
+          threadId = ThreadId.make("thread/" + role),
+          operationId = "operation/" + role;
+        yield* sql`INSERT INTO slp_operations VALUES(${operationId},${scope.projectId},${scope.missionId},'lead',
+        'slp.supervisor.request',${role},'hash','{"generation":0,"actor":{"taskId":null,"attemptId":null}}')`;
+        if (role === "Supervisor")
+          yield* roles.planThread(
+            { ...scope, taskId: null, attemptId: null },
+            id,
+            operationId,
+            null,
+            threadId,
+            accountA,
+          );
+        else {
+          // The review contract is tested separately. This local fixture seeds an already assigned Reviewer.
+          yield* sql`UPDATE slp_role_actors SET thread_id=${threadId},provider_instance_id=${accountA},planned_operation_id=${operationId}
+          WHERE actor_id=${id}`;
+        }
+        const decision = yield* reserve(id, role);
+        if (decision.state !== "RESERVED") throw new Error(JSON.stringify(decision));
+        const lease = decision.lease,
+          handle = { ...lease, leaseId: lease.id };
+        const owner = { ...auth, principal: id };
+        assert.isDefined(yield* resources.beginProvisioning(scope, handle, owner));
+        assert.strictEqual(
+          (yield* resources.activate(
+            scope,
+            {
+              ...handle,
+              profile: "WORKTREE",
+              manifestDigest: manifest,
+              enforcementProbeDigest: null,
+              effectiveCapabilities: [],
+              effectiveLimits: {},
+            },
+            owner,
+          )).state,
+          "ACTIVE",
+        );
+        const nextPlan = {
+          ...plan,
+          bindingId: "binding/" + role,
+          resourceLeaseRef: lease.id,
+          accountUseGrantRef: "grant/" + role,
+        };
+        const messageId = MessageId.make("message/" + role);
+        const intent = {
+          ...base,
+          operationId,
+          threadId,
+          messageId,
+          bindingId: nextPlan.bindingId,
+          intentId: "intent/" + role,
+          commandId: CommandId.make("command/" + role),
+          plan: nextPlan,
+        };
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            assert.isTrue(yield* bindings.plan(intent, { roleActorId: id }));
+            assert.isTrue(
+              yield* resources.bindRoleInTransaction({ ...scope, ...nextPlan, roleActorId: id }),
+            );
+            yield* intents.add(intent, "1970-01-01T00:00:00.000Z");
+          }),
+        );
+        const claim = yield* intents.claim("worker", "normal");
+        assert.strictEqual(claim?.intent.intentId, intent.intentId);
+        const pin = yield* roles.instruction(threadId);
+        const turn = {
+          ...first,
+          threadId,
+          messageId,
+          launch: {
+            ...first.launch,
+            providerSessionId: "mcp/" + role,
+            runId: "run/" + role,
+            instruction: pin!.instruction,
+          },
+        };
+        return { turn, claim: claim!, intent };
+      });
+      const second = yield* nativeTarget("Supervisor");
+      yield* gate.send(second.turn, Effect.void);
+      const third = yield* nativeTarget("Reviewer");
+      let offers = 0;
+      assert.isTrue(
+        yield* gate
+          .send(
+            third.turn,
+            Effect.sync(() => offers++),
+          )
+          .pipe(Effect.isFailure),
+      );
+      const source = yield* makeSlpDispatchWorkSource(
+        intents,
+        gate,
+        {
+          lookup: () => Effect.succeed({ kind: "absent" }),
+          forward: () =>
+            Effect.sync(() => {
+              offers++;
+            }),
+        },
+        resources,
+        { authorize: authority.authorize },
+      );
+      yield* source.execute(third.claim);
+      assert.strictEqual((yield* intents.get(third.intent.intentId))?.state, "PREPARED");
+      assert.strictEqual(offers, 0);
+      assert.lengthOf(yield* gate.slots.holders(scope), 2);
+      yield* gate.withMission(
+        scope.projectId,
+        scope.missionId,
+        sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`UPDATE slp_missions SET generation=1,status='STOPPING' WHERE mission_id=${scope.missionId}`;
+            yield* bindings.revoke(scope.projectId, scope.missionId, 0);
+            yield* intents.cancelPrepared(scope.projectId, scope.missionId, 0);
+          }),
+        ),
+      );
+      assert.strictEqual((yield* intents.get(third.intent.intentId))?.state, "CANCELLED");
+      assert.isFalse(yield* intents.deferForCapacity(third.claim));
+      assert.lengthOf(yield* gate.slots.holders(scope), 2);
+    }).pipe(Effect.provide(runtimeFixture)),
+);

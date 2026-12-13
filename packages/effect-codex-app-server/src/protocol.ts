@@ -1,3 +1,4 @@
+import * as Context from "effect/Context";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -55,6 +56,10 @@ export interface CodexAppServerPatchedProtocolOptions {
   ) => Effect.Effect<unknown, CodexError.CodexAppServerError>;
   readonly onTermination?: (error: CodexError.CodexAppServerError) => Effect.Effect<void, never>;
 }
+
+export class CodexResponseBoundary extends Context.Reference<
+  ((boundary: CodexRequestEnqueue) => boolean) | undefined
+>("effect-codex-app-server/CodexResponseBoundary", { defaultValue: () => undefined }) {}
 
 export type CodexRequestEnqueue = (
   enqueue: Effect.Effect<void, CodexError.CodexAppServerError>,
@@ -256,7 +261,10 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
 
     const offerOutgoing =
       /* Every protocol write reaches this helper; request spans cover the operation. */
-      Effect.fnUntraced(function* (message: Record<string, unknown>, enqueue?: CodexRequestEnqueue) {
+      Effect.fnUntraced(function* (
+        message: Record<string, unknown>,
+        enqueue?: CodexRequestEnqueue,
+      ) {
         const failure = yield* Ref.get(terminationFailure);
         if (Option.isSome(failure)) return yield* failure.value;
 
@@ -279,7 +287,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
             () => new CodexError.CodexAppServerInputStreamEndedError({}),
           );
         });
-        yield* (enqueue === undefined ? offer : enqueue(offer));
+        yield* enqueue === undefined ? offer : enqueue(offer);
       });
 
     const removePending = (requestId: string) =>
@@ -306,8 +314,8 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         return [handler(pendingRequest), next] as const;
       }).pipe(Effect.flatten);
 
-    const respond = (requestId: string | number, result: unknown) =>
-      offerOutgoing(toProtocolMessage(requestId, { result }));
+    const respond = (requestId: string | number, result: unknown, enqueue?: CodexRequestEnqueue) =>
+      offerOutgoing(toProtocolMessage(requestId, { result }), enqueue);
 
     const respondError = (
       requestId: string | number,
@@ -353,7 +361,13 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
                 );
               }
 
+              let boundary: CodexRequestEnqueue | undefined;
               return Effect.suspend(() => handler(request)).pipe(
+                Effect.provideService(CodexResponseBoundary, (next) => {
+                  if (boundary) return false;
+                  boundary = next;
+                  return true;
+                }),
                 // Adapter handlers end in Effect.orDie; Codex waits for an answer regardless.
                 Effect.catchDefect(() =>
                   Effect.logError("Codex request handler failed").pipe(
@@ -377,7 +391,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
                         request.method,
                       ),
                     ),
-                  onSuccess: (result) => respond(request.id, result),
+                  onSuccess: (result) => respond(request.id, result, boundary),
                 }),
                 Effect.ensuring(
                   Ref.update(activeRequestHandlers, (count) => Math.max(0, count - 1)),
@@ -561,11 +575,14 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         ),
         () =>
           Effect.gen(function* () {
-            yield* offerOutgoing({
-              id: requestId,
-              method,
-              ...(payload !== undefined ? { params: payload } : {}),
-            }, enqueue).pipe(Effect.withSpan("CodexAppServerProtocol.request.enqueue", { attributes }));
+            yield* offerOutgoing(
+              {
+                id: requestId,
+                method,
+                ...(payload !== undefined ? { params: payload } : {}),
+              },
+              enqueue,
+            ).pipe(Effect.withSpan("CodexAppServerProtocol.request.enqueue", { attributes }));
             // Includes queue/stdin delivery, Codex work and response routing, not just T3 CPU.
             return yield* Deferred.await(deferred).pipe(
               Effect.withSpan("CodexAppServerProtocol.request.awaitResponse", { attributes }),

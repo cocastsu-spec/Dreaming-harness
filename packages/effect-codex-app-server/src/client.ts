@@ -11,6 +11,7 @@ import * as CodexRpc from "./_generated/meta.gen.ts";
 import * as CodexSchema from "./_generated/schema.gen.ts";
 import * as CodexError from "./errors.ts";
 import * as CodexProtocol from "./protocol.ts";
+export { CodexResponseBoundary } from "./protocol.ts";
 import {
   decodeNotificationPayload,
   decodeOptionalPayload,

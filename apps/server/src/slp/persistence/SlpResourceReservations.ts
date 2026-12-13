@@ -13,6 +13,7 @@ import {
   canUseLease,
   fenceLease,
   initialAssignmentPreparationPhase,
+  rolePreparationPhase,
   normalizeResourceRequest,
   orderAdmissionQueue,
   planResourceAdmission,
@@ -96,15 +97,28 @@ export function profileBusy(
   accountId: string,
   driver: string,
   homeRef: string | undefined,
+  writerKey?: string,
 ) {
   return held.some(({ request, driver: heldDriver }) => {
     const keys = request.requirements.resourceKeys;
+    if (
+      writerKey &&
+      homeRef &&
+      heldDriver === driver &&
+      keys.includes(writerKey) &&
+      keys.includes(`provider-profile:${accountId}`) &&
+      keys.includes(`provider-home:${homeRef}`)
+    )
+      return false;
     if (keys.includes(`provider-profile:${accountId}`)) return true;
     if (homeRef && keys.includes(`provider-home:${homeRef}`)) return true;
     // Different observed identities can still alias a Codex home. A missing grant is unproven.
     if (!request.accountGrantRef || driver !== "codex" || heldDriver === "pi") return false;
-    return heldDriver !== "codex" || !homeRef ||
-      !keys.some((key) => /^provider-home:sha256:[0-9a-f]{64}$/.test(key));
+    return (
+      heldDriver !== "codex" ||
+      !homeRef ||
+      !keys.some((key) => /^provider-home:sha256:[0-9a-f]{64}$/.test(key))
+    );
   });
 }
 
@@ -135,15 +149,21 @@ export function makeSlpResourceReservations(
   const read = (leaseId: string) => sql<LeaseRow>`
     SELECT ${leaseColumns} FROM slp_resource_reservations WHERE lease_id = ${leaseId}
   `;
-  const heldProfiles = (hostId: string) => sql<{ leaseJson: string; driver: string | null }>`
+  const heldProfiles = (hostId: string) =>
+    sql<{ leaseJson: string; driver: string | null }>`
     SELECT r.lease_json AS leaseJson, json_extract(g.grant_json, '$.driver') AS driver
     FROM slp_resource_reservations r
     LEFT JOIN slp_account_grants g
       ON g.grant_id = json_extract(r.lease_json, '$.request.accountGrantRef.grantId')
     WHERE r.host_id = ${hostId} AND r.state <> 'RELEASED'
-  `.pipe(Effect.map((rows) => rows.map(({ leaseJson, driver }) => ({
-    request: (JSON.parse(leaseJson) as ResourceLease).request, driver,
-  }))));
+  `.pipe(
+      Effect.map((rows) =>
+        rows.map(({ leaseJson, driver }) => ({
+          request: (JSON.parse(leaseJson) as ResourceLease).request,
+          driver,
+        })),
+      ),
+    );
   const save = Effect.fn("SlpResourceReservations.save")(function* (lease: ResourceLease) {
     const leaseJson = yield* encodeResourceJson(lease);
     yield* sql`
@@ -188,7 +208,8 @@ export function makeSlpResourceReservations(
         const now = yield* Clock.currentTimeMillis;
         const authority = yield* readAuthority(scope, request, requestedAuthority);
         if (
-          (request.phase === initialAssignmentPreparationPhase && accountGrant === undefined) ||
+          ([initialAssignmentPreparationPhase, rolePreparationPhase].includes(request.phase) &&
+            accountGrant === undefined) ||
           (accountGrant && request.accountGrantRef && !authority.accountGrant)
         )
           return { state: "BLOCKED", reason: "SCOPE_DENIED" } as const;
@@ -388,8 +409,9 @@ export function makeSlpResourceReservations(
       scope: Scope,
       principal: string,
       operationKey: string,
-      taskId: string,
+      taskId: string | null,
       assignmentId: string,
+      phase = initialAssignmentPreparationPhase,
     ) {
       const [exact] = yield* sql<LeaseRow>`
         SELECT ${leaseColumns} FROM slp_resource_reservations
@@ -399,7 +421,7 @@ export function makeSlpResourceReservations(
         const lease = leaseOf(exact);
         if (
           owns(exact, scope) &&
-          lease.request.phase === initialAssignmentPreparationPhase &&
+          lease.request.phase === phase &&
           lease.request.requirements.profile === "WORKTREE" &&
           lease.request.taskId === taskId &&
           lease.request.jobId === assignmentId
@@ -409,12 +431,12 @@ export function makeSlpResourceReservations(
       }
       const [competing] = yield* sql`
         SELECT 1 FROM slp_resource_reservations
-        WHERE state <> 'RELEASED' AND json_extract(lease_json, '$.request.phase') = ${initialAssignmentPreparationPhase}
+        WHERE state <> 'RELEASED' AND json_extract(lease_json, '$.request.phase') = ${phase}
           AND (
             json_extract(lease_json, '$.request.jobId') = ${assignmentId} OR (
               project_id = ${scope.projectId} AND mission_id = ${scope.missionId}
               AND mission_generation = ${scope.generation} AND environment_id = ${scope.environmentId}
-              AND json_extract(lease_json, '$.request.taskId') = ${taskId}
+              AND ${phase} = ${initialAssignmentPreparationPhase} AND json_extract(lease_json, '$.request.taskId') = ${taskId}
             )
           ) LIMIT 1
       `;
@@ -435,7 +457,9 @@ export function makeSlpResourceReservations(
           lease.principal !== preparation.principal ||
           lease.allocationId !== preparation.allocationId ||
           lease.request.operationKey !== preparation.request.operationKey ||
-          lease.request.phase !== initialAssignmentPreparationPhase ||
+          ![initialAssignmentPreparationPhase, rolePreparationPhase].includes(
+            lease.request.phase,
+          ) ||
           lease.request.requirements.profile !== "WORKTREE"
         )
           return false;
@@ -506,12 +530,14 @@ export function makeSlpResourceReservations(
     stopId: string,
     environmentId: string,
   ) {
-    const [row] = yield* sql<Scope & {
-      leaseJson: string;
-      workspaceRef: string;
-      repository: string;
-      revokedAt: number | null;
-    }>`
+    const [row] = yield* sql<
+      Scope & {
+        leaseJson: string;
+        workspaceRef: string;
+        repository: string;
+        revokedAt: number | null;
+      }
+    >`
       SELECT r.project_id AS projectId, r.mission_id AS missionId, r.mission_generation AS generation,
         r.environment_id AS environmentId, r.lease_json AS leaseJson, a.workspace_ref AS workspaceRef,
         p.workspace_root AS repository, g.revoked_at AS revokedAt
@@ -641,7 +667,8 @@ export function makeSlpResourceReservations(
       lease.allocationEvidence.allocationId !== lease.allocationId ||
       lease.allocationEvidence.hostEpoch !== lease.hostEpoch ||
       lease.fencingToken !== lease.allocationEvidence.fencingToken + 1
-    ) return undefined;
+    )
+      return undefined;
     return { ...row, lease };
   });
 
@@ -673,10 +700,14 @@ export function makeSlpResourceReservations(
             proof.repository !== inspected.repository ||
             ref === undefined ||
             next.state !== "RELEASED" ||
-            (proof.revokedAt === null && !(yield* makeSlpAccountGrants(sql).revoke(
-              { ...scope, principal: lease.principal }, ref.grantId, ref.policyRevision,
-            )))
-          ) return undefined;
+            (proof.revokedAt === null &&
+              !(yield* makeSlpAccountGrants(sql).revoke(
+                { ...scope, principal: lease.principal },
+                ref.grantId,
+                ref.policyRevision,
+              )))
+          )
+            return undefined;
         }
         if (next !== lease) yield* save(next);
         return next;
@@ -744,19 +775,87 @@ export function makeSlpResourceReservations(
     return entry?.row.bindingId === permit.bindingId;
   });
 
+  const dueRenewals = Effect.fn("SlpResourceReservations.dueRenewals")(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    return yield* sql<ReservationPermit>`SELECT r.project_id AS projectId,r.mission_id AS missionId,r.mission_generation AS generation,
+      r.environment_id AS environmentId,r.binding_id AS bindingId,r.lease_id AS resourceLeaseRef,b.account_use_grant_ref AS accountUseGrantRef,
+      b.grant_revision AS grantRevision FROM slp_resource_reservations r JOIN slp_runtime_bindings b ON b.binding_id=r.binding_id
+      JOIN slp_mission_start_plans p ON p.project_id=r.project_id AND p.mission_id=r.mission_id AND p.execution_owner=1
+      WHERE b.revoked=0 AND r.server_epoch=${serverEpoch} AND r.state='ACTIVE' AND r.expiry>${now}
+        AND json_extract(r.lease_json,'$.request.phase') IN (${initialAssignmentPreparationPhase},${rolePreparationPhase})
+        AND r.expiry-${now} <= json_extract(r.lease_json,'$.leaseDurationMs')/2 ORDER BY r.expiry`;
+  });
+  const renewBound = Effect.fn("SlpResourceReservations.renewBound")(function* (
+    permit: ReservationPermit,
+  ) {
+    if (Option.isNone(yield* Effect.serviceOption(sql.transactionService))) return false;
+    const now = yield* Clock.currentTimeMillis;
+    const entry = yield* readActive(permit);
+    if (!entry || entry.row.bindingId !== permit.bindingId) return false;
+    const lease = entry.lease;
+    const authority = yield* readAuthority(permit, lease.request, {
+      principal: lease.principal,
+      jobGeneration: permit.generation,
+      authorityRevision: permit.grantRevision,
+      hostEpoch: lease.hostEpoch,
+    });
+    const next = renewLease(lease, authority, { ...lease, leaseId: lease.id }, now, true);
+    if (!next || next.expiry <= lease.expiry) return false;
+    yield* observeHost(next.hostId, next.hostEpoch, now);
+    yield* save(next);
+    return true;
+  });
+
+  const bindRoleInTransaction = Effect.fn("SlpResourceReservations.bindRoleInTransaction")(
+    function* (
+      binding: ReservationPermit & {
+        roleActorId: string;
+        workspaceBase: string;
+        effectiveProfileRef: string;
+      },
+    ) {
+      if (Option.isNone(yield* Effect.serviceOption(sql.transactionService))) return false;
+      const entry = yield* readActive(binding);
+      if (
+        !entry ||
+        entry.lease.request.phase !== rolePreparationPhase ||
+        entry.lease.principal !== binding.roleActorId ||
+        entry.lease.request.jobId !== binding.roleActorId ||
+        entry.lease.request.baseCommit !== binding.workspaceBase ||
+        entry.lease.allocationEvidence?.manifestDigest !== binding.effectiveProfileRef
+      )
+        return false;
+      const rows =
+        yield* sql`UPDATE slp_resource_reservations SET binding_id=${binding.bindingId},role_actor_id=${binding.roleActorId}
+      WHERE lease_id=${binding.resourceLeaseRef} AND (binding_id IS NULL OR binding_id=${binding.bindingId})
+      AND EXISTS(SELECT 1 FROM slp_role_actors a JOIN slp_runtime_bindings b ON b.role_actor_id=a.actor_id AND b.thread_id=a.thread_id
+        WHERE a.actor_id=${binding.roleActorId} AND a.generation=${binding.generation} AND a.revoked=0 AND b.revoked=0
+        AND b.binding_id=${binding.bindingId} AND b.assignment_id IS NULL AND a.role<>'Engineer'
+        AND a.task_id IS ${entry.lease.request.taskId} AND a.attempt_id IS ${entry.lease.request.attemptId})
+      RETURNING lease_id`;
+      return rows.length === 1;
+    },
+  );
   const moveAttemptInTransaction = Effect.fn("SlpResourceReservations.moveAttemptInTransaction")(
     function* (binding: ReservationBinding, previousAttemptId: string) {
       if (Option.isNone(yield* Effect.serviceOption(sql.transactionService))) return false;
       const entry = yield* readActive(binding);
-      if (!entry || entry.row.bindingId !== binding.bindingId ||
-          entry.lease.request.phase !== initialAssignmentPreparationPhase ||
-          entry.lease.request.jobId !== binding.assignmentId ||
-          entry.lease.request.attemptId !== previousAttemptId ||
-          entry.lease.request.taskId !== binding.taskId ||
-          entry.lease.principal !== binding.engineerId ||
-          entry.lease.request.baseCommit !== binding.workspaceBase ||
-          entry.lease.allocationEvidence?.manifestDigest !== binding.effectiveProfileRef) return false;
-      yield* save({ ...entry.lease, request: { ...entry.lease.request, attemptId: binding.attemptId } });
+      if (
+        !entry ||
+        entry.row.bindingId !== binding.bindingId ||
+        entry.lease.request.phase !== initialAssignmentPreparationPhase ||
+        entry.lease.request.jobId !== binding.assignmentId ||
+        entry.lease.request.attemptId !== previousAttemptId ||
+        entry.lease.request.taskId !== binding.taskId ||
+        entry.lease.principal !== binding.engineerId ||
+        entry.lease.request.baseCommit !== binding.workspaceBase ||
+        entry.lease.allocationEvidence?.manifestDigest !== binding.effectiveProfileRef
+      )
+        return false;
+      yield* save({
+        ...entry.lease,
+        request: { ...entry.lease.request, attemptId: binding.attemptId },
+      });
       return true;
     },
   );
@@ -790,22 +889,22 @@ export function makeSlpResourceReservations(
     return rows.length === 1;
   });
 
-  const fenceAssignmentInTransaction = Effect.fn("SlpResourceReservations.fenceAssignmentInTransaction")(
-    function* (projectId: string, missionId: string, generation: number, assignmentId: string) {
-      if (Option.isNone(yield* Effect.serviceOption(sql.transactionService))) return false;
-      const held = yield* sql<LeaseRow>`
+  const fenceAssignmentInTransaction = Effect.fn(
+    "SlpResourceReservations.fenceAssignmentInTransaction",
+  )(function* (projectId: string, missionId: string, generation: number, assignmentId: string) {
+    if (Option.isNone(yield* Effect.serviceOption(sql.transactionService))) return false;
+    const held = yield* sql<LeaseRow>`
         SELECT ${leaseColumns} FROM slp_resource_reservations
         WHERE project_id = ${projectId} AND mission_id = ${missionId}
           AND mission_generation = ${generation} AND assignment_id = ${assignmentId}
           AND state IN ('RESERVED', 'PROVISIONING', 'ACTIVE')
       `;
-      for (const row of held) yield* save(fenceLease(leaseOf(row)));
-      yield* sql`DELETE FROM slp_resource_queue WHERE project_id = ${projectId}
+    for (const row of held) yield* save(fenceLease(leaseOf(row)));
+    yield* sql`DELETE FROM slp_resource_queue WHERE project_id = ${projectId}
         AND mission_id = ${missionId} AND mission_generation = ${generation}
         AND json_extract(request_json, '$.jobId') = ${assignmentId}`;
-      return true;
-    },
-  );
+    return true;
+  });
 
   const fenceMissionInTransaction = Effect.fn("SlpResourceReservations.fenceMissionInTransaction")(
     function* (projectId: string, missionId: string, generation: number) {
@@ -857,6 +956,9 @@ export function makeSlpResourceReservations(
     recover,
     terminalAssignment,
     canDispatch,
+    dueRenewals,
+    renewBound,
+    bindRoleInTransaction,
     bindInTransaction,
     moveAttemptInTransaction,
     fenceMissionInTransaction,

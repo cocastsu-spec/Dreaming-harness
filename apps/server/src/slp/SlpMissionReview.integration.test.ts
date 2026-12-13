@@ -560,6 +560,15 @@ it.effect(
       assert.isDefined(claimed);
       const queued: string[] = [];
       const enqueue = Effect.sync(() => queued.push("wire"));
+      // SLP runtime producer fixture: the real owner joins the slot, binding, grant and T3 run.
+      yield* sql`INSERT INTO slp_account_policies VALUES(${scope.projectId},'environment:fixture',1,'{"maxConcurrent":2}')`;
+      yield* sql`INSERT INTO slp_account_grants VALUES('grant:fixture',${scope.projectId},${target.missionId},'environment:fixture',0,${id("Engineer")},'codex',1,9999999999999,NULL,
+        '{"effective":{"instanceId":"codex","model":"fixture","runtimeMode":"approval-required","interactionMode":"default"}}')`;
+      yield* sql`INSERT INTO slp_resource_hosts VALUES('test-host',1,0)`;
+      yield* sql`INSERT INTO slp_resource_reservations(lease_id,allocation_id,project_id,mission_id,mission_generation,
+        environment_id,principal,operation_key,host_id,host_epoch,server_epoch,state,expiry,lease_json,binding_id,assignment_id)
+        VALUES(${binding.plan!.resourceLeaseRef},'allocation',${scope.projectId},${target.missionId},0,'environment:fixture',
+        ${id("Engineer")},'prepare','test-host',1,'epoch:review','ACTIVE',9999999999999,'{}',${binding.bindingId},${"assignment:"+taskA})`;
       const sendTarget = {
         ownership: "slp" as const,
         threadId: binding.threadId,
@@ -568,6 +577,7 @@ it.effect(
       assert.isTrue((yield* Effect.flip(gate.send(sendTarget, enqueue))) instanceof Error);
       const launch = {
         runId: "run:Engineer",
+        nativeSessionId:"provider-session",
         providerSessionId: "session:Engineer",
         providerInstanceId: "codex",
         instruction: roster.promptPins.find((p) => p.role === "Engineer")!.instruction,
@@ -604,13 +614,7 @@ it.effect(
           assert.isFalse(JSON.stringify(view).includes("Other task private rule"));
         });
       yield* checkContract(boundEngineer);
-      // SLP runtime producer fixture: the real owner joins the slot, binding, grant and T3 run.
-      yield* sql`INSERT INTO slp_account_policies VALUES(${scope.projectId},'environment:fixture',1,'{}')`;
-      yield* sql`INSERT INTO slp_account_grants VALUES('grant:fixture',${scope.projectId},${target.missionId},'environment:fixture',0,${id("Engineer")},'codex',1,9999999999999,NULL,
-        '{"effective":{"instanceId":"codex","model":"fixture","runtimeMode":"approval-required","interactionMode":"default"}}')`;
       yield* sql`UPDATE slp_runtime_bindings SET native_run_id='run:Engineer' WHERE binding_id=${binding.bindingId}`;
-      yield* sql`INSERT INTO slp_turn_slots VALUES(${scope.projectId},${target.missionId},0,${id("Engineer")},${binding.threadId},${binding.messageId},
-        'run:Engineer','session:Engineer','provider-session','codex',${binding.bindingId},'ENQUEUING',1000)`;
       yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
         VALUES('run:Engineer',${binding.threadId},1,'codex','running','now','{}')`;
       assert.isTrue(
@@ -634,7 +638,7 @@ it.effect(
       assert.isEmpty(unresolved.holders);
       assert.isEmpty(unresolved.pausableWorkers);
       assert.isFalse(unresolved.participants.some((a) => a.status === "ENQUEUING"));
-      assert.lengthOf(yield* sql`SELECT 1 FROM slp_turn_slots WHERE state='ENQUEUING'`, 1);
+      assert.lengthOf(yield* sql`SELECT 1 FROM slp_turn_slots WHERE state=\'ENQUEUED\'`, 1);
       yield* sql`UPDATE slp_role_actors SET thread_id=${binding.threadId} WHERE actor_id=${id("Engineer")}`;
       let runtime = (yield* ui.readMission(target)).runtime!;
       assert.deepEqual(
@@ -653,7 +657,7 @@ it.effect(
         target: taskTargetA,
       };
       assert.equal((yield* Effect.flip(ui.commit(pause))).code, "SCOPE_DENIED");
-      yield* sql`UPDATE slp_turn_slots SET state='ENQUEUED' WHERE run_id='run:Engineer'`;
+      assert.lengthOf(yield* sql`SELECT 1 FROM slp_turn_slots WHERE run_id='run:Engineer' AND state='ENQUEUED'`,1);
       waiting = true;
       runtime = (yield* ui.readMission(target)).runtime!;
       assert.deepEqual(runtime.pausableWorkers, [
@@ -1578,6 +1582,7 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
       driverKind: driver,
       enabled: true,
       snapshot: {
+        get refresh() { return this.getSnapshot; },
         getSnapshot: Effect.sync(() => {
           probes++;
           preparationTime++;

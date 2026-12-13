@@ -37,6 +37,7 @@ import {
   makeSlpResourceReservations,
   SlpResourceReservations,
 } from "../persistence/SlpResourceReservations.ts";
+import { makeSlpRoleAuthority } from "../persistence/SlpRoleAuthority.ts";
 import { makeSlpRuntimeBindings, type SlpSendPermit } from "../persistence/SlpRuntimeBindings.ts";
 import {
   makeSlpAccountGrants,
@@ -136,22 +137,19 @@ function settlement(evidence: SlpAdmissionEvidence): SlpSettlement {
   }
 }
 
-export const makeSlpStopReconciler = (
-  runbox: SlpRunbox["Service"],
-  environmentId: string,
-  scope: Scope.Scope,
-) => (stopId: string) =>
-  Effect.gen(function* () {
-    // The native interrupt can settle after its receipt. Never poll beyond this service's lifetime.
-    for (const delay of [0, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000]) {
-      if (delay > 0) yield* Effect.sleep(delay);
-      if (yield* runbox.reconcileStop(stopId, environmentId)) return;
-    }
-  }).pipe(
-    Effect.catch((error) => Effect.logWarning("SLP worktree remains fenced", stopId, error)),
-    Effect.forkIn(scope),
-    Effect.asVoid,
-  );
+export const makeSlpStopReconciler =
+  (runbox: SlpRunbox["Service"], environmentId: string, scope: Scope.Scope) => (stopId: string) =>
+    Effect.gen(function* () {
+      // The native interrupt can settle after its receipt. Never poll beyond this service's lifetime.
+      for (const delay of [0, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000]) {
+        if (delay > 0) yield* Effect.sleep(delay);
+        if (yield* runbox.reconcileStop(stopId, environmentId)) return;
+      }
+    }).pipe(
+      Effect.catch((error) => Effect.logWarning("SLP worktree remains fenced", stopId, error)),
+      Effect.forkIn(scope),
+      Effect.asVoid,
+    );
 
 export const makeSlpDispatchWorkSource = Effect.fn("SlpDispatchWorkSource.make")(function (
   store: SlpIntentStore,
@@ -258,9 +256,10 @@ export const makeSlpDispatchWorkSource = Effect.fn("SlpDispatchWorkSource.make")
         yield* store.settle(work, { state: "CANCELLED" });
         return;
       }
-      if (candidate.plan?.revision && (
-        candidate.action !== "continue" || !verifyRevision || !(yield* verifyRevision(candidate))
-      )) {
+      if (
+        candidate.plan?.revision &&
+        (candidate.action !== "continue" || !verifyRevision || !(yield* verifyRevision(candidate)))
+      ) {
         yield* store.settle(work, { state: "CANCELLED" });
         return;
       }
@@ -289,6 +288,10 @@ export const makeSlpDispatchWorkSource = Effect.fn("SlpDispatchWorkSource.make")
         }
       }
 
+      if (candidate.action !== "stop" && !(yield* gate.slots.available(candidate))) {
+        yield* store.deferForCapacity(work);
+        return;
+      }
       // An admission error can arrive after T3 committed. Always resolve from the owner's readback.
       yield* bridge.forward(candidate).pipe(Effect.timeout("5 seconds"), Effect.ignore);
       const after = yield* inspect(candidate);
@@ -307,6 +310,91 @@ export const makeSlpDispatchWorkSource = Effect.fn("SlpDispatchWorkSource.make")
 
   return Effect.succeed({ claim, execute, nextClaimableAt });
 });
+
+const makeRoleRetirement = (
+  sql: Parameters<typeof makeSlpRoleAuthority>[0],
+  gate: SlpNativeSendGate["Service"],
+  runbox: SlpRunbox["Service"],
+  environmentId: string,
+) => {
+  const roles = makeSlpRoleAuthority(sql),
+    grants = makeSlpAccountGrants(sql);
+  return Effect.fn("SlpRolePreparation.retire")(
+    function* (
+      scope: { projectId: string; missionId: string },
+      actorId: string,
+      threadId: string,
+      generation: number,
+      incident?: { operationId: string; runId: string },
+    ) {
+      const retired = yield* gate.withMission(
+        scope.projectId,
+        scope.missionId,
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const [binding] = yield* sql<{
+              bindingId: string;
+              leaseId: string;
+              grantId: string;
+              revision: number;
+              repository: string;
+              hostEpoch: number;
+              revoked: number;
+              state: string;
+            }>`
+        SELECT b.binding_id AS bindingId,b.resource_lease_ref AS leaseId,b.account_use_grant_ref AS grantId,b.grant_revision AS revision,
+          p.workspace_root AS repository,r.host_epoch AS hostEpoch,b.revoked,r.state
+        FROM slp_runtime_bindings b JOIN slp_resource_reservations r ON r.binding_id=b.binding_id AND r.lease_id=b.resource_lease_ref
+          AND r.role_actor_id=b.role_actor_id AND r.principal=b.role_actor_id
+        JOIN projection_projects p ON p.project_id=b.project_id
+        WHERE b.project_id=${scope.projectId} AND b.mission_id=${scope.missionId} AND b.generation=${generation} AND b.thread_id=${threadId}
+          AND b.role_actor_id=${actorId} AND b.environment_id=${environmentId} AND b.assignment_id IS NULL`;
+            if (!binding) return undefined;
+            if (!binding.revoked) {
+              yield* gate.slots.reconcile(scope);
+              yield* roles.retireThread(scope, actorId, threadId, generation, incident);
+              yield* sql`UPDATE slp_runtime_bindings SET revoked=1 WHERE binding_id=${binding.bindingId}`;
+              yield* grants.revoke(
+                { ...scope, generation, environmentId, principal: actorId },
+                binding.grantId,
+                binding.revision,
+              );
+            } else {
+              const [uncertain] =
+                yield* sql`SELECT 1 FROM slp_turn_slots WHERE binding_id=${binding.bindingId} AND state<>'RELEASED'
+          UNION ALL SELECT 1 FROM slp_role_actors WHERE actor_id=${actorId} AND thread_id=${threadId} LIMIT 1`;
+              if (uncertain) return undefined;
+            }
+            return binding;
+          }),
+        ),
+      );
+      if (!retired) return false;
+      if (retired.state === "RELEASED") return true;
+      const { lease } = yield* runbox.stop(
+        {
+          scope: { ...scope, generation, environmentId },
+          repository: retired.repository,
+          authority: {
+            principal: actorId,
+            hostEpoch: retired.hostEpoch,
+            jobGeneration: generation,
+            authorityRevision: retired.revision,
+          },
+        },
+        retired.leaseId,
+      );
+      return lease.state === "RELEASED";
+    },
+    Effect.orElseSucceed(() => false),
+  );
+};
+export class SlpRolePreparation extends Context.Service<
+  SlpRolePreparation,
+  Effect.Success<ReturnType<typeof makeSlpAssignmentPreparation>>["role"] & {
+    retire: ReturnType<typeof makeRoleRetirement>;
+  }
+>()("t3/slp/integrations/SlpRolePreparation") {}
 
 export class SlpDispatchWorkSource extends Context.Service<
   SlpDispatchWorkSource,
@@ -367,6 +455,21 @@ export const layer = Layer.effectContext(
       path.join(config.stateDir, "slp-runboxes"),
     );
     const accountManagement = accounts.management(reservations, gate);
+    // The existing server scope owns the heartbeat. Idle logical roles retain their workspace without a model turn.
+    yield* Effect.gen(function* () {
+      yield* accountManagement.renewBoundLeases();
+      const scopes = yield* sql<{
+        projectId: string;
+        missionId: string;
+      }>`SELECT DISTINCT project_id AS projectId,mission_id AS missionId FROM slp_turn_slots WHERE state<>'RELEASED'`;
+      for (const scope of scopes)
+        yield* gate.withMission(scope.projectId, scope.missionId, gate.slots.reconcile(scope));
+    }).pipe(
+      Effect.catchCause((cause) => Effect.logWarning("SLP runtime maintenance failed", cause)),
+      Effect.delay("15 seconds"),
+      Effect.forever,
+      Effect.forkScoped,
+    );
     const prepareAssignment = yield* makeSlpAssignmentPreparation(
       accountManagement,
       reservations,
@@ -405,34 +508,62 @@ export const layer = Layer.effectContext(
     );
     const reconcileStop = makeSlpStopReconciler(runbox, environmentId, yield* Scope.Scope);
     const source = yield* makeSlpDispatchWorkSource(
-      store, gate, bridge, reservations, authority, reconcileStop,
-      (intent) => Effect.gen(function* () {
-        const plan = intent.plan;
-        const info = plan?.revision;
-        if (!plan || !info || intent.environmentId !== environmentId || intent.sourceIntentId !== info.sourceIntentId)
-          return false;
-        const { projectId, missionId, generation } = intent;
-        const source = yield* store.revisionSource(
-          { projectId, missionId, generation, assignmentId: info.assignmentId }, intent.intentId,
-        );
-        if (!source || source.previousId !== info.sourceIntentId ||
-            source.nativeThreadId !== info.nativeThreadId || source.original.threadId !== intent.threadId ||
-            source.original.bindingId !== intent.bindingId) return false;
-        const [project] = yield* sql<{ workspaceRoot: string }>`
+      store,
+      gate,
+      bridge,
+      reservations,
+      authority,
+      reconcileStop,
+      (intent) =>
+        Effect.gen(function* () {
+          const plan = intent.plan;
+          const info = plan?.revision;
+          if (
+            !plan ||
+            !info ||
+            intent.environmentId !== environmentId ||
+            intent.sourceIntentId !== info.sourceIntentId
+          )
+            return false;
+          const { projectId, missionId, generation } = intent;
+          const source = yield* store.revisionSource(
+            { projectId, missionId, generation, assignmentId: info.assignmentId },
+            intent.intentId,
+          );
+          if (
+            !source ||
+            source.previousId !== info.sourceIntentId ||
+            source.nativeThreadId !== info.nativeThreadId ||
+            source.original.threadId !== intent.threadId ||
+            source.original.bindingId !== intent.bindingId
+          )
+            return false;
+          const [project] = yield* sql<{ workspaceRoot: string }>`
           SELECT workspace_root AS workspaceRoot FROM projection_projects
           WHERE project_id = ${projectId} AND deleted_at IS NULL AND archived_at IS NULL
         `;
-        if (!project) return false;
-        return yield* runbox.verifyReviewHead({
-          ...info, projectId, missionId, generation, environmentId,
-          baseCommit: plan.workspaceBase, repository: project.workspaceRoot,
-        });
-      }).pipe(Effect.orElseSucceed(() => false)),
+          if (!project) return false;
+          return yield* runbox.verifyReviewHead({
+            ...info,
+            projectId,
+            missionId,
+            generation,
+            environmentId,
+            baseCommit: plan.workspaceBase,
+            repository: project.workspaceRoot,
+          });
+        }).pipe(Effect.orElseSucceed(() => false)),
     );
     const captureArtifact = yield* makeSlpGitArtifactCapture;
     const verifyGit = yield* makeSlpIntegrationGitVerifier;
     return Context.make(SlpDispatchWorkSource, source).pipe(
       Context.add(SlpNativeSendGate, gate),
+      Context.add(
+        SlpRolePreparation,
+        Object.assign(prepareAssignment.role, {
+          retire: makeRoleRetirement(sql, gate, runbox, environmentId),
+        }),
+      ),
       Context.add(SlpAccountAuthority, accountManagement),
       Context.add(SlpResourceReservations, reservations),
       Context.add(SlpRunbox, runbox),
@@ -451,7 +582,11 @@ export const layer = Layer.effectContext(
           prepareAssignment,
           reconcileStop,
           (input) => runbox.verifyReviewHead({ ...input, environmentId }),
-          undefined,
+          {
+            planResponse: gate.responses.plan,
+            execute: () => Effect.fail(new SlpCommandError({ code: "RESOURCE_UNAVAILABLE" })),
+            read: () => Effect.succeed({}),
+          },
           (id) =>
             registry.listInstances.pipe(
               Effect.map(

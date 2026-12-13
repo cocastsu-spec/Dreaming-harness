@@ -13697,6 +13697,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     const startApprovalTurn = (
       scenario: string,
       entries: ReadonlyArray<CodexReplay.CodexAppServerReplayEntry>,
+      owned = false,
     ) =>
       Effect.gen(function* () {
         const pending = yield* Queue.unbounded<OrchestrationV2RuntimeRequest>();
@@ -13710,16 +13711,18 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               ? Queue.offer(pending, event.runtimeRequest)
               : Effect.void,
         );
-        yield* harness.runtime.startTurn(
-          makeCodexTestTurnInput({
+        yield* harness.runtime.startTurn({
+          ...makeCodexTestTurnInput({
             threadId: harness.threadId,
             providerThread: harness.providerThread,
             now: yield* DateTime.now,
             attemptId: RunAttemptId.make(`${scenario}-attempt`),
             text: prompt,
           }),
-        );
+          ...(owned ? { sendBoundary: <A, E, R>(offer: Effect.Effect<A, E, R>) => offer } : {}),
+        });
         return {
+          pending,
           harness,
           answerNext: Queue.take(pending).pipe(
             Effect.tap((request) =>
@@ -13731,6 +13734,40 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ),
         };
       });
+
+    it.effect("checks the SLP response permit at the exact Codex reply queue", () =>
+      Effect.gen(function* () {
+        const { harness, pending } = yield* startApprovalTurn(
+          "slp-response-wire",
+          [
+            ...approval({ id: 703, turnId: nativeTurnId, itemId: "patch-target" }),
+            turnCompleted(nativeTurnId),
+          ],
+          true,
+        );
+        const request = yield* Queue.take(pending);
+        const reply = { requestId: request.id, decision: "accept" as const };
+        assert.isTrue(yield* harness.runtime.respondToRuntimeRequest(reply).pipe(Effect.isFailure));
+        let offers = 0;
+        yield* harness.runtime.respondToRuntimeRequest({
+          ...reply,
+          responseBoundary: (offer) => Effect.sync(() => offers++).pipe(Effect.andThen(offer)),
+        });
+        yield* harness.firstTerminal;
+        assert.strictEqual(offers, 1);
+        assert.isTrue(yield* harness.runtime.respondToRuntimeRequest(reply).pipe(Effect.isFailure));
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    );
 
     const approvalItem = (
       events: ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
