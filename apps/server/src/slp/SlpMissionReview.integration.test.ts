@@ -1,4 +1,7 @@
 import { assert, it } from "@effect/vitest";
+import { fileURLToPath } from "node:url";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -6,6 +9,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
+  EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
@@ -18,6 +22,7 @@ import { finishSlpMissionDrain } from "./persistence/SlpMissionDrain.ts";
 import { decodeSlpCommand, decodeSlpPrepareAssignmentInput } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -26,10 +31,21 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Scope from "effect/Scope";
+import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
+import { HostResources } from "../resourceTelemetry/HostResources.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as CommandReceipts from "../orchestration-v2/CommandReceiptStore.ts";
+import * as Outbox from "../orchestration-v2/EffectOutbox.ts";
+import { ThreadLaunchService } from "../orchestration-v2/ThreadLaunchService.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import { WorkflowAgents } from "../workflows/WorkflowAgents.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import migrateAccounts from "../persistence/Migrations/123_SlpAccountGrants.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -48,6 +64,8 @@ import {
   makeSlpPreparedAssignmentResolver,
   makeRoleRetirement,
   makeSlpStopReconciler,
+  layer as dispatchLayer,
+  SlpDispatchWorkSource,
 } from "./integrations/SlpDispatchWorkSource.ts";
 import { makeSlpNativeSendGate } from "./integrations/SlpNativeSendGate.ts";
 import {
@@ -59,7 +77,7 @@ import { makeSlpAccountGrants } from "./persistence/SlpAccountGrants.ts";
 import {
   makeSlpCommandUow,
   type SlpAuthenticatedContext,
-  type SlpCommandUow,
+  SlpCommandUow,
   type SlpForwardPlan,
 } from "./persistence/SlpCommandUow.ts";
 import { makeSlpIntentStore, type SlpAdmissionTarget } from "./persistence/SlpIntentStore.ts";
@@ -1587,7 +1605,7 @@ it.effect(
     }).pipe(Effect.provide(Sqlite.layerMemory)),
 );
 
-const checkManagedAssignment = (stopBeforeClaim: boolean) =>
+const checkManagedAssignment = (stopBeforeClaim: boolean, cut?: "review" | "running" | "pause" | "composition") =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -1674,6 +1692,87 @@ const checkManagedAssignment = (stopBeforeClaim: boolean) =>
         getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
       },
     } as unknown as ProviderInstance;
+    if (cut === "composition") {
+      accountAvailable = true;
+      let forwards = 0;
+      return yield* Effect.scoped(Effect.gen(function* () {
+      const services = yield* Layer.build(dispatchLayer.pipe(Layer.provide(Layer.mergeAll(
+        ProjectStore.layer, ProjectionStore.layer, Outbox.layer, CommandReceipts.layer,
+        Layer.mock(ServerEnvironment)({getEnvironmentId: Effect.succeed(EnvironmentId.make(environmentId))}),
+        Layer.mock(ProviderInstanceRegistry)({
+          getInstance: (id) => Effect.succeed(id === instanceId ? instance : undefined),
+          listInstances: Effect.succeed([instance]),
+        }),
+        Layer.mock(HostResources)({read: Effect.map(Clock.currentTimeMillis,(sampledAt) => ({
+          sampledAt,cpuCount:4,cpuUtilization:0,availableMemoryBytes:2**30,totalMemoryBytes:2**30,
+        }))}),
+        Layer.mock(WorkflowAgents)({start: () => Effect.sync(() => { forwards++; throw new Error("Engineer started after Stop"); })}),
+        Layer.mock(ThreadManagementService)({}), Layer.mock(ThreadLaunchService)({}),
+      ))));
+      const commands = Context.get(services, SlpCommandUow);
+      const worker = Context.get(services, SlpDispatchWorkSource);
+      const session = {sessionId:AuthSessionId.make("fixture:operator"),subject:"composition",method:"dpop-access-token" as const,
+        proofKeyThumbprint:"composition-proof",scopes:[AuthOrchestrationReadScope,AuthOrchestrationOperateScope]};
+      const ui = makeSlpAuthenticatedHandler(session,commands,() => Effect.succeed(true),
+        parseSlpProjectEnrollment(JSON.stringify([{projectId:scope.projectId,principalId:slpPrincipalId(session)}])),new Set(),environmentId);
+      const roles = makeSlpRoleAuthority(sql);
+      const policyScope = {...scope,environmentId,generation:0};
+      assert.isTrue(yield* makeSlpAccountGrants(sql).setPolicy({scope:policyScope,revision:1,orderedIds:[instanceId],
+        excludedIds:[],allowedModels:[selection.model],maxConcurrent:1},null));
+      const prepareMission = (suffix:string) => Effect.gen(function* () {
+        const missionId = "mission:composed-" + suffix;
+        const mt = {projectId:scope.projectId,missionId,taskId:null,attemptId:null,generation:0};
+        const make = yield* ui.commit({...command("slp.mission.create",0,{objective:"Compose the owner",scope:"fixture"}),
+          target:mt,operationKey:"create:"+suffix});
+        const plan = (yield* ui.readMission(mt)).authority!;
+        const leadRole = plan.actors.find((a) => a.role === "Lead")!;
+        const engineerRole = plan.actors.find((a) => a.role === "Engineer")!;
+        const cred = {threadId:"thread:composed-"+suffix,providerInstanceId:instanceId,providerSessionId:"session:composed-"+suffix};
+        yield* roles.planThread(mt,leadRole.actorId,make.operationId,null,cred.threadId,instanceId);
+        yield* roles.bindLaunch(cred,"run:composed-"+suffix,plan.promptPins.find((p)=>p.role==="Lead")!.digest,
+          "codex.turn/start.additionalContext.application");
+        const lead = yield* commands.nativeContext({credential:cred,live:Effect.succeed(true)},mt);
+        const spec = graph([task(taskA)]);
+        const revision = yield* commands.commit({...command("slp.graph.update",1,spec),operationKey:"graph:"+suffix,target:mt,
+          payload:{...spec,missionId,tasks:spec.tasks.map((t)=>({...t,missionId}))}},lead);
+        const tt={...mt,taskId:taskA,attemptId:attempt1};
+        const assignmentId="assignment:composed-"+suffix;
+        const ready=yield* commands.prepareAssignment({target:tt,expectedVersion:revision.version,assignmentId,engineerId:engineerRole.actorId},lead);
+        if (ready.state!=="PREPARED") throw new Error("Composition preparation failed: "+JSON.stringify(ready));
+        return { mt,tt,ready,assignmentId,engineer:engineerRole.actorId,lead,cred };
+      });
+      const one=yield* prepareMission("first");
+      const assigned=yield* commands.commit({...command("slp.task.assign",2,{assignmentId:one.assignmentId,
+        engineerId:one.engineer,workspaceRef:one.ready.workspaceRef}),operationKey:one.ready.operationKey,target:one.tt},one.lead);
+      const intent=yield* makeSlpIntentStore(sql,{serverEpoch:"inspection"}).get(assigned.intentIds[0]!);
+      const checkout=intent?.input?.launch?.workspace;
+      if (checkout?.type!=="existing_worktree") throw new Error("No frozen prepared checkout");
+      const dirty=path.join(checkout.worktreePath,"unfinished.txt");
+      yield* fs.writeFileString(dirty,"composition bytes");
+      yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+        VALUES('run:composed-first',${one.cred.threadId},1,'codex','completed','now','now','{}')`;
+      const gate=yield* Deferred.make<void>();
+      const blocked=yield* Effect.forkChild(Deferred.await(gate).pipe(Effect.andThen(worker.claim("test:worker","normal")),
+        Effect.flatMap((claimed)=>claimed ? worker.execute(claimed):Effect.void)));
+      const stop={...command("slp.mission.stop",3,{reason:"Stop before worker claim"}),target:one.mt};
+      const receipt=yield* ui.commit(stop);
+      assert.deepEqual(yield* ui.commit(stop),receipt);
+      yield* Deferred.succeed(gate,undefined);
+      yield* Fiber.join(blocked);
+      // The production reconciler is asynchronous. Await its durable terminal transition.
+      yield* Effect.gen(function* () {
+        const current=yield* ui.readMission(one.mt);
+        if (current.mission.status!=="STOPPED") return yield* Effect.fail("still draining");
+        assert.equal(current.tasks[0]?.status,"STOPPED");
+        assert.isFalse(current.authority!.startPlan.ownsExecution);
+      }).pipe(Effect.retry({times:100,schedule:Schedule.spaced("50 millis")}));
+      assert.equal(forwards,0);
+      assert.equal((yield* makeSlpIntentStore(sql,{serverEpoch:"inspection"}).get(assigned.intentIds[0]!))?.state,"CANCELLED");
+      assert.deepEqual(yield* sql`SELECT state FROM slp_resource_reservations WHERE binding_id=${intent!.bindingId}`,[{state:"RELEASED"}]);
+      assert.equal(yield* fs.readFileString(dirty),"composition bytes");
+      assert.equal((yield* prepareMission("second")).ready.state,"PREPARED");
+      }));
+    }
     const accounts = yield* makeSlpAccountAuthority(
       sql,
       {
@@ -1752,6 +1851,14 @@ const checkManagedAssignment = (stopBeforeClaim: boolean) =>
       (input, project) =>
         prepare(input, project).pipe(Effect.provideService(Clock.Clock, preparationClock)),
       (intentId) => runbox.reconcileStop(intentId, environmentId).pipe(Effect.orDie, Effect.asVoid),
+      undefined,
+      cut === "pause" ? {
+        execute: () => Effect.die("Pause belongs to its lifecycle owner"),
+        read: () => Effect.succeed({ incidents: [{
+          incidentId: "incident:pause", generation: 0, taskId: null, reason: "Two turns are busy",
+          state: "WAITING_FOR_CAPACITY", evidenceRefs: [], recommendation: null,
+        }] }),
+      } : undefined,
     );
     const owner = {
       sessionId: AuthSessionId.make("session:assignment"),
@@ -2136,6 +2243,76 @@ const checkManagedAssignment = (stopBeforeClaim: boolean) =>
     if (claim === undefined) throw new Error("Assignment did not create a dispatch intent");
     assert.equal(receipt.intentIds[0], claim.intent.intentId);
     yield* source.execute(claim);
+    if (cut === "pause") {
+      const { threadId, bindingId, messageId } = claim.intent;
+      const run = RunId.make("run:fixture");
+      yield* roles.bindLaunch({ threadId, providerInstanceId: instanceId, providerSessionId: "mcp:engineer" }, run,
+        authority.promptPins.find((p) => p.role === "Engineer")!.digest, "codex.turn/start.additionalContext.application");
+      yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+        VALUES(${run},${threadId},1,'codex','running','now','{}')`;
+      yield* sql`INSERT INTO slp_turn_slots VALUES(${scope.projectId},${scope.missionId},0,${engineer.principalId},${threadId},
+        ${messageId},${run},'mcp:engineer','provider:engineer',${instanceId},${bindingId},'ENQUEUED',1000)`;
+      // 136 belongs to orchestration. This standalone fixture supplies its incident read columns only.
+      yield* sql`CREATE TEMP TABLE slp_supervisor_incidents(operation_id TEXT,project_id TEXT,mission_id TEXT,
+        generation INTEGER,state TEXT,recommendation_id TEXT)`;
+      yield* sql`INSERT INTO slp_supervisor_incidents VALUES('incident:pause',${scope.projectId},${scope.missionId},0,'WAITING_FOR_CAPACITY',NULL)`;
+      const payload = { assignmentId: preparationA.assignmentId, runId: run, reason: "Make capacity" };
+      const pause = command("slp.worker.pause", receipt.version, payload, taskA, attempt1);
+      assert.equal((yield* Effect.flip(operator.commit({ ...pause,target: { ...pause.target, generation: 1 } }))).code, "STALE_GENERATION");
+      assert.equal((yield* Effect.flip(operator.commit({ ...pause,payload: { ...payload, runId: "run:foreign" } }))).code, "SCOPE_DENIED");
+      const paused = yield* operator.commit(pause);
+      assert.deepEqual(yield* operator.commit(pause), paused);
+      const work = yield* intents.claim("worker:pause", "normal");
+      assert.ok(work);
+      assert.equal(work.intent.intentId, paused.intentIds[0]);
+      assert.isTrue(yield* intents.canForward(work));
+      yield* sql`UPDATE slp_supervisor_incidents SET state='RESOLVED'`;
+      assert.isFalse(yield* intents.canForward(work));
+      let interrupted = 0;
+      const pauseWorker = yield* makeSlpDispatchWorkSource(intents, gate, {
+        lookup: (input) => Effect.succeed(interrupted ? {kind:"accepted",receiptRef:"native:pause",runId:run} : {kind:"absent"}),
+        forward: (input) => Effect.sync(() => {
+          assert.equal(input.threadId, threadId); assert.equal(input.runId, run); interrupted++;
+        }),
+      }, reservations, { authorize: () => Effect.succeed("intact") });
+      yield* pauseWorker.execute(work);
+      assert.equal(interrupted, 0);
+      assert.equal((yield* intents.get(work.intent.intentId))?.state, "CANCELLED");
+      yield* sql`UPDATE slp_supervisor_incidents SET state='WAITING_FOR_CAPACITY'`;
+      const second = yield* operator.commit({ ...pause, expectedVersion:paused.version, operationKey:"pause:next" });
+      const active = yield* intents.claim("worker:second", "normal");
+      assert.ok(active);
+      yield* pauseWorker.execute(active);
+      assert.equal(interrupted, 1);
+      assert.equal((yield* intents.get(second.intentIds[0]!))?.state, "ACCEPTED");
+      const view = yield* operator.readMission(target);
+      assert.equal(view.runtime?.holders[0]?.runId, run);
+      assert.deepEqual(yield* sql`SELECT active,workspace_ref AS workspace FROM slp_assignments`, [{ active:1, workspace:prepared.workspaceRef }]);
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status='interrupted',completed_at='now' WHERE run_id=${run}`;
+      yield* sql`UPDATE slp_turn_slots SET state='RELEASED' WHERE run_id=${run}`;
+      assert.equal((yield* operator.readMission(target)).runtime?.participants.find((p) => p.actorId === engineer.principalId)?.status, "PAUSED");
+      const stopped = yield* operator.commit(command("slp.mission.stop",second.version,{reason:"Finish after Pause"}));
+      assert.lengthOf(stopped.intentIds,1);
+      assert.equal((yield* intents.get(stopped.intentIds[0]!))?.sourceIntentId,claim.intent.intentId);
+      return;
+    }
+    if (cut) {
+      const database = path.join(root, "restart.sqlite");
+      yield* sql`VACUUM INTO ${database}`;
+      const worker = fileURLToPath(new URL("./SlpRestartProcess.testkit.ts", import.meta.url));
+      const run = (phase: "write" | "reopen") =>
+        Effect.tryPromise(async () => (await promisify(execFile)(process.execPath, [worker, phase, cut, root], {
+          cwd: process.cwd(), timeout: 45_000, windowsHide: true,
+        })).stdout);
+      const original = JSON.parse((yield* run("write")).trim());
+      const resumed = JSON.parse((yield* run("reopen")).trim());
+      assert.notEqual(original.pid, resumed.pid);
+      assert.equal(original.digest, resumed.digest);
+      assert.equal(original.workspace, resumed.workspace);
+      assert.equal(resumed.action, cut === "review" ? "slp.mission.resume" : "slp.mission.stop");
+      assert.equal(resumed.starts, 1);
+      return;
+    }
     const native = yield* Effect.sync(() => forwarded);
     assert.deepEqual(native?.input?.launch, {
       workspace: {
@@ -2273,7 +2450,7 @@ const checkManagedAssignment = (stopBeforeClaim: boolean) =>
   }).pipe(
     Effect.provide(
       Layer.mergeAll(GitVcsDriver.layer, Sqlite.layerMemory).pipe(
-        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "slp-assignment-config-" })),
+        Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "slp-assignment-config-" })),
         Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       ),
     ),
@@ -2284,3 +2461,12 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
 
 it.live("drains a bound PREPARED Engineer when the operator stops before the worker claim", () =>
   checkManagedAssignment(true));
+
+for (const cut of ["review", "running"] as const) {
+  it.live(`reopens a real SQLite owner in a second process at the ${cut} cutpoint`, () =>
+    checkManagedAssignment(false, cut));
+}
+it.live("pauses just the current Engineer turn and preserves ordinary Mission Stop", () =>
+  checkManagedAssignment(false, "pause"));
+it.live("drains a PREPARED Engineer in the production dispatch composition before the next Mission prepares", () =>
+  checkManagedAssignment(false, "composition"));

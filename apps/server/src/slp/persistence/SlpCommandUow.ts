@@ -1125,7 +1125,7 @@ export function makeSlpCommandUow(
                     UPDATE slp_tasks SET status = 'STOPPED'
                     WHERE project_id = ${projectId} AND mission_id = ${missionId}
                       AND task_id = ${taskId} AND current_attempt_id = ${attemptId}
-                      AND status IN ('ASSIGNED', 'IN_PROGRESS')
+                      AND status IN ('ASSIGNED', 'IN_PROGRESS', 'WAITING_FOR_TERMINAL', 'RECOVERY_REQUIRED')
                     RETURNING task_id
                   `;
                   if (changed.length !== 1) return yield* fail("VERSION_CONFLICT");
