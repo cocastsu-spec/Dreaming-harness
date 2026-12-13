@@ -122,7 +122,7 @@ fn supervisor(s: &Session, w: &Workspace) -> Html {
             article {
                 div.title { strong { (label(&p["conversationId"])) } button data-action=(action) disabled[!s.allowed(action)||(!active && (p["profileAvailable"]!=true || p["pendingCancellation"].as_u64()!=Some(0)))] { @if active { "Turn off" } @else { "Turn on" } } }
                 p.meta { "Source chat · " (label(&p["threadId"])) }
-                p { (label(&p["profile"]["profileId"])) " · " @if active { "Enabled" } @else { "Disabled" } }
+                p { (label(&p["profile"]["profileId"])) @if let Some(v)=p["profile"]["profileVersion"].as_u64(){ " · v" (v) } " · " @if active { "Enabled" } @else { "Disabled" } }
                 @if p["profileAvailable"]==false { p.warning { "The pinned profile is no longer available." } }
                 @if !s.allowed("supervisor.ask") { small { "Private chat is not available on this runtime." } }
                 @if p["pendingCancellation"].as_u64().unwrap_or(0)>0 { p.notice { "Waiting for cancellation" } }
@@ -160,8 +160,21 @@ fn supervisor(s: &Session, w: &Workspace) -> Html {
 fn router(w: &Workspace) -> Html {
     html! {
         h2 { "Cockpit" }
-        @if let Some(r)=&w.router {
-            p { (label(&r["instanceId"])) }
+        @if let Some(r)=w.router.as_ref().filter(|r|r["status"]!="unconfigured") {
+            @if let Some(reported)=r["status"].as_str() {
+                (status(&reported.replace('_'," ")))
+            }
+            @if let Some(instance)=r["instanceId"].as_str(){p { (instance) }}
+            @if r["pin"].is_object() {
+                @let run=&r["pin"];
+                article {
+                    strong { "Active run · " (label(&run["execution"])) }
+                    p { "Requested · " (label(&run["requested"])) }
+                    p { "Effective · " (label(&run["effective"])) }
+                    @if let Some(e)=run["reasoning"].as_str() { p { "Reasoning · " (e) } }
+                    @if let Some(at)=run["observedAt"].as_u64() { small { "Pinned · " (at) " UTC (s)" } }
+                }
+            }
             @if let Some(at)=r["refreshAt"].as_u64(){small { "Next refresh · " (at) " UTC (s)" }}
             @for key in ["catalog","quota","usage"] {
                 @let section=&r[key];
@@ -216,7 +229,7 @@ fn router(w: &Workspace) -> Html {
                     @if let Some(at)=section["observedAt"].as_u64() { small { "Observed · " (at) " UTC (s)" } }
                 }
             }
-        } @else { p { "No router connected. Model availability and quota are unknown." } }
+        } @else { p { "No Cockpit router configured. Model availability and quota are unknown." } }
     }
 }
 fn panel(s: &Session, w: &Workspace) -> Html {
