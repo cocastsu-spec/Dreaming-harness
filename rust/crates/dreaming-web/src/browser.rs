@@ -77,8 +77,7 @@ async fn fetch(path: &str, body: Option<String>) -> Result<Response, JsValue> {
 }
 
 enum Failure {
-    Expired,
-    Refused,
+    Denied(u16),
     OutOfDate,
     Invalid,
     Unconfirmed,
@@ -92,7 +91,7 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
                 .await
                 .map_err(|_| Failure::Unconfirmed)?;
             if !p.ok() {
-                return Err(Failure::Refused);
+                return Err(Failure::Denied(403));
             }
             fetch("/api/v1/workspace", None).await
         }
@@ -100,8 +99,7 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
     }
     .map_err(|_| Failure::Unconfirmed)?;
     match response.status() {
-        401 => Err(Failure::Expired),
-        403 => Err(Failure::Refused),
+        status @ (401 | 403) => Err(Failure::Denied(status)),
         409 => Err(Failure::OutOfDate),
         200 => {
             let promise = response.text().map_err(|_| Failure::Invalid)?;
@@ -133,30 +131,31 @@ fn submit(action: String, body: Option<String>) {
             return;
         }
         BUSY.set(false);
-        SESSION.with_borrow_mut(|s|{
-            s.ready=true;
+        SESSION.with_borrow_mut(|s| {
+            let binding = s.private_binding();
+            s.ready = true;
             match reply {
-                Ok(snapshot)=>{
-                    if action=="start" {
-                        s.drafting=false;
-                        s.selected=snapshot.missions.iter().find(|m|
+                Ok(snapshot) => {
+                    let started = if action == "start" {
+                        snapshot.missions.iter().find(|m|
                             !s.data.as_ref().is_some_and(|d|d.missions.iter().any(|prev|prev.id==m.id))
-                        ).map(|m|m.id.clone());
-                    }
+                        ).map(|m|m.id.clone())
+                    } else { None };
                     if s.receive(snapshot) {
-                        if action=="supervisor.ask" {
-                            if let Some(input)=input_text("question"){input.set_value("");}
+                        if let Some(id) = started {
+                            s.drafting=false;
+                            s.selected=Some(id);
                         }
-                        if s.drafting {s.selected=None;}
+                        if s.drafting { s.selected=None; }
                     }
                 }
-                Err(Failure::Expired)=>*s=Session{ready:true,..Session::default()},
-                Err(err)=>s.notice=Some(match err {
-                    Failure::Refused=>"Access denied. Check the pairing code or workspace permissions.",
-                    Failure::OutOfDate=>"The workspace changed. Refresh before trying again.",
-                    Failure::Invalid=>"The server returned an unsupported response.",
-                    _=>"No confirmation from the server. Refresh to check the current state before trying again."
-                }.into())
+                Err(Failure::Denied(status)) => s.deny_access(&action,status),
+                Err(Failure::OutOfDate) => s.notice=Some("The workspace changed. Refresh before trying again.".into()),
+                Err(Failure::Invalid) => s.notice=Some("The server returned an unsupported response.".into()),
+                Err(Failure::Unconfirmed) => s.notice=Some("No confirmation from the server. Refresh to check the current state before trying again.".into()),
+            }
+            if binding != s.private_binding() || (action=="supervisor.ask" && s.notice.is_none()) {
+                if let Some(input)=input_text("question"){input.set_value("");}
             }
         });
         draw();

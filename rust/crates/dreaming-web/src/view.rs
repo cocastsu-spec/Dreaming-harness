@@ -119,7 +119,7 @@ fn supervisor(s: &Session, w: &Workspace) -> Html {
                 article { small { (label(&entry["author"])) " · " (label(&entry["state"])) }
                     p { (label(&entry["text"])) } }
             }
-            @if active && s.allowed("supervisor.ask") {
+            @if s.private_binding().is_some() {
                 form data-action="supervisor.ask" {
                     label for="question" { "Private question" }
                     textarea #question required rows="3" placeholder="Ask the Supervisor…" {}

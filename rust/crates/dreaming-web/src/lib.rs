@@ -31,6 +31,35 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn deny_access(&mut self, action: &str, status: u16) {
+        if status == 401 || matches!(action, "refresh" | "pair") {
+            *self = Self {
+                ready: true,
+                ..Default::default()
+            };
+        }
+        if status == 403 {
+            self.notice =
+                Some("Access denied. Check the pairing code or workspace permissions.".into());
+        }
+    }
+
+    /// Do not carry text across permissions, source chats or supervisor generations.
+    pub fn private_binding(&self) -> Option<(String, String, u64)> {
+        let p = self.data.as_ref()?.supervisor.as_ref()?;
+        if p["enabled"] != true
+            || p["pendingCancellation"].as_u64()? != 0
+            || !self.allowed("supervisor.ask")
+        {
+            return None;
+        }
+        Some((
+            p["threadId"].as_str()?.to_owned(),
+            p["conversationId"].as_str()?.to_owned(),
+            p["generation"].as_u64()?,
+        ))
+    }
+
     pub fn receive(&mut self, snapshot: Workspace) -> bool {
         if self.data.as_ref().is_some_and(|old| {
             old.project_id != snapshot.project_id || old.revision > snapshot.revision
@@ -129,6 +158,8 @@ impl Session {
                     Some(pane["generation"].as_u64().ok_or("Missing generation.")?);
                 command.payload = json!({"threadId":thread});
                 if action == "supervisor.ask" {
+                    self.private_binding()
+                        .ok_or("This Supervisor is unavailable or still cancelling.")?;
                     if text.trim().is_empty() {
                         return Err("Enter a question.");
                     }
@@ -240,5 +271,50 @@ mod tests {
         assert!(page.contains("Unknown"));
         assert!(page.contains("Stale"));
         assert!(!page.contains("150.00%"));
+    }
+    #[test]
+    fn readback_denial_clears_cached_authority_and_private_views() {
+        for (action, status) in [("refresh", 403), ("pair", 403), ("stop", 401)] {
+            let mut s = state();
+            s.inspect = true;
+            s.menu = true;
+            s.drafting = true;
+            s.deny_access(action, status);
+            assert!(s.data.is_none() && !s.paired && !s.inspect && !s.menu && !s.drafting);
+            assert!(!s.allowed("start"));
+            assert!(s.render().contains("Connect this browser"));
+            assert!(!s.render().contains("safe &amp; sound"));
+        }
+        let mut s = state();
+        s.deny_access("stop", 403);
+        assert!(s.paired && s.data.is_some());
+        assert!(s.notice.unwrap().contains("Access denied"));
+    }
+
+    #[test]
+    fn supervisor_drafts_require_the_exact_chat_conversation_and_generation() {
+        let mut s = state();
+        s.data
+            .as_mut()
+            .unwrap()
+            .capabilities
+            .push("supervisor.ask".into());
+        let p = json!({"threadId":"a","conversationId":"b","generation":4,"enabled":true,"pendingCancellation":0});
+        s.data.as_mut().unwrap().supervisor = Some(p.clone());
+        let before = s.private_binding();
+        assert!(before.is_some());
+        for (key, new) in [
+            ("threadId", json!("X")),
+            ("conversationId", json!("Y")),
+            ("generation", json!(6)),
+            ("pendingCancellation", json!(1)),
+            ("enabled", json!(false)),
+        ] {
+            let mut changed = p.clone();
+            changed[key] = new;
+            s.data.as_mut().unwrap().supervisor = Some(changed);
+            assert_ne!(before, s.private_binding());
+        }
+        assert!(s.command("r".into(), "supervisor.ask", "Private").is_err());
     }
 }
