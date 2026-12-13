@@ -146,7 +146,16 @@ impl Profiles {
         Ok(())
     }
     pub fn resolve(&self, id: &str, host: &LaunchContext) -> Result<Manifest, Error> {
-        let (version, p) = self.current(id).ok_or(Error::Unavailable)?;
+        let (version, _) = self.current(id).ok_or(Error::Unavailable)?;
+        self.resolve_version(id, version, host)
+    }
+    pub(super) fn resolve_version(
+        &self,
+        id: &str,
+        version: u64,
+        host: &LaunchContext,
+    ) -> Result<Manifest, Error> {
+        let p = self.revision(id, version).ok_or(Error::Unavailable)?;
         let snapshot = Resolved::new(p, host)?;
         let encoded = serde_json::to_vec(&(id, version, &snapshot)).map_err(|_| Error::Invalid)?;
         Ok(Manifest {
@@ -166,16 +175,8 @@ impl Profiles {
         previous: &Delivery,
     ) -> Result<(), Error> {
         let pin = manifest.pin();
-        let profile = self
-            .revision(&pin.profile_id, pin.profile_version)
-            .ok_or(Error::Unavailable)?;
-        let snapshot = Resolved::new(profile, host)?;
-        let encoded = serde_json::to_vec(&(&pin.profile_id, pin.profile_version, &snapshot))
-            .map_err(|_| Error::Invalid)?;
-        require(
-            snapshot == manifest.snapshot && sha256(&encoded) == pin.manifest_digest,
-            Error::Stale,
-        )?;
+        let resolved = self.resolve_version(&pin.profile_id, pin.profile_version, host)?;
+        require(resolved == *manifest, Error::Stale)?;
         manifest.check_delivery(previous, &host.context_id)
     }
 }

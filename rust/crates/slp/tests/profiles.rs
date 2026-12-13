@@ -232,3 +232,291 @@ fn accepted_digest_must_match_its_own_bytes() {
         );
     }
 }
+
+use serde_json::{json, Value};
+
+#[test]
+fn profile_commands_use_workspace_owner_revision_and_never_project_private_bodies() {
+    let mut svc = ProfileService::default();
+    let rows = svc.rows();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].role, "lead");
+    assert_eq!(rows[0].model, "unavailable");
+    let pin = svc.pin(LOCAL_PLANNING, 1).unwrap();
+    let mut body = svc.detail(LOCAL_PLANNING, 1).unwrap().clone();
+    body.system_prompt = "Private profile body".into();
+    let edit = json!({"id":LOCAL_PLANNING,"name":"My planner","profileVersion":1,"profile":body});
+    svc.apply("profile.edit", edit.clone()).unwrap();
+    assert_eq!(svc.apply("profile.edit", edit), Err(Error::Conflict));
+    assert_eq!(svc.pin(LOCAL_PLANNING, 1), Err(Error::Conflict));
+    assert_ne!(svc.pin(LOCAL_PLANNING, 2).unwrap(), pin);
+    assert!(!serde_json::to_string(&svc.rows())
+        .unwrap()
+        .contains("Private profile body"));
+    let copy = json!({"id":LOCAL_PLANNING,"destination":"copy","name":"Copy","profileVersion":2});
+    svc.apply("profile.duplicate", copy.clone()).unwrap();
+    assert_eq!(svc.apply("profile.duplicate", copy), Err(Error::Conflict));
+    assert_eq!(svc.detail("copy", 1), Ok(&body));
+    let archive = json!({"id":LOCAL_PLANNING,"profileVersion":2});
+    svc.apply("profile.archive", archive).unwrap();
+    let restored: ProfileService =
+        serde_json::from_value(serde_json::to_value(svc).unwrap()).unwrap();
+    assert_eq!(restored.rows().len(), 2);
+    assert_eq!(restored.pin(LOCAL_PLANNING, 2), Err(Error::Unavailable));
+    assert_eq!(restored.pin("copy", 1).unwrap().profile_id, "copy");
+}
+#[test]
+fn invalid_profile_commands_cannot_grant_a_planning_profile_native_execution() {
+    let mut svc = ProfileService::default();
+    let mut p = svc.detail(LOCAL_PLANNING, 1).unwrap().clone();
+    p.grants.insert(grant(Capability::Network));
+    let mut create = json!({"id":"other","name":"Planner","profileVersion":0,"profile":p});
+    let before = serde_json::to_value(&svc).unwrap();
+    assert_eq!(
+        svc.apply("profile.edit", create.clone()),
+        Err(Error::Invalid)
+    );
+    create["owner"] = json!("spoof");
+    assert_eq!(
+        svc.apply("profile.create", create.clone()),
+        Err(Error::Invalid)
+    );
+    assert_eq!(serde_json::to_value(&svc).unwrap(), before);
+    create.as_object_mut().unwrap().remove("owner");
+    svc.apply("profile.create", create).unwrap();
+    assert_eq!(svc.pin("other", 1), Err(Error::Unsupported));
+    let (_, host) = fixture(Mode::Ask);
+    assert_eq!(
+        svc.resolve("other", 1, Role::Lead, &host),
+        Err(Error::Unsupported)
+    );
+    assert_eq!(
+        svc.apply("profile.replace_registry", Value::Null),
+        Err(Error::Unsupported)
+    );
+}
+fn launch_setup() -> (ProfileService, LaunchContext, LaunchScope, ManifestPin) {
+    let (ps, mut host) = fixture(Mode::Ask);
+    let mut profile = ps.current("p").unwrap().1.clone();
+    profile.system_prompt = "Named: \r\nĐúng scope \"only\".".into();
+    let mut svc = ProfileService::default();
+    svc.apply(
+        "profile.create",
+        json!({"id":"worker","name":"Worker","profileVersion":0,"profile":profile}),
+    )
+    .unwrap();
+    let scope = LaunchScope {
+        actor: "eng%3A1".into(),
+        role: Role::Engineer,
+        mission_id: Some("m1".into()),
+        provider: host.runtime.clone(),
+        instance_id: host.provider_instance.clone(),
+        thread_id: "thread%3Aid".into(),
+        session_id: "session:1".into(),
+        generation: 1,
+        context_epoch: 1,
+        model: host.model.clone(),
+        injection: host.injection,
+    };
+    host.context_id = scope.context_id();
+    assert_eq!(
+        svc.resolve("worker", 1, Role::Lead, &host),
+        Err(Error::Denied)
+    );
+    assert_eq!(svc.pin("worker", 1), Err(Error::Denied));
+    let manifest = svc.resolve("worker", 1, Role::Engineer, &host).unwrap();
+    (svc, host, scope, manifest.pin().clone())
+}
+
+#[test]
+fn continuation_reloads_immutable_context_but_rejects_wrong_receipts() {
+    let (mut svc, mut host, mut scope, pin) = launch_setup();
+    let payload = svc.prepare_launch(&pin, scope.clone(), &host).unwrap();
+    let body = payload.additional_context().unwrap();
+    let wire: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(wire["prompt"], "Named: \r\nĐúng scope \"only\".");
+    assert_eq!(
+        wire["skills"],
+        json!([{"id":"lint","version":"1","content":"fixture bytes"}])
+    );
+    assert_eq!(payload.receipt("truncated", None), Err(Error::Stale));
+    let receipt = payload.receipt(&body, None).unwrap();
+    assert!(receipt.provider_acknowledged.is_none());
+    let summary = serde_json::to_string(&receipt).unwrap();
+    assert!(!summary.contains("fixture bytes") && !summary.contains("Named:"));
+    assert_eq!(
+        payload.check_continuation(&payload.receipt(&body, Some(false)).unwrap()),
+        Err(Error::MissingReceipt)
+    );
+    let mut changed = svc.detail("worker", 1).unwrap().clone();
+    changed.system_prompt = "New launch only".into();
+    svc.apply(
+        "profile.edit",
+        json!({"id":"worker","name":"Next","profileVersion":1,"profile":changed}),
+    )
+    .unwrap();
+    assert_eq!(
+        svc.resolve("worker", 1, Role::Engineer, &host),
+        Err(Error::Conflict)
+    );
+    assert_ne!(
+        svc.resolve("worker", 2, Role::Engineer, &host)
+            .unwrap()
+            .pin(),
+        &pin
+    );
+    svc.apply("profile.archive", json!({"id":"worker","profileVersion":2}))
+        .unwrap();
+    let restored: ProfileService =
+        serde_json::from_value(serde_json::to_value(svc).unwrap()).unwrap();
+    let continuation = restored.prepare_launch(&pin, scope.clone(), &host).unwrap();
+    assert_eq!(continuation.additional_context(), Ok(body.clone()));
+    assert_eq!(continuation.check_continuation(&receipt), Ok(()));
+    scope.context_epoch += 1;
+    assert_eq!(
+        restored.prepare_launch(&pin, scope.clone(), &host).err(),
+        Some(Error::Denied)
+    );
+    host.context_id = scope.context_id();
+    let reset = restored.prepare_launch(&pin, scope, &host).unwrap();
+    assert_eq!(
+        reset.check_continuation(&receipt),
+        Err(Error::MissingReceipt)
+    );
+    assert_eq!(
+        reset.check_continuation(&reset.receipt(&body, Some(true)).unwrap()),
+        Ok(())
+    );
+}
+
+#[test]
+fn context_rechecks_actual_model_enforcement_and_skill_before_dispatch() {
+    let (svc, mut host, scope, pin) = launch_setup();
+    for bad in [
+        LaunchScope {
+            session_id: "elsewhere".into(),
+            ..scope.clone()
+        },
+        LaunchScope {
+            generation: 2,
+            ..scope.clone()
+        },
+        LaunchScope {
+            thread_id: "t".into(),
+            ..scope.clone()
+        },
+        LaunchScope {
+            model: "fallback".into(),
+            ..scope.clone()
+        },
+        LaunchScope {
+            role: Role::Supervisor,
+            ..scope.clone()
+        },
+    ] {
+        assert_eq!(
+            svc.prepare_launch(&pin, bad, &host).err(),
+            Some(Error::Denied)
+        );
+    }
+    let privileged = LaunchScope {
+        injection: Injection::System,
+        ..scope.clone()
+    };
+    assert_eq!(
+        svc.prepare_launch(&pin, privileged, &host).err(),
+        Some(Error::Unsupported)
+    );
+    host.enforced.clear();
+    assert_eq!(
+        svc.prepare_launch(&pin, scope.clone(), &host).err(),
+        Some(Error::Unsupported)
+    );
+    host.enforced = host.operator.clone();
+    host.skill_bodies.clear();
+    assert_eq!(
+        svc.prepare_launch(&pin, scope, &host).err(),
+        Some(Error::MissingSkill)
+    );
+}
+
+#[test]
+fn supervisor_profile_can_attach_without_a_synthetic_mission() {
+    let (mut svc, mut host, scope, _) = launch_setup();
+    let mut profile = svc.detail("worker", 1).unwrap().clone();
+    profile.role = Role::Supervisor;
+    svc.apply(
+        "profile.create",
+        json!({"id":"watch","name":"Supervisor","profileVersion":0,"profile":profile}),
+    )
+    .unwrap();
+    let mut wire = serde_json::to_value(&scope).unwrap();
+    wire["role"] = json!("supervisor");
+    wire["mission_id"] = Value::Null;
+    let chat: LaunchScope =
+        serde_json::from_value(wire).expect("A regular chat has no mission ID.");
+    host.context_id = chat.context_id();
+    let manifest = svc.resolve("watch", 1, Role::Supervisor, &host).unwrap();
+    let start = svc
+        .prepare_launch(manifest.pin(), chat.clone(), &host)
+        .unwrap();
+    let sent = start
+        .receipt(&start.additional_context().unwrap(), None)
+        .unwrap();
+    let mut attached = chat.clone();
+    attached.mission_id = Some("m1".to_owned());
+    assert_ne!(attached.context_id(), chat.context_id());
+    host.context_id = attached.context_id();
+    let scoped = svc.prepare_launch(manifest.pin(), attached, &host).unwrap();
+    assert_eq!(scoped.check_continuation(&sent), Err(Error::MissingReceipt));
+    let mut old_chat = chat.clone();
+    old_chat.thread_id = "changed".into();
+    host.context_id = old_chat.context_id();
+    let changed = svc.prepare_launch(manifest.pin(), old_chat, &host).unwrap();
+    assert_eq!(
+        changed.check_continuation(&sent),
+        Err(Error::MissingReceipt)
+    );
+}
+
+#[test]
+fn must_revalidate_receipt_on_session_change_even_if_all_content_matches() {
+    let (svc, mut h, mut scope, pin) = launch_setup();
+    let before = svc.prepare_launch(&pin, scope.clone(), &h).unwrap();
+    let sent = before
+        .receipt(&before.additional_context().unwrap(), None)
+        .unwrap();
+    scope.session_id = "different".into();
+    h.context_id = scope.context_id();
+    let after = svc.prepare_launch(&pin, scope, &h).unwrap();
+    assert_eq!(before.additional_context(), after.additional_context());
+    assert_eq!(after.check_continuation(&sent), Err(Error::MissingReceipt));
+}
+#[test]
+fn local_attachment_pins_are_role_scoped_and_never_native() {
+    let (mut svc, mut host, mut scope, pin) = launch_setup();
+    assert_eq!(svc.pin_supervisor(LOCAL_PLANNING, 1), Err(Error::Denied));
+    assert_eq!(svc.pin(LOCAL_SUPERVISOR, 1), Err(Error::Denied));
+    let local = svc.pin_supervisor(LOCAL_SUPERVISOR, 1).unwrap();
+    assert_eq!(local.profile_id, LOCAL_SUPERVISOR);
+    let mut p = svc.detail(LOCAL_SUPERVISOR, 1).unwrap().clone();
+    assert!(p.grants.is_empty());
+    p.grants.insert(grant(Capability::Observe));
+    svc.apply(
+        "profile.edit",
+        json!({"id":LOCAL_SUPERVISOR,"name":"Expanded","profileVersion":1,"profile":p}),
+    )
+    .unwrap();
+    assert_eq!(
+        svc.pin_supervisor(LOCAL_SUPERVISOR, 2),
+        Err(Error::Unsupported)
+    );
+    for mission_id in [None, Some(" ".into())] {
+        scope.mission_id = mission_id;
+        host.context_id = scope.context_id();
+        assert_eq!(
+            svc.prepare_launch(&pin, scope.clone(), &host).err(),
+            Some(Error::Invalid)
+        );
+    }
+}
