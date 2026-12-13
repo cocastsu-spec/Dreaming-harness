@@ -72,3 +72,5 @@ impl ManifestPin {
 }
 
 pub mod checkout;
+
+pub mod document;

@@ -520,3 +520,200 @@ fn local_attachment_pins_are_role_scoped_and_never_native() {
         );
     }
 }
+
+use dreaming_slp::document::{Caller, DispatchError, HeldFile, Operation};
+use std::{
+    env, fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct PrivateDocument(PathBuf);
+impl Drop for PrivateDocument {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+fn document(mode: Mode) -> (HeldFile, PrivateDocument, Set<Grant>) {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let path = env::temp_dir().join(format!(
+        "dreaming held %3A 文档 {} {}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = fs::OpenOptions::new();
+    options.read(true).append(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).unwrap();
+    let doc = PrivateDocument(path);
+    let (ps, h) = fixture(mode);
+    let manifest = ps.resolve("p", &h).unwrap();
+    let file = HeldFile::bind("owner", "eng", "run", 1, "worktree-1", file, manifest).unwrap();
+    (file, doc, h.enforced)
+}
+fn caller(live: &Set<Grant>) -> Caller<'_> {
+    Caller {
+        owner: "owner",
+        actor: "eng",
+        run: "run",
+        generation: 1,
+        live,
+    }
+}
+#[test]
+fn held_document_requires_exact_action_owner_and_live_session_before_write() {
+    let (mut broker, doc, grants) = document(Mode::Supervised);
+    let actor = caller(&grants);
+    let append = Operation::Append(b"private-fixture");
+    let (request, result) = broker.propose(&actor, "one", append, false).unwrap();
+    assert_eq!(result, Outcome::AwaitApproval);
+    assert_eq!(
+        broker.dispatch(&actor, &request, append).err(),
+        Some(DispatchError::Refused(Error::Stale))
+    );
+    assert_eq!(
+        broker.decide("other", &request, &grants, true),
+        Err(Error::Denied)
+    );
+    assert!(fs::read(&doc.0).unwrap().is_empty());
+    assert_eq!(
+        broker.decide("owner", &request, &grants, true),
+        Ok(Outcome::Permit)
+    );
+    let read_only = Set::from([grant(Capability::Read)]);
+    for other in [
+        Caller {
+            owner: "other",
+            ..caller(&grants)
+        },
+        Caller {
+            actor: "peer",
+            ..caller(&grants)
+        },
+        Caller {
+            run: "different",
+            ..caller(&grants)
+        },
+        Caller {
+            generation: 2,
+            ..caller(&grants)
+        },
+        caller(&read_only),
+    ] {
+        assert!(broker.dispatch(&other, &request, append).is_err());
+    }
+    assert!(broker
+        .dispatch(&actor, &request, Operation::Append(b"changed"))
+        .is_err());
+    assert!(fs::read(&doc.0).unwrap().is_empty());
+    let receipt = broker.dispatch(&actor, &request, append).unwrap();
+    assert_eq!(receipt.digest, sha256(b"private-fixture"));
+    assert_eq!(fs::read(&doc.0).unwrap(), b"private-fixture");
+    assert!(broker.dispatch(&actor, &request, append).is_err());
+    let (read, result) = broker
+        .propose(&actor, "read", Operation::Read, false)
+        .unwrap();
+    assert_eq!(result, Outcome::Permit);
+    let observed = broker.dispatch(&actor, &read, Operation::Read).unwrap();
+    assert_eq!(observed.content.unwrap(), b"private-fixture");
+    assert_eq!(observed.count, receipt.count);
+    let (denied, _) = broker.propose(&actor, "decline", append, false).unwrap();
+    assert_eq!(
+        broker.decide("owner", &denied, &grants, false),
+        Ok(Outcome::Declined)
+    );
+    assert!(broker.dispatch(&actor, &denied, append).is_err());
+    assert_eq!(fs::read(&doc.0).unwrap(), b"private-fixture");
+}
+#[test]
+fn append_is_bound_to_the_delegated_handle_length_and_not_replayed_after_revocation() {
+    for mode in [Mode::Ask, Mode::FullAccess] {
+        let (mut broker, doc, grants) = document(mode);
+        let actor = caller(&grants);
+        let append = Operation::Append(b"x");
+        let (a, result) = broker.propose(&actor, "a", append, false).unwrap();
+        assert_eq!(result, Outcome::Permit);
+        let (b, _) = broker.propose(&actor, "b", append, false).unwrap();
+        broker.dispatch(&actor, &b, append).unwrap();
+        assert!(broker.dispatch(&actor, &a, append).is_err());
+        let (pending, decision) = broker.propose(&actor, "decision", append, true).unwrap();
+        assert_eq!(decision, Outcome::AwaitApproval);
+        let (ready, _) = broker.propose(&actor, "ready", append, false).unwrap();
+        broker.revoke();
+        assert!(broker.decide("owner", &pending, &grants, true).is_err());
+        assert!(broker.dispatch(&actor, &ready, append).is_err());
+        assert!(broker
+            .propose(&actor, "late", Operation::Read, false)
+            .is_err());
+        assert_eq!(fs::read(&doc.0).unwrap(), b"x");
+    }
+}
+#[test]
+fn read_only_file_authority_is_not_a_mixed_runtime_sandbox() {
+    let (_, doc, _) = document(Mode::Ask);
+    let (mut profiles, mut h) = fixture(Mode::FullAccess);
+    h.operator = Set::from([grant(Capability::Read)]);
+    h.enforced = h.operator.clone();
+    let m = profiles.resolve("p", &h).unwrap();
+    let open = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&doc.0)
+            .unwrap()
+    };
+    assert_eq!(
+        HeldFile::bind("owner", "eng", "run", 1, "other", open(), m.clone()).err(),
+        Some(Error::Unsupported)
+    );
+    let mut broker = HeldFile::bind("owner", "eng", "run", 1, "worktree-1", open(), m).unwrap();
+    assert_eq!(
+        broker.propose(&caller(&h.system), "a", Operation::Append(b"x"), false),
+        Err(Error::Denied)
+    );
+    assert!(fs::read(&doc.0).unwrap().is_empty());
+    drop(broker);
+    let mut mixed = profiles.current("p").unwrap().1.clone();
+    mixed.grants.insert(grant(Capability::Shell));
+    h.operator = mixed.grants.clone();
+    h.enforced = mixed.grants.clone();
+    h.supported = mixed.grants.clone();
+    h.system = mixed.grants.clone();
+    profiles.save("p", 1, mixed).unwrap();
+    let m = profiles.resolve("p", &h).unwrap();
+    assert_eq!(
+        HeldFile::bind("owner", "eng", "run", 1, "worktree-1", open(), m).err(),
+        Some(Error::Unsupported)
+    );
+}
+
+#[test]
+fn failed_io_fences_the_descriptor_instead_of_redriving() {
+    let (_, doc, grants) = document(Mode::Ask);
+    let (profiles, host) = fixture(Mode::Ask);
+    let manifest = profiles.resolve("p", &host).unwrap();
+    let read_handle = fs::File::open(&doc.0).unwrap();
+    let mut broker = HeldFile::bind(
+        "owner",
+        "eng",
+        "run",
+        1,
+        "worktree-1",
+        read_handle,
+        manifest,
+    )
+    .unwrap();
+    let actor = caller(&grants);
+    let operation = Operation::Append(b"bounded");
+    let (request, _) = broker.propose(&actor, "attempt", operation, false).unwrap();
+    assert_eq!(
+        broker.dispatch(&actor, &request, operation).err(),
+        Some(DispatchError::Unknown)
+    );
+    assert!(broker.propose(&actor, "retry", operation, false).is_err());
+    assert!(fs::read(&doc.0).unwrap().is_empty());
+}
