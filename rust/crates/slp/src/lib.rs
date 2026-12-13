@@ -70,3 +70,5 @@ impl ManifestPin {
         text(&self.profile_id) && self.profile_version > 0 && digest(&self.manifest_digest)
     }
 }
+
+pub mod checkout;
