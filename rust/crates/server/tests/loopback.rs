@@ -1,0 +1,190 @@
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Request},
+    Router,
+};
+use dreaming_server::{application, service::Service};
+use serde_json::{json, Value};
+use tempfile::tempdir;
+use tower::ServiceExt;
+
+const HOST: &str = "127.0.0.1:39123";
+const ORIGIN: &str = "http://127.0.0.1:39123";
+const WS: &str = "/api/v1/workspace";
+const PAIR: &str = "/api/v1/pair";
+const CMD: &str = "/api/v1/commands";
+type Reply = (u16, String, Value);
+
+async fn request(
+    app: &Router,
+    path: &str,
+    body: Option<Value>,
+    cookie: &str,
+    host: &str,
+    origin: &str,
+) -> Reply {
+    let mut req = Request::builder()
+        .method(if body.is_some() { "POST" } else { "GET" })
+        .uri(path)
+        .header(header::HOST, host)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json");
+    if !origin.is_empty() {
+        req = req.header(header::ORIGIN, origin);
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            req.body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let code = response.status().as_u16();
+    let cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .map(|h| h.to_str().unwrap().to_owned())
+        .unwrap_or_default();
+    let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    (
+        code,
+        cookie,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+fn fixture() -> (tempfile::TempDir, Router, String) {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    for name in [
+        "index.html",
+        "app.css",
+        "boot.js",
+        "dreaming_web.js",
+        "dreaming_web_bg.wasm",
+    ] {
+        std::fs::write(dir.path().join(name), b"fixture").unwrap();
+    }
+    let (router, token) =
+        application(Service::open(&data, &project).unwrap(), dir.path(), 39123).unwrap();
+    (dir, router, token)
+}
+async fn pair(app: &Router, token: &str) -> String {
+    let response = request(app, PAIR, Some(json!({"token":token})), "", HOST, ORIGIN).await;
+    assert_eq!(response.0, 200);
+    assert!(response.1.contains("HttpOnly") && response.1.contains("SameSite=Strict"));
+    response.1.split(';').next().unwrap().into()
+}
+async fn post(app: &Router, cookie: &str, cmd: Value) -> Reply {
+    request(app, CMD, Some(cmd), cookie, HOST, ORIGIN).await
+}
+fn start(project: &Value) -> Value {
+    json!({"action":"start","requestId":"r1","projectId":project,"expectedRevision":0,
+        "payload":{"objective":"Preserve 100% of 任务 %3A","profileId":"local-planning","profileVersion":1}})
+}
+
+#[tokio::test]
+async fn pairs_once_requires_exact_host_and_origin_and_rejects_ambient_authority() {
+    let (_dir, app, token) = fixture();
+    assert_eq!(request(&app, WS, None, "", HOST, "").await.0, 401);
+    let body = Some(json!({"token":token}));
+    for (host, origin) in [
+        (HOST, ""),
+        (HOST, "null"),
+        ("example.invalid", ORIGIN),
+        (HOST, "http://127.0.0.1:31313"),
+    ] {
+        assert_eq!(
+            request(&app, PAIR, body.clone(), "", host, origin).await.0,
+            403
+        );
+    }
+    let cookie = pair(&app, &token).await;
+    assert_eq!(request(&app, PAIR, body, "", HOST, ORIGIN).await.0, 403);
+    assert_eq!(request(&app, WS, None, &cookie, HOST, "").await.0, 200);
+    assert_eq!(
+        request(&app, WS, None, &cookie, HOST, "https://other.invalid")
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        request(&app, CMD, Some(json!({})), &cookie, HOST, "")
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        request(&app, "/data/dreaming.sqlite3", None, &cookie, HOST, "")
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        request(&app, WS, None, &format!("{cookie}; {cookie}"), HOST, "")
+            .await
+            .0,
+        401
+    );
+}
+
+#[tokio::test]
+async fn durable_mission_idempotent_retry_stop_and_restart() {
+    let (dir, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let ws = request(&app, WS, None, &cookie, HOST, "").await.2;
+    let id = &ws["projectId"];
+    let begin = start(id);
+    let result = post(&app, &cookie, begin.clone()).await;
+    assert_eq!(result.0, 200);
+    let mission = &result.2["missions"][0];
+    assert_eq!(mission["status"], "planning");
+    assert_eq!(result.2["revision"], 1);
+    let mut stop = json!({"action":"stop","requestId":"r2","projectId":id,"missionId":mission["id"],"expectedRevision":mission["revision"],"generation":0,"payload":{}});
+    assert_eq!(post(&app, &cookie, stop.clone()).await.0, 409);
+    stop["generation"] = mission["generation"].clone();
+    let ended = post(&app, &cookie, stop).await;
+    assert_eq!(ended.2["missions"][0]["status"], "stopped");
+    assert_eq!(ended.2["missions"][0]["generation"], 2);
+    assert_eq!(post(&app, &cookie, begin).await.2, ended.2);
+    drop(app);
+    let service = Service::open(&dir.path().join("data"), &dir.path().join("project")).unwrap();
+    assert_eq!(
+        serde_json::to_value(service.view().unwrap()).unwrap(),
+        ended.2
+    );
+    let (app, _) = application(service, dir.path(), 39123).unwrap();
+    assert_eq!(request(&app, WS, None, &cookie, HOST, "").await.0, 401);
+}
+
+#[tokio::test]
+async fn denies_spoofing_and_rejects_stale_or_conflicting_profile_edits() {
+    let (_dir, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let ws = request(&app, WS, None, &cookie, HOST, "").await.2;
+    let id = &ws["projectId"];
+    let mut cmd = start(id);
+    cmd["actor"] = json!("admin");
+    assert_eq!(post(&app, &cookie, cmd).await.0, 422);
+    let mut cmd = start(id);
+    cmd["payload"]["grant"] = json!(true);
+    assert_eq!(post(&app, &cookie, cmd).await.0, 422);
+    let mut cmd = start(id);
+    cmd["action"] = json!("quiesced");
+    assert_eq!(post(&app, &cookie, cmd).await.0, 422);
+    assert_eq!(post(&app, &cookie, start(&json!("other"))).await.0, 422);
+    let mut duplicate = json!({"requestId":"dupe","projectId":id,"action":"profile.duplicate","expectedRevision":0,
+        "payload":{"id":"local-planning","profileVersion":1,"destination":"my-profile","name":"My profile"}});
+    let result = post(&app, &cookie, duplicate.clone()).await;
+    assert_eq!(result.0, 200);
+    assert!(result.2["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["id"] == "my-profile"));
+    duplicate["payload"]["destination"] = json!("new");
+    assert_eq!(post(&app, &cookie, duplicate).await.0, 409);
+    assert_eq!(post(&app, &cookie, start(id)).await.0, 409);
+}

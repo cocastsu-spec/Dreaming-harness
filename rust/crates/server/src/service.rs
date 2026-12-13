@@ -1,0 +1,253 @@
+//! Shared domain host. The HTTP layer never deserializes an actor, grant,
+//! provider receipt, reviewer verdict or quiescence acknowledgement.
+use dreaming_slp::{sha256, Action, Mission, ProfileService, Status};
+use dreaming_store::{Error, Snapshot, Store};
+use dreaming_ui_contract::{Command, MissionRow, ProfileRow, TaskRow, Workspace};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
+
+const OWNER: &str = "local-owner";
+const NOTICE: &str = "Local planning only. No native provider is connected. Planning requests stay queued until stopped; they will not launch automatically.";
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Project {
+    profiles: ProfileService,
+    missions: Vec<Mission>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Start {
+    objective: String,
+    profile_id: String,
+    profile_version: u64,
+}
+
+pub struct Service {
+    store: Store,
+    id: String,
+    path: String,
+}
+
+fn decision(err: dreaming_slp::Error) -> Error {
+    use dreaming_slp::Error::{Conflict, Duplicate, Stale};
+    match err {
+        Conflict | Stale | Duplicate => Error::Conflict,
+        _ => Error::Rejected("invalid or unavailable action"),
+    }
+}
+
+fn label(status: impl Serialize) -> Result<String, Error> {
+    match serde_json::to_value(status)? {
+        Value::String(s) => Ok(s),
+        _ => Err(Error::Invalid),
+    }
+}
+
+impl Service {
+    pub fn open(root: &Path, project: &Path) -> Result<Self, Error> {
+        let canonical = project.canonicalize()?;
+        if !canonical.is_dir() {
+            return Err(Error::Invalid);
+        }
+        let data = if root.try_exists()? {
+            root.canonicalize()?
+        } else {
+            let parent = root.parent().ok_or(Error::Invalid)?;
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            parent
+                .canonicalize()?
+                .join(root.file_name().ok_or(Error::Invalid)?)
+        };
+        if data.starts_with(&canonical) || canonical.starts_with(&data) {
+            return Err(Error::Invalid);
+        }
+        let path = canonical.to_str().ok_or(Error::Invalid)?.to_owned();
+        let id = sha256(path.as_bytes());
+        let store = Store::open(root, &id, OWNER)?;
+        let service = Self { store, id, path };
+        service.view()?;
+        Ok(service)
+    }
+
+    pub fn view(&self) -> Result<Workspace, Error> {
+        let snapshot = self.store.read::<Project>()?;
+        let profiles = snapshot
+            .state
+            .profiles
+            .rows()
+            .into_iter()
+            .map(|p| ProfileRow {
+                id: p.id,
+                name: p.name,
+                version: p.version,
+                role: p.role,
+                provider: p.provider,
+                model: p.model,
+                permission_mode: p.permission_mode,
+            })
+            .collect();
+        let missions = snapshot
+            .state
+            .missions
+            .iter()
+            .rev()
+            .map(|mission| {
+                let tasks = mission
+                    .tasks()
+                    .iter()
+                    .map(|(id, t)| {
+                        Ok(TaskRow {
+                            id: id.clone(),
+                            title: t.spec.objective.clone(),
+                            status: label(t.status)?,
+                            owner: t.engineer().map(Into::into),
+                            worktree: t.worktree().map(Into::into),
+                            review_rounds: Some(
+                                t.review_rounds().try_into().map_err(|_| Error::Invalid)?,
+                            ),
+                            candidate: t.artifact.as_ref().map(|p| p.commit.clone()),
+                        })
+                    })
+                    .collect::<Result<_, Error>>()?;
+                Ok(MissionRow {
+                    id: mission.id().to_owned(),
+                    objective: mission.objective().to_owned(),
+                    lead: mission.lead().to_owned(),
+                    status: label(mission.status())?,
+                    generation: mission.generation(),
+                    revision: mission.revision(),
+                    tasks,
+                })
+            })
+            .collect::<Result<_, Error>>()?;
+        Ok(Workspace {
+            project_id: self.id.clone(),
+            project_path: self.path.clone(),
+            revision: snapshot.revision,
+            profiles,
+            missions,
+            capabilities: [
+                "start",
+                "stop",
+                "profile.create",
+                "profile.edit",
+                "profile.archive",
+                "profile.duplicate",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            notice: Some(NOTICE.into()),
+            router: None,
+            supervisor: None,
+        })
+    }
+
+    pub fn command(&mut self, cmd: Command) -> Result<Workspace, Error> {
+        if cmd.project_id != self.id {
+            return Err(Error::Rejected("wrong project"));
+        }
+        self.store.mutate(
+            OWNER,
+            &cmd.request_id,
+            &cmd,
+            |snap: &mut Snapshot<Project>, tx| {
+                let expected = cmd.expected_revision.ok_or(Error::Conflict)?;
+                if cmd.action == "stop" {
+                    let mission = snap
+                        .state
+                        .missions
+                        .iter_mut()
+                        .find(|m| Some(m.id()) == cmd.mission_id.as_deref())
+                        .ok_or(Error::Conflict)?;
+                    let old = mission.generation();
+                    if cmd.generation != Some(old)
+                        || cmd.payload != json!({})
+                        || mission.revision() != expected
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    let lead = mission.lead().to_owned();
+                    let interrupts = mission
+                        .apply(&lead, expected, Action::Stop)
+                        .map_err(decision)?;
+                    if tx.fence(mission.id(), old)? {
+                        // There is no launched or uncertain process; cancelled queue
+                        // entries cannot be claimed after the same transaction commits.
+                        let ack = Action::Quiesced {
+                            generation: mission.generation(),
+                            stopped_intents: mission.pending().values().cloned().collect(),
+                        };
+                        mission
+                            .apply(&lead, mission.revision(), ack)
+                            .map_err(decision)?;
+                    } else {
+                        for item in interrupts {
+                            tx.enqueue(
+                                mission.id(),
+                                item.generation,
+                                &item.id,
+                                &item.kind,
+                                &item.payload,
+                            )?;
+                        }
+                    }
+                    return Ok(());
+                }
+                if expected != snap.revision || cmd.mission_id.is_some() || cmd.generation.is_some()
+                {
+                    return Err(Error::Conflict);
+                }
+                match cmd.action.as_str() {
+                    "start" => {
+                        let body: Start = serde_json::from_value(cmd.payload.clone())
+                            .map_err(|_| Error::Rejected("invalid objective or profile"))?;
+                        let manifest = snap
+                            .state
+                            .profiles
+                            .pin(&body.profile_id, body.profile_version)
+                            .map_err(decision)?;
+                        let id = sha256(&serde_json::to_vec(&(&cmd.project_id, &cmd.request_id))?);
+                        let lead = format!("lead:{id}");
+                        let mut mission =
+                            Mission::new(id, body.objective, lead.clone(), 1).map_err(decision)?;
+                        tx.begin(mission.id())?;
+                        let plan = mission
+                            .apply(&lead, 0, Action::Start { manifest })
+                            .map_err(decision)?;
+                        if mission.status() != Status::Planning || plan.len() != 1 {
+                            return Err(Error::Invalid);
+                        }
+                        let item = &plan[0];
+                        // The planning profile carries no launch grant. Never hand this
+                        // queue to a native dispatcher, including after reconfiguration.
+                        tx.enqueue(
+                            mission.id(),
+                            item.generation,
+                            &item.id,
+                            "planning.pending",
+                            &item.payload,
+                        )?;
+                        snap.state.missions.push(mission);
+                    }
+                    action if action.starts_with("profile.") => {
+                        snap.state
+                            .profiles
+                            .apply(action, cmd.payload.clone())
+                            .map_err(decision)?;
+                    }
+                    _ => return Err(Error::Rejected("unavailable action")),
+                }
+                Ok(())
+            },
+        )?;
+        self.view()
+    }
+}

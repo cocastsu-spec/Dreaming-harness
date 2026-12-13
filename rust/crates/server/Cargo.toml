@@ -1,0 +1,20 @@
+[package]
+name = "dreaming-server"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+dreaming-slp = { path = "../slp" }
+dreaming-store = { path = "../store" }
+dreaming-ui-contract = { path = "../ui-contract" }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
