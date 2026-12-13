@@ -1721,7 +1721,7 @@ function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
     .map(([name]) => name);
 }
 
-function codexThreadRuntimeParams(input: {
+export function codexThreadRuntimeParams(input: {
   readonly threadId: ThreadId | null;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly stdioMcpServers?: ReadonlyArray<string>;
@@ -1781,7 +1781,15 @@ function codexThreadRuntimeParams(input: {
             [`mcp_servers.${CODEX_T3_MCP_SERVER}`]: {
               ...t3Server,
               ...(input.slpRoleThread
-                ? { enabled_tools: ["t3_slp_read", "t3_slp_commit", "t3_slp_prepare_assignment"] }
+                ? {
+                    enabled_tools: [
+                      "t3_slp_read",
+                      "t3_slp_commit",
+                      "t3_slp_prepare_assignment",
+                      "t3_slp_run_criterion",
+                      "t3_slp_stage_merge",
+                    ],
+                  }
                 : { disabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS }),
             },
             // Code Mode runs a blocking wait or delegate wait as a nested call, and the model

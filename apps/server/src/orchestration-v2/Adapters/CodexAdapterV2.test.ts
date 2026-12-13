@@ -3153,6 +3153,33 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
+  it("limits SLP role threads to the five scoped Mission tools", () => {
+    const { config } = CodexAdapterV2.codexThreadRuntimeParams({
+      slpRoleThread: true,
+      threadId: ThreadId.make("workflow:review"),
+      stdioMcpServers: ["unrelated"],
+      mcpSession: {
+        environmentId: EnvironmentId.make("environment-codex-mcp"),
+        threadId: ThreadId.make("workflow:review"),
+        providerSessionId: "session-review",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer test",
+        browserToolsAvailable: false,
+      },
+    });
+    assert.deepEqual(Reflect.get(config["mcp_servers.t3-code"] as object, "enabled_tools"), [
+      "t3_slp_read",
+      "t3_slp_commit",
+      "t3_slp_prepare_assignment",
+      "t3_slp_run_criterion",
+      "t3_slp_stage_merge",
+    ]);
+    assert.isFalse(config["mcp_servers.unrelated.enabled"]);
+    assert.isFalse(config["features.multi_agent"]);
+    assert.isFalse(Reflect.get(config["mcp_servers.t3-code-direct"] as object, "enabled"));
+  });
+
   it.effect("adds the session MCP server and gives stdio servers the thread id", () =>
     Effect.gen(function* () {
       const scenario = "launch-mcp-servers";
