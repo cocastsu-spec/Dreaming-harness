@@ -42,6 +42,13 @@ Navigation resets the selector to Primary chat. Stopped Missions retain their
 advisory metadata. These controls do not enable messages or live observation.
 Editing or archiving a pinned profile can disable its attachment.
 
+The paired browser listens for revision hints at the same origin. A newer
+revision shows **Workspace changed** and pauses Start. Stop still targets
+the selected Mission's own revision. Use **Refresh** to fetch the current
+workspace. An event never runs a command or overwrites a draft. If the
+stream is interrupted the browser retries, or asks you to refresh on a
+terminal error. Standard server revision checks still apply when offline.
+
 ## D21 · measurement contract before tuning
 
 Use an isolated lane, a release server and release UI from one recorded
@@ -81,7 +88,7 @@ python3 rust/ui/tests/browser.py \
   --server rust/target/release/dreaming-server --dist rust/ui/dist \
   --chromium "$CHROMIUM" --revision "$(git rev-parse HEAD)" \
   --profile release --out rust/ui/artifacts/local-planning \
-  --advisor --incremental --profiles --keyboard --eligibility --mission-advisor
+  --advisor --incremental --profiles --keyboard --eligibility --mission-advisor --events
 ```
 
 The eligibility and profile tests require a server with the same projection. Missing or unknown eligibility blocks Start. Existing missions keep their saved Lead revision; editing or archiving a profile never supplies a replacement pin. The passing cases cover pairing, panel and keyboard navigation, start,

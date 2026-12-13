@@ -1,4 +1,5 @@
 mod editor_dom;
+mod events;
 mod palette;
 use super::*;
 use std::cell::{Cell, RefCell};
@@ -37,18 +38,41 @@ fn input_text(id: &str) -> Option<HtmlTextAreaElement> {
 }
 fn draw() {
     let scroll = element("feed").map(|e| e.scroll_top()).unwrap_or_default();
-    let draft = input_text("objective").map(|e| e.value());
+    let draft = input_text("objective").map(|e| {
+        let focused = document()
+            .active_element()
+            .is_some_and(|el| el.id() == "objective");
+        (
+            e.value(),
+            e.selection_start().ok().flatten(),
+            e.selection_end().ok().flatten(),
+            e.selection_direction().ok().flatten(),
+            focused,
+        )
+    });
     let question = input_text("question").map(|e| e.value());
     let root = element("app").unwrap_throw();
     SESSION.with_borrow(|s| root.set_inner_html(&s.render()));
     palette::activate();
+    events::sync(false);
     if let Some(el) = element("feed") {
         el.set_scroll_top(scroll);
     }
-    for (id, value) in [("objective", draft), ("question", question)] {
-        if let (Some(el), Some(v)) = (input_text(id), value) {
-            el.set_value(&v);
+    if let (Some(el), Some((value, start, end, dir, focused))) = (input_text("objective"), draft) {
+        el.set_value(&value);
+        if focused && element("mission-search").is_none() {
+            focus("objective");
         }
+        if let (Some(first), Some(last)) = (start, end) {
+            let _ = el.set_selection_range_with_direction(
+                first,
+                last,
+                dir.as_deref().unwrap_or("none"),
+            );
+        }
+    }
+    if let (Some(el), Some(value)) = (input_text("question"), question) {
+        el.set_value(&value);
     }
     if let Some(el) = element("busy") {
         el.set_text_content(BUSY.get().then_some("Waiting for the server…"));
@@ -169,6 +193,7 @@ fn submit(action: String, body: Option<String>) {
             return;
         }
         BUSY.set(false);
+        let refreshed = action == "refresh" && reply.is_ok();
         SESSION.with_borrow_mut(|s| {
             let binding = s.private_binding();
             s.ready = true;
@@ -182,7 +207,11 @@ fn submit(action: String, body: Option<String>) {
                             !s.data.as_ref().is_some_and(|d|d.missions.iter().any(|prev|prev.id==m.id))
                         ).map(|m|m.id.clone())
                     } else { None };
+                    // An explicit refresh may discover the first Mission while
+                    // the owner is still composing a different objective.
+                    let editing = action == "refresh" && input_text("objective").is_some_and(|el| !el.value().is_empty());
                     if s.receive(snapshot) {
+                        if editing { s.drafting=true; }
                         if let Some(id) = started {
                             s.drafting=false;
                             s.supervisor_mission=None;
@@ -212,6 +241,9 @@ fn submit(action: String, body: Option<String>) {
             }
         } else if !SESSION.with_borrow(|s| s.start_stale) || !composer_warning() {
             draw();
+        }
+        if refreshed {
+            events::sync(true);
         }
         mark("dreaming:readback-dom");
     });
