@@ -124,7 +124,7 @@ export function MissionOperator({
   const [task, setTask] = useState("");
   const [text, setText] = useState("");
   const [reason, setReason] = useState("");
-  const [confirm, setConfirm] = useState<number | null>(null);
+  const [confirm, setConfirm] = useState<string | null>(null);
   const [feedback, setFeedback] = useState("");
   const active = useRef(new Map<string, AbortController>());
   const [sending, setSending] = useState<ReadonlySet<string>>(new Set());
@@ -140,8 +140,8 @@ export function MissionOperator({
   const canStop =
     canWrite &&
     !terminal &&
-    mission.status !== "STOPPING" &&
-    (!recovery || recovery.allowedActions.includes("stop"));
+    (recovery ? recovery.allowedActions.includes("stop") : mission.status !== "STOPPING");
+  const stopConfirmation = JSON.stringify([generation, version, recovery?.recoveryRef]);
   const currentTask = snapshot.tasks.find((item) => item.taskId === task);
   const missionTarget = { projectId, missionId, generation, taskId: null, attemptId: null };
   const target = currentTask
@@ -185,18 +185,25 @@ export function MissionOperator({
       result.value.projectId === projectId &&
       result.value.missionId === missionId &&
       result.value.action === command.action &&
-      result.value.version > command.expectedVersion &&
+      result.value.version === command.expectedVersion + 1 &&
       result.value.generation ===
         command.target.generation + (command.action === "slp.mission.stop" ? 1 : 0) &&
       result.value.actor?.role === "Human" &&
       result.value.actor.actorId === principalId &&
       result.value.actor.taskId === command.target.taskId &&
-      result.value.actor.attemptId === command.target.attemptId
+      result.value.actor.attemptId === command.target.attemptId &&
+      result.value.actor.threadId === null &&
+      result.value.actor.providerInstanceId === null &&
+      result.value.actor.providerSessionId === null
     ) {
       retries.current.delete(key);
       setFeedback(gt("Recorded by the server · {receipt}", { receipt: result.value.operationId }));
-      if (command.action === "slp.message.send") setText("");
-      if (command.action === "slp.supervisor.request") setReason("");
+      if (command.action === "slp.message.send") {
+        setText((current) => (current.trim() === command.payload.text ? "" : current));
+      }
+      if (command.action === "slp.supervisor.request") {
+        setReason((current) => (current.trim() === command.payload.reason ? "" : current));
+      }
       setConfirm(null);
       refresh();
     } else if (result.status === "denied" || result.status === "rejected") {
@@ -296,7 +303,7 @@ export function MissionOperator({
           )}
           {canStop && (
             <div className="flex flex-wrap items-center gap-2">
-              {confirm === version ? (
+              {confirm === stopConfirmation ? (
                 <>
                   <Button
                     type="button"
@@ -318,7 +325,11 @@ export function MissionOperator({
                   </Button>
                 </>
               ) : (
-                <Button type="button" variant="outline" onClick={() => setConfirm(version)}>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setConfirm(stopConfirmation)}
+                >
                   <T>Stop Mission</T>
                 </Button>
               )}

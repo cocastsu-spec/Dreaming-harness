@@ -27,6 +27,7 @@ import {
 import { useEnvironmentShellHasSnapshot, useEnvironmentShellStatus } from "../../state/shell";
 import { useEnvironmentScope } from "../../state/session";
 import { MissionDetails } from "./MissionDetails";
+import { MissionOperator } from "./MissionOperator";
 import { WorkspaceOverviewPage } from "./WorkspaceOverviewPage";
 import {
   commitWorkspaceMission,
@@ -2066,31 +2067,32 @@ it("routes Human messages by stable recipient and catches up after a remote chan
     },
   });
   vi.mocked(readWorkspaceMission).mockResolvedValue({ status: "ok", value: snapshot });
+  const receipt: SlpOperationReceipt = {
+    schemaVersion: 1,
+    projectId,
+    missionId,
+    action: "slp.message.send",
+    operationId: "sent-receipt",
+    generation: 0,
+    version: 2,
+    eventSequence: 2,
+    intentIds: [],
+    actor: {
+      actorId: principalId,
+      role: "Human",
+      taskId: null,
+      attemptId: null,
+      threadId: null,
+      providerInstanceId: null,
+      providerSessionId: null,
+    },
+  };
   vi.mocked(commitWorkspaceMission)
-    .mockResolvedValueOnce({ status: "unavailable" })
     .mockResolvedValueOnce({
       status: "ok",
-      value: {
-        schemaVersion: 1,
-        projectId,
-        missionId,
-        action: "slp.message.send",
-        operationId: "sent-receipt",
-        generation: 0,
-        version: 2,
-        eventSequence: 2,
-        intentIds: [],
-        actor: {
-          actorId: principalId,
-          role: "Human",
-          taskId: null,
-          attemptId: null,
-          threadId: null,
-          providerInstanceId: null,
-          providerSessionId: null,
-        },
-      },
-    });
+      value: { ...receipt, operationId: "unrelated-later-message", version: 6 },
+    })
+    .mockResolvedValueOnce({ status: "ok", value: receipt });
   await using screen = await render(<WorkspaceOverviewPage />);
   await selectProject(screen, local);
   await screen.getByRole("combobox", { name: "Project Missions" }).selectOptions(missionId);
@@ -2108,7 +2110,18 @@ it("routes Human messages by stable recipient and catches up after a remote chan
   const send = screen.getByRole("button", { name: "Send message" });
   (send.element() as HTMLButtonElement).focus();
   await userEvent.keyboard("{Enter}");
+  await expect.element(screen.getByText(/receipt is unconfirmed/)).toBeVisible();
+  await expect.element(screen.getByText(/Recorded by the server/)).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("textbox", { name: "Message", exact: true }))
+    .toHaveValue("Inspect the second worktree.");
   await screen.getByRole("button", { name: "Retry slp.message.send" }).click();
+  await expect
+    .element(screen.getByRole("textbox", { name: "Message", exact: true }))
+    .toHaveValue("");
+  await expect
+    .element(screen.getByRole("button", { name: "Retry slp.message.send" }))
+    .not.toBeInTheDocument();
   await expect.element(screen.getByText(/Recorded by the server.*sent-receipt/)).toBeVisible();
   const calls = vi.mocked(commitWorkspaceMission).mock.calls;
   expect(calls[0]?.[1].command).toEqual(calls[1]?.[1].command);
@@ -2146,4 +2159,72 @@ it("routes Human messages by stable recipient and catches up after a remote chan
   await expect
     .element(screen.getByText(/Prepare assignment|Plan task graph/))
     .not.toBeInTheDocument();
+});
+
+it("offers a scoped Stop in STOPPING only if the current recovery allows it", async () => {
+  const missionId = "mission-recovery";
+  const snapshot = draftFixture(missionId);
+  const props = {
+    environmentId: local,
+    principalId,
+    connection: "1:scope",
+    view: "Overview" as const,
+    retries: { current: new Map() },
+    refresh: vi.fn(),
+  };
+  const renderRecovery = (
+    ref: string | null,
+    allowedActions: readonly ("stop" | "resume")[],
+    canWrite = true,
+  ) => (
+    <MissionOperator
+      {...props}
+      canWrite={canWrite}
+      snapshot={{
+        ...snapshot,
+        mission: { ...snapshot.mission, status: "STOPPING", version: 4, generation: 2 },
+        recovery: ref
+          ? { recoveryRef: ref, reason: "Worker termination unconfirmed", allowedActions }
+          : null,
+      }}
+    />
+  );
+  const stopLabel = { name: "Stop Mission", exact: true } as const;
+  const confirmLabel = { name: "Confirm Mission Stop", exact: true } as const;
+  await using screen = await render(renderRecovery(null, []));
+  await expect.element(screen.getByRole("button", stopLabel)).not.toBeInTheDocument();
+  await screen.rerender(renderRecovery("recovery:1", ["resume"]));
+  await expect.element(screen.getByRole("button", stopLabel)).not.toBeInTheDocument();
+  await screen.rerender(renderRecovery("recovery:1", ["stop"], false));
+  await expect.element(screen.getByRole("button", stopLabel)).not.toBeInTheDocument();
+  await screen.rerender(renderRecovery("recovery:1", ["stop"]));
+  await expect.element(screen.getByText("Worker termination unconfirmed")).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Resume Mission" }))
+    .not.toBeInTheDocument();
+  (screen.getByRole("button", stopLabel).element() as HTMLButtonElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(screen.getByRole("button", confirmLabel)).toBeVisible();
+  await screen.rerender(renderRecovery("recovery:2", ["stop"]));
+  await expect.element(screen.getByRole("button", confirmLabel)).not.toBeInTheDocument();
+  expect(commitWorkspaceMission).not.toHaveBeenCalled();
+  await screen.getByRole("button", stopLabel).click();
+  vi.mocked(commitWorkspaceMission).mockResolvedValue({ status: "denied" });
+  (screen.getByRole("button", confirmLabel).element() as HTMLButtonElement).focus();
+  await userEvent.keyboard("{Enter}");
+  expect(commitWorkspaceMission).toHaveBeenCalledExactlyOnceWith(
+    local,
+    {
+      connection: "1:scope",
+      principalId,
+      command: expect.objectContaining({
+        action: "slp.mission.stop",
+        expectedVersion: 4,
+        target: { projectId, missionId, taskId: null, attemptId: null, generation: 2 },
+      }),
+    },
+    expect.any(AbortSignal),
+  );
+  await expect.element(screen.getByText(/server declined this action/)).toBeVisible();
+  await expect.element(screen.getByText(/Recorded by the server/)).not.toBeInTheDocument();
 });
