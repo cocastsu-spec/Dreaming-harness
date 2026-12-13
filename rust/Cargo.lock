@@ -11,6 +11,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreaming-supervisor"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dreaming-ui-contract"
 version = "0.1.0"
 dependencies = [
