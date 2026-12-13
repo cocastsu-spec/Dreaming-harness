@@ -14,6 +14,8 @@ const NOTICE: &str = "Local planning only. No native provider is connected. Plan
 #[serde(deny_unknown_fields)]
 struct Project {
     profiles: ProfileService,
+    #[serde(default)]
+    advisor: crate::supervisor::Advisor,
     missions: Vec<Mission>,
 }
 
@@ -147,6 +149,9 @@ impl Service {
                 "stop",
                 "profile.create",
                 "profile.detail",
+                "supervisor.attach",
+                "supervisor.enable",
+                "supervisor.disable",
                 "profile.edit",
                 "profile.archive",
                 "profile.duplicate",
@@ -156,7 +161,11 @@ impl Service {
             .collect(),
             notice: Some(NOTICE.into()),
             router: None,
-            supervisor: None,
+            supervisor: Some(snapshot.state.advisor.workspace(
+                OWNER,
+                &self.id,
+                &snapshot.state.profiles,
+            )?),
         })
     }
 
@@ -229,6 +238,15 @@ impl Service {
                     }
                     return Ok(());
                 }
+                if cmd.action.starts_with("supervisor.") {
+                    if expected != snap.revision {
+                        return Err(Error::Conflict);
+                    }
+                    return snap
+                        .state
+                        .advisor
+                        .execute(OWNER, &self.id, &snap.state.profiles, &cmd);
+                }
                 if expected != snap.revision || cmd.mission_id.is_some() || cmd.generation.is_some()
                 {
                     return Err(Error::Conflict);
@@ -270,6 +288,9 @@ impl Service {
                             .profiles
                             .apply(action, cmd.payload.clone())
                             .map_err(decision)?;
+                        snap.state
+                            .advisor
+                            .narrow(OWNER, &self.id, &snap.state.profiles)?;
                     }
                     _ => return Err(Error::Rejected("unavailable action")),
                 }

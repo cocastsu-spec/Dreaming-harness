@@ -1,5 +1,6 @@
 //! A single-origin browser and desktop host. Local, non-default, no tunnel.
 pub mod service;
+mod supervisor;
 
 use axum::{
     body::Bytes,

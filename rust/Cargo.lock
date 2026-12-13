@@ -191,6 +191,7 @@ dependencies = [
  "axum",
  "dreaming-slp",
  "dreaming-store",
+ "dreaming-supervisor",
  "dreaming-ui-contract",
  "getrandom 0.4.4",
  "serde",

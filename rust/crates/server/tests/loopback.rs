@@ -239,3 +239,32 @@ async fn owner_only_profile_body_pinned_to_both_versions() {
     );
     assert_eq!(request(&app, "/brand.png", None, "", HOST, "").await.0, 200);
 }
+
+#[tokio::test]
+async fn operator_attach_is_non_mission_local_and_profile_revocation_is_atomic() {
+    let (_dir, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let ws = request(&app, WS, None, &cookie, HOST, "").await.2;
+    let thread = &ws["supervisor"]["threadId"];
+    let project = &ws["projectId"];
+    let attach = json!({"requestId":"a","projectId":project,"action":"supervisor.attach","generation":0,"expectedRevision":0,"payload":{"threadId":thread,"profileId":"local-supervisor"}});
+    let mut wrong = attach.clone();
+    wrong["payload"]["threadId"] = json!("other");
+    assert_eq!(post(&app, &cookie, wrong).await.0, 422);
+    let attached = post(&app, &cookie, attach).await;
+    assert_eq!(attached.0, 200);
+    let panel = &attached.2["supervisor"];
+    assert_eq!(panel["attached"], true);
+    assert_eq!(panel["ceiling"], json!([]));
+    assert_eq!(panel["localOnly"], true);
+    assert_eq!(attached.2["missions"], json!([]));
+    let mut disable = json!({"requestId":"d","projectId":project,"action":"supervisor.disable","generation":panel["generation"],"expectedRevision":0,"payload":{"threadId":thread}});
+    assert_eq!(post(&app, &cookie, disable.clone()).await.0, 409);
+    disable["expectedRevision"] = json!(1);
+    let disabled = post(&app, &cookie, disable).await;
+    assert_eq!(disabled.2["supervisor"]["enabled"], false);
+    let archive = json!({"requestId":"arc","projectId":project,"action":"profile.archive","expectedRevision":2,"payload":{"id":"local-supervisor","profileVersion":1}});
+    let archived = post(&app, &cookie, archive).await;
+    assert_eq!(archived.2["supervisor"]["profileAvailable"], false);
+    assert_eq!(archived.2["supervisor"]["enabled"], false);
+}
