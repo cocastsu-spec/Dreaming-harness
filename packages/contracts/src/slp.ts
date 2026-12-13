@@ -194,6 +194,7 @@ const reviewBinding = { reviewId: SlpId, artifactDigest: Digest };
 const handbackFields = {
   commit: Commit,
   artifactDigest: Digest,
+  runInstructions: Schema.optionalKey(Text),
   dirtyPatchDigest: Schema.optionalKey(Digest),
   changedPaths: Schema.optionalKey(Schema.Array(Text)),
   limitations: Schema.optionalKey(Schema.Array(Text)),
