@@ -108,6 +108,7 @@ interface RoleRuntime {
   withMission: SlpNativeSendGate["Service"]["withMission"];
   reconcile(scope: Scope): Effect.Effect<readonly object[], unknown>;
   slots(scope: Scope): Effect.Effect<readonly { actorId: string; threadId: string }[], unknown>;
+  afterTerminal?(scope: Scope, released: readonly { runId:string }[]): Effect.Effect<void, unknown>;
 }
 
 const defaultTiming = { noProgressMs: 300_000, waitSlotMs: 60_000, retryMs: 15_000 };
@@ -126,11 +127,11 @@ const stepInstructions: Record<RoleWork["kind"], string> = {
   supervisor:
     "Inspect this incident and its scoped evidence with t3_slp_read. Send a recommendation to the Lead using slp.message.send. End this turn after sending.",
   review:
-    "Independently check this immutable candidate and record the decision with t3_slp_commit. End the turn after recording it.",
+    "Independently inspect the exact candidate checkout. For each assigned criterion call t3_slp_run_criterion with target, criterionId and kind task-review. Use its actual result, checkoutRef, outputsRef and criterionEvidence to record your decision with t3_slp_commit. End the turn after recording it.",
   handback:
     "An Engineer submitted a handback. Read the current task and request an independent review when appropriate. End the turn when waiting.",
   decision:
-    "Read this independent review. Revise the original Engineer's task or accept only current verified proof. Advance eligible dependencies and the integration task. End the turn when waiting.",
+    "Read this independent review. Revise the original Engineer's task or accept only current verified proof. Assign staging with exact accepted heads. For final integration evidence use t3_slp_run_criterion with the staging target, criterionId and kind mission-integration. End the turn when waiting.",
 };
 
 export function makeSlpRoleDispatch(
@@ -221,6 +222,7 @@ export function makeSlpRoleDispatch(
     };
     const base = {
       ...data,
+      target,
       event: w.kind,
       operationId: w.operationId,
       nextAction: stepInstructions[w.kind],
@@ -256,6 +258,7 @@ export function makeSlpRoleDispatch(
           ...base,
           taskId: w.actorTask,
           attemptId: w.actorAttempt,
+          target: { ...target, taskId:w.actorTask, attemptId:w.actorAttempt },
           readTarget: { projectId: w.projectId, missionId: w.missionId, taskId: w.actorTask },
           message,
         }),
@@ -799,6 +802,9 @@ export function makeSlpRoleDispatch(
             AND s.run_id IN (SELECT value FROM json_each(${JSON.stringify(runIds)})))
         RETURNING operation_id`;
     if (due.length > 0) yield* notify;
+    if (runtime.afterTerminal) yield* runtime.afterTerminal(scope,runIds.map(runId=>({runId}))).pipe(
+      Effect.catch(error=>Effect.logWarning("SLP terminal handback is awaiting reconciliation",error)),
+    );
   });
   // Use the existing authenticated source to claim and execute every SLP intent, including a materialized role turn.
   const schedule = <

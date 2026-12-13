@@ -24,16 +24,27 @@ export const slpCommunicationError = (error: unknown) =>
   error instanceof SlpCommandError ? error : new SlpCommandError({ code: "STORE_ERROR" });
 const denied = () => new SlpCommandError({ code: "SCOPE_DENIED" });
 
+export interface SlpStageAdmission {
+  /** Admit the already prepared, caller-scoped stage after its task graph has been persisted. */
+  admitStage(): Effect.Effect<string, SlpCommandError>;
+}
+
 export interface SlpIntegrationProducer {
   assignInTransaction(
     command: Extract<SlpRoleCommand, { action: "slp.integration.assign" }>,
     actor: SlpAuthenticatedContext,
     operationId: string,
+    admission?: SlpStageAdmission,
   ): Effect.Effect<readonly string[], SlpCommandError>;
   completionResult(
     target: SlpMissionReadTarget & { generation: number },
     operationId: string,
   ): Effect.Effect<SlpIntegrationResult, SlpCommandError>;
+  afterTerminal?(
+    scope: { projectId: string; missionId: string },
+    released: readonly { runId: string }[],
+  ): Effect.Effect<void, SlpCommandError>;
+  scanPending?(): Effect.Effect<void, SlpCommandError>;
 }
 
 export function makeSlpMissionCommunication(sql: SqlClient, integration?: SlpIntegrationProducer) {
@@ -144,13 +155,14 @@ export function makeSlpMissionCommunication(sql: SqlClient, integration?: SlpInt
     command: SlpRoleCommand,
     actor: SlpAuthenticatedContext,
     operationId: string,
+    admission?: SlpStageAdmission,
   ) {
     yield* transactionRequired;
     const t = command.target;
     // The UoW inserted a new staging plan in this transaction. Its task is created by this producer.
     if (command.action === "slp.integration.assign") {
       if (!integration) return yield* new SlpCommandError({ code: "RESOURCE_UNAVAILABLE" });
-      const ids = yield* integration.assignInTransaction(command, actor, operationId);
+      const ids = yield* integration.assignInTransaction(command, actor, operationId, admission);
       const owned = yield* sql<{ id: string }>`SELECT i.intent_id AS id FROM slp_integration_plans p
         JOIN slp_assignments a ON a.project_id=p.project_id AND a.mission_id=p.mission_id AND a.task_id=p.task_id
           AND a.attempt_id=p.attempt_id AND a.generation=p.generation AND a.engineer_id=p.engineer_id AND a.active=1
