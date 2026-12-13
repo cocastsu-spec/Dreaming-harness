@@ -40,6 +40,9 @@ pub struct MissionRow {
     pub generation: u64,
     pub revision: u64,
     pub tasks: Vec<TaskRow>,
+    /// Staging only; task review records are scoped to their task.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<ReviewRow>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -52,6 +55,25 @@ pub struct TaskRow {
     pub worktree: Option<String>,
     pub review_rounds: Option<u8>,
     pub candidate: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<ReviewRow>,
+}
+
+/// Owner-authorized, read-only review provenance. The Lead decision is
+/// independent of the reviewer verdict and must never be inferred by the client.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewRow {
+    pub round: usize,
+    pub reviewer: String,
+    pub attempt_id: String,
+    pub commit: String,
+    pub digest: String,
+    pub decision: String,
+    pub finding: Option<String>,
+    pub reason: Option<String>,
+    pub receipt_digests: Vec<String>,
+    pub accepted: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -95,5 +117,22 @@ mod tests {
         assert!(data["router"].is_null());
         assert!(data["supervisor"].is_null());
         assert_eq!(data["capabilities"], json!([]));
+    }
+    #[test]
+    fn legacy_rows_omit_review_history_and_new_rows_keep_exact_receipts() {
+        let mut task = TaskRow::default();
+        let old = to_value(&task).unwrap();
+        assert!(old.get("reviews").is_none());
+        assert_eq!(from_value::<TaskRow>(old).unwrap(), task);
+        let wire = json!({"round":3,"attemptId":"a%3Aδ","reviewer":"reviewer/β","commit":"c1","digest":"d1","decision":"interrupted","finding":null,"reason":"quota","receiptDigests":["proof0"],"accepted":false});
+        task.reviews.push(from_value(wire.clone()).unwrap());
+        let mission = MissionRow {
+            tasks: vec![task],
+            ..Default::default()
+        };
+        let projected = to_value(&mission).unwrap();
+        assert!(projected.get("reviews").is_none());
+        assert_eq!(projected["tasks"][0]["reviews"][0], wire);
+        assert_eq!(from_value::<MissionRow>(projected).unwrap(), mission);
     }
 }

@@ -1,8 +1,8 @@
 //! Shared domain host. The HTTP layer never deserializes an actor, grant,
 //! provider receipt, reviewer verdict or quiescence acknowledgement.
-use dreaming_slp::{sha256, Action, Mission, Principal, ProfileService, Status};
+use dreaming_slp::{sha256, Action, Mission, Principal, ProfileService, ReviewLine, Status};
 use dreaming_store::{Error, Snapshot, Store};
-use dreaming_ui_contract::{Command, MissionRow, ProfileRow, TaskRow, Workspace};
+use dreaming_ui_contract::{Command, MissionRow, ProfileRow, ReviewRow, TaskRow, Workspace};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -55,6 +55,23 @@ fn label(status: impl Serialize) -> Result<String, Error> {
         Value::String(s) => Ok(s),
         _ => Err(Error::Invalid),
     }
+}
+
+/// Project only the fields already authorized for the paired project owner.
+/// Verdict and acceptance come from different transitions in the domain.
+fn review_row(line: ReviewLine<'_>) -> Result<ReviewRow, Error> {
+    Ok(ReviewRow {
+        round: line.round,
+        reviewer: line.reviewer.into(),
+        attempt_id: line.attempt_id.into(),
+        commit: line.commit.into(),
+        digest: line.digest.into(),
+        decision: label(line.decision)?,
+        finding: line.finding.map(Into::into),
+        reason: line.reason.map(label).transpose()?,
+        receipt_digests: line.receipt_digests.into_iter().map(Into::into).collect(),
+        accepted: line.accepted,
+    })
 }
 
 impl Service {
@@ -128,6 +145,11 @@ impl Service {
                             review_rounds: Some(
                                 t.review_rounds().try_into().map_err(|_| Error::Invalid)?,
                             ),
+                            reviews: t
+                                .review_history()
+                                .into_iter()
+                                .map(review_row)
+                                .collect::<Result<_, _>>()?,
                             candidate: t.artifact.as_ref().map(|p| p.commit.clone()),
                         })
                     })
@@ -139,6 +161,11 @@ impl Service {
                     status: label(mission.status())?,
                     generation: mission.generation(),
                     revision: mission.revision(),
+                    reviews: mission
+                        .integration_history()
+                        .into_iter()
+                        .map(review_row)
+                        .collect::<Result<_, _>>()?,
                     tasks,
                 })
             })
@@ -307,3 +334,6 @@ impl Service {
         self.view()
     }
 }
+
+#[cfg(test)]
+mod review_tests;

@@ -480,4 +480,50 @@ mod tests {
         assert!(s.render().contains(r#"<button class="primary" disabled"#));
         assert!(s.command("test".into(), "start", "Plan").is_err());
     }
+    #[test]
+    fn task_and_staging_histories_keep_scope_order_and_do_not_infer_acceptance() {
+        use dreaming_ui_contract::ReviewRow;
+        let mut s = state();
+        let m = &mut s.data.as_mut().unwrap().missions[0];
+        let first = ReviewRow {
+            round: 1,
+            decision: "request_changes".into(),
+            finding: Some("<script>private()</script>".into()),
+            commit: "first-head".into(),
+            attempt_id: "a%3A".into(),
+            ..Default::default()
+        };
+        let second = ReviewRow {
+            round: 2,
+            decision: "interrupted".into(),
+            reason: Some("quota".into()),
+            receipt_digests: vec!["quota-digest".into()],
+            ..Default::default()
+        };
+        let third = ReviewRow {
+            round: 3,
+            decision: "pass".into(),
+            commit: "next-head".into(),
+            ..Default::default()
+        };
+        m.tasks[0].reviews = vec![first, second, third.clone()];
+        m.reviews = vec![ReviewRow {
+            decision: "unresolved".into(),
+            commit: "staging-head".into(),
+            ..Default::default()
+        }];
+        let html = s.render();
+        assert!(!html.contains("Lead accepted"));
+        assert!(html.contains("Reviewer passed · no Lead acceptance confirmed"));
+        assert!(html.contains("Quota interrupted the review. No verdict."));
+        assert!(html.contains("&lt;script&gt;private()&lt;/script&gt;"));
+        assert!(!html.contains("<script>"));
+        let (stage, task) = html.split_once("Task reviews").unwrap();
+        assert!(stage.contains("staging-head") && !stage.contains("first-head"));
+        assert!(task.contains("a%3A") && !task.contains("staging-head"));
+        assert!(task.find("first-head").unwrap() < task.find("quota-digest").unwrap());
+        assert!(task.find("quota-digest").unwrap() < task.find("next-head").unwrap());
+        s.data.as_mut().unwrap().missions[0].tasks[0].reviews[2].accepted = true;
+        assert_eq!(s.render().matches("Lead accepted").count(), 1);
+    }
 }
