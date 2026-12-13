@@ -492,3 +492,370 @@ fn reviewer_cannot_simultaneously_take_an_engineering_task() {
     );
     run(&mut m, LEAD, assign("y", "other", "two"));
 }
+
+struct Party {
+    payload: LaunchPayload,
+    receipt: LaunchReceipt,
+    manifest: Manifest,
+}
+
+impl Party {
+    fn new(actor: &str, role: Role, tree: &str) -> Self {
+        let mut profiles = ProfileService::default();
+        let mut profile = profiles.detail(LOCAL_PLANNING, 1).unwrap().clone();
+        profile.role = role;
+        profile.runtime = "codex".into();
+        profile.provider_instance = "provider".into();
+        profile.worktree = tree.into();
+        profile.model = "test-model".into();
+        profiles
+            .apply(
+                "profile.create",
+                serde_json::json!({
+                    "id":actor,"name":actor,"profileVersion":0,"profile":profile
+                }),
+            )
+            .unwrap();
+        let scope = LaunchScope {
+            actor: actor.into(),
+            role,
+            mission_id: Some("mission".into()),
+            provider: "codex".into(),
+            instance_id: "provider".into(),
+            thread_id: format!("thread-{actor}"),
+            session_id: format!("session-{actor}"),
+            generation: 1,
+            context_epoch: 1,
+            model: "test-model".into(),
+            injection: Injection::AdditionalContext,
+        };
+        let host = LaunchContext {
+            environment: profile.environment,
+            worktree: tree.into(),
+            context_id: scope.context_id(),
+            provider_instance: profile.provider_instance,
+            runtime: profile.runtime,
+            model: profile.model,
+            reasoning: None,
+            injection: Injection::AdditionalContext,
+            system: Default::default(),
+            operator: Default::default(),
+            supported: Default::default(),
+            enforced: Default::default(),
+            approvals_supported: true,
+            skill_bodies: Default::default(),
+        };
+        let manifest = profiles.resolve(actor, 1, role, &host).unwrap();
+        let payload = profiles
+            .prepare_launch(manifest.pin(), scope, &host)
+            .unwrap();
+        let receipt = payload
+            .receipt(&payload.additional_context().unwrap(), None)
+            .unwrap();
+        Self {
+            manifest,
+            payload,
+            receipt,
+        }
+    }
+    fn pin(&self) -> ManifestPin {
+        self.manifest.pin().clone()
+    }
+    fn command<'a>(
+        &'a self,
+        reply_to: Option<&'a str>,
+        observation: Observation<'a>,
+    ) -> Principal<'a> {
+        Principal::Native(NativeCommand {
+            launch: &self.payload,
+            delivery: &self.receipt,
+            reply_to,
+            observation,
+        })
+    }
+    fn target<'a>(
+        &'a self,
+        inputs: &'a BTreeMap<String, Artifact>,
+        candidate: Option<&'a Artifact>,
+    ) -> Observation<'a> {
+        Observation::Dispatch {
+            actor: &self.payload.scope().actor,
+            manifest: &self.manifest,
+            inputs,
+            candidate,
+        }
+    }
+}
+
+fn authorized(m: &mut Mission, source: Principal<'_>, action: Action) -> Vec<Intent> {
+    m.apply_as(source, m.revision(), action).unwrap()
+}
+fn refused(m: &mut Mission, source: Principal<'_>, action: Action, error: Error) {
+    let before = serde_json::to_vec(&m).unwrap();
+    assert_eq!(m.apply_as(source, m.revision(), action), Err(error));
+    assert_eq!(serde_json::to_vec(&m).unwrap(), before);
+}
+
+#[test]
+fn provider_origin_is_not_a_browser_claim_and_cannot_override_stop() {
+    let lead = Party::new(LEAD, Role::Lead, "lead");
+    let mut m = Mission::new("mission".into(), "objective".into(), LEAD.into(), 2).unwrap();
+    let start = Start {
+        manifest: lead.pin(),
+    };
+    refused(&mut m, Principal::Reconciler, start.clone(), Error::Denied);
+    let pending = authorized(&mut m, Principal::Operator, start);
+    let graph = plan(vec![task("x", &[])]);
+    refused(&mut m, Principal::Operator, graph.clone(), Error::Denied);
+    refused(
+        &mut m,
+        lead.command(Some("other-turn"), Observation::None),
+        graph.clone(),
+        Error::Stale,
+    );
+    let id = &pending[0].id;
+    let supervisor = Party::new(LEAD, Role::Supervisor, "lead");
+    refused(
+        &mut m,
+        supervisor.command(Some(id), Observation::None),
+        graph.clone(),
+        Error::Denied,
+    );
+    let mut rejected = lead.receipt.clone();
+    rejected.provider_acknowledged = Some(false);
+    refused(
+        &mut m,
+        Principal::Native(NativeCommand {
+            launch: &lead.payload,
+            delivery: &rejected,
+            reply_to: Some(id),
+            observation: Observation::None,
+        }),
+        graph.clone(),
+        Error::MissingReceipt,
+    );
+    authorized(&mut m, Principal::Operator, Stop);
+    refused(
+        &mut m,
+        lead.command(Some(id), Observation::None),
+        graph,
+        Error::Stale,
+    );
+    let quiet = Quiesced {
+        generation: 2,
+        stopped_intents: [id.clone()].into(),
+    };
+    refused(&mut m, Principal::Operator, quiet.clone(), Error::Denied);
+    authorized(&mut m, Principal::Reconciler, quiet);
+    assert_eq!(m.status(), Status::Stopped);
+}
+
+#[test]
+fn checked_mission_reverifies_checkout_and_every_staged_task_before_completion() {
+    let lead = Party::new(LEAD, Role::Lead, "lead");
+    let engineer = Party::new("engineer", Role::Engineer, "one");
+    let reviewer = Party::new("reviewer", Role::Reviewer, "two");
+    let writer = Party::new("writer", Role::Engineer, "stage");
+    let mut m = Mission::new("mission".into(), "objective".into(), LEAD.into(), 2).unwrap();
+    let first = authorized(
+        &mut m,
+        Principal::Operator,
+        Start {
+            manifest: lead.pin(),
+        },
+    );
+    let command = plan(vec![task("x", &[])]);
+    authorized(
+        &mut m,
+        lead.command(Some(&first[0].id), Observation::None),
+        command,
+    );
+    let empty = BTreeMap::new();
+    let candidate = artifact(1);
+    let assign = Assign {
+        task: "x".into(),
+        engineer: "engineer".into(),
+        worktree: "one".into(),
+        manifest: engineer.pin(),
+    };
+    refused(
+        &mut m,
+        lead.command(None, reviewer.target(&empty, None)),
+        assign.clone(),
+        Error::Denied,
+    );
+    let assigned = authorized(
+        &mut m,
+        lead.command(None, engineer.target(&empty, None)),
+        assign,
+    );
+    let wait = Wait {
+        task: "x".into(),
+        attempt_id: attempt(&m, "x"),
+        reason: "waiting".into(),
+    };
+    refused(
+        &mut m,
+        engineer.command(Some(&assigned[0].id), Observation::None),
+        wait.clone(),
+        Error::MissingReceipt,
+    );
+    authorized(
+        &mut m,
+        engineer.command(Some(&assigned[0].id), Observation::SlotYielded),
+        wait,
+    );
+    let next = authorized(
+        &mut m,
+        lead.command(None, engineer.target(&empty, None)),
+        Resume { task: "x".into() },
+    );
+    let task_proofs = match passed(1) {
+        Verdict::Pass { evidence } => evidence,
+        _ => unreachable!(),
+    };
+    let empty_checks = InputChecks::new();
+    let seen = || Observation::Candidate {
+        artifact: &candidate,
+        inputs: &empty,
+        checks: &task_proofs,
+        input_checks: &empty_checks,
+    };
+    let submission = Submit {
+        task: "x".into(),
+        attempt_id: attempt(&m, "x"),
+        artifact: candidate.clone(),
+    };
+    refused(
+        &mut m,
+        engineer.command(Some(&assigned[0].id), seen()),
+        submission.clone(),
+        Error::Stale,
+    );
+    authorized(
+        &mut m,
+        engineer.command(Some(&next[0].id), seen()),
+        submission,
+    );
+    let request = RequestReview {
+        task: "x".into(),
+        reviewer: "reviewer".into(),
+        checkout: "two".into(),
+        manifest: reviewer.pin(),
+        artifact: candidate.clone(),
+    };
+    let pending = authorized(
+        &mut m,
+        lead.command(None, reviewer.target(&empty, Some(&candidate))),
+        request,
+    );
+    let pass = decision(&m, 1, passed(1));
+    authorized(&mut m, reviewer.command(Some(&pending[0].id), seen()), pass);
+    let accept = Accept {
+        task: "x".into(),
+        artifact: candidate.clone(),
+    };
+    let missing = Observation::Candidate {
+        artifact: &candidate,
+        inputs: &empty,
+        checks: &[],
+        input_checks: &empty_checks,
+    };
+    refused(
+        &mut m,
+        lead.command(None, missing),
+        accept.clone(),
+        Error::Stale,
+    );
+    authorized(&mut m, lead.command(None, seen()), accept);
+
+    let inputs = BTreeMap::from([("x".to_string(), candidate.clone())]);
+    let stage = Stage {
+        writer: "writer".into(),
+        worktree: "stage".into(),
+        manifest: writer.pin(),
+    };
+    let staged = authorized(
+        &mut m,
+        lead.command(None, writer.target(&inputs, None)),
+        stage,
+    );
+    let merged = artifact(2);
+    let checks = match passed(2) {
+        Verdict::Pass { evidence } => evidence,
+        _ => unreachable!(),
+    };
+    let merged_proof = BTreeMap::from([("x".to_string(), checks.clone())]);
+    let absent = || Observation::Candidate {
+        artifact: &merged,
+        inputs: &inputs,
+        checks: &checks,
+        input_checks: &empty_checks,
+    };
+    let verified = || Observation::Candidate {
+        artifact: &merged,
+        inputs: &inputs,
+        checks: &checks,
+        input_checks: &merged_proof,
+    };
+    authorized(
+        &mut m,
+        writer.command(Some(&staged[0].id), absent()),
+        Staged {
+            inputs: inputs.clone(),
+            artifact: merged.clone(),
+        },
+    );
+    let review = RequestIntegrationReview {
+        reviewer: "reviewer".into(),
+        checkout: "two".into(),
+        manifest: reviewer.pin(),
+        artifact: merged.clone(),
+    };
+    let pending = authorized(
+        &mut m,
+        lead.command(None, reviewer.target(&inputs, Some(&merged))),
+        review,
+    );
+    let verdict = ReviewIntegration {
+        artifact: merged.clone(),
+        verdict: passed(2),
+    };
+    let review_id = &pending[0].id;
+    refused(
+        &mut m,
+        reviewer.command(Some(review_id), absent()),
+        verdict.clone(),
+        Error::MissingReceipt,
+    );
+    let old = BTreeMap::from([("x".to_string(), task_proofs.clone())]);
+    let stale = Observation::Candidate {
+        artifact: &merged,
+        inputs: &inputs,
+        checks: &checks,
+        input_checks: &old,
+    };
+    refused(
+        &mut m,
+        reviewer.command(Some(review_id), stale),
+        verdict.clone(),
+        Error::Stale,
+    );
+    authorized(
+        &mut m,
+        reviewer.command(Some(review_id), verified()),
+        verdict,
+    );
+    m = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+    let complete = Complete {
+        artifact: merged.clone(),
+    };
+    refused(
+        &mut m,
+        lead.command(None, absent()),
+        complete.clone(),
+        Error::MissingReceipt,
+    );
+    authorized(&mut m, lead.command(None, verified()), complete);
+    assert_eq!(m.status(), Status::Completed);
+}
