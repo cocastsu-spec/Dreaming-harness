@@ -366,14 +366,11 @@ impl Decisions {
         self.revoked = true;
         self.awaiting.clear();
     }
+    pub(super) fn bound_to(&self, run: &str, generation: u64, pin: &ManifestPin) -> bool {
+        !self.revoked && run == self.run && generation == self.generation && pin == &self.pin
+    }
     fn verify(&self, m: &Manifest, r: &Request, live: &Set<Grant>) -> Result<(), Error> {
-        require(
-            !self.revoked
-                && r.run == self.run
-                && r.generation == self.generation
-                && m.pin == self.pin,
-            Error::Stale,
-        )?;
+        require(self.bound_to(&r.run, r.generation, m.pin()), Error::Stale)?;
         require(
             text(&r.request_id) && digest(&r.action_digest),
             Error::Invalid,

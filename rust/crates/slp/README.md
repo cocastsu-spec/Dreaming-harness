@@ -111,3 +111,32 @@ covering worktree, metadata and refs through admission. If that is unavailable,
 fail closed rather than claiming R1 live ref fencing. Run on a blocking worker
 outside the database transaction. The domain still requires current independent
 verification and per-task check receipts on the integrated candidate.
+
+### D04 narrowly delegated file operations
+
+HeldFile is an optional local broker for **one** already-open, exclusively
+owned regular file with an opaque, unique resource ID. It accepts no pathname,
+directory listing, shell or tool calls. The trusted host must provision the
+descriptor itself, bind an independently resolved actor/run/manifest and grant
+only read or bounded append rights. Decline mixed enforcement manifests rather
+than presenting this as containment for an agent's other tools.
+
+Record each proposal, decision and effect in the trusted owner's outbox before
+dispatch. The host supplies a live grant check and the claimed request, never a
+client approval flag. Under the same serialized lock, revoke on Stop or policy
+change. Recheck the operator decision against the exact target, run, generation,
+pre-append length and payload digest. Consume before I/O. Unknown writes require
+reconciliation; restart drops the descriptor and all approvals. Never auto-open
+a path, auto-replay a write, or log content. The tests exercise private temporary
+files, not access to a real user's data or confinement of a native provider.
+
+### Migration decisions and research pins
+
+The execution model takes selected constraints from these revisions, not their
+runtime owners. No source or daemon from them is vendored here.
+
+- [T3 durable effects](https://github.com/pingdotgg/t3code/blob/81100db245328093f3e045ddfb18a03878124d9c/apps/server/src/orchestration-v2/EffectWorker.ts): claim effects and reconcile cancellation independently of task state.
+- [Orca orchestration scope](https://github.com/stablyai/orca/blob/df3277f6a82e7ddde5250e8f4a9d4e7221f5e97b/src/main/runtime/orchestration/crew/runtime-agent-orchestration-scope.ts): restrict role commands to authenticated actors and current work.
+- [Paseo approval routing](https://github.com/getpaseo/paseo/blob/58adf69a50a2543c698d4bb45f661d30f5ecfd62/packages/server/src/server/agent/permission-response.ts): keep request identity separate from agent identity.
+- [Hermes skills](https://github.com/NousResearch/hermes-agent/blob/fc72336501d5b7db330bf984ef57c306ae43b944/tools/skills_tool.py): listing a skill is not instruction delivery.
+- [Codex approvals](https://github.com/openai/codex/blob/ef5c0178b76343c8727a907f4ea56066b95fc2a7/codex-rs/core/src/tools/approvals.rs) and [Claude Code policy example](https://github.com/anthropics/claude-code/blob/2c55fe5e315d38e9e8c85c6858621949471dbddf/mods/sec-default/hooks/policy/permission-policy-set.ts): do not equate a prompt, policy label or cached permission with a current host grant.
