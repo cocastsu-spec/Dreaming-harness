@@ -42,17 +42,17 @@ cache semantics, frame interval and all failed iterations. Keep raw per-trial
 times, a browser trace, sample count, nearest-rank p50/p95/p99, maximum,
 and over-budget count per metric. Do not merge cold/warm groups.
 
-* Target **10 ms**: navigation start through the first presented, interactive,
+- Target **10 ms**: navigation start through the first presented, interactive,
   authenticated workspace with actual readback and usable composer or mission
   controls. Separate browser-process launch, unauthenticated connect screen,
   cold assets/WASM, warm reopen, and first usable view. A spinner,
   module start or pairing form is not that endpoint.
-* Target **15 ms maximum**: input timestamp to presented state for each
+- Target **15 ms maximum**: input timestamp to presented state for each
   transition (new, search, navigation, panel tabs, dismissal, refresh,
   start, stop). Report handler and DOM times separately; for mutations,
   distinguish pending feedback from final authenticated readback and any
   later provider/domain completion. Record provider latency separately.
-* Browser frame callbacks are proxies, not proof of physical presentation.
+- Browser frame callbacks are proxies, not proof of physical presentation.
   State the measurement boundaries and browser's refresh/scheduling limits.
   Report **TARGET_NOT_MET** if any measured max misses its budget; absence
   of instrumentation is not a pass. Never infer desktop performance from
