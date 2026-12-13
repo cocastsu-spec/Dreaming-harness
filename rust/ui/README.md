@@ -57,3 +57,26 @@ and over-budget count per metric. Do not merge cold/warm groups.
   Report **TARGET_NOT_MET** if any measured max misses its budget; absence
   of instrumentation is not a pass. Never infer desktop performance from
   a headless browser or provider completion from a local HTTP response.
+
+## D02 / D19 / D22 · local planning regression
+
+From the repository root build the UI above and the service from the same
+revision. In a Python environment with Playwright (tested with 1.62.0),
+point the test at a trusted sandbox-capable Chromium executable. The test
+starts the service on an ephemeral loopback port with a fresh temporary
+home, git project, data directory and browser profile, then stops only its
+own processes. Use an output directory that does not exist yet.
+
+```sh
+cargo build --locked --release --manifest-path rust/Cargo.toml -p dreaming-server
+python3 rust/ui/tests/browser.py \
+  --server rust/target/release/dreaming-server --dist rust/ui/dist \
+  --chromium "$CHROMIUM" --revision "$(git rev-parse HEAD)" \
+  --profile release --out rust/ui/artifacts/local-planning
+```
+
+The passing cases prove pairing, panel and keyboard navigation, start,
+planning, stop, responsive layout and persisted readback after restarting.
+They do not prove a native provider ran, a desktop build launched, or the
+performance targets were met. Keep diagnostic paths and screenshots private
+until checked for sensitive project names or paths.
