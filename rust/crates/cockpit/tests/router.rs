@@ -45,7 +45,7 @@ impl Transport for Replay {
 }
 
 fn connection(id: &str) -> Value {
-    json!({"product":"cockpit-tools", "protocolVersion":1, "keyLabel":"private-fixture",
+    json!({"product":"cockpit-tools", "protocolVersion":1, "keyLabel":"private-fixture", "serviceId":"service-a",
            "status":"active", "models":[id], "capabilities":{"usage":true}})
 }
 
@@ -317,4 +317,37 @@ fn reject_malformed_catalog_and_mismatched_scope() {
     let view = router.refresh(115);
     assert_eq!(view.quota.error, Some(Error::Incompatible));
     assert_eq!(view.usage.error, Some(Error::Incompatible));
+}
+
+#[test]
+fn service_replacement_requires_new_grant_even_when_model_ids_match() {
+    let mut transport = Replay::default();
+    transport.pass(ID, 100);
+    let mut replacement = connection(ID);
+    replacement["serviceId"] = json!("service-b");
+    transport.read(Resource::Connection, 200, replacement);
+    let mut router = transport.router();
+    router.refresh(100);
+    let view = router.refresh(160);
+    assert_eq!(view.catalog.error, Some(Error::ServiceChanged));
+    assert!(view.catalog.data.is_none() && view.quota.data.is_none() && view.usage.data.is_none());
+    assert_eq!(
+        router.pin(160, ID, None, &codex()),
+        Err(Error::ServiceChanged)
+    );
+}
+
+#[test]
+fn revoked_usage_not_retained_on_subsequent_model_read_error() {
+    let mut transport = Replay::default();
+    transport.pass(ID, 100);
+    let mut reduced = connection(ID);
+    reduced["capabilities"]["usage"] = json!(false);
+    transport.read(Resource::Connection, 200, reduced);
+    transport.read(Resource::Models, 503, Value::Null);
+    let mut router = transport.router();
+    assert!(router.refresh(100).usage.data.is_some());
+    let view = router.refresh(160);
+    assert!(view.usage.data.is_none());
+    assert_eq!(view.catalog.error, Some(Error::Offline));
 }
