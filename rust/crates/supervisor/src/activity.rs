@@ -49,6 +49,9 @@ impl Watch {
     fn update(&mut self, event: Observation) {
         use Activity::*;
         match event.kind {
+            // A heartbeat advances the source cursor, not the progress clock.
+            // Keep this latch even after the one-shot incident has fired.
+            Active if self.active_since.is_some() => {}
             Active | Progress => {
                 self.active_since = Some(event.at_ms);
                 self.alarm = Some(event.clone());

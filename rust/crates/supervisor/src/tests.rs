@@ -391,3 +391,38 @@ fn private_chat_retains_real_reply_and_bounded_timeline() {
     assert_eq!(panel.history[1].author, Author::Supervisor);
     assert_eq!(panel.pending_cancellation, 0);
 }
+
+#[test]
+fn active_heartbeats_neither_delay_nor_rearm_a_stall_after_restart() {
+    let mut r = init();
+    r.dispatch(&ctx("watch", 1), config(vec![grant(target())]))
+        .unwrap();
+    let active = fact(10, Activity::Active);
+    r.observe(&key(), 2, active.clone()).unwrap();
+    r.observe(&key(), 2, fact(50, Activity::Active)).unwrap();
+    let mut r = reopen(&r);
+    assert_eq!(r.cursor(&key(), 2, &target()), Ok(50));
+    assert!(r.due(&key(), 2, 599).unwrap().is_empty());
+    assert_eq!(r.due(&key(), 2, 601).unwrap(), vec![active]);
+    let mut r = reopen(&r);
+    r.observe(&key(), 2, fact(65, Activity::Active)).unwrap();
+    assert!(r.due(&key(), 2, 1150).unwrap().is_empty());
+
+    // Real progress starts a new clock. Catch-up heartbeats do not reset it.
+    let progress = fact(120, Activity::Progress);
+    r.observe(&key(), 2, progress.clone()).unwrap();
+    r.observe(&key(), 2, fact(165, Activity::Active)).unwrap();
+    assert!(r.due(&key(), 2, 1699).unwrap().is_empty());
+    assert_eq!(r.due(&key(), 2, 1700).unwrap(), vec![progress]);
+    r.observe(&key(), 2, fact(180, Activity::WaitingForHuman))
+        .unwrap();
+    let resumed = fact(190, Activity::Active);
+    r.observe(&key(), 2, resumed.clone()).unwrap();
+    assert_eq!(r.due(&key(), 2, 2400).unwrap(), vec![resumed]);
+
+    r.observe(&key(), 2, fact(250, Activity::Progress)).unwrap();
+    r.dispatch(&ctx("off", 2), disable()).unwrap();
+    r.dispatch(&ctx("on", 3), enable()).unwrap();
+    assert_eq!(r.cursor(&key(), 4, &target()), Ok(250));
+    assert!(r.due(&key(), 4, 3000).unwrap().is_empty());
+}
