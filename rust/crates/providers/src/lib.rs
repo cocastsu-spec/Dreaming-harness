@@ -1,0 +1,60 @@
+//! Protocol translations and state transitions, not a second process supervisor.
+//!
+//! The host persists state + intent together, then claims and sends outside the
+//! transaction. Grants and permits below are assembled from server-owned state,
+//! never deserialized from a peer. A queue receipt is not a provider receipt.
+mod mailbox;
+mod protocol;
+mod session;
+pub use mailbox::*;
+pub use protocol::*;
+pub use session::*;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Codex,
+    Claude,
+}
+
+/// Native identifiers are provider-local and opaque (including literal "%3A").
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Binding {
+    pub provider: Provider,
+    pub instance_id: String,
+    pub session_id: String,
+    pub thread_id: String,
+}
+
+fn valid(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
+}
+
+impl Binding {
+    fn valid(&self) -> bool {
+        [&self.instance_id, &self.session_id, &self.thread_id]
+            .into_iter()
+            .all(|v| valid(v))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderError {
+    Invalid,
+    Unsupported,
+    Denied,
+    Stale,
+    DuplicateConflict,
+    Backpressure,
+    OutOfOrder,
+    Unknown,
+}
+
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "provider: {self:?}")
+    }
+}
+impl std::error::Error for ProviderError {}
