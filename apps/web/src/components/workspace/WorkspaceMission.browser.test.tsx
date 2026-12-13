@@ -27,7 +27,7 @@ import {
 import { useEnvironmentShellHasSnapshot, useEnvironmentShellStatus } from "../../state/shell";
 import { useEnvironmentScope } from "../../state/session";
 import { MissionDetails } from "./MissionDetails";
-import { MissionOperator } from "./MissionOperator";
+import { MissionOperator, type PendingOperatorCommand } from "./MissionOperator";
 import { WorkspaceOverviewPage } from "./WorkspaceOverviewPage";
 import {
   commitWorkspaceMission,
@@ -2228,3 +2228,91 @@ it("offers a scoped Stop in STOPPING only if the current recovery allows it", as
   await expect.element(screen.getByText(/server declined this action/)).toBeVisible();
   await expect.element(screen.getByText(/Recorded by the server/)).not.toBeInTheDocument();
 });
+
+it.each([
+  { start: "RUNNING", afterReconnect: "STOPPING", wrongFence: 2, expectedFence: 3 },
+  { start: "STOPPING", afterReconnect: "STOPPED", wrongFence: 3, expectedFence: 2 },
+] as const)(
+  "keeps the original $start Stop fence on replay after reconnect",
+  async ({ start, afterReconnect, wrongFence, expectedFence }) => {
+    const missionId = "mission-scoped-stop";
+    const snapshot = draftFixture(missionId);
+    const retries = { current: new Map<string, PendingOperatorCommand>() };
+    const panel = (status: "RUNNING" | "STOPPING" | "STOPPED", connection: string) => (
+      <MissionOperator
+        key={connection}
+        environmentId={local}
+        principalId={principalId}
+        connection={connection}
+        view="Overview"
+        canWrite
+        retries={retries}
+        refresh={() => {}}
+        snapshot={{
+          ...snapshot,
+          mission: {
+            ...snapshot.mission,
+            status,
+            generation: connection === "initial" ? 2 : expectedFence,
+            version: connection === "initial" ? 4 : 5,
+          },
+          recovery:
+            status === "STOPPING"
+              ? {
+                  recoveryRef: "recovery:current",
+                  reason: "Worker still draining",
+                  allowedActions: ["stop"],
+                }
+              : null,
+        }}
+      />
+    );
+    const reply = (generation: number): SlpOperationReceipt => ({
+      schemaVersion: 1,
+      projectId,
+      missionId,
+      action: "slp.mission.stop",
+      operationId: "operation:stop",
+      generation,
+      version: 5,
+      eventSequence: 6,
+      intentIds: [],
+      actor: {
+        actorId: principalId,
+        role: "Human",
+        taskId: null,
+        attemptId: null,
+        threadId: null,
+        providerInstanceId: null,
+        providerSessionId: null,
+      },
+    });
+    vi.mocked(commitWorkspaceMission)
+      .mockResolvedValueOnce({ status: "ok", value: reply(wrongFence) })
+      .mockResolvedValueOnce({ status: "ok", value: reply(wrongFence) })
+      .mockResolvedValueOnce({ status: "ok", value: reply(expectedFence) });
+    await using screen = await render(panel(start, "initial"));
+    await screen.getByRole("button", { name: "Stop Mission", exact: true }).click();
+    await screen.getByRole("button", { name: "Confirm Mission Stop", exact: true }).click();
+    const retry = screen.getByRole("button", { name: "Retry slp.mission.stop" });
+    const confirmed = screen.getByText(/Recorded by the server/);
+    await expect.element(retry).toBeVisible();
+    await expect.element(confirmed).not.toBeInTheDocument();
+    await screen.rerender(panel(afterReconnect, "reconnected"));
+    await retry.click();
+    await expect.element(screen.getByText(/receipt is unconfirmed/)).toBeVisible();
+    await expect.element(confirmed).not.toBeInTheDocument();
+    await retry.click();
+    await expect.element(confirmed).toHaveTextContent("Recorded by the server · operation:stop");
+    await expect.element(retry).not.toBeInTheDocument();
+    const calls = vi.mocked(commitWorkspaceMission).mock.calls;
+    expect(calls.map(([, input]) => input.connection)).toEqual([
+      "initial",
+      "reconnected",
+      "reconnected",
+    ]);
+    expect(calls[0]?.[1].command).toMatchObject({ expectedVersion: 4, target: { generation: 2 } });
+    expect(calls[1]?.[1].command).toEqual(calls[0]?.[1].command);
+    expect(calls[2]?.[1].command).toEqual(calls[0]?.[1].command);
+  },
+);

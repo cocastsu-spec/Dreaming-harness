@@ -97,6 +97,11 @@ function ParticipantRow({
   );
 }
 
+export interface PendingOperatorCommand {
+  readonly command: OperatorCommand;
+  readonly expectedReceiptGeneration: number;
+}
+
 export function MissionOperator({
   snapshot,
   environmentId,
@@ -113,7 +118,7 @@ export function MissionOperator({
   connection: string;
   view: MissionView;
   canWrite: boolean;
-  retries: RefObject<Map<string, OperatorCommand>>;
+  retries: RefObject<Map<string, PendingOperatorCommand>>;
   refresh: () => void;
 }) {
   const gt = useGT();
@@ -141,7 +146,12 @@ export function MissionOperator({
     canWrite &&
     !terminal &&
     (recovery ? recovery.allowedActions.includes("stop") : mission.status !== "STOPPING");
-  const stopConfirmation = JSON.stringify([generation, version, recovery?.recoveryRef]);
+  const stopConfirmation = JSON.stringify([
+    generation,
+    version,
+    mission.status,
+    recovery?.recoveryRef,
+  ]);
   const currentTask = snapshot.tasks.find((item) => item.taskId === task);
   const missionTarget = { projectId, missionId, generation, taskId: null, attemptId: null };
   const target = currentTask
@@ -151,7 +161,8 @@ export function MissionOperator({
   const getKey = (action: OperatorCommand["action"], targetGeneration = generation) =>
     JSON.stringify([principalId, projectId, missionId, targetGeneration, action]);
   const unconfirmed = [...retries.current.values()].filter(
-    (command) => command.target.missionId === missionId && command.target.projectId === projectId,
+    ({ command }) =>
+      command.target.missionId === missionId && command.target.projectId === projectId,
   );
   function envelope() {
     return {
@@ -166,8 +177,16 @@ export function MissionOperator({
     const key = getKey(command.action, command.target.generation);
     if (!canWrite || active.current.has(key)) return;
     const previous = retries.current.get(key);
-    if (previous && previous.operationKey !== command.operationKey) return;
-    retries.current.set(key, command);
+    if (previous && previous.command.operationKey !== command.operationKey) return;
+    // A recovery Stop uses the fence already installed by the original Stop.
+    const pending = previous ?? {
+      command,
+      expectedReceiptGeneration:
+        command.action === "slp.mission.stop" && mission.status !== "STOPPING"
+          ? command.target.generation + 1
+          : command.target.generation,
+    };
+    retries.current.set(key, pending);
     const controller = new AbortController();
     active.current.set(key, controller);
     setSending(new Set(active.current.keys()));
@@ -186,8 +205,7 @@ export function MissionOperator({
       result.value.missionId === missionId &&
       result.value.action === command.action &&
       result.value.version === command.expectedVersion + 1 &&
-      result.value.generation ===
-        command.target.generation + (command.action === "slp.mission.stop" ? 1 : 0) &&
+      result.value.generation === pending.expectedReceiptGeneration &&
       result.value.actor?.role === "Human" &&
       result.value.actor.actorId === principalId &&
       result.value.actor.taskId === command.target.taskId &&
@@ -563,8 +581,10 @@ export function MissionOperator({
       {!!unconfirmed.length && canWrite && (
         <div className="grid gap-2">
           {unconfirmed
-            .filter((command) => !sending.has(getKey(command.action, command.target.generation)))
-            .map((command) => (
+            .filter(
+              ({ command }) => !sending.has(getKey(command.action, command.target.generation)),
+            )
+            .map(({ command }) => (
               <div key={command.operationKey}>
                 <Button variant="outline" type="button" onClick={() => void submit(command)}>
                   {gt("Retry {action}", { action: command.action })}

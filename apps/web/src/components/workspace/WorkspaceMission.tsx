@@ -33,13 +33,12 @@ import { MissionPicker } from "./MissionPicker";
 import { MissionPrompts } from "./MissionPrompts";
 import type { PendingTaskWrite } from "./TaskPlanning";
 import { ParticipantReview } from "./ParticipantReview";
-import { MissionOperator } from "./MissionOperator";
+import { MissionOperator, type PendingOperatorCommand } from "./MissionOperator";
 import { ProjectProfile } from "./ProjectProfile";
 import {
   commitWorkspaceMission,
   type MissionCreateCommand,
   type MissionResult,
-  type OperatorCommand,
   type TaskStopCommand,
   readWorkspaceMission,
   readWorkspaceMissionIdentity,
@@ -271,7 +270,7 @@ function MissionProjectPanel({
   );
   const [profileId, setProfileId] = useState("");
   const requestedProfile = profiles.find((provider) => provider.instanceId === profileId);
-  const operatorRetries = useRef(new Map<string, OperatorCommand>());
+  const operatorRetries = useRef(new Map<string, PendingOperatorCommand>());
   const promptRetries = useRef(new Map<string, SlpPromptUpdate>());
   const [editorPrincipal, setEditorPrincipal] = useState<string | null>(null);
   const [attempt, setAttempt] = useState<MissionAttempt | null>(null);
