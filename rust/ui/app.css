@@ -545,3 +545,76 @@ dialog input {
   max-width: 100%;
   border: 1px solid var(--line);
 }
+
+#profile-editor {
+  inset: 0;
+  padding: 0 20px 20px;
+  width: min(36rem, calc(100% - 24px));
+  max-height: 88dvh;
+  box-shadow: 0 12px 48px #0004;
+}
+#profile-editor::backdrop {
+  background: #0006;
+}
+#profile-editor > .title {
+  position: sticky;
+  top: 0;
+  background: var(--card);
+  padding-block: 12px;
+  z-index: 1;
+}
+#profile-editor form,
+#profile-editor fieldset {
+  gap: 12px;
+}
+#profile-editor label {
+  display: block;
+  font-size: 13px;
+}
+#profile-editor :is(input, textarea, select) {
+  margin-top: 4px;
+}
+#profile-editor input[type="checkbox"] {
+  width: auto;
+}
+#profile-editor select {
+  width: 100%;
+  max-width: 100%;
+  border: 1px solid var(--line);
+}
+#profile-editor fieldset {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.profile-grid {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
+}
+.profile-grid label,
+#profile-editor fieldset label {
+  min-width: 0;
+}
+.profile-actions {
+  display: flex;
+  flex-wrap: wrap;
+}
+.profile-actions button {
+  font-size: 12px;
+  padding-inline: 7px;
+}
+#editor-notice {
+  color: var(--warning);
+}
+.detail article .title strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.detail article .title button,
+.detail article .title small {
+  flex-shrink: 0;
+  white-space: nowrap;
+}

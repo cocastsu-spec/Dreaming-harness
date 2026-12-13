@@ -84,15 +84,25 @@ fn track(s: &Session) -> Html {
         }
     }
 }
-fn profiles(w: &Workspace) -> Html {
+fn profiles(s: &Session, w: &Workspace) -> Html {
     html! {
-        h2 { "Agent profiles" }
+        div.title {
+            h2 { "Agent profiles" }
+            @if s.allowed("profile.create") {button data-action="profile.create" { "+ New profile" }}
+        }
         @if w.profiles.is_empty() { p { "No configured profiles." } }
         @for p in &w.profiles {
             article {
                 div.title { strong { (p.name) } small { "v" (p.version) } }
                 p { (p.role) " · " (p.provider) " · " (p.model) }
                 code { (p.permission_mode) }
+                div.profile-actions {
+                    @for (name,label) in [("profile.edit","Edit"),("profile.duplicate","Duplicate"),("profile.archive","Archive")] {
+                        @if s.allowed(name) && (name!="profile.edit" || s.allowed("profile.detail")) {
+                            button data-action=(name) data-id=(p.id) { (label) }
+                        }
+                    }
+                }
             }
         }
         p.meta { "Current runs keep their launch configuration. Your selection applies to a new mission only." }
@@ -242,7 +252,7 @@ fn panel(s: &Session, w: &Workspace) -> Html {
         div.detail {
             @match s.panel {
                 Panel::Tasks => { (track(s)) }
-                Panel::Profiles => { (profiles(w)) }
+                Panel::Profiles => { (profiles(s,w)) }
                 Panel::Supervisor => { (supervisor(s,w)) }
                 Panel::Router => { (router(w)) }
             }

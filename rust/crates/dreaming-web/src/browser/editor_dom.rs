@@ -1,0 +1,214 @@
+//! Keep owner-edit data scoped to the open native dialog only.
+use super::*;
+use crate::editor;
+use web_sys::HtmlDialogElement;
+
+fn field(root: &Element, selector: &str) -> Option<Element> {
+    root.query_selector(selector).ok().flatten()
+}
+fn value(root: &Element, selector: &str) -> Option<String> {
+    let input = field(root, selector)?;
+    if let Some(x) = input.dyn_ref::<HtmlInputElement>() {
+        return Some(x.value());
+    }
+    if let Some(x) = input.dyn_ref::<HtmlTextAreaElement>() {
+        return Some(x.value());
+    }
+    input.dyn_ref::<HtmlSelectElement>().map(|x| x.value())
+}
+fn checked(root: &Element, selector: &str) -> Option<bool> {
+    Some(
+        field(root, selector)?
+            .dyn_into::<HtmlInputElement>()
+            .ok()?
+            .checked(),
+    )
+}
+fn entries(root: &Element, permission: bool) -> Option<Vec<Value>> {
+    let mut child = field(
+        root,
+        if permission {
+            "#grant-items"
+        } else {
+            "#skill-items"
+        },
+    )?
+    .first_element_child();
+    let mut entries = Vec::new();
+    while let Some(row) = child {
+        let entry = if permission {
+            json!({"resource":value(&row,"[data-field=resource]")?,"capability":value(&row,"[data-field=grant-type]")?})
+        } else {
+            json!({"id":value(&row,"[data-field=id]")?,"version":value(&row,"[data-field=version]")?,
+                "digest":value(&row,"[data-field=digest]")?,"required":checked(&row,"[data-field=required]")?})
+        };
+        entries.push(entry);
+        child = row.next_element_sibling();
+    }
+    Some(entries)
+}
+
+fn collect(action: &str) -> Option<(String, Value)> {
+    let root = element("profile-editor")?;
+    let id = if action == "profile.create" {
+        value(&root, "#new-id")?
+    } else {
+        field(&root, "form")?.get_attribute("data-id")?
+    };
+    let mut body = json!({});
+    if action != "profile.archive" {
+        body["name"] = json!(value(&root, "#profile-name")?);
+    }
+    if action == "profile.duplicate" {
+        body["destination"] = json!(value(&root, "#new-id")?);
+    }
+    if matches!(action, "profile.create" | "profile.edit") {
+        let reasoning = value(&root, "#reasoning")?;
+        body["profile"] = json!({
+            "role":value(&root,"[data-field=profile-role]")?,
+            "mode":value(&root,"[data-field=profile-mode]")?,
+            "provider_instance":value(&root,"#provider_instance")?,
+            "runtime":value(&root,"#runtime")?,
+            "model":value(&root,"#model")?,
+            "reasoning":(!reasoning.is_empty()).then_some(reasoning),
+            "environment":value(&root,"#environment")?,
+            "worktree":value(&root,"#worktree")?,
+            "system_prompt":value(&root,"#profile-prompt")?,
+            "supervisor_default":checked(&root,"#profile-supervises")?,
+            "grants":entries(&root,true)?,
+            "skills":entries(&root,false)?
+        });
+    }
+    Some((id, body))
+}
+
+pub(super) fn save(action: &str) {
+    if BUSY.get() {
+        return;
+    }
+    let Some((id, fields)) = collect(action) else {
+        return;
+    };
+    let Ok(crypto) = web_sys::window().unwrap_throw().crypto() else {
+        return;
+    };
+    let command =
+        SESSION.with_borrow(|s| s.profile_command(crypto.random_uuid(), action, &id, fields));
+    match command {
+        Ok(c) => submit(
+            action.into(),
+            Some(serde_json::to_string(&c).unwrap_throw()),
+        ),
+        Err(e) => report(e),
+    }
+}
+pub(super) fn report(message: &str) {
+    if let Some(el) = element("editor-notice") {
+        el.set_text_content(Some(message));
+    }
+}
+pub(super) fn close() {
+    if let Some(dialog) = element("profile-editor") {
+        dialog.remove();
+    }
+}
+pub(super) fn show(action: &str, row: &ProfileRow, details: &Value) {
+    close();
+    let markup = editor::dialog(action, row, details).into_string();
+    if let Some(root) = element("app") {
+        let _ = root.insert_adjacent_html("beforeend", &markup);
+        if let Some(el) =
+            element("profile-editor").and_then(|e| e.dyn_into::<HtmlDialogElement>().ok())
+        {
+            let _ = el.show_modal();
+        }
+    }
+}
+
+pub(super) fn open(action: &str, id: &str) {
+    if BUSY.get() {
+        return;
+    }
+    if !SESSION.with_borrow(|s| s.allowed(action)) {
+        return;
+    }
+    if action == "profile.create" {
+        return show(
+            action,
+            &ProfileRow::default(),
+            &json!({"role":"lead","provider_instance":"local",
+            "model":"unavailable","runtime":"planning","mode":"supervised","environment":"project","worktree":"none"}),
+        );
+    }
+    let Some(row) = SESSION.with_borrow(|s| {
+        s.data
+            .as_ref()?
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+    }) else {
+        return;
+    };
+    if action != "profile.edit" {
+        return show(action, &row, &Value::Null);
+    }
+    let Ok(query) = SESSION.with_borrow(|s| s.profile_query(id)) else {
+        return;
+    };
+    BUSY.set(true);
+    if let Some(el) = element("busy") {
+        el.set_text_content(Some("Reading profile…"));
+    }
+    let seq = SEQUENCE.get().wrapping_add(1);
+    SEQUENCE.set(seq);
+    spawn_local(async move {
+        let result = details(&query).await;
+        if seq != SEQUENCE.get() {
+            return;
+        }
+        BUSY.set(false);
+        if let Some(el) = element("busy") {
+            el.set_text_content(None);
+        }
+        match result {
+            Ok(p)
+                if SESSION.with_borrow(|s| {
+                    s.inspect
+                        && s.panel == Panel::Profiles
+                        && s.profile_query(&row.id).as_ref() == Ok(&query)
+                }) =>
+            {
+                show("profile.edit", &row, &p)
+            }
+            Ok(_) => {}
+            Err(status) => {
+                SESSION.with_borrow_mut(|s| {
+                    if matches!(status, 401 | 403) {
+                        s.deny_access("refresh", status)
+                    } else {
+                        s.notice = Some(
+                            "Could not open the current profile. Refresh and try again.".into(),
+                        );
+                    }
+                });
+                draw();
+            }
+        }
+    });
+}
+
+async fn details(query: &Value) -> Result<Value, u16> {
+    let r = fetch("/api/v1/profile-detail", Some(query.to_string()))
+        .await
+        .map_err(|_| 0_u16)?;
+    if !r.ok() {
+        return Err(r.status());
+    }
+    let body = JsFuture::from(r.text().map_err(|_| 0_u16)?)
+        .await
+        .map_err(|_| 0_u16)?
+        .as_string()
+        .ok_or(0_u16)?;
+    serde_json::from_str(&body).map_err(|_| 0_u16)
+}

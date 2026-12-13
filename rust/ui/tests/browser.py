@@ -79,6 +79,51 @@ def connect(page, origin, code):
         raise AssertionError("Pairing did not result in a visible workspace") from None
 
 
+def profiles(page):
+    panel = page.locator("aside")
+    modal = page.locator("#profile-editor")
+    primary = modal.locator('button[type="submit"]')
+    panel.get_by_role("button", name="+ New profile").click()
+    modal.locator("#new-id").fill("qa-engineer")
+    modal.locator("#profile-name").fill("QA Engineer β")
+    modal.locator("[data-field=profile-role]").select_option("engineer")
+    modal.locator("#profile-prompt").fill("Plan only. Review <safe>.")
+    modal.locator("[data-field=profile-mode]").select_option("ask")
+    modal.locator('[data-action="add-grant"]').click()
+    modal.locator('[data-field="resource"]').fill("project-brief")
+    modal.locator('[data-action="add-skill"]').click()
+    modal.locator('[data-field="id"]').fill("review")
+    modal.locator('[data-field="version"]').fill("1.0")
+    modal.locator('[data-field="digest"]').fill("sha256:" + "1" * 64)
+    modal.locator('[data-field="required"]').check()
+    primary.click()
+    row = panel.locator("article").filter(has_text="QA Engineer β")
+    expect(row).to_contain_text("v1")
+    expect(page.locator("#lead")).not_to_contain_text("QA Engineer")
+    row.get_by_text("Edit", exact=True).click()
+    expect(modal.locator("#profile-prompt")).to_have_value("Plan only. Review <safe>.")
+    expect(modal.locator("[data-field=resource]")).to_have_value("project-brief")
+    expect(modal.locator("[data-field=required]")).to_be_checked()
+    modal.locator("#profile-prompt").fill("Updated instructions β")
+    modal.get_by_text("Remove permission", exact=True).click()
+    primary.click()
+    expect(row).to_contain_text("v2")
+    row.get_by_text("Duplicate", exact=True).click()
+    modal.locator("#new-id").fill("qa-copy")
+    modal.locator("#profile-name").fill("QA Copy")
+    primary.click()
+    copy = panel.locator("article").filter(has_text="QA Copy")
+    expect(copy).to_contain_text("v1")
+    copy.get_by_text("Archive", exact=True).click()
+    primary.click()
+    expect(copy).to_have_count(0)
+    row.get_by_text("Edit", exact=True).click()
+    expect(modal.locator("#profile-prompt")).to_have_value("Updated instructions β")
+    expect(modal.locator("[data-field=resource]")).to_have_count(0)
+    page.keyboard.press("Escape")
+    expect(modal).to_have_count(0)
+
+
 def check(args, browser, root):
     context = browser.new_context(viewport={"width": 1440, "height": 900},
                                   color_scheme="dark", reduced_motion="reduce")
@@ -104,6 +149,13 @@ def check(args, browser, root):
             page.locator("#objective").evaluate("(el) => {window.originalComposer = el; el.setSelectionRange(2,5)}")
         page.locator('nav [data-action="profiles"]').click()
         expect(page.locator("aside article")).not_to_have_count(0)
+        if args.profiles:
+            profiles(page)
+            # A server mutation correctly replaced the old workspace. Test only
+            # the local transitions that follow this new authoritative snapshot.
+            if args.incremental:
+                page.locator("#objective").evaluate("(el) => {window.originalComposer = el; el.setSelectionRange(2,5)}")
+            steps.append("real profile create/read/edit/duplicate/archive; scoped permissions and pinned skill fields")
         page.locator('aside [data-action="router"]').click()
         expect(page.locator("aside h2")).to_have_text("Cockpit")
         page.locator('aside [data-action="supervisor"]').click()
@@ -129,6 +181,13 @@ def check(args, browser, root):
             page.get_by_role("button", name="Turn on").click()
             expect(pane).to_contain_text("Enabled")
             page.screenshot(path=args.out / "advisory.png")
+            if args.profiles:
+                for width,height in ((390,844),(1440,900)):
+                    page.set_viewport_size({"width":width,"height":height})
+                    toggle=page.get_by_role("button", name="Turn off")
+                    assert toggle.evaluate("(el) => el.offsetHeight <= 40 && el.scrollWidth <= el.clientWidth")
+                    if width==390:
+                        page.screenshot(path=args.out / "advisory-narrow.png")
             steps.append("primary chat: attach → disable → re-enable; no mission or fabricated messages")
         page.locator('aside [data-action="inspect"]').click()
         expect(page.locator("#objective")).to_have_value(objective)
@@ -167,6 +226,17 @@ def check(args, browser, root):
         expect(page.locator("main .status").first).to_have_text("stopped")
         steps.append("fresh browser session and service restart retain stopped mission")
         page.screenshot(path=args.out / "restart.png")
+        if args.profiles:
+            page.locator('nav [data-action="profiles"]').click()
+            row = page.locator("aside article").filter(has_text="QA Engineer β")
+            expect(row).to_contain_text("v2")
+            row.get_by_text("Edit", exact=True).click()
+            expect(page.locator("#profile-prompt")).to_have_value("Updated instructions β")
+            expect(page.locator("#skill-items [data-field=id]")).to_have_value("review")
+            expect(page.locator("#grant-items fieldset")).to_have_count(0)
+            page.screenshot(path=args.out / "profile-editor.png")
+            page.keyboard.press("Escape")
+            steps.append("restart restores edited owner profile, exact skill and narrowed grants")
         if args.advisor:
             page.locator('header [data-action="supervisor"]').click()
             expect(page.locator("aside article")).to_contain_text("Enabled")
@@ -181,6 +251,7 @@ def options():
     parser = argparse.ArgumentParser()
     for key in ("server", "dist", "chromium", "out"):
         parser.add_argument("--" + key, type=lambda s: Path(s).resolve(), required=True)
+    parser.add_argument("--profiles", action="store_true", help="Require authenticated profile editor")
     parser.add_argument("--incremental", action="store_true", help="Require inspector-only DOM updates")
     parser.add_argument("--advisor", action="store_true", help="Require a local Supervisor control surface")
     parser.add_argument("--revision", required=True)
