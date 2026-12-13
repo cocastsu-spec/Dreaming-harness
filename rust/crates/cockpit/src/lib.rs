@@ -6,7 +6,9 @@ use std::num::NonZeroU64;
 
 #[cfg(feature = "https")]
 pub mod https;
+mod view;
 mod wire;
+pub use view::{ActiveModel, ReadGrant, RouterView, ViewStatus};
 
 /// Opaque handle from the server's credential store. Never serialized to clients.
 #[derive(Clone, Copy, PartialEq, Eq)]

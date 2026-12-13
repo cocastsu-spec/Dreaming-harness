@@ -351,3 +351,167 @@ fn revoked_usage_not_retained_on_subsequent_model_read_error() {
     assert!(view.usage.data.is_none());
     assert_eq!(view.catalog.error, Some(Error::Offline));
 }
+
+fn read_grant() -> ReadGrant<'static> {
+    ReadGrant {
+        owner_id: "owner-private",
+        project_id: "project-private",
+        instance_id: "instance-a",
+        slot: SLOT,
+        expires_at: 1000,
+    }
+}
+
+fn active(pin: &Pin) -> ActiveModel<'_> {
+    ActiveModel {
+        owner_id: "owner-private",
+        project_id: "project-private",
+        slot: SLOT,
+        pin,
+    }
+}
+
+fn read_view(r: &Router<Replay>, at: u64, pin: Option<&Pin>) -> Value {
+    let view = RouterView::for_actor(
+        "owner-private",
+        "project-private",
+        &read_grant(),
+        r,
+        pin.map(active),
+        at,
+    )
+    .unwrap();
+    let wire = serde_json::to_string(&view).unwrap();
+    assert!(!wire.contains("private") && !wire.contains("slot") && !wire.contains("service-a"));
+    serde_json::from_str(&wire).unwrap()
+}
+
+#[test]
+fn unconfigured_and_unobserved_are_not_live_or_zero_usage() {
+    assert_eq!(
+        serde_json::to_value(RouterView::unconfigured()).unwrap(),
+        json!({
+            "schemaVersion":1, "source":"cockpit-tools", "status":"unconfigured", "pin":null
+        })
+    );
+    let pending = read_view(&Replay::default().router(), 0, None);
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["instanceId"], "instance-a");
+    for key in ["catalog", "quota", "usage"] {
+        assert!(pending[key]["data"].is_null() && pending[key]["observedAt"].is_null());
+    }
+}
+
+#[test]
+fn workspace_requires_current_owner_project_router_and_slot_even_for_active_pins() {
+    let mut transport = Replay::default();
+    transport.pass(ID, 100);
+    let mut r = transport.router();
+    r.refresh(100);
+    let pin = r.pin(100, ID, None, &codex()).unwrap();
+    let other_slot = CredentialSlot(NonZeroU64::new(2).unwrap());
+    for grant in [
+        ReadGrant {
+            owner_id: "other",
+            ..read_grant()
+        },
+        ReadGrant {
+            project_id: "other",
+            ..read_grant()
+        },
+        ReadGrant {
+            instance_id: "other",
+            ..read_grant()
+        },
+        ReadGrant {
+            slot: other_slot,
+            ..read_grant()
+        },
+        ReadGrant {
+            expires_at: 100,
+            ..read_grant()
+        },
+    ] {
+        assert!(matches!(
+            RouterView::for_actor(
+                "owner-private",
+                "project-private",
+                &grant,
+                &r,
+                Some(active(&pin)),
+                100
+            ),
+            Err(Error::Forbidden)
+        ));
+    }
+    let foreign = Pin {
+        instance_id: "other".into(),
+        ..pin.clone()
+    };
+    for run in [
+        ActiveModel {
+            owner_id: "other",
+            ..active(&pin)
+        },
+        ActiveModel {
+            project_id: "other",
+            ..active(&pin)
+        },
+        ActiveModel {
+            slot: other_slot,
+            ..active(&pin)
+        },
+        active(&foreign),
+    ] {
+        assert!(matches!(
+            RouterView::for_actor(
+                "owner-private",
+                "project-private",
+                &read_grant(),
+                &r,
+                Some(run),
+                100
+            ),
+            Err(Error::Forbidden)
+        ));
+    }
+}
+
+#[test]
+fn workspace_preserves_the_run_not_the_latest_model_and_suppresses_denied_data() {
+    let mut transport = Replay::default();
+    transport.pass(ID, 100);
+    transport.catalog("new");
+    transport.read(Resource::Quota, 404, Value::Null);
+    transport.read(Resource::WeeklyUsage, 200, usage(160));
+    transport.read(Resource::Connection, 503, Value::Null);
+    transport.read(Resource::Connection, 401, Value::Null);
+    let mut router = transport.router();
+    router.refresh(100);
+    let pin = router.pin(100, ID, Some("high"), &codex()).unwrap();
+    let view = read_view(&router, 100, Some(&pin));
+    assert_eq!(view["status"], "available");
+    assert_eq!(
+        view["quota"]["data"]["weekly"]["remainingBasisPoints"],
+        7500
+    );
+    assert_eq!(view["usage"]["data"]["updatedAtMs"], 100_000);
+    assert_eq!(read_view(&router, 160, Some(&pin))["status"], "stale");
+    router.refresh(160);
+    let partial = read_view(&router, 160, Some(&pin));
+    assert_eq!(partial["status"], "partial");
+    assert_eq!(partial["catalog"]["data"][0]["id"], "new");
+    assert_eq!(partial["pin"]["requested"], ID);
+    assert_eq!(partial["pin"]["effective"], ID);
+    assert_eq!(partial["pin"]["execution"], "native_codex");
+    router.refresh(220);
+    let offline = read_view(&router, 220, Some(&pin));
+    assert_eq!(offline["status"], "offline");
+    assert_eq!(offline["pin"]["effective"], ID);
+    assert_eq!(offline["catalog"]["stale"], true);
+    router.refresh(235);
+    let expired = read_view(&router, 235, Some(&pin));
+    assert_eq!(expired["status"], "authorization_required");
+    assert!(expired["pin"].is_null() && expired["catalog"]["data"].is_null());
+    assert!(expired["quota"]["data"].is_null() && expired["usage"]["data"].is_null());
+}
