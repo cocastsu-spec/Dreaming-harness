@@ -1,6 +1,7 @@
 //! Single-owner SQLite authority. No provider or filesystem work inside a mutation.
 //! A claim is durable *before* launch and is never automatically retried after
 //! a crash. All process handoffs must run through the same serialized owner.
+pub mod archive;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
