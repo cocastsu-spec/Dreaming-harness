@@ -328,7 +328,8 @@ pub fn page(s: &Session) -> Html {
                                 button.primary disabled[!s.allowed("start")||s.current_profile().is_none()] { "Start mission ↑" }
                             }
                         }
-                        @if !s.allowed("start") { small { "Starting a mission is unavailable on this server." } }
+                        @if s.current_profile().is_none() { small { "Create or restore a Lead in Profiles to start a mission." } }
+                        @else if !s.allowed("start") { small { "Starting a mission is unavailable on this server." } }
                     }
                     p #busy role="status" aria-live="polite" {}
                 }

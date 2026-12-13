@@ -69,7 +69,7 @@ pub fn dialog(action: &str, row: &ProfileRow, p: &Value) -> Html {
                 @if create || edit {
                     label { "Role" (choice("profile-role",&["lead","engineer","reviewer","supervisor"],text(&p["role"]))) }
                     label { "System instructions"
-                        textarea #profile-prompt rows="4" required maxlength="4000" { (text(&p["system_prompt"])) }
+                        textarea #profile-prompt rows="4" required maxlength="4000" { "\n" (text(&p["system_prompt"])) }
                     }
                     p.meta { "Configure a profile, not a credential. Saving a model does not enable a provider." }
                     div.profile-grid {

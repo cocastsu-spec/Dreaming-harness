@@ -77,7 +77,12 @@ impl Session {
         self.profile = self
             .profile
             .take()
-            .filter(|id| snapshot.profiles.iter().any(|row| row.id == *id))
+            .filter(|id| {
+                snapshot
+                    .profiles
+                    .iter()
+                    .any(|row| row.id == *id && row.role.eq_ignore_ascii_case("lead"))
+            })
             .or_else(|| {
                 snapshot
                     .profiles
@@ -103,7 +108,7 @@ impl Session {
             .as_ref()?
             .profiles
             .iter()
-            .find(|profile| &profile.id == id)
+            .find(|profile| &profile.id == id && profile.role.eq_ignore_ascii_case("lead"))
     }
 
     pub fn supervisor_profiles(&self) -> impl Iterator<Item = &ProfileRow> {
@@ -448,5 +453,31 @@ mod tests {
         ] {
             assert!(html.contains(label));
         }
+    }
+    #[test]
+    fn changed_lead_role_reselects_an_authorized_alternative_or_disables_start() {
+        let mut s = state();
+        let mut w = s.data.clone().unwrap();
+        w.profiles[0].role = "engineer".into();
+        w.profiles.push(ProfileRow {
+            id: "fallback".into(),
+            role: "lead".into(),
+            version: 3,
+            ..Default::default()
+        });
+        w.revision += 1;
+        assert!(s.receive(w.clone()));
+        assert_eq!(s.profile.as_deref(), Some("fallback"));
+        let c = s.command("test".into(), "start", "Plan").unwrap();
+        assert_eq!(c.payload["profileId"], "fallback");
+        assert_eq!(c.payload["profileVersion"], 3);
+        w.profiles[1].role = "reviewer".into();
+        w.revision += 1;
+        assert!(s.receive(w));
+        s.selected = None;
+        assert!(s.profile.is_none());
+        assert!(s.render().contains("No Lead profile"));
+        assert!(s.render().contains(r#"<button class="primary" disabled"#));
+        assert!(s.command("test".into(), "start", "Plan").is_err());
     }
 }

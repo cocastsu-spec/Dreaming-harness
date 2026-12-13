@@ -376,6 +376,14 @@ pub fn mount() -> Result<(), JsValue> {
         }
     })?;
     on("input", |ev| {
+        if let Some(prompt) = ev
+            .target()
+            .and_then(|e| e.dyn_into::<HtmlTextAreaElement>().ok())
+            .filter(|e| e.id() == "profile-prompt")
+        {
+            let _ = prompt.set_attribute("data-edited", "true");
+            return;
+        }
         if let Some(input) = ev
             .target()
             .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())

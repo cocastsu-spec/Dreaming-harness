@@ -64,6 +64,14 @@ fn collect(action: &str) -> Option<(String, Value)> {
     }
     if matches!(action, "profile.create" | "profile.edit") {
         let reasoning = value(&root, "#reasoning")?;
+        let prompt = field(&root, "#profile-prompt")?;
+        // Browser textarea.value normalizes CRLF. An untouched field must retain
+        // the exact server string, not the browser's display representation.
+        let instructions = if action == "profile.edit" && !prompt.has_attribute("data-edited") {
+            prompt.text_content()?
+        } else {
+            value(&root, "#profile-prompt")?
+        };
         body["profile"] = json!({
             "role":value(&root,"[data-field=profile-role]")?,
             "mode":value(&root,"[data-field=profile-mode]")?,
@@ -73,7 +81,7 @@ fn collect(action: &str) -> Option<(String, Value)> {
             "reasoning":(!reasoning.is_empty()).then_some(reasoning),
             "environment":value(&root,"#environment")?,
             "worktree":value(&root,"#worktree")?,
-            "system_prompt":value(&root,"#profile-prompt")?,
+            "system_prompt":instructions,
             "supervisor_default":checked(&root,"#profile-supervises")?,
             "grants":entries(&root,true)?,
             "skills":entries(&root,false)?
@@ -117,6 +125,11 @@ pub(super) fn show(action: &str, row: &ProfileRow, details: &Value) {
     let markup = editor::dialog(action, row, details).into_string();
     if let Some(root) = element("app") {
         let _ = root.insert_adjacent_html("beforeend", &markup);
+        if let (Some(prompt), Some(raw)) =
+            (element("profile-prompt"), details["system_prompt"].as_str())
+        {
+            prompt.set_text_content(Some(raw));
+        }
         if let Some(el) =
             element("profile-editor").and_then(|e| e.dyn_into::<HtmlDialogElement>().ok())
         {
