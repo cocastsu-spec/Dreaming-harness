@@ -79,6 +79,7 @@ async fn fetch(path: &str, body: Option<String>) -> Result<Response, JsValue> {
 enum Failure {
     Denied(u16),
     OutOfDate,
+    Rejected,
     Invalid,
     Unconfirmed,
 }
@@ -101,6 +102,7 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
     match response.status() {
         status @ (401 | 403) => Err(Failure::Denied(status)),
         409 => Err(Failure::OutOfDate),
+        422 => Err(Failure::Rejected),
         200 => {
             let promise = response.text().map_err(|_| Failure::Invalid)?;
             let text = JsFuture::from(promise)
@@ -150,6 +152,7 @@ fn submit(action: String, body: Option<String>) {
                     }
                 }
                 Err(Failure::Denied(status)) => s.deny_access(&action,status),
+                Err(Failure::Rejected) => s.notice=Some("This action is unavailable. Check profile settings and the connected runtime.".into()),
                 Err(Failure::OutOfDate) => s.notice=Some("The workspace changed. Refresh before trying again.".into()),
                 Err(Failure::Invalid) => s.notice=Some("The server returned an unsupported response.".into()),
                 Err(Failure::Unconfirmed) => s.notice=Some("No confirmation from the server. Refresh to check the current state before trying again.".into()),
@@ -174,13 +177,21 @@ fn action(name: &str, id: Option<String>) {
                 return submit(name.into(), Some(json!({"token":token.trim()}).to_string()));
             }
         }
-        "start" | "stop" | "supervisor.ask" | "supervisor.disable" | "supervisor.enable" => {
+        "start" | "stop" | "supervisor.attach" | "supervisor.ask" | "supervisor.disable"
+        | "supervisor.enable" => {
             let input = if name == "start" {
                 "objective"
             } else {
                 "question"
             };
-            let text = input_text(input).map(|e| e.value()).unwrap_or_default();
+            let text = if name == "supervisor.attach" {
+                element("adviser")
+                    .and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
+                    .map(|e| e.value())
+            } else {
+                input_text(input).map(|e| e.value())
+            }
+            .unwrap_or_default();
             let Ok(crypto) = web_sys::window().unwrap_throw().crypto() else {
                 return;
             };
