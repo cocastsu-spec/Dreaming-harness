@@ -117,6 +117,15 @@ impl LaunchPayload {
     }
 }
 
+pub(crate) fn skill_content(body: &[u8]) -> Result<&str, Error> {
+    let content = std::str::from_utf8(body).map_err(|_| Error::Unsupported)?;
+    require(
+        !content.trim().is_empty() && !content.contains('\0'),
+        Error::Invalid,
+    )?;
+    Ok(content)
+}
+
 impl ProfileService {
     /// Used only for a previously pinned intent from trusted storage. A new launch
     /// must resolve the current revision first. Old runs never read the latest body.
@@ -174,11 +183,7 @@ impl ProfileService {
                 .skill_bodies
                 .get(&(s.id.clone(), s.version.clone()))
                 .ok_or(Error::MissingSkill)?;
-            let content = std::str::from_utf8(body).map_err(|_| Error::Unsupported)?;
-            require(
-                !content.trim().is_empty() && !content.contains('\0'),
-                Error::Invalid,
-            )?;
+            let content = skill_content(body)?;
             skills.push(LoadedSkill {
                 id: s.id.clone(),
                 version: s.version.clone(),
