@@ -1,7 +1,34 @@
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 
-import { decodeSlpCommand, SlpCommand, SlpMissionReadback } from "./slp.ts";
+import { SlpMemorySourceRef } from "./slpMemory.ts";
+import {
+  decodeSlpCommand,
+  SlpCommand,
+  SlpId,
+  SlpLaunchManifest,
+  SlpMissionReadback,
+} from "./slp.ts";
+
+describe("SLP launch manifest", () => {
+  it("preserves native T3 run identity without widening SLP identifiers", () => {
+    const launch = {
+      role: "Lead",
+      actorId: "lead:1",
+      version: 1,
+      digest: `sha256:${"a".repeat(64)}`,
+      threadId: "workflow:b9cf084c7bae2fe5456366e91ba2b71211bc25262e013cfcf893fc17c68cfab7",
+      runId:
+        "run:thread:workflow%3Ab9cf084c7bae2fe5456366e91ba2b71211bc25262e013cfcf893fc17c68cfab7:ordinal:1",
+      generation: 1,
+      injectionMode: "codex.turn/start.additionalContext.application",
+    };
+    const decoded = Schema.decodeUnknownSync(SlpLaunchManifest)(launch);
+    expect(Schema.encodeSync(SlpLaunchManifest)(decoded)).toEqual(launch);
+    expect(Schema.is(SlpMemorySourceRef.fields.producerRunId)(launch.runId)).toBe(true);
+    expect(Schema.is(SlpId)(launch.runId)).toBe(false);
+  });
+});
 
 describe("Mission completion drain", () => {
   const drain = SlpMissionReadback.fields.completionDrain;

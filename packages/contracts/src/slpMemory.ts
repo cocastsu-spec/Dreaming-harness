@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { NonNegativeInt, PositiveInt } from "./baseSchemas.ts";
+import { NonNegativeInt, PositiveInt, RunId } from "./baseSchemas.ts";
 import { SlpId } from "./slp.ts";
 
 export class SlpMemoryError extends Schema.TaggedError<SlpMemoryError>()("SlpMemoryError", {
@@ -31,7 +31,7 @@ export const SlpMemoryKind = Schema.Literals([
 export const SlpMemorySourceRef = Schema.Struct({
   artifactId: SlpId,
   sourceDigest: SlpMemoryDigest,
-  producerRunId: Schema.optionalKey(SlpId),
+  producerRunId: Schema.optionalKey(RunId),
   locator: SlpId,
   capturedAt: Instant,
   grantRevision: Version,
