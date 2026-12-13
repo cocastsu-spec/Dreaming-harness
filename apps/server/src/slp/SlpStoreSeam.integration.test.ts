@@ -1179,6 +1179,24 @@ it.effect("D02 rejects stale or foreign Stop and cancels an unclaimed task witho
   ),
 );
 
+for (const status of ["WAITING_FOR_TERMINAL", "RECOVERY_REQUIRED"]) {
+  it.effect(`operator stops the exact active attempt in ${status}`, () =>
+    provideDatabase(Effect.gen(function* () {
+      const fixture = yield* makeFixture;
+      const assigned = yield* fixture.queued();
+      yield* fixture.sql`UPDATE slp_tasks SET status=${status} WHERE project_id=${projectId} AND mission_id=${missionId}`;
+      const stop = stopTask(assigned.version);
+      const human = { ...actor, role: "Human" as const };
+      const wrong = yield* Effect.flip(fixture.uow.commit({ ...stop, target: { ...stop.target, attemptId:"attempt:other" } }, human));
+      assert.equal(wrong.code, "VERSION_CONFLICT");
+      const receipt = yield* fixture.uow.commit(stop, human);
+      assert.deepEqual(yield* fixture.uow.commit(stop, human), receipt);
+      assert.equal((yield* fixture.intents.get(assigned.intentIds[0]!))?.state, "CANCELLED");
+      assert.deepEqual(yield* fixture.sql`SELECT status FROM slp_tasks WHERE project_id=${projectId} AND mission_id=${missionId}`, [{ status:"STOPPED" }]);
+    })),
+  );
+}
+
 it.effect("TX07 Stop cancels prepared work even when it was never claimed", () =>
   provideDatabase(
     Effect.gen(function* () {
