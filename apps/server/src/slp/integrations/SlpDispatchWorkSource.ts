@@ -229,6 +229,13 @@ export const makeSlpDispatchWorkSource = Effect.fn("SlpDispatchWorkSource.make")
         });
         return;
       }
+      if (candidate.pauseIncidentId && !(yield* store.canForward(work))) {
+        // A stale PREPARED pause has never issued an interrupt. An earlier attempted send remains uncertain.
+        yield* store.settle(work, work.attempt === 1
+          ? { state: "CANCELLED" }
+          : { state: "UNCERTAIN", reason: "The original pause requires its exact interrupt receipt" });
+        return;
+      }
       if (proof === "waiting") {
         if (!(yield* store.canForward(work))) {
           yield* store.settle(work, { state: "CANCELLED" });
@@ -475,6 +482,10 @@ export const layer = Layer.effectContext(
     );
     const accountManagement = accounts.management(reservations, gate);
     const restart = makeSlpRestart(sql, serverEpoch);
+    yield* Effect.addFinalizer(() => sql`UPDATE slp_dispatch_intents SET reconcile_only=1
+      WHERE state='FORWARDED' AND server_epoch=${serverEpoch} AND binding_id IN (
+        SELECT binding_id FROM slp_runtime_bindings WHERE environment_id=${environmentId})`
+      .pipe(Effect.asVoid, Effect.catchCause((cause) => Effect.logWarning("SLP shutdown left work for startup readback", cause))));
     const observe = makeSlpNativeRecoveryObserver(
       yield* ProjectionStoreV2,
       registry,
@@ -497,7 +508,7 @@ export const layer = Layer.effectContext(
     }).pipe(
       Effect.catchCause((cause) => Effect.logWarning("SLP runtime maintenance failed", cause)),
       Effect.andThen(
-        restart.maintain(environmentId, runbox, observe).pipe(
+        restart.maintain(environmentId, runbox, observe, reservations).pipe(
           Effect.catchCause((cause) => Effect.logWarning("SLP lifecycle reconciliation is pending", cause)),
         ),
       ),
@@ -619,6 +630,8 @@ export const layer = Layer.effectContext(
           reconcileStop,
           (input) => runbox.verifyReviewHead({ ...input, environmentId }),
           {
+            refreshRecovery: (target) => restart.refresh(target, environmentId, runbox, observe)
+              .pipe(Effect.mapError(() => new SlpCommandError({ code: "STALE_EVIDENCE" }))),
             planResponse: gate.responses.plan,
             execute: () => Effect.fail(new SlpCommandError({ code: "RESOURCE_UNAVAILABLE" })),
             read: () => Effect.succeed({}),

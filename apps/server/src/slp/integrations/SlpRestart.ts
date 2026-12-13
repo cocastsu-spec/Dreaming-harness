@@ -159,8 +159,19 @@ export function makeSlpRestart(sql: SqlClient, serverEpoch: string) {
       yield* certify(cut, runbox, observe).pipe(Effect.catch((error) => Effect.logWarning("SLP recovery remains fenced", cut.lease.id, error)));
   });
 
+  const refresh = Effect.fn("SlpLifecycle.refresh")(function* (
+    scope: Scope, environmentId: string, runbox: SlpRunbox["Service"], observe: ObserveNative,
+  ) {
+    const entries = yield* sql<{ leaseJson: string }>`SELECT lease_json AS leaseJson FROM slp_resource_reservations
+      WHERE project_id=${scope.projectId} AND mission_id=${scope.missionId} AND mission_generation=${scope.generation}
+        AND environment_id=${environmentId} AND state='QUARANTINED' AND server_epoch=${serverEpoch}`;
+    for (const row of entries) yield* certify({
+      scope: { ...scope, environmentId }, lease: JSON.parse(row.leaseJson) as ResourceLease,
+    }, runbox, observe);
+  });
+
   const maintain = Effect.fn("SlpLifecycle.maintain")(function* (
-    environmentId: string, runbox: SlpRunbox["Service"], observe: ObserveNative,
+    environmentId: string, runbox: SlpRunbox["Service"], observe: ObserveNative, reservations: Reservation,
   ) {
     const now = yield* Clock.currentTimeMillis;
     const rows = yield* sql<Scope & { leaseJson: string }>`SELECT r.project_id AS projectId,
@@ -180,6 +191,23 @@ export function makeSlpRestart(sql: SqlClient, serverEpoch: string) {
         ((i.action='start' AND i.state='CANCELLED') OR (i.action='stop' AND i.state='ACCEPTED' AND i.source_intent_id IS NOT NULL))`;
     for (const item of candidates) yield* runbox.reconcileStop(item.id, environmentId)
       .pipe(Effect.catch((error) => Effect.logWarning("SLP terminal readback awaits cleanup", item.id, error)));
+    // The Mission gate serialized preparation with Stop. An unbound allocation has no dispatch or native owner.
+    const unbound = yield* sql<Scope & { leaseJson: string }>`SELECT r.project_id AS projectId,r.mission_id AS missionId,
+      r.mission_generation AS generation,r.lease_json AS leaseJson FROM slp_resource_reservations r
+      JOIN slp_missions m USING(project_id,mission_id) WHERE r.environment_id=${environmentId}
+        AND m.status='STOPPING' AND m.generation=r.mission_generation+1 AND r.state IN ('DRAINING','QUARANTINED')
+        AND r.binding_id IS NULL AND r.assignment_id IS NULL AND r.role_actor_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM slp_runtime_bindings b WHERE b.resource_lease_ref=r.lease_id
+          OR b.account_use_grant_ref=json_extract(r.lease_json,'$.request.accountGrantRef.grantId'))`;
+    for (const { leaseJson, ...scope } of unbound) {
+      const lease = JSON.parse(leaseJson) as ResourceLease;
+      const authority = { ...scope, environmentId };
+      const ref = lease.request.accountGrantRef;
+      if (ref) yield* sql.withTransaction(Effect.gen(function* () {
+        if (yield* reservations.abandonAssignmentPreparation(authority, lease))
+          yield* grants.revoke({ ...authority, principal: lease.principal }, ref.grantId, ref.policyRevision);
+      }));
+    }
     const stopping = yield* sql<Scope>`SELECT m.project_id AS projectId,m.mission_id AS missionId,m.generation FROM slp_missions m
       JOIN slp_mission_start_plans p USING(project_id,mission_id) WHERE m.status='STOPPING' AND p.environment_id=${environmentId}`;
     for (const mission of stopping) yield* finishSlpMissionDrain(sql, mission);
@@ -191,11 +219,13 @@ export function makeSlpRestart(sql: SqlClient, serverEpoch: string) {
   }>`SELECT r.lease_id AS id,r.server_epoch AS current,r.lease_json AS leaseJson,r.environment_id AS environmentId,
     json_extract(r.lease_json,'$.recovery.state') AS state,json_extract(r.lease_json,'$.recovery.epoch') AS epoch,
     json_extract(r.lease_json,'$.recovery.runId') AS runId,json_extract(r.lease_json,'$.recovery.at') AS observedAt,
-    (b.revoked=0 AND (a.active=1 OR (r.role_actor_id=b.role_actor_id AND b.assignment_id IS NULL))
+    (r.state='QUARANTINED' AND b.revoked=0 AND (a.active=1 OR (r.role_actor_id=b.role_actor_id AND b.assignment_id IS NULL))
       AND b.native_run_id=json_extract(r.lease_json,'$.recovery.runId')
       AND json_extract(r.lease_json,'$.recovery.bindingId')=b.binding_id
       AND json_extract(r.lease_json,'$.recovery.workspaceRef') IS a.workspace_ref
       AND EXISTS(SELECT 1 FROM slp_turn_slots s WHERE s.binding_id=b.binding_id AND s.run_id=b.native_run_id AND s.state='RELEASED')
+      AND NOT EXISTS(SELECT 1 FROM slp_runtime_bindings other WHERE other.binding_id<>b.binding_id
+        AND (other.resource_lease_ref=r.lease_id OR other.account_use_grant_ref=b.account_use_grant_ref))
       AND EXISTS(SELECT 1 FROM orchestration_v2_projection_runs n WHERE n.thread_id=b.thread_id AND n.run_id=b.native_run_id
         AND n.completed_at IS NOT NULL AND n.status IN ('completed','interrupted','failed','cancelled'))
       AND NOT EXISTS(SELECT 1 FROM slp_dispatch_intents i WHERE i.binding_id=b.binding_id AND i.state IN ('FORWARDED','PREPARED','UNCERTAIN'))
@@ -252,5 +282,5 @@ export function makeSlpRestart(sql: SqlClient, serverEpoch: string) {
       if (!updated.length) return yield* new SlpCommandError({ code: "STALE_EVIDENCE" });
     }
   });
-  return { startup, maintain, read, resume };
+  return { startup, maintain, read, refresh, resume };
 }

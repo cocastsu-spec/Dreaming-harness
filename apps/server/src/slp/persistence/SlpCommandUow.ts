@@ -57,7 +57,7 @@ import {
 import { makeSlpWorkspaceProjection } from "./SlpWorkspaceProjection.ts";
 import { makeSlpMissionReviewStore } from "./SlpMissionReviewStore.ts";
 import { finishSlpMissionDrain, readSlpStopRecovery } from "./SlpMissionDrain.ts";
-import { planSlpPause } from "./SlpPause.ts";
+import { pausedSlpParticipants, planSlpPause } from "./SlpPause.ts";
 import { makeSlpRestart } from "../integrations/SlpRestart.ts";
 import type { SlpResourceReservations } from "./SlpResourceReservations.ts";
 import type { SlpRuntimeBindings } from "./SlpRuntimeBindings.ts";
@@ -161,6 +161,7 @@ export function makeSlpCommandUow(
     readonly repository: string;
   }) => Effect.Effect<boolean>,
   extensions?: {
+    refreshRecovery?(target: SlpMissionReadTarget & { generation: number }): Effect.Effect<void, SlpCommandError>;
     planResponse?(
       command: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
       actor: SlpAuthenticatedContext,
@@ -517,6 +518,23 @@ export function makeSlpCommandUow(
       FROM slp_missions
       WHERE project_id = ${projectId} AND mission_id = ${missionId}
     `;
+    if (decoded.action === "slp.mission.resume" && extensions?.refreshRecovery) {
+      const refresh = extensions.refreshRecovery;
+      yield* Effect.gen(function* () {
+        const authorized = yield* gate.withMission(projectId, missionId, sql.withTransaction(Effect.gen(function* () {
+          yield* checkProject(actor);
+          const [mission] = yield* readMission();
+          if (mission?.stableOwnerId !== actor.principalId || actor.role !== "Human") return false;
+          if (mission.status !== "RUNNING" || mission.version !== decoded.expectedVersion || mission.generation !== target.generation)
+            return false;
+          if ((yield* previousOperation()).length) return false;
+          const pending = yield* restart.read({ ...target, version: mission.version });
+          return pending?.recoveryRef === decoded.payload.recoveryRef;
+        })));
+        // Manifest inspection takes the allocation lock; it runs outside both the UoW and Mission gate.
+        if (authorized) yield* refresh(target);
+      }).pipe(Effect.mapError(storeError));
+    }
     let captured: CapturedSlpArtifact | undefined;
     if (
       action === "slp.task.handback" &&
@@ -1281,7 +1299,11 @@ export function makeSlpCommandUow(
             broad ? undefined : actor.principalId,
           );
           const visible = { ...view, ...communication, incidents, authority };
-          const observation = yield* workspace.runtime(target, visible, authority, runtimeUpdates);
+          const paused = yield* pausedSlpParticipants(sql, { ...target, generation: view.mission.generation });
+          const observation = yield* workspace.runtime(target, visible, authority, {
+            participants: [...paused.participants, ...(runtimeUpdates?.participants ?? [])],
+            tasks: [...paused.tasks, ...(runtimeUpdates?.tasks ?? [])],
+          });
           const runtime =
             actor.role === "Human" ? observation : { ...observation, pausableWorkers: [] };
           const integrationResult =

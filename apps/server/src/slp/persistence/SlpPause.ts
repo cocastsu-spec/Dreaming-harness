@@ -63,3 +63,32 @@ export const currentSlpPause = Effect.fn("SlpLifecycle.currentPause")(function* 
       AND a.task_id=json_extract(o.receipt_json,'$.actor.taskId') AND a.attempt_id=json_extract(o.receipt_json,'$.actor.attemptId')`;
   return Boolean(current);
 });
+
+export const pausedSlpParticipants = Effect.fn("SlpLifecycle.pausedParticipants")(function* (
+  sql: SqlClient, scope: { projectId: string; missionId: string; generation: number; taskId: string | null },
+) {
+  const rows = yield* sql<{ actorId: string; taskId: string; updatedAt: string }>`
+    SELECT s.actor_id AS actorId,a.task_id AS taskId,
+      strftime('%Y-%m-%dT%H:%M:%fZ',s.updated_at/1000.0,'unixepoch') AS updatedAt
+    FROM slp_dispatch_intents i JOIN slp_operations o USING(operation_id,project_id,mission_id)
+    JOIN slp_runtime_bindings b USING(binding_id,project_id,mission_id,generation,thread_id)
+    JOIN slp_assignments a ON a.assignment_id=b.assignment_id AND a.active=1 AND a.generation=b.generation
+    JOIN slp_turn_slots s ON s.binding_id=b.binding_id AND s.thread_id=i.thread_id AND s.run_id=i.native_run_id
+      AND s.state='RELEASED' AND s.actor_id=a.engineer_id
+    JOIN slp_tasks t ON t.project_id=a.project_id AND t.mission_id=a.mission_id AND t.task_id=a.task_id
+      AND t.current_attempt_id=a.attempt_id AND t.status IN ('ASSIGNED','IN_PROGRESS')
+    JOIN orchestration_v2_projection_runs n ON n.run_id=s.run_id AND n.thread_id=s.thread_id
+      AND n.completed_at IS NOT NULL AND n.status IN ('interrupted','cancelled')
+    WHERE i.project_id=${scope.projectId} AND i.mission_id=${scope.missionId} AND i.generation=${scope.generation}
+      AND b.revoked=0 AND b.native_run_id=s.run_id AND i.action='stop' AND i.state='ACCEPTED'
+      AND i.source_intent_id IS NULL AND o.action='slp.worker.pause' AND (${scope.taskId} IS NULL OR t.task_id=${scope.taskId})
+      AND NOT EXISTS(SELECT 1 FROM slp_dispatch_intents pending WHERE pending.binding_id=b.binding_id
+        AND pending.state IN ('PREPARED','FORWARDED','UNCERTAIN'))`;
+  const progress = (updatedAt: string) => ({
+    updatedAt, status: "PAUSED", waitingReason: "The operator paused this turn. Its Engineer and worktree remain assigned.",
+  });
+  return {
+    participants: rows.map(({ actorId, updatedAt }) => ({ actorId, ...progress(updatedAt) })),
+    tasks: rows.map(({ taskId, updatedAt }) => ({ taskId, ...progress(updatedAt) })),
+  };
+});
