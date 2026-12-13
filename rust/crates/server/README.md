@@ -29,3 +29,16 @@ workspace revision. A duplicate command reads back the latest projection.
 No raw agent actions, completion receipts or grants can be submitted through
 this API. Profile editing uses the SLP owner-payload contract. Only an eligible
 planning profile may start here; native admission is separate.
+
+Revision hints: GET /api/v1/events is a same-origin, owner-authenticated
+EventSource for this local workspace. The first data event always contains
+the latest committed revision as decimal text; its id is the same number.
+A successful new command publishes only after commit. There are no events
+for retries or failed commands. Slow tabs coalesce; reconnect reads current,
+not a replay log. Never infer status, grants, model activity or success from
+a hint. Refresh the authorized workspace to learn what changed.
+
+There are four stream slots per host, independent of command admission. Extra
+subscribers get HTTP 429. Streams end at the original session deadline; they
+do not extend the eight-hour session. Keep the project and pairing isolated
+as described above. The stream is not intended for cross-origin access.

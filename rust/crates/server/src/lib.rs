@@ -1,4 +1,5 @@
 //! A single-origin browser and desktop host. Local, non-default, no tunnel.
+mod events;
 pub mod service;
 mod supervisor;
 
@@ -25,8 +26,12 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+const SESSION_TTL: Duration = Duration::from_secs(28800);
+
 #[derive(Clone)]
 struct Host {
+    revisions: tokio::sync::watch::Receiver<u64>,
+    subscribers: Arc<tokio::sync::Semaphore>,
     service: Arc<Mutex<Service>>,
     pairing: Arc<Mutex<Pairing>>,
     assets: Arc<HashMap<&'static str, (&'static str, Bytes)>>,
@@ -81,7 +86,7 @@ impl Pairing {
             return false;
         };
         found.next().is_none()
-            && self.issued.elapsed() < Duration::from_secs(28800)
+            && self.issued.elapsed() < SESSION_TTL
             && bool::from(key.as_bytes().ct_eq(value.as_bytes()))
     }
 }
@@ -219,6 +224,8 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
     );
     let code = key()?;
     let host = Host {
+        revisions: service.subscribe(),
+        subscribers: Arc::new(tokio::sync::Semaphore::new(events::MAX_STREAMS)),
         service: Arc::new(Mutex::new(service)),
         authority: format!("127.0.0.1:{port}"),
         assets: Arc::new(assets),
@@ -231,6 +238,7 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
     let app = Router::new()
         .route("/api/v1/pair", post(pair))
         .route("/api/v1/workspace", get(read))
+        .route("/api/v1/events", get(events::events))
         .route("/api/v1/commands", post(write))
         .route("/api/v1/profile-detail", post(profile))
         .fallback(asset)

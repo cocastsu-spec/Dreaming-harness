@@ -38,6 +38,7 @@ pub(crate) struct ProfileQuery {
 }
 
 pub struct Service {
+    revisions: tokio::sync::watch::Sender<u64>,
     store: Store,
     clients: dreaming_providers::NativeClients,
     id: String,
@@ -102,13 +103,18 @@ impl Service {
         let id = sha256(path.as_bytes());
         let store = Store::open(root, &id, OWNER)?;
         let service = Self {
+            revisions: tokio::sync::watch::Sender::new(0),
             store,
             id,
             path,
             clients: dreaming_providers::NativeClients::default(),
         };
-        service.view()?;
+        service.revisions.send_replace(service.view()?.revision);
         Ok(service)
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.revisions.subscribe()
     }
 
     pub fn view(&self) -> Result<Workspace, Error> {
@@ -258,7 +264,7 @@ impl Service {
         if cmd.project_id != self.id {
             return Err(Error::Rejected("wrong project"));
         }
-        self.store.mutate(
+        let committed = self.store.mutate(
             OWNER,
             &cmd.request_id,
             &cmd,
@@ -392,6 +398,11 @@ impl Service {
                 Ok(())
             },
         )?;
+        // Signal from the durable commit receipt, not from the request.
+        // Duplicates and rolled-back commands must not wake other clients.
+        if let dreaming_store::Replay::New(revision) = committed {
+            self.revisions.send_replace(revision);
+        }
         self.view()
     }
 }

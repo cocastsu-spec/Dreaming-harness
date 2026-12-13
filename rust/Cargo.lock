@@ -200,6 +200,7 @@ dependencies = [
  "dreaming-store",
  "dreaming-supervisor",
  "dreaming-ui-contract",
+ "futures-util",
  "getrandom 0.4.4",
  "serde",
  "serde_json",
