@@ -133,7 +133,7 @@ impl Advisor {
         // Registry::execute also checks this match; reject mismatches before
         // reading the attachment or consulting the selected profile.
         if action.thread_id() != thread_id {
-            return Err(Error::Conflict);
+            return Err(reject(dreaming_supervisor::Error::Denied));
         }
         let mut ctx = self.context(owner, project, profiles, &thread_id);
         if cmd.generation != Some(ctx.generation) {
@@ -250,7 +250,10 @@ mod tests {
         assert!(a.execute("o", "p", &profiles, None, &bad).is_err());
         let mut bad = attach.clone();
         bad.payload["threadId"] = json!("other");
-        assert!(a.execute("o", "p", &profiles, None, &bad).is_err());
+        assert!(matches!(
+            a.execute("o", "p", &profiles, None, &bad),
+            Err(Error::Rejected(_))
+        ));
         let mut bad = attach.clone();
         bad.mission_id = Some("m".into());
         assert!(a.execute("o", "p", &profiles, None, &bad).is_err());
@@ -348,7 +351,10 @@ mod tests {
         assert_eq!(disabled["generation"], 2);
         assert_eq!(serde_json::to_vec(&x).unwrap(), before);
         let stale = scoped(&x, "supervisor.enable", 1);
-        assert!(a.execute("o", "p", &p, Some(&x), &stale).is_err());
+        assert!(matches!(
+            a.execute("o", "p", &p, Some(&x), &stale),
+            Err(Error::Conflict)
+        ));
         let pending = x.pending().values().cloned().collect();
         x.apply_as(Principal::Operator, x.revision(), Run::Stop)
             .unwrap();
@@ -385,18 +391,27 @@ mod tests {
         let attach = scoped(&x, "supervisor.attach", 0);
         let before = serde_json::to_vec(&a).unwrap();
         assert!(a.execute("o", "p", &p, None, &attach).is_err());
-        assert!(a.execute("o", "p", &p, Some(&y), &attach).is_err());
+        assert!(matches!(
+            a.execute("o", "p", &p, Some(&y), &attach),
+            Err(Error::Conflict)
+        ));
         assert!(a
             .execute("o", "p", &p, Some(&x), &command("supervisor.attach", 0))
             .is_err());
         for thread_id in [PRIMARY.to_string(), thread(Some(&y)), x.id().to_string()] {
             let mut bad = attach.clone();
             bad.payload["threadId"] = json!(thread_id);
-            assert!(a.execute("o", "p", &p, Some(&x), &bad).is_err());
+            assert!(matches!(
+                a.execute("o", "p", &p, Some(&x), &bad),
+                Err(Error::Rejected(_))
+            ));
         }
         let mut bad = attach.clone();
         bad.payload["missionId"] = json!("x");
-        assert!(a.execute("o", "p", &p, Some(&x), &bad).is_err());
+        assert!(matches!(
+            a.execute("o", "p", &p, Some(&x), &bad),
+            Err(Error::Rejected(_))
+        ));
         assert_eq!(serde_json::to_vec(&a).unwrap(), before);
         a.execute("o", "p", &p, Some(&x), &attach).unwrap();
         let stored = serde_json::to_vec(&a).unwrap();
