@@ -66,3 +66,8 @@ exact bytes. Without provider acknowledgment, record None, not success. If
 the outcome is unknown, reconcile rather than retrying blindly. If context
 retention is unknown, force a fresh epoch and redeliver before new work.
 This module intentionally supplies no claimed system-level channel.
+
+A local-supervisor advisory template has no grants and never launches a provider.
+An authenticated chat may use pin_supervisor, not a Lead pin. An ordinary chat
+Supervisor has a real thread and no Mission ID. Moving to a Mission context (or
+changing thread/session) needs a new receipt and grants checked by the host.

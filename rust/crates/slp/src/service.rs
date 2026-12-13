@@ -16,6 +16,7 @@ pub struct ProfileService {
 }
 
 pub const LOCAL_PLANNING: &str = "local-planning";
+pub const LOCAL_SUPERVISOR: &str = "local-supervisor";
 
 impl Default for ProfileService {
     fn default() -> Self {
@@ -40,12 +41,28 @@ impl Default for ProfileService {
                 },
             )
             .expect("valid local planning template");
+        let mut supervisor = profiles
+            .current(LOCAL_PLANNING)
+            .expect("template")
+            .1
+            .clone();
+        supervisor.role = Role::Supervisor;
+        supervisor.system_prompt = "Advisory only. No provider or tool execution.".into();
+        profiles
+            .save(LOCAL_SUPERVISOR, 0, supervisor)
+            .expect("valid local advisory template");
         Self {
             profiles,
-            names: BTreeMap::from([(
-                LOCAL_PLANNING.into(),
-                "Local planning (no native execution)".into(),
-            )]),
+            names: BTreeMap::from([
+                (
+                    LOCAL_PLANNING.into(),
+                    "Local planning (no native execution)".into(),
+                ),
+                (
+                    LOCAL_SUPERVISOR.into(),
+                    "Local advisory (no native execution)".into(),
+                ),
+            ]),
         }
     }
 }
@@ -168,8 +185,15 @@ impl ProfileService {
     /// Planning-only pin. This is NOT evidence of a provider or a tool grant.
     /// Its domain-separated digest cannot be used by prepare_launch.
     pub fn pin(&self, id: &str, version: u64) -> Result<ManifestPin, Error> {
+        self.pin_local(id, version, Role::Lead)
+    }
+    /// Advisory local identity for an authorized chat attachment; grants nothing.
+    pub fn pin_supervisor(&self, id: &str, version: u64) -> Result<ManifestPin, Error> {
+        self.pin_local(id, version, Role::Supervisor)
+    }
+    fn pin_local(&self, id: &str, version: u64, role: Role) -> Result<ManifestPin, Error> {
         let p = self.detail(id, version)?;
-        require(p.role == Role::Lead, Error::Denied)?;
+        require(p.role == role, Error::Denied)?;
         require(
             p.runtime == "planning"
                 && p.provider_instance == "local"

@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 pub struct LaunchScope {
     pub actor: String,
     pub role: Role,
-    pub mission_id: String,
+    /// Ordinary chat Supervisors have a thread, not a synthetic Mission.
+    pub mission_id: Option<String>,
     pub provider: String,
     pub instance_id: String,
     pub thread_id: String,
@@ -128,7 +129,6 @@ impl ProfileService {
         require(
             [
                 &scope.actor,
-                &scope.mission_id,
                 &scope.thread_id,
                 &scope.session_id,
                 &scope.provider,
@@ -136,6 +136,10 @@ impl ProfileService {
             ]
             .into_iter()
             .all(|s| text(s))
+                && match scope.mission_id.as_deref() {
+                    Some(mission) => text(mission),
+                    None => scope.role == Role::Supervisor,
+                }
                 && scope.generation > 0,
             Error::Invalid,
         )?;
