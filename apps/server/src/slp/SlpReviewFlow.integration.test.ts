@@ -1,8 +1,8 @@
 import { assert, it } from "@effect/vitest";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import * as Effect from "effect/Effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import { ProviderInstanceId } from "@t3tools/contracts";
@@ -35,10 +35,16 @@ const artifact = (repo:string,baseCommit:string,commit:string) => {
   const manifest = {schemaVersion:1 as const,baseCommit,commit,tree:git(repo,"rev-parse",commit+"^{tree}"),patchDigest:slpProofDigest(patch)};
   return {manifest,patch,digest:slpProofDigest(JSON.stringify(manifest))};
 };
-const shell = (cwd:string,command:string) => {
+const codexShell = process.platform === "win32" ? join(userInfo().homedir, ".cache", "codex-runtimes",
+  "codex-primary-runtime", "dependencies", "native", "powershell", "pwsh.exe") : undefined;
+const providerDisplay = (command: string) => codexShell
+  ? '"' + codexShell + '" -Command "' + command + '"'
+  : "/bin/sh -c '" + command.replaceAll("'", "'\\''") + "'";
+const shell = (cwd:string,command:string, bundled: boolean) => {
   const windows = process.platform === "win32";
-  const result = spawnSync(windows?"powershell.exe":"/bin/sh",windows?["-NoProfile","-NonInteractive","-Command",command]:["-c",command],
-    {cwd,encoding:"utf8",timeout:15_000,windowsHide:true});
+  const executable = bundled && codexShell && existsSync(codexShell) ? codexShell : windows ? "powershell.exe" : "/bin/sh";
+  const args = windows ? (bundled ? ["-Command", command] : ["-NoProfile", "-NonInteractive", "-Command", command]) : ["-c", command];
+  const result = spawnSync(executable, args, {cwd,encoding:"utf8",timeout:15_000,windowsHide:true});
   if (result.error || result.status === null) throw result.error ?? new Error("No shell exit status");
   return {exitCode:result.status,output:result.stdout+result.stderr};
 };
@@ -164,13 +170,15 @@ it.live("admits the ordered stage, observes real Git and criterion commands and 
       yield* launch(actor,thread,run);
       yield* sql`INSERT INTO slp_turn_slots VALUES('p','m',0,${actor},${thread},${message},${run},${credential(thread).providerSessionId},${session},${provider},${binding},'ENQUEUED',1)`;
       let ordinal=0;
-      return { op, record: Effect.fn(function* (command:string) {
-        const {exitCode,output}=shell(cwd,command); ordinal++;
+      return { op, record: Effect.fn(function* (command:string, wrapped = false) {
+        const {exitCode,output}=shell(cwd,command,wrapped); ordinal++;
         const stamp=new Date().toISOString();
         yield* sql`INSERT INTO orchestration_v2_projection_turn_items(turn_item_id,thread_id,run_id,provider_thread_id,provider_turn_id,ordinal,type,status,updated_at,payload_json)
           VALUES(${id+":"+ordinal},${thread},${run},${pt},${turn},${ordinal},'command_execution',${exitCode===0?"completed":"failed"},${stamp},
-            ${JSON.stringify({input:command,output,exitCode,startedAt:stamp,completedAt:stamp})})`;
-        return {exitCode,output};
+            ${JSON.stringify({input:wrapped?providerDisplay(command):command,output,exitCode,startedAt:stamp,completedAt:stamp})})`;
+        const replaceInput = (input: string) => sql`UPDATE orchestration_v2_projection_turn_items
+          SET payload_json=json_set(payload_json,'$.input',${input}) WHERE turn_item_id=${id+":"+ordinal}`;
+        return {exitCode,output,replaceInput};
       }),finish:Effect.gen(function*(){
         yield* sql`UPDATE slp_turn_slots SET state='RELEASED' WHERE run_id=${run}`;
         yield* sql`UPDATE orchestration_v2_projection_runs SET status='completed',completed_at=${now} WHERE run_id=${run}`;
@@ -187,8 +195,26 @@ it.live("admits the ordered stage, observes real Git and criterion commands and 
       const todo=yield* uow.stageMerge(target,engineer);
       if (todo.state!=="RUN_IN_NATIVE_SHELL") throw new Error("Missing ordered merge");
       assert.equal(todo.source,pin.acceptedCommit);
-      const observed=yield* first.record(todo.shellCommand);
+      const observed=yield* first.record(todo.shellCommand,true);
       assert.equal(observed.exitCode,0,observed.output);
+      if (todo.position === 1) {
+        assert.equal(git(stagePath,"rev-parse","HEAD"),pin.acceptedCommit);
+        for (const altered of [
+          providerDisplay(todo.shellCommand + "; exit 0"),
+          providerDisplay(todo.shellCommand.replace(pin.acceptedCommit,base)),
+          providerDisplay(todo.shellCommand.replace(stagePath,repo)),
+          '"C:\\unrelated\\pwsh.exe" -Command "' + todo.shellCommand + '"',
+          providerDisplay(todo.shellCommand) + " trailing",
+        ]) {
+          yield* observed.replaceInput(altered);
+          assert.deepEqual(yield* uow.stageMerge(target,engineer),todo);
+        }
+        yield* observed.replaceInput(providerDisplay(todo.shellCommand));
+        const next = yield* uow.stageMerge(target,engineer);
+        if (next.state !== "RUN_IN_NATIVE_SHELL") throw new Error("Missing second frozen source");
+        assert.equal(next.position,2);
+        assert.equal(next.source,pins[1]!.acceptedCommit);
+      }
     }
     assert.equal((yield* uow.stageMerge(target,engineer)).state,"MERGES_ATTEMPTED");
     writeFileSync(join(stagePath,"broken-link"),"declared integration fault");
@@ -199,7 +225,7 @@ it.live("admits the ordered stage, observes real Git and criterion commands and 
       const input={target,kind:"stage-handback" as const,criterionId,candidateCommit:faultyCommit};
       const required=yield* uow.runCriterion(input,engineer);
       if(required.state!=="RUN_IN_NATIVE_SHELL") throw new Error("Missing negative criterion");
-      const result=yield* first.record(required.shellCommand);
+      const result=yield* first.record(required.shellCommand, criterionId === "cross");
       assert.equal(result.exitCode,criterionId==="cross"?7:0,result.output);
       const observed=yield* uow.runCriterion(input,engineer);
       if(observed.state!=="OBSERVED") throw new Error("Missing failed native observation");
@@ -222,8 +248,16 @@ it.live("admits the ordered stage, observes real Git and criterion commands and 
         const input={target,kind,criterionId,...(kind==="stage-handback"?{candidateCommit:commit}:{})};
         const todo=yield* uow.runCriterion(input,actor);
         if(todo.state!=="RUN_IN_NATIVE_SHELL") throw new Error("Expected a fresh run");
-        const observed=yield* turn.record(todo.shellCommand);
+        const wrapped = kind === "task-review" && criterionId === "cross";
+        const observed=yield* turn.record(todo.shellCommand,wrapped);
         assert.equal(observed.exitCode,0,observed.output);
+        if (wrapped) {
+          for (const stale of [todo.shellCommand.replaceAll(commit,faultyCommit), todo.shellCommand + " "]) {
+            yield* observed.replaceInput(providerDisplay(stale));
+            assert.deepEqual(yield* uow.runCriterion(input,actor),todo);
+          }
+          yield* observed.replaceInput(providerDisplay(todo.shellCommand));
+        }
         const result=yield* uow.runCriterion(input,actor);
         if(result.state!=="OBSERVED") throw new Error("Missing observed result");
         assert.equal(result.criterionEvidence.verdict,"PASS");

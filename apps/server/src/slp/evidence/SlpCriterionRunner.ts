@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- The Codex shell is installed in the OS user's runtime cache.
+import { userInfo } from "node:os";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Select the native shell's exact path syntax.
 import * as path from "node:path";
 import { SlpCommandError, SlpPrepareAssignmentInput, SlpId, type SlpCommand, type SlpEvidencePublication } from "@t3tools/contracts";
@@ -79,8 +81,22 @@ function nativeShell(cwd: string, branch: string, argv: readonly string[], head?
   return [...prefix, argv.map(quote).join(" "), "slpExit=$?", ...(head ? prefix : []), "exit \"$slpExit\""].join("; ");
 }
 
+// Codex installs its own PowerShell in the account's runtime cache. Launches can
+// override USERPROFILE for the Mission, while the native shell stays in that cache.
+const codexPowerShell = (() => {
+  if (process.platform !== "win32") return undefined;
+  try {
+    return path.join(userInfo().homedir, ".cache", "codex-runtimes", "codex-primary-runtime",
+      "dependencies", "native", "powershell", "pwsh.exe");
+  } catch {
+    // A service without a user profile can still verify the other native display forms.
+    return undefined;
+  }
+})();
+
 function sameNativeCommand(input: string, expected: string) {
   if (input === expected) return true;
+  if (codexPowerShell && input === '"' + codexPowerShell + '" -Command "' + expected + '"') return true;
   // Codex can project the complete invocation of the OS shell instead of only its script.
   const safePosix = ["bash", "/bin/bash", "/usr/bin/bash", "sh", "/bin/sh", "zsh", "/bin/zsh"];
   const safeWindows = ["powershell.exe", "pwsh.exe",
