@@ -140,3 +140,16 @@ runtime owners. No source or daemon from them is vendored here.
 - [Paseo approval routing](https://github.com/getpaseo/paseo/blob/58adf69a50a2543c698d4bb45f661d30f5ecfd62/packages/server/src/server/agent/permission-response.ts): keep request identity separate from agent identity.
 - [Hermes skills](https://github.com/NousResearch/hermes-agent/blob/fc72336501d5b7db330bf984ef57c306ae43b944/tools/skills_tool.py): listing a skill is not instruction delivery.
 - [Codex approvals](https://github.com/openai/codex/blob/ef5c0178b76343c8727a907f4ea56066b95fc2a7/codex-rs/core/src/tools/approvals.rs) and [Claude Code policy example](https://github.com/anthropics/claude-code/blob/2c55fe5e315d38e9e8c85c6858621949471dbddf/mods/sec-default/hooks/policy/permission-policy-set.ts): do not equate a prompt, policy label or cached permission with a current host grant.
+
+### D17 terminal review interruption
+
+Only the trusted reconciler may close a review without a verdict, after a
+terminal turn receipt and verified slot release. A timeout or quota warning
+while work is still active is not enough. Pass the exact Mission, generation,
+pending intent, reviewer and verified receipt digest to reconcile_review.
+The method releases only that reservation, preserves the consumed round and
+same assignment/attempt/input evidence, and never creates a verdict or a new
+intent. A subsequent explicit Lead request must pass current capacity, grants
+and checkout checks and obtains a new intent. Stale replies are denied by the
+typed admission path. Six consumed rounds block further review, including
+integration review, without blocking independent tasks.
