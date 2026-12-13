@@ -232,7 +232,10 @@ export function makeSlpRoleAuthority(sql: SqlClient) {
         AND NOT EXISTS(SELECT 1 FROM slp_resource_reservations WHERE ${inMission(scope)} AND state<>'RELEASED')
         AND NOT EXISTS(SELECT 1 FROM slp_turn_slots WHERE ${inMission(scope)} AND state<>'RELEASED')
         AND NOT EXISTS(SELECT 1 FROM slp_dispatch_intents WHERE ${inMission(scope)} AND (
-          state IN ('PREPARED','FORWARDED','UNCERTAIN') OR (action='stop' AND state<>'ACCEPTED')))
+state IN ('PREPARED','FORWARDED','UNCERTAIN') OR (action='stop' AND state<>'ACCEPTED' AND NOT (
+              state='CANCELLED' AND source_intent_id IS NULL AND native_receipt_ref IS NULL AND reconcile_only=0
+              AND NOT EXISTS(SELECT 1 FROM slp_dispatch_attempts past WHERE past.intent_id=slp_dispatch_intents.intent_id AND past.state IN ('ACCEPTED','UNCERTAIN'))
+              AND EXISTS(SELECT 1 FROM slp_operations pause WHERE pause.operation_id=slp_dispatch_intents.operation_id AND pause.action='slp.worker.pause')))))
         AND NOT EXISTS(SELECT 1 FROM slp_role_launches l JOIN slp_role_actors a USING(actor_id)
           LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=l.run_id AND r.thread_id=l.thread_id
           WHERE a.project_id=${scope.projectId} AND a.mission_id=${scope.missionId}

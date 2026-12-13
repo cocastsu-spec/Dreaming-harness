@@ -377,7 +377,7 @@ export const makeSlpRunbox = Effect.fn("SlpRunbox.make")(function* (
       lease.request.baseCommit !== manifest.baseCommit ||
       lease.allocationEvidence?.manifestDigest !== manifest.manifestDigest ||
       (!draining && !(yield* reservations
-        .canUse(entry.scope, manifest.handle, {
+        .canUse(entry.scope, leaseHandle(lease), {
           principal: lease.principal,
           hostEpoch: lease.hostEpoch,
           jobGeneration: lease.request.jobGeneration,
@@ -451,7 +451,7 @@ export const makeSlpRunbox = Effect.fn("SlpRunbox.make")(function* (
   });
 
   const rehydrateAssignment = Effect.fn("SlpRunbox.rehydrateAssignment")(
-    function* (owner: RunboxOwner, leaseId: string, workspaceRef: string) {
+    function* (owner: RunboxOwner, leaseId: string, boundWorkspaceRef: string | null) {
       return yield* lock.withLock(leaseId, Effect.gen(function* () {
         const lease = yield* owned(owner, leaseId);
         const receipt = lease.allocationEvidence;
@@ -461,6 +461,13 @@ export const makeSlpRunbox = Effect.fn("SlpRunbox.make")(function* (
             receipt.hostEpoch !== lease.hostEpoch || receipt.fencingToken >= lease.fencingToken) return false;
         const repository = yield* fs.realPath(owner.repository).pipe(fromOs);
         const { paths, branch } = yield* allocationLayout(owner.scope, lease, repository);
+        yield* exactDirectory(paths.root);
+        const manifestFile = path.join(paths.root, "manifest.json");
+        if (!samePath(manifestFile, yield* fs.realPath(manifestFile).pipe(fromOs))) return false;
+        const { workspaceRef } = yield* Schema.decodeEffect(Schema.fromJsonString(Schema.Struct({
+          workspaceRef: Schema.String,
+        })))(yield* fs.readFileString(manifestFile).pipe(fromOs)).pipe(fromOs);
+        if (boundWorkspaceRef !== null && workspaceRef !== boundWorkspaceRef) return false;
         const evidence: Omit<RunboxManifest, "manifestDigest"> = {
           workspaceRef,
           handle: {
@@ -480,6 +487,15 @@ export const makeSlpRunbox = Effect.fn("SlpRunbox.make")(function* (
         const claimed = workspaceLeases.get(workspaceRef);
         if ((claimed !== undefined && claimed !== leaseId) ||
             (prior !== undefined && prior.manifest?.manifestDigest !== receipt.manifestDigest)) return false;
+        if (boundWorkspaceRef === null) {
+          const [role] = yield* gate.sql`UPDATE slp_resource_reservations SET
+            lease_json=json_set(lease_json,'$.roleWorkspaceRef',${workspaceRef})
+            WHERE lease_id=${lease.id} AND allocation_id=${lease.allocationId}
+              AND principal=${lease.principal} AND role_actor_id=principal AND assignment_id IS NULL
+              AND json_extract(lease_json,'$.allocationEvidence.manifestDigest')=${manifest.manifestDigest}
+              AND state IN ('QUARANTINED','DRAINING') RETURNING lease_id`;
+          if (!role) return false;
+        }
         // Rebuilding lookups confers no current execution authority and never rewrites the checkout.
         if (!prior) tracked.set(leaseId, entry);
         workspaceLeases.set(workspaceRef, leaseId);
@@ -537,12 +553,11 @@ export const makeSlpRunbox = Effect.fn("SlpRunbox.make")(function* (
         manifest.branch !== input.branch ||
         manifest.manifestDigest !== input.manifestDigest ||
         manifest.handle.allocationId !== input.allocationId ||
-        manifest.handle.hostEpoch !== input.hostEpoch ||
-        manifest.handle.fencingToken !== input.fencingToken
+        manifest.handle.hostEpoch !== input.hostEpoch
       )
         return false;
       const lease = yield* reservations.inspectOwned(entry.scope, input.leaseId, input.engineerId);
-      return lease?.request.attemptId === input.attemptId && (yield* verifyReviewHead(input));
+      return lease?.fencingToken === input.fencingToken && lease.request.attemptId === input.attemptId && (yield* verifyReviewHead(input));
     },
     Effect.orElseSucceed(() => false),
   );
@@ -740,7 +755,7 @@ export const makeSlpRunbox = Effect.fn("SlpRunbox.make")(function* (
             handle?.leaseId !== leaseId ||
             handle.allocationId !== lease.allocationId ||
             handle.hostEpoch !== lease.hostEpoch ||
-            handle.fencingToken + 1 !== lease.fencingToken ||
+            handle.fencingToken >= lease.fencingToken ||
             !(yield* readAssignmentWorkspace(existing, lease, owner.repository, true))
           ) return yield* fail("OUTCOME_UNCERTAIN");
         }

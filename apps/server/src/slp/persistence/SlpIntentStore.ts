@@ -1,5 +1,6 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- stored packet digest validation is synchronous.
 import * as NodeCrypto from "node:crypto";
+import { currentSlpPause } from "./SlpPause.ts";
 
 import {
   CommandId,
@@ -69,6 +70,7 @@ export interface SlpAdmissionTarget {
   readonly input?: Parameters<WorkflowAgents["Service"]["start"]>[0] | undefined;
   readonly plan?: Omit<SlpForwardPlan, "input"> | undefined;
   readonly stopReason?: string | undefined;
+  readonly pauseIncidentId?: string | undefined;
 }
 
 export interface SlpIntentIdentity extends SlpAdmissionTarget {
@@ -131,7 +133,7 @@ export function readFrozenSlpPacket(frozenJson: string, expectedDigest: string) 
     throw new Error("SLP frozen dispatch packet failed its digest check");
   const packet = JSON.parse(frozenJson) as Pick<
     SlpIntentIdentity,
-    "input" | "plan" | "runId" | "stopReason" | "environmentId"
+    "input" | "plan" | "runId" | "stopReason" | "environmentId" | "pauseIncidentId"
   >;
   if (packet.plan?.skillSelection !== undefined && !isFrozenSkillSelection(packet.plan.skillSelection))
     throw new Error("SLP frozen skill selection is invalid");
@@ -185,6 +187,7 @@ export function makeSlpIntentStore(
       plan: intent.plan,
       runId: intent.runId,
       stopReason: intent.stopReason,
+      pauseIncidentId: intent.pauseIncidentId,
       environmentId: intent.environmentId,
     });
     yield* sql`
@@ -254,7 +257,13 @@ export function makeSlpIntentStore(
       JOIN slp_dispatch_intents i ON i.binding_id = b.binding_id AND i.native_run_id = b.native_run_id
         AND i.action IN ('start', 'continue') AND i.state = 'ACCEPTED'
         AND i.generation = b.generation AND i.project_id = b.project_id AND i.mission_id = b.mission_id
-        AND i.server_epoch = ${serverEpoch} AND i.thread_id = b.thread_id
+        AND (i.server_epoch = ${serverEpoch} OR EXISTS (
+          SELECT 1 FROM slp_resource_reservations res JOIN slp_dispatch_attempts d ON d.intent_id=i.intent_id
+          WHERE res.binding_id=b.binding_id AND res.lease_id=b.resource_lease_ref AND res.server_epoch=${serverEpoch}
+            AND d.server_epoch=i.server_epoch AND d.state='ACCEPTED' AND res.state='ACTIVE'
+            AND json_extract(res.lease_json,'$.recovery.state')='resumed'
+            AND json_extract(res.lease_json,'$.recovery.bindingId')=b.binding_id
+        )) AND i.thread_id = b.thread_id
       JOIN orchestration_command_receipts cr ON cr.command_id = i.native_receipt_ref
         AND cr.aggregate_id = b.thread_id AND cr.aggregate_kind = 'thread' AND cr.status = 'accepted'
         AND ((i.action = 'start' AND cr.command_type = 'thread.create' AND cr.command_id = i.command_id)
@@ -307,6 +316,8 @@ export function makeSlpIntentStore(
         AND NOT EXISTS (SELECT 1 FROM slp_dispatch_intents other
           LEFT JOIN slp_message_permits permit ON permit.intent_id = other.intent_id
           WHERE other.binding_id = b.binding_id AND other.intent_id <> ${forwarding ?? ""}
+            AND NOT (other.action='stop' AND other.source_intent_id IS NULL AND other.state IN ('ACCEPTED','CANCELLED')
+              AND EXISTS(SELECT 1 FROM slp_operations o WHERE o.operation_id=other.operation_id AND o.action='slp.worker.pause'))
             AND (other.action = 'stop' OR other.state <> 'ACCEPTED' OR permit.enqueue_state IS NOT 'ENQUEUED'))
         AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs x WHERE x.thread_id = b.thread_id
           AND (x.ordinal > r.ordinal OR x.completed_at IS NULL OR x.status NOT IN ('completed','failed','cancelled','interrupted','rolled_back')))
@@ -445,6 +456,8 @@ export function makeSlpIntentStore(
 
   const canForward = Effect.fn("SlpIntentStore.canForward")(function* (claim: SlpClaim) {
     if (claim.serverEpoch !== serverEpoch) return false;
+    if (claim.intent.action === "stop" && claim.intent.sourceIntentId === null)
+      return yield* currentSlpPause(sql, claim);
     const rows = yield* sql`
       SELECT 1 FROM slp_dispatch_intents AS intent
       JOIN slp_missions AS mission

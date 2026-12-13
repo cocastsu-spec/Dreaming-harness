@@ -47,6 +47,7 @@ import { makeSlpAccountAuthority, SlpAccountAuthority } from "./accounts/SlpAcco
 import { makeSlpRunbox, SlpRunbox } from "./runboxes/SlpRunbox.ts";
 import { makeSlpNativeSendGate, SlpNativeSendGate } from "./SlpNativeSendGate.ts";
 import { makeSlpGitArtifactCapture, makeSlpIntegrationGitVerifier } from "./SlpGitArtifact.ts";
+import { makeSlpNativeRecoveryObserver, makeSlpRestart } from "./SlpRestart.ts";
 import { makeSlpAssignmentPreparation } from "./SlpAssignmentPreparation.ts";
 import {
   makeSlpT3AdmissionBridge,
@@ -302,7 +303,7 @@ export const makeSlpDispatchWorkSource = Effect.fn("SlpDispatchWorkSource.make")
       intent.missionId,
       authority.withDispatchPolicy?.(intent, executeClaim) ?? executeClaim,
     );
-    if (intent.action === "stop" && reconcileStop !== undefined) {
+    if (intent.action === "stop" && intent.sourceIntentId !== null && reconcileStop !== undefined) {
       const settled = yield* store.get(intent.intentId);
       if (settled?.state === "ACCEPTED") yield* reconcileStop(intent.intentId);
     }
@@ -461,7 +462,7 @@ export const layer = Layer.effectContext(
       gate.withMission,
       accounts.reservationGrant,
     );
-    yield* reservations.recover();
+    const recovered = yield* reservations.recover();
     const config = yield* ServerConfig.ServerConfig;
     const path = yield* Path.Path;
     const git = yield* GitVcsDriver;
@@ -473,6 +474,17 @@ export const layer = Layer.effectContext(
       path.join(config.stateDir, "slp-runboxes"),
     );
     const accountManagement = accounts.management(reservations, gate);
+    const restart = makeSlpRestart(sql, serverEpoch);
+    const observe = makeSlpNativeRecoveryObserver(
+      yield* ProjectionStoreV2,
+      registry,
+      (id, identity) =>
+        accountManagement.observe(id).pipe(
+          Effect.map((current) => current.state === "VERIFIED" && current.identityRef === identity),
+          Effect.orElseSucceed(() => false),
+        ),
+    );
+    yield* restart.startup(recovered, runbox, observe, environmentId);
     // The existing server scope owns the heartbeat. Idle logical roles retain their workspace without a model turn.
     yield* Effect.gen(function* () {
       yield* accountManagement.renewBoundLeases();
@@ -484,6 +496,11 @@ export const layer = Layer.effectContext(
         yield* gate.withMission(scope.projectId, scope.missionId, gate.slots.reconcile(scope));
     }).pipe(
       Effect.catchCause((cause) => Effect.logWarning("SLP runtime maintenance failed", cause)),
+      Effect.andThen(
+        restart.maintain(environmentId, runbox, observe).pipe(
+          Effect.catchCause((cause) => Effect.logWarning("SLP lifecycle reconciliation is pending", cause)),
+        ),
+      ),
       Effect.delay("15 seconds"),
       Effect.forever,
       Effect.forkScoped,

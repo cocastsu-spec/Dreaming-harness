@@ -539,7 +539,7 @@ export function makeSlpResourceReservations(
       }
     >`
       SELECT r.project_id AS projectId, r.mission_id AS missionId, r.mission_generation AS generation,
-        r.environment_id AS environmentId, r.lease_json AS leaseJson, a.workspace_ref AS workspaceRef,
+        r.environment_id AS environmentId, r.lease_json AS leaseJson, COALESCE(a.workspace_ref,json_extract(r.lease_json,'$.roleWorkspaceRef')) AS workspaceRef,
         p.workspace_root AS repository, g.revoked_at AS revokedAt
       FROM slp_dispatch_intents s
       JOIN slp_runtime_bindings b ON b.binding_id = s.binding_id AND b.thread_id = s.thread_id
@@ -555,18 +555,27 @@ export function makeSlpResourceReservations(
         ))
       JOIN slp_resource_reservations r ON r.binding_id = b.binding_id AND r.lease_id = b.resource_lease_ref
         AND r.project_id = b.project_id AND r.mission_id = b.mission_id AND r.mission_generation = b.generation
-        AND r.assignment_id = b.assignment_id AND r.environment_id = b.environment_id
+        AND r.assignment_id IS b.assignment_id AND r.environment_id = b.environment_id
       JOIN slp_resource_hosts h ON h.host_id = r.host_id AND h.host_epoch = r.host_epoch
-      JOIN slp_assignments a ON a.assignment_id = r.assignment_id AND a.project_id = r.project_id
+      LEFT JOIN slp_assignments a ON a.assignment_id = r.assignment_id AND a.project_id = r.project_id
         AND a.mission_id = r.mission_id AND a.generation = r.mission_generation
         AND a.engineer_id = r.principal AND a.active = 0
       JOIN slp_account_grants g ON g.grant_id = b.account_use_grant_ref AND g.policy_revision = b.grant_revision
         AND g.project_id = r.project_id AND g.mission_id = r.mission_id AND g.generation = r.mission_generation
         AND g.principal = r.principal AND g.environment_id = r.environment_id
       JOIN projection_projects p ON p.project_id = r.project_id
-      WHERE s.intent_id = ${stopId} AND (
+      WHERE s.intent_id=${stopId} AND (a.assignment_id IS NOT NULL OR (
+        r.assignment_id IS NULL AND r.role_actor_id=b.role_actor_id AND r.role_actor_id=r.principal
+        AND json_type(r.lease_json,'$.roleWorkspaceRef')='text'
+        AND m.generation=b.generation+1 AND m.status IN ('STOPPING','STOPPED')
+        AND NOT EXISTS(SELECT 1 FROM slp_turn_slots WHERE binding_id=b.binding_id AND state<>'RELEASED')))
+        AND (
         (s.action = 'stop' AND s.state = 'ACCEPTED'
-          AND s.server_epoch = ${serverEpoch} AND s.native_run_id = b.native_run_id
+          AND (s.server_epoch=${serverEpoch} OR (
+            json_extract(r.lease_json,'$.recovery.epoch')=${serverEpoch} AND EXISTS(
+              SELECT 1 FROM slp_dispatch_attempts d WHERE d.intent_id=s.intent_id
+                AND d.server_epoch=s.server_epoch AND d.state='ACCEPTED')))
+          AND s.native_run_id = b.native_run_id
           AND EXISTS (SELECT 1 FROM orchestration_v2_projection_threads t
             WHERE t.thread_id = b.thread_id AND t.project_id = r.project_id)) OR
         (s.action = 'start' AND s.state = 'CANCELLED' AND s.claim_attempt = 0
@@ -579,9 +588,9 @@ export function makeSlpResourceReservations(
           AND json_extract(s.frozen_json, '$.plan.environmentId') = r.environment_id
           AND json_extract(s.frozen_json, '$.plan.effectiveProfileRef') =
             json_extract(r.lease_json, '$.allocationEvidence.manifestDigest')
-          AND EXISTS (SELECT 1 FROM slp_tasks task WHERE task.project_id = a.project_id
+          AND (r.role_actor_id IS NOT NULL AND r.assignment_id IS NULL OR EXISTS (SELECT 1 FROM slp_tasks task WHERE task.project_id = a.project_id
             AND task.mission_id = a.mission_id AND task.task_id = a.task_id
-            AND task.current_attempt_id = a.attempt_id AND task.status = 'STOPPED')
+            AND task.current_attempt_id = a.attempt_id AND task.status = 'STOPPED'))
           AND NOT EXISTS (SELECT 1 FROM slp_dispatch_attempts d WHERE d.intent_id = s.intent_id)
           AND NOT EXISTS (SELECT 1 FROM slp_dispatch_intents other
             WHERE other.binding_id = b.binding_id AND other.intent_id <> s.intent_id)
@@ -590,6 +599,12 @@ export function makeSlpResourceReservations(
           AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads t WHERE t.thread_id = b.thread_id))
         )
         AND r.state = 'DRAINING' AND r.server_epoch = ${serverEpoch} AND r.environment_id = ${environmentId}
+        AND (json_type(r.lease_json,'$.recovery') IS NULL OR (
+          json_extract(r.lease_json,'$.recovery.epoch')=${serverEpoch}
+          AND json_extract(r.lease_json,'$.recovery.hydrated')=1
+          AND json_extract(r.lease_json,'$.recovery.state') IN ('unsent','idle','resumed')
+          AND json_extract(r.lease_json,'$.recovery.bindingId')=b.binding_id
+          AND NOT EXISTS(SELECT 1 FROM slp_turn_slots WHERE binding_id=b.binding_id AND state<>'RELEASED')))
         AND r.operation_key = json_extract(r.lease_json, '$.request.operationKey')
         AND r.lease_id = json_extract(r.lease_json, '$.id')
         AND r.allocation_id = json_extract(r.lease_json, '$.allocationId')
@@ -598,9 +613,9 @@ export function makeSlpResourceReservations(
         AND r.principal = json_extract(r.lease_json, '$.principal')
         AND r.mission_id = json_extract(r.lease_json, '$.request.missionId')
         AND r.mission_generation = json_extract(r.lease_json, '$.request.jobGeneration')
-        AND r.assignment_id = json_extract(r.lease_json, '$.request.jobId')
-        AND a.task_id = json_extract(r.lease_json, '$.request.taskId')
-        AND a.attempt_id = json_extract(r.lease_json, '$.request.attemptId')
+        AND COALESCE(r.assignment_id,r.role_actor_id)=json_extract(r.lease_json, '$.request.jobId')
+        AND (r.assignment_id IS NULL OR (a.task_id=json_extract(r.lease_json, '$.request.taskId')
+          AND a.attempt_id=json_extract(r.lease_json, '$.request.attemptId')))
         AND json_extract(g.grant_json, '$.identityRef') = json_extract(r.lease_json, '$.request.accountGrantRef.accountId')
         AND g.grant_id = json_extract(r.lease_json, '$.request.accountGrantRef.grantId')
         AND g.policy_revision = json_extract(r.lease_json, '$.request.authorityRevision')
@@ -620,16 +635,23 @@ export function makeSlpResourceReservations(
         AND NOT EXISTS (
           SELECT 1 FROM slp_dispatch_intents i WHERE i.binding_id = b.binding_id AND (
             i.state NOT IN ('ACCEPTED', 'REJECTED', 'CANCELLED') OR
-            (i.action = 'stop' AND i.state <> 'ACCEPTED') OR
+(i.action='stop' AND i.state<>'ACCEPTED' AND NOT (
+              i.state='CANCELLED' AND i.source_intent_id IS NULL AND i.native_receipt_ref IS NULL AND i.reconcile_only=0
+              AND NOT EXISTS(SELECT 1 FROM slp_dispatch_attempts past WHERE past.intent_id=i.intent_id AND past.state IN ('ACCEPTED','UNCERTAIN'))
+              AND EXISTS(SELECT 1 FROM slp_operations pause WHERE pause.operation_id=i.operation_id AND pause.action='slp.worker.pause'))) OR
             (i.action <> 'stop' AND i.state = 'ACCEPTED' AND NOT EXISTS (
               SELECT 1 FROM slp_dispatch_intents st
               JOIN orchestration_v2_projection_runs run ON run.run_id = i.native_run_id AND run.thread_id = b.thread_id
               WHERE st.source_intent_id = i.intent_id AND st.binding_id = b.binding_id
                 AND st.thread_id = b.thread_id AND st.project_id = b.project_id AND st.mission_id = b.mission_id
                 AND st.generation = s.generation AND st.native_run_id = i.native_run_id
-                AND st.action = 'stop' AND st.state = 'ACCEPTED' AND st.server_epoch = r.server_epoch
+                AND st.action = 'stop' AND st.state = 'ACCEPTED' AND (st.server_epoch=r.server_epoch OR
+                  (json_extract(r.lease_json,'$.recovery.epoch')=r.server_epoch AND EXISTS(
+                    SELECT 1 FROM slp_dispatch_attempts d WHERE d.intent_id=st.intent_id AND d.server_epoch=st.server_epoch AND d.state='ACCEPTED')))
                 AND i.thread_id = b.thread_id AND i.project_id = b.project_id AND i.mission_id = b.mission_id
-                AND i.generation = b.generation AND i.server_epoch = r.server_epoch
+                AND i.generation=b.generation AND (i.server_epoch=r.server_epoch OR
+                  (json_extract(r.lease_json,'$.recovery.epoch')=r.server_epoch AND EXISTS(
+                    SELECT 1 FROM slp_dispatch_attempts d WHERE d.intent_id=i.intent_id AND d.server_epoch=i.server_epoch AND d.state='ACCEPTED')))
                 AND json_extract(i.frozen_json, '$.plan.resourceLeaseRef') = r.lease_id
                 AND json_extract(i.frozen_json, '$.plan.bindingId') = b.binding_id
                 AND json_extract(i.frozen_json, '$.plan.grantRevision') = b.grant_revision
@@ -660,15 +682,24 @@ export function makeSlpResourceReservations(
     const lease = JSON.parse(row.leaseJson) as ResourceLease;
     if (
       lease.state !== "DRAINING" ||
-      lease.request.phase !== initialAssignmentPreparationPhase ||
+      !(lease.request.phase === initialAssignmentPreparationPhase || ("roleWorkspaceRef" in lease && typeof lease.roleWorkspaceRef === "string")) ||
       lease.request.requirements.profile !== "WORKTREE" ||
       lease.allocationEvidence?.profile !== "WORKTREE" ||
       lease.allocationEvidence.leaseId !== lease.id ||
       lease.allocationEvidence.allocationId !== lease.allocationId ||
       lease.allocationEvidence.hostEpoch !== lease.hostEpoch ||
-      lease.fencingToken !== lease.allocationEvidence.fencingToken + 1
+      !Number.isSafeInteger(lease.fencingToken) ||
+      !Number.isSafeInteger(lease.allocationEvidence.fencingToken) ||
+      lease.fencingToken <= lease.allocationEvidence.fencingToken
     )
       return undefined;
+    if (lease.fencingToken !== lease.allocationEvidence.fencingToken + 1) {
+      // The query binds a hydrated recovery to this binding, current epoch and frozen manifest.
+      const recovery = "recovery" in lease ? lease.recovery : undefined;
+      if (!recovery || typeof recovery !== "object" || !("originEpoch" in recovery) ||
+          typeof recovery.originEpoch !== "string" || !recovery.originEpoch || recovery.originEpoch === serverEpoch)
+        return undefined;
+    }
     return { ...row, lease };
   });
 
@@ -939,6 +970,7 @@ export function makeSlpResourceReservations(
 
   return {
     sql,
+    serverEpoch,
     heldProfiles,
     fenceAccountAuthorityInTransaction,
     reserve,

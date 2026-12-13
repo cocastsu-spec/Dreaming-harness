@@ -57,6 +57,8 @@ import {
 import { makeSlpWorkspaceProjection } from "./SlpWorkspaceProjection.ts";
 import { makeSlpMissionReviewStore } from "./SlpMissionReviewStore.ts";
 import { finishSlpMissionDrain, readSlpStopRecovery } from "./SlpMissionDrain.ts";
+import { planSlpPause } from "./SlpPause.ts";
+import { makeSlpRestart } from "../integrations/SlpRestart.ts";
 import type { SlpResourceReservations } from "./SlpResourceReservations.ts";
 import type { SlpRuntimeBindings } from "./SlpRuntimeBindings.ts";
 
@@ -187,6 +189,7 @@ export function makeSlpCommandUow(
   verifyIntegrationGit?: SlpIntegrationGitVerifier,
 ) {
   const roles = makeSlpRoleAuthority(sql);
+  const restart = makeSlpRestart(sql, reservations.serverEpoch);
   const workspace = makeSlpWorkspaceProjection(sql, accountLabel);
   const reviews = makeSlpMissionReviewStore(sql, intents, bindings);
   const storeError = (error: unknown) => (isCommandError(error) ? error : fail("STORE_ERROR"));
@@ -705,6 +708,11 @@ export function makeSlpCommandUow(
               if (target.generation !== mission.generation) return yield* fail("STALE_GENERATION");
               if (decoded.expectedVersion !== mission.version)
                 return yield* fail("VERSION_CONFLICT");
+              const recovered = r1 && mission.status === "RUNNING"
+                ? yield* restart.read({ ...target, version: mission.version })
+                : null;
+              if (recovered && action !== "slp.mission.stop" && action !== "slp.mission.resume")
+                return yield* fail("RESOURCE_UNAVAILABLE");
               if (
                 (mission.status === "STOPPED" || mission.status === "STOPPING") &&
                 action !== "slp.mission.resume" && !recoveryStop
@@ -747,8 +755,11 @@ export function makeSlpCommandUow(
                     AND generation=${target.generation} AND actor_id=${decoded.payload.recipientId} AND revoked=0`;
                   if (!recipient) return yield* fail("SCOPE_DENIED");
                 }
+                let waitingIncident: string | undefined;
                 if (decoded.action === "slp.worker.pause") {
                   const snapshot = yield* readMissionForPause(target, actor);
+                  waitingIncident = snapshot.incidents?.find((incident) =>
+                    incident.generation === target.generation && incident.state === "WAITING_FOR_CAPACITY")?.incidentId;
                   if (
                     !snapshot.runtime?.pausableWorkers.some(
                       (w) =>
@@ -767,22 +778,25 @@ export function makeSlpCommandUow(
                 )
                   return yield* fail("ROLE_DENIED");
                 // Each downstream owner supplies its transactional implementation at composition.
-                if (!extensions) return yield* fail("RESOURCE_UNAVAILABLE");
-                if (decoded.action === "slp.mission.resume") {
-                  const { recovery } = yield* extensions.read(
-                    { ...target, version: mission.version },
-                    actor,
-                  );
-                  if (
-                    !recovery?.allowedActions.includes("resume") ||
-                    recovery.recoveryRef !== decoded.payload.recoveryRef
-                  )
-                    return yield* fail("STALE_EVIDENCE");
+                if (decoded.action === "slp.mission.resume" && recovered) {
+                  if (actor.role !== "Human") return yield* fail("ROLE_DENIED");
+                  yield* restart.resume({ ...target, version: mission.version }, decoded.payload.recoveryRef);
+                } else {
+                  if (decoded.action === "slp.worker.pause") {
+                    if (!waitingIncident) return yield* fail("SCOPE_DENIED");
+                    intentIds.push(yield* planSlpPause(intents, decoded, operationId, now, waitingIncident));
+                  } else {
+                    if (!extensions) return yield* fail("RESOURCE_UNAVAILABLE");
+                    if (decoded.action === "slp.mission.resume") {
+                      const { recovery } = yield* extensions.read({ ...target, version: mission.version }, actor);
+                      if (!recovery?.allowedActions.includes("resume") || recovery.recoveryRef !== decoded.payload.recoveryRef)
+                        return yield* fail("STALE_EVIDENCE");
+                    }
+                    if (decoded.action === "slp.integration.assign")
+                      yield* workspace.planIntegration(decoded, operationId);
+                    intentIds.push(...(yield* extensions.execute(decoded, actor, operationId)));
+                  }
                 }
-                if (decoded.action === "slp.integration.assign")
-                  yield* workspace.planIntegration(decoded, operationId);
-                const effects = yield* extensions.execute(decoded, actor, operationId);
-                intentIds.push(...effects);
               } else if (action === "slp.task.assign") {
                 const graphAttempt = yield* reviews.prepareAssignment(decoded);
                 let plan = forwardPlan;
@@ -1251,9 +1265,12 @@ export function makeSlpCommandUow(
               )
             : {};
           const canReadRecovery = actor.role === "Human" && target.taskId === null;
-          const availableRecovery = canReadRecovery && recovery === undefined && view.mission.status === "STOPPING"
+          const restartRecovery = canReadRecovery && view.mission.status === "RUNNING"
+            ? yield* restart.read(view.mission)
+            : null;
+          const availableRecovery = restartRecovery ?? (canReadRecovery && recovery === undefined && view.mission.status === "STOPPING"
             ? yield* readSlpStopRecovery(sql, view.mission)
-            : recovery;
+            : recovery);
           const incidents = [
             ...(communication.incidents ?? []),
             ...(yield* roles.blockedReviews(target, target.taskId)),

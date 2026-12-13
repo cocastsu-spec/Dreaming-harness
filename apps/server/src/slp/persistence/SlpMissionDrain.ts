@@ -49,7 +49,10 @@ export const finishSlpMissionDrain = Effect.fn("SlpLifecycle.finishMissionDrain"
         AND NOT EXISTS(SELECT 1 FROM slp_message_permits p JOIN slp_runtime_bindings b USING(binding_id)
           WHERE b.project_id=${scope.projectId} AND b.mission_id=${scope.missionId} AND p.enqueue_state='ENQUEUING')
         AND NOT EXISTS(SELECT 1 FROM slp_dispatch_intents WHERE ${mission}
-          AND (state IN ('PREPARED','FORWARDED','UNCERTAIN') OR (action='stop' AND state<>'ACCEPTED')))
+AND (state IN ('PREPARED','FORWARDED','UNCERTAIN') OR (action='stop' AND state<>'ACCEPTED' AND NOT (
+              state='CANCELLED' AND source_intent_id IS NULL AND native_receipt_ref IS NULL AND reconcile_only=0
+              AND NOT EXISTS(SELECT 1 FROM slp_dispatch_attempts past WHERE past.intent_id=slp_dispatch_intents.intent_id AND past.state IN ('ACCEPTED','UNCERTAIN'))
+              AND EXISTS(SELECT 1 FROM slp_operations pause WHERE pause.operation_id=slp_dispatch_intents.operation_id AND pause.action='slp.worker.pause')))))
         AND NOT EXISTS(SELECT 1 FROM slp_dispatch_intents i
           LEFT JOIN orchestration_v2_projection_runs r ON r.thread_id=i.thread_id AND r.run_id=i.native_run_id
           WHERE i.project_id=${scope.projectId} AND i.mission_id=${scope.missionId}
