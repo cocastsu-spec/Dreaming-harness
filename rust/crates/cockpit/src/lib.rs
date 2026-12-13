@@ -4,6 +4,8 @@
 use serde::Serialize;
 use std::num::NonZeroU64;
 
+#[cfg(feature = "https")]
+pub mod https;
 mod wire;
 
 /// Opaque handle from the server's credential store. Never serialized to clients.
@@ -46,6 +48,7 @@ pub trait Transport {
 #[serde(rename_all = "snake_case")]
 pub enum Error {
     InvalidConfiguration,
+    ServiceChanged,
     Offline,
     Unauthorized,
     Forbidden,
@@ -212,6 +215,7 @@ pub struct Router<T> {
     cache: RouterSnapshot,
     last_attempt: Option<u64>,
     source_stale: bool,
+    service_id: Option<String>,
 }
 
 impl<T: Transport> Router<T> {
@@ -230,6 +234,7 @@ impl<T: Transport> Router<T> {
             ttl: ttl_seconds,
             last_attempt: None,
             source_stale: false,
+            service_id: None,
             cache: RouterSnapshot {
                 instance_id,
                 catalog: Observation::unavailable(),
@@ -270,6 +275,14 @@ impl<T: Transport> Router<T> {
     fn refresh_once(&mut self, now: u64) -> Result<(), Error> {
         let mut read = |route| self.transport.get(self.slot, route).and_then(wire::body);
         let connection = read(Resource::Connection).and_then(wire::connection)?;
+        // A replacement service must not inherit the previous instance's cache or pins.
+        if self.service_id.get_or_insert(connection.service_id.clone()) != &connection.service_id {
+            return Err(Error::ServiceChanged);
+        }
+        // A transient failure reading /models cannot restore revoked usage access.
+        if !connection.usage {
+            self.cache.usage.record(now, Err(Error::Unsupported));
+        }
         if let Some(previous) = &mut self.cache.catalog.data {
             previous.retain(|model| connection.models.contains(&model.id));
         }

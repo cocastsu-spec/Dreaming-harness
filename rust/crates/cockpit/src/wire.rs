@@ -30,6 +30,7 @@ fn protocol(product: &str, version: u32) -> Result<(), Error> {
 }
 
 pub(super) struct Connection {
+    pub service_id: String,
     pub models: BTreeSet<String>,
     pub usage: bool,
 }
@@ -46,13 +47,18 @@ pub(super) fn connection(bytes: Vec<u8>) -> Result<Connection, Error> {
         product: String,
         protocol_version: u32,
         status: String,
+        service_id: String,
         models: Vec<String>,
         capabilities: Capabilities,
     }
     let raw: Raw = parse(&bytes)?;
     protocol(&raw.product, raw.protocol_version)?;
+    if raw.service_id.trim().is_empty() {
+        return Err(Error::Incompatible);
+    }
     match raw.status.as_str() {
         "active" => Ok(Connection {
+            service_id: raw.service_id,
             models: raw.models.into_iter().collect(),
             usage: raw.capabilities.usage,
         }),
