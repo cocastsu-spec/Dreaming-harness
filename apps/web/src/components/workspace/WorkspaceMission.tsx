@@ -303,6 +303,7 @@ function MissionProjectPanel({
     connection: MissionConnection;
     result: MissionResult<SlpMissionReadback>;
     observedAt: string;
+    lastGood: SlpMissionReadback | undefined;
   } | null>(null);
 
   useLayoutEffect(() => {
@@ -415,11 +416,24 @@ function MissionProjectPanel({
         );
         saveMissionReference(missionReferenceKey(project, principalId), opened.missionId);
       }
-      setReadback({
-        opened,
-        connection,
-        observedAt: new Date().toISOString(),
-        result: matches ? result : { status: "unavailable" },
+      const observedAt = new Date().toISOString();
+      setReadback((previous) => {
+        const retained =
+          matches &&
+          result.status === "unavailable" &&
+          previous?.connection === connection &&
+          previous.opened.principalId === principalId &&
+          previous.opened.missionId === opened.missionId &&
+          previous.lastGood?.mission.projectId === projectId
+            ? previous
+            : undefined;
+        return {
+          opened,
+          connection,
+          observedAt: retained?.observedAt ?? observedAt,
+          result: matches ? result : { status: "unavailable" },
+          lastGood: matches && result.status === "ok" ? result.value : retained?.lastGood,
+        };
       });
 
       reading = false;
@@ -943,13 +957,47 @@ function MissionProjectPanel({
         </>
       ) : currentMission ? (
         missionResult ? (
-          <p className="mt-3 text-sm text-destructive" role="alert">
-            {missionResult.status === "unavailable" ? (
-              <T>Mission state is unavailable. Checking again automatically.</T>
-            ) : (
-              <T>The server could not open this Mission in the selected project.</T>
-            )}
-          </p>
+          <>
+            {" "}
+            <p className="mt-3 text-sm text-destructive" role="alert">
+              {missionResult.status === "unavailable" ? (
+                <T>Mission state is unavailable. Checking again automatically.</T>
+              ) : (
+                <T>The server could not open this Mission in the selected project.</T>
+              )}
+            </p>
+            {missionResult.status === "unavailable" &&
+              readback?.lastGood?.authority &&
+              principalId &&
+              connection && (
+                <>
+                  <p>
+                    <T>Last confirmed Mission state</T> · {readback.lastGood.mission.status} ·{" "}
+                    {new Date(readback.observedAt).toLocaleTimeString()}
+                  </p>
+                  <MissionOperator
+                    key={JSON.stringify([
+                      principalId,
+                      currentMission.missionId,
+                      connection.connection,
+                    ])}
+                    snapshot={readback.lastGood}
+                    environmentId={environmentId}
+                    principalId={principalId}
+                    connection={connection.connection}
+                    view="Overview"
+                    stopOnly
+                    retries={operatorRetries}
+                    canWrite={
+                      !!identity?.isEnrolled &&
+                      access.canCreate &&
+                      currentMission.missionId === openTarget
+                    }
+                    refresh={() => setOpened({ ...currentMission })}
+                  />
+                </>
+              )}
+          </>
         ) : (
           <p className="mt-3 text-sm text-muted-foreground" role="status">
             <T>Loading Mission</T>

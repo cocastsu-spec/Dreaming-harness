@@ -106,6 +106,7 @@ import {
   limitRecoveryOwnsSnooze,
 } from "@t3tools/client-runtime/state/thread-execution";
 import {
+  resolveSlpOpening,
   resolveWorkflowOpening,
   workflowOpeningParentThreadId,
 } from "@t3tools/client-runtime/state/subagentRuntime";
@@ -938,16 +939,18 @@ export default function ChatView(props: ChatViewProps) {
       : scopeThreadRef(parentSubagentEnvironmentId, workflowOpeningParentId),
   );
   const workflowOpening =
-    serverProjection === null || workflowOpeningParentId === null
-      ? null
-      : resolveWorkflowOpening(
-          {
-            thread: serverProjection.thread,
-            messages: serverProjection.messages,
-            parentSubagents: workflowOpeningParentProjection?.projection.subagents ?? null,
-          },
-          messages,
-        );
+    serverProjection !== null && activeThread?.workflowRun?.workflow === "slp"
+      ? resolveSlpOpening(activeThread.workflowRun, serverProjection.messages)
+      : serverProjection === null || workflowOpeningParentId === null
+        ? null
+        : resolveWorkflowOpening(
+            {
+              thread: serverProjection.thread,
+              messages: serverProjection.messages,
+              parentSubagents: workflowOpeningParentProjection?.projection.subagents ?? null,
+            },
+            messages,
+          );
   // A linked environment's agent may have delegated this thread from there.
   const delegatedFrom = activeThread?.delegatedFrom ?? null;
   const delegatedFromEnvironment = useEnvironment(delegatedFrom?.environmentId ?? null);

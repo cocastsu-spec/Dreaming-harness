@@ -109,6 +109,7 @@ export function MissionOperator({
   connection,
   view,
   canWrite,
+  stopOnly = false,
   retries,
   refresh,
 }: {
@@ -118,6 +119,7 @@ export function MissionOperator({
   connection: string;
   view: MissionView;
   canWrite: boolean;
+  stopOnly?: boolean;
   retries: RefObject<Map<string, PendingOperatorCommand>>;
   refresh: () => void;
 }) {
@@ -239,6 +241,65 @@ export function MissionOperator({
     const person = participants.find((p) => p.actorId === id);
     return person ? participantName(person) : id === authority?.operatorId ? gt("Operator") : id;
   };
+  const stopControls = canStop && (
+    <div className="flex flex-wrap items-center gap-2">
+      {confirm === stopConfirmation ? (
+        <>
+          <Button
+            type="button"
+            variant="destructive"
+            disabled={busy("slp.mission.stop")}
+            onClick={() =>
+              void submit({
+                ...envelope(),
+                action: "slp.mission.stop",
+                target: missionTarget,
+                payload: { reason: "Operator stopped this Mission from Workspace" },
+              })
+            }
+          >
+            <T>Confirm Mission Stop</T>
+          </Button>
+          <Button type="button" variant="outline" onClick={() => setConfirm(null)}>
+            <T>Cancel</T>
+          </Button>
+        </>
+      ) : (
+        <Button type="button" variant="outline" onClick={() => setConfirm(stopConfirmation)}>
+          <T>Stop Mission</T>
+        </Button>
+      )}
+    </div>
+  );
+  const receipts = (
+    <>
+      {feedback && <p role="status">{feedback}</p>}
+      {!!unconfirmed.length && canWrite && (
+        <div className="grid gap-2">
+          {unconfirmed
+            .filter(
+              ({ command }) =>
+                (!stopOnly || command.action === "slp.mission.stop") &&
+                !sending.has(getKey(command.action, command.target.generation)),
+            )
+            .map(({ command }) => (
+              <div key={command.operationKey}>
+                <Button variant="outline" type="button" onClick={() => void submit(command)}>
+                  {gt("Retry {action}", { action: command.action })}
+                </Button>
+              </div>
+            ))}
+        </div>
+      )}
+    </>
+  );
+  if (stopOnly)
+    return (
+      <>
+        {stopControls}
+        {receipts}
+      </>
+    );
   return (
     <section className="mt-4 grid gap-4 text-sm wrap-anywhere">
       {(view === "Overview" || view === "Activity") && (
@@ -319,40 +380,7 @@ export function MissionOperator({
               )}
             </section>
           )}
-          {canStop && (
-            <div className="flex flex-wrap items-center gap-2">
-              {confirm === stopConfirmation ? (
-                <>
-                  <Button
-                    type="button"
-                    variant="destructive"
-                    disabled={busy("slp.mission.stop")}
-                    onClick={() =>
-                      void submit({
-                        ...envelope(),
-                        action: "slp.mission.stop",
-                        target: missionTarget,
-                        payload: { reason: "Operator stopped this Mission from Workspace" },
-                      })
-                    }
-                  >
-                    <T>Confirm Mission Stop</T>
-                  </Button>
-                  <Button type="button" variant="outline" onClick={() => setConfirm(null)}>
-                    <T>Cancel</T>
-                  </Button>
-                </>
-              ) : (
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => setConfirm(stopConfirmation)}
-                >
-                  <T>Stop Mission</T>
-                </Button>
-              )}
-            </div>
-          )}
+          {stopControls}
           {runtime?.pausableWorkers
             .filter((worker) => worker.generation === generation)
             .map((worker) => (
@@ -577,22 +605,7 @@ export function MissionOperator({
           )}
         </>
       )}
-      {feedback && <p role="status">{feedback}</p>}
-      {!!unconfirmed.length && canWrite && (
-        <div className="grid gap-2">
-          {unconfirmed
-            .filter(
-              ({ command }) => !sending.has(getKey(command.action, command.target.generation)),
-            )
-            .map(({ command }) => (
-              <div key={command.operationKey}>
-                <Button variant="outline" type="button" onClick={() => void submit(command)}>
-                  {gt("Retry {action}", { action: command.action })}
-                </Button>
-              </div>
-            ))}
-        </div>
-      )}
+      {receipts}
       {(view === "Overview" || view === "Review") && integrationResult && (
         <section className="grid gap-2 rounded-md border border-border p-3">
           <h3 className="font-semibold">
