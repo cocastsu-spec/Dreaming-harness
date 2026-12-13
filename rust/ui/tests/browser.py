@@ -106,6 +106,20 @@ def check(args, browser, root):
         expect(page.locator("aside h2")).to_have_text("Cockpit")
         page.locator('aside [data-action="supervisor"]').click()
         expect(page.locator("aside h2")).to_have_text("Supervisor")
+        if args.advisor:
+            expect(page.locator("#adviser")).to_have_value("local-supervisor")
+            expect(page.locator("#lead")).to_have_value("local-planning")
+            page.get_by_role("button", name="Attach Supervisor").click()
+            pane = page.locator("aside article")
+            expect(pane).to_contain_text("Enabled")
+            expect(page.locator("#question")).to_have_count(0)
+            expect(page.locator("nav .row")).to_have_count(0)
+            page.get_by_role("button", name="Turn off").click()
+            expect(pane).to_contain_text("Disabled")
+            page.get_by_role("button", name="Turn on").click()
+            expect(pane).to_contain_text("Enabled")
+            page.screenshot(path=args.out / "advisory.png")
+            steps.append("primary chat: attach → disable → re-enable; no mission or fabricated messages")
         page.locator('aside [data-action="inspect"]').click()
         expect(page.locator("#objective")).to_have_value(objective)
         steps.append("keyboard search, profiles, router and Supervisor preserve draft")
@@ -143,6 +157,11 @@ def check(args, browser, root):
         expect(page.locator("main .status").first).to_have_text("stopped")
         steps.append("fresh browser session and service restart retain stopped mission")
         page.screenshot(path=args.out / "restart.png")
+        if args.advisor:
+            page.locator('header [data-action="supervisor"]').click()
+            expect(page.locator("aside article")).to_contain_text("Enabled")
+            expect(page.locator("#question")).to_have_count(0)
+            steps.append("restart restored local advisory attachment without native chat")
     page.context.close()
     assert not failures, failures
     return steps
@@ -152,6 +171,7 @@ def options():
     parser = argparse.ArgumentParser()
     for key in ("server", "dist", "chromium", "out"):
         parser.add_argument("--" + key, type=lambda s: Path(s).resolve(), required=True)
+    parser.add_argument("--advisor", action="store_true", help="Require a local Supervisor control surface")
     parser.add_argument("--revision", required=True)
     parser.add_argument("--profile", choices=["debug", "release"], required=True)
     args = parser.parse_args()
