@@ -78,6 +78,7 @@ import type * as ProviderContinuationRequests from "@t3tools/provider-core/serve
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
+import { makeSlpNativeRecoveryObserver } from "../../slp/integrations/SlpRestart.ts";
 import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
 import { withCodexReplayChildMetadata } from "./CodexAdapterV2.testkit.ts";
 import * as CodexAdapterV2Testkit from "./CodexAdapterV2.testkit.ts";
@@ -1174,7 +1175,7 @@ describe("CodexAdapterV2 process exit", () => {
 });
 
 describe("CodexAdapterV2 session initialize", () => {
-  const openReplaySession = (
+  const makeReplayAdapter = (
     transcript: CodexReplay.CodexAppServerReplayTranscript,
     beforeEmitInbound?: CodexReplay.CodexAppServerReplayDriver["beforeEmitInbound"],
     compatibility?: CodexAdapterV2.CodexAdapterV2Options["compatibility"],
@@ -1184,7 +1185,7 @@ describe("CodexAdapterV2 session initialize", () => {
         withConfigReads(transcript),
         beforeEmitInbound === undefined ? {} : { beforeEmitInbound },
       );
-      let initializeRequests = 0;
+      const requests: Array<{ method: string; params: unknown }> = [];
       const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
         instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
         settings: DEFAULT_CODEX_SETTINGS,
@@ -1202,7 +1203,7 @@ describe("CodexAdapterV2 session initialize", () => {
                     ...client,
                     request: (method, params) =>
                       Effect.sync(() => {
-                        if (method === "initialize") initializeRequests++;
+                        requests.push({ method, params });
                       }).pipe(Effect.andThen(client.request(method, params))),
                   }) satisfies CodexClient.CodexAppServerClient["Service"],
               ),
@@ -1223,6 +1224,13 @@ describe("CodexAdapterV2 session initialize", () => {
           Effect.orDie,
         ),
       });
+      return { adapter, requests };
+    });
+
+  const openReplaySession = (...args: Parameters<typeof makeReplayAdapter>) =>
+    Effect.gen(function* () {
+      const [transcript] = args;
+      const { adapter, requests } = yield* makeReplayAdapter(...args);
       const runtime = yield* adapter.openSession({
         threadId: ThreadId.make(`thread-${transcript.scenario}`),
         providerSessionId: ProviderSessionId.make(`provider-session-${transcript.scenario}`),
@@ -1236,7 +1244,8 @@ describe("CodexAdapterV2 session initialize", () => {
             modelSelection: CODEX_TEST_MODEL_SELECTION,
             runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
           }),
-        initializeRequests: () => initializeRequests,
+        initializeRequests: () =>
+          requests.filter((request) => request.method === "initialize").length,
         runtime,
         events: runtime.events,
       };
@@ -1244,6 +1253,194 @@ describe("CodexAdapterV2 session initialize", () => {
 
   const replayPreamble = (nativeThreadId: string) =>
     codexReplayPreamble({ nativeThreadId, nativeTurnId: "unused", prompt: "unused" });
+
+  it.effect.each([
+    ["observe", "running"],
+    ["stop", "idle"],
+    ["unconfirmed", "running"],
+    ["retry-idle", "idle"],
+    ["other-turn", "unknown"],
+    ["other-thread", "unknown"],
+    ["unverified-identity", "unknown"],
+    ["other-workspace", "unknown"],
+    ["other-attempt-turn", "unknown"],
+    ["weak-ref", "unknown"],
+    ["other-session", "unknown"],
+  ] as const)("SLP recovery on a fresh Codex session: %s", ([scenario, expected]) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("slp-thread");
+      const providerSessionId = ProviderSessionId.make("slp-session");
+      const providerInstanceId = CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID;
+      const driver = CodexAdapterV2.CODEX_DRIVER_KIND;
+      const nativeThreadId = "slp-native-thread";
+      const nativeTurnId = "slp-native-turn";
+      const providerThreadId = ProviderThreadId.make("slp-provider-thread");
+      const providerTurnId = ProviderTurnId.make("slp-provider-turn");
+      const workspace = "/workspace";
+      const preamble = replayPreamble(nativeThreadId);
+      const start = preamble[4];
+      assert.ok(start?.type === "emit_inbound" && Predicate.isObject(start.frame));
+      const result = start.frame.result;
+      assert.ok(Predicate.isObject(result) && Predicate.isObject(result.thread));
+      const nativeThread = result.thread;
+      const readParams = { threadId: nativeThreadId, includeTurns: true };
+      const interruptParams = { threadId: nativeThreadId, turnId: nativeTurnId };
+      const read = (id: number, active: boolean): CodexReplay.CodexAppServerReplayEntry[] => [
+        {
+          type: "expect_outbound",
+          label: "thread/read",
+          frame: { id, method: "thread/read", params: readParams },
+        },
+        {
+          type: "emit_inbound",
+          label: "thread/read",
+          frame: {
+            id,
+            result: {
+              thread: {
+                ...nativeThread,
+                id: scenario === "other-thread" ? "unrelated-thread" : nativeThreadId,
+                cwd: scenario === "other-workspace" ? "/elsewhere" : workspace,
+                status: active ? { type: "active", activeFlags: [] } : { type: "idle" },
+                turns: [
+                  makeCodexReplayTurn({
+                    id: scenario === "other-turn" ? "unrelated" : nativeTurnId,
+                    status: active ? "inProgress" : "interrupted",
+                  }),
+                ],
+              },
+            },
+          },
+        },
+      ];
+      const entries = [...preamble.slice(0, 3), ...read(2, scenario !== "retry-idle")];
+      const sendsStop = scenario === "stop" || scenario === "unconfirmed";
+      if (sendsStop)
+        entries.push(
+          {
+            type: "expect_outbound",
+            label: "turn/interrupt",
+            frame: { id: 3, method: "turn/interrupt", params: interruptParams },
+          },
+          { type: "emit_inbound", label: "turn/interrupt", frame: { id: 3, result: {} } },
+          ...read(4, scenario === "unconfirmed"),
+        );
+      const { adapter, requests } = yield* makeReplayAdapter(
+        makeCodexReplayTranscript({ scenario: `slp-recovery-${scenario}`, entries }),
+      );
+      const owner = {
+        threadId,
+        providerInstanceId,
+        providerSessionId,
+        workspace,
+        identityRef: "identity",
+        messageId: "message",
+        runId: "run",
+      };
+      const records = {
+        thread: {
+          id: threadId,
+          activeProviderThreadId: providerThreadId,
+          providerInstanceId,
+          worktreePath: workspace,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+        },
+        runs: [
+          {
+            id: owner.runId,
+            threadId,
+            providerInstanceId,
+            providerThreadId,
+            userMessageId: owner.messageId,
+            activeAttemptId: "attempt",
+            status: "cancelled",
+          },
+        ],
+        attempts: [
+          {
+            id: "attempt",
+            runId: owner.runId,
+            providerThreadId,
+            providerInstanceId,
+            nativeThreadId,
+            providerTurnId: scenario === "other-attempt-turn" ? "other" : providerTurnId,
+          },
+        ],
+        providerThreads: [
+          {
+            id: providerThreadId,
+            appThreadId: threadId,
+            providerInstanceId,
+            driver,
+            providerSessionId: scenario === "other-session" ? "other" : providerSessionId,
+            nativeThreadRef: { driver, nativeId: nativeThreadId, strength: "strong" },
+          },
+        ],
+        providerTurns: [
+          {
+            id: providerTurnId,
+            runAttemptId: "attempt",
+            providerThreadId,
+            status: "cancelled",
+            nativeTurnRef: {
+              driver,
+              nativeId: nativeTurnId,
+              strength: scenario === "weak-ref" ? "weak" : "strong",
+            },
+          },
+        ],
+      };
+      // Only the persistence and registry boundaries are synthetic; use the production observer and adapter.
+      const observe = makeSlpNativeRecoveryObserver(
+        { getThreadRecords: () => Effect.succeed(records) } as unknown as Parameters<
+          typeof makeSlpNativeRecoveryObserver
+        >[0],
+        {
+          getInstance: () =>
+            Effect.succeed({
+              instanceId: providerInstanceId,
+              enabled: true,
+              driverKind: driver,
+              orchestrationAdapter: adapter,
+            }),
+        } as unknown as Parameters<typeof makeSlpNativeRecoveryObserver>[1],
+        () => Effect.succeed(scenario !== "unverified-identity"),
+      );
+      assert.equal(yield* observe(owner, scenario !== "observe"), expected);
+      const invalid = [
+        "weak-ref",
+        "other-session",
+        "other-attempt-turn",
+        "unverified-identity",
+      ].includes(scenario);
+      assert.deepEqual(
+        requests.filter(({ method }) => method !== "initialize"),
+        invalid
+          ? []
+          : [
+              { method: "thread/read", params: readParams },
+              ...(sendsStop
+                ? [
+                    { method: "turn/interrupt", params: interruptParams },
+                    { method: "thread/read", params: readParams },
+                  ]
+                : []),
+            ],
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
 
   it.effect("sends one initialize when two threads start on a fresh session at once", () =>
     Effect.gen(function* () {

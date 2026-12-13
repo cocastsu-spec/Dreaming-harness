@@ -52,17 +52,25 @@ export const makeSlpNativeRecoveryObserver = (
   const attempt = run && records.attempts.find((row) => row.id === run.activeAttemptId && row.runId === run.id);
   const pt = records.providerThreads.find((row) => row.id === attempt?.providerThreadId && row.id === thread.activeProviderThreadId);
   const turns = records.providerTurns.filter((row) => row.runAttemptId === attempt?.id && row.providerThreadId === pt?.id);
-  const turn = turns.find((row) => row.id === attempt?.providerTurnId) ?? (turns.length === 1 ? turns[0] : undefined);
+  const turn = attempt?.providerTurnId === null && turns.length === 1
+    ? turns[0] : turns.find((row) => row.id === attempt?.providerTurnId);
   if (!run || !attempt || !pt || !turn || run.userMessageId !== owner.messageId || pt.driver !== "codex" ||
+      thread.id !== threadId || run.threadId !== threadId || run.providerThreadId !== pt.id ||
+      run.providerInstanceId !== pt.providerInstanceId || attempt.providerInstanceId !== pt.providerInstanceId ||
+      thread.providerInstanceId !== pt.providerInstanceId || turn.promptDropped ||
       pt.providerInstanceId !== owner.providerInstanceId || pt.providerSessionId !== owner.providerSessionId ||
       pt.appThreadId !== threadId || (pt.pendingBackgroundTasks?.length ?? 0) > 0 ||
       pt.nativeThreadRef?.strength !== "strong" || !pt.nativeThreadRef.nativeId ||
       turn.nativeTurnRef?.strength !== "strong" || !turn.nativeTurnRef.nativeId ||
-      (turn.nativeThreadRef && turn.nativeThreadRef.nativeId !== pt.nativeThreadRef.nativeId) ||
+      (attempt.nativeThreadId !== undefined && attempt.nativeThreadId !== pt.nativeThreadRef.nativeId) ||
+      pt.nativeThreadRef.driver !== pt.driver || turn.nativeTurnRef.driver !== pt.driver ||
+      (turn.nativeThreadRef && (turn.nativeThreadRef.strength !== "strong" || turn.nativeThreadRef.driver !== pt.driver ||
+        turn.nativeThreadRef.nativeId !== pt.nativeThreadRef.nativeId)) ||
       thread.worktreePath !== owner.workspace || thread.modelSelection.instanceId !== pt.providerInstanceId)
     return "unknown" as const;
   const instance = yield* registry.getInstance(pt.providerInstanceId);
-  if (!instance?.enabled || instance.driverKind !== "codex") return "unknown" as const;
+  if (!instance?.enabled || instance.driverKind !== "codex" || instance.instanceId !== pt.providerInstanceId)
+    return "unknown" as const;
   const adapterSession = yield* instance.orchestrationAdapter.openSession({
     threadId, providerSessionId: pt.providerSessionId, initialNativeThreadId: pt.nativeThreadRef.nativeId,
     modelSelection: thread.modelSelection,
@@ -75,7 +83,8 @@ export const makeSlpNativeRecoveryObserver = (
   const before = yield* snapshot();
   if (before !== "running" || !interrupt) return before;
   // The T3 projection can have been cancelled during startup while the native owner still reports this run.
-  yield* adapterSession.interruptTurn({ providerThread: pt, providerTurnId: turn.id });
+  if (!adapterSession.interruptRecoveredTurn) return "unknown" as const;
+  yield* adapterSession.interruptRecoveredTurn({ providerThread: pt, providerTurn: turn });
   return yield* snapshot();
 }).pipe(Effect.scoped, Effect.timeout("5 seconds"), Effect.orElseSucceed(() => "unknown" as const));
 
