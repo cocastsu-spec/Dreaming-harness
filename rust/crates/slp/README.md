@@ -165,3 +165,20 @@ does not assert an active turn. An interruption consumes a round without a
 verdict. Only a recorded Lead acceptance or completion marks the current
 matching passed subject accepted. These rows are not command inputs or proof
 that a particular provider executed the review.
+
+### D03 planning-only selector and pinned run
+
+An authenticated owner host can join ProfileService::eligibility to the
+current visible profile row by its exact id and version. Start still validates
+the version, workspace revision and pin inside the write transaction. This
+selector is not a native launch grant or a Supervisor attachment decision.
+Only planning_only can start a local planning record. Other roles, unavailable
+revisions, incompatible local profiles and unbound runtimes stay disabled.
+
+Use ProfileService::lead_view on the authorized Mission. It verifies the saved
+manifest digest using the exact original profile revision even after updates or
+archival. A valid local record has requested model “unavailable”; effectively
+there is no model, provider dispatch, tool grant or skill delivery. Do not
+substitute a current profile, mark a model active or hide Stop when a saved
+snapshot is missing or unsupported. Current indicates whether the original
+revision is still selectable, not whether the Mission is currently running.

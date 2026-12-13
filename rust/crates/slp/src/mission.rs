@@ -347,6 +347,9 @@ impl Mission {
     pub fn lead(&self) -> &str {
         &self.lead
     }
+    pub(crate) fn lead_pin(&self) -> Option<&ManifestPin> {
+        self.lead_manifest.as_ref()
+    }
     pub fn tasks(&self) -> &Map<String, Task> {
         &self.tasks
     }
