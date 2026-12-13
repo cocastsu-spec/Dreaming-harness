@@ -546,3 +546,149 @@ fn in_process_binding_rechecks_live_identity_and_fences_ambiguous_writes() {
     assert_eq!(clients.handoff(turn, &mut session, &p, 3), Err(Denied));
     assert_eq!(bytes.load(Relaxed), written);
 }
+
+#[test]
+fn native_run_terminal_revokes_only_its_own_approval_before_process_quiescence() {
+    // Regression: contracts/slp.test.ts and client-runtime/state/threadRequests.test.ts.
+    const RUN:&str="run:thread:workflow%3Ab9cf084c7bae2fe5456366e91ba2b71211bc25262e013cfcf893fc17c68cfab7:ordinal:1";
+    let (p, data) = selection(Provider::Codex);
+    let turn = NativeTurn {
+        binding: &p.binding,
+        intent_id: &p.intent_id,
+        run_id: Some(RUN),
+        turn_id: "turn%3A1",
+    };
+    let approval = Approval {
+        request: RequestId::Text("ok%3A1".into()),
+        turn_id: turn.turn_id.into(),
+        action_digest: "c".repeat(64),
+    };
+    let mut runtime = begin(&p, &data);
+    runtime.observe_start(turn).unwrap();
+    runtime
+        .observe_approval(&p.binding, approval.clone())
+        .unwrap();
+    let mut runtime: ProviderSession =
+        serde_json::from_slice(&serde_json::to_vec(&runtime).unwrap()).unwrap();
+    assert_eq!(runtime.native_run_id(), Some(RUN));
+    let decoded = RUN.replace("%3A", ":");
+    let mut wrong_source = p.binding.clone();
+    wrong_source.instance_id = "other".into();
+    for other in [
+        NativeTurn {
+            run_id: Some(&decoded),
+            ..turn
+        },
+        NativeTurn {
+            run_id: None,
+            ..turn
+        },
+        NativeTurn {
+            turn_id: "turn:1",
+            ..turn
+        },
+        NativeTurn {
+            binding: &wrong_source,
+            ..turn
+        },
+        NativeTurn {
+            intent_id: "other",
+            ..turn
+        },
+    ] {
+        assert!(runtime.observe_start(other).is_err());
+        assert_eq!(
+            runtime.observe_terminal(other, TerminalStatus::Interrupted),
+            Err(Stale)
+        );
+        assert_eq!(runtime.settle_run(other, true), Err(Stale));
+        assert_eq!(runtime.pending_approvals().count(), 1);
+    }
+    for outcome in [
+        TerminalStatus::Completed,
+        TerminalStatus::Interrupted,
+        TerminalStatus::Cancelled,
+        TerminalStatus::Failed,
+        TerminalStatus::RolledBack,
+    ] {
+        let mut state = runtime.clone();
+        state.observe_terminal(turn, outcome).unwrap();
+        let mut state: ProviderSession =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        state.observe_terminal(turn, outcome).unwrap();
+        assert_eq!(state.pending_approvals().count(), 0);
+        assert_eq!(state.observe_start(turn), Err(Stale));
+        assert_eq!(
+            state.observe_approval(&p.binding, approval.clone()),
+            Err(Stale)
+        );
+        assert_eq!(
+            state.decide_codex(&p.binding, 2, &approval, true),
+            Err(Stale)
+        );
+        state.resolved(&p.binding, &approval.request).unwrap();
+        assert_eq!(state.settle_run(turn, false), Err(Unknown));
+        assert_eq!(state.phase(), &Phase::Draining);
+        assert_eq!(state.settle(&p.binding, turn.turn_id, true), Err(Stale));
+        state.fence(2).unwrap();
+        assert_eq!(
+            state.interrupt(&p.binding, Some(turn.turn_id), "old-read"),
+            Err(Stale)
+        );
+        assert_eq!(state.settle_run(turn, false), Err(Unknown));
+        assert_eq!(state.phase(), &Phase::Fenced);
+        state.settle_run(turn, true).unwrap();
+        assert_eq!(state.phase(), &Phase::Stopped);
+    }
+}
+
+#[test]
+fn fenced_run_terminal_cannot_drop_stop_or_reopen_dispatch_after_restart() {
+    let (p, data) = selection(Provider::Codex);
+    let turn = NativeTurn {
+        binding: &p.binding,
+        intent_id: &p.intent_id,
+        run_id: None,
+        turn_id: "t",
+    };
+    let mut state = begin(&p, &data);
+    state.fence(2).unwrap();
+    state
+        .started(&p.binding, turn.intent_id, turn.turn_id)
+        .unwrap();
+    state
+        .observe_terminal(turn, TerminalStatus::Cancelled)
+        .unwrap();
+    let mut state: ProviderSession =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    assert_eq!(
+        state.observe_terminal(turn, TerminalStatus::Completed),
+        Err(DuplicateConflict)
+    );
+    assert_eq!(state.phase(), &Phase::Fenced);
+    assert_eq!(state.observe_start(turn), Err(Stale));
+    state.settle_run(turn, true).unwrap();
+    assert_eq!(state.phase(), &Phase::Stopped);
+}
+
+#[test]
+fn windows_codex_cached_pwsh_matches_only_exact_review_and_staging_display() {
+    // Literal display fixture from SlpCriterionRunner.windows.test.ts. No shell is run.
+    let shell = r"C:\Users\Đội kiểm thử\.cache\codex-runtimes\codex-primary-runtime\dependencies\native\powershell\pwsh.exe";
+    let expected = r"$ErrorActionPreference='Stop'; Set-Location 'E:\qa'; exit $LASTEXITCODE";
+    let display = r#""C:\\Users\\Đội kiểm thử\\.cache\\codex-runtimes\\codex-primary-runtime\\dependencies\\native\\powershell\\pwsh.exe" -Command '$ErrorActionPreference='"'Stop'; Set-Location 'E:\\qa'; exit "'$LASTEXITCODE'"#;
+    assert!(matches_powershell_display(display, shell, expected));
+    for altered in [
+        format!("{display}; exit 0"),
+        display.replace("pwsh.exe", "other.exe"),
+        display.replace("Đội", "Doi"),
+        display.replace(" -Command ", " -Command  "),
+    ] {
+        assert!(!matches_powershell_display(&altered, shell, expected));
+    }
+    assert!(!matches_powershell_display(
+        display,
+        shell,
+        &expected.replace("qa", "other")
+    ));
+}

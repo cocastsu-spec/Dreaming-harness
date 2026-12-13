@@ -11,8 +11,31 @@ pub enum Phase {
     Idle,
     Starting,
     Running,
+    Draining,
     Fenced,
     Stopped,
+}
+
+/// Runtime observations, not browser input. A legacy T3 run ID has its own
+/// namespace and need not equal the provider turn ID or the SLP intent ID.
+#[derive(Clone, Copy)]
+pub struct NativeTurn<'a> {
+    pub binding: &'a Binding,
+    pub intent_id: &'a str,
+    pub run_id: Option<&'a str>,
+    pub turn_id: &'a str,
+}
+
+/// A terminal run immediately revokes approval actions. It does not itself
+/// release the process, the allocation, or a pending Stop obligation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalStatus {
+    Completed,
+    Interrupted,
+    Cancelled,
+    Failed,
+    RolledBack,
 }
 
 /// Approval IDs from native JSON-RPC may be numbers or opaque strings.
@@ -44,6 +67,10 @@ pub struct ProviderSession {
     generation: u64,
     phase: Phase,
     turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<TerminalStatus>,
     approvals: Vec<Pending>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch: Option<launch::LaunchPin>,
@@ -71,6 +98,8 @@ impl ProviderSession {
             generation: permit.generation,
             phase: Phase::Starting,
             turn_id: None,
+            native_run_id: None,
+            terminal: None,
             approvals: vec![],
             launch: None,
             handoff_attempted: false,
@@ -98,16 +127,74 @@ impl ProviderSession {
         intent_id: &str,
         turn_id: &str,
     ) -> Result<(), Error> {
-        if source != &self.binding || self.intent_id != intent_id || !valid(turn_id) {
+        self.observe_start(NativeTurn {
+            binding: source,
+            intent_id,
+            run_id: None,
+            turn_id,
+        })
+    }
+
+    /// Bind the run on its first authoritative observation. Never infer, URL
+    /// decode, or replace a supplied run ID during delayed callbacks.
+    pub fn observe_start(&mut self, turn: NativeTurn<'_>) -> Result<(), Error> {
+        if turn.binding != &self.binding
+            || self.intent_id != turn.intent_id
+            || !valid(turn.turn_id)
+            || turn.run_id.is_some_and(|id| !valid(id))
+        {
             return Err(Error::Denied);
         }
-        if self.phase == Phase::Stopped || self.turn_id.as_deref().is_some_and(|id| id != turn_id) {
+        if !matches!(self.phase, Phase::Starting | Phase::Running | Phase::Fenced)
+            || self.terminal.is_some()
+            || self.turn_id.as_deref().is_some_and(|id| {
+                id != turn.turn_id || self.native_run_id.as_deref() != turn.run_id
+            })
+        {
             return Err(Error::Stale);
         }
-        self.turn_id = Some(turn_id.to_owned());
+        self.native_run_id = turn.run_id.map(str::to_owned);
+        self.turn_id = Some(turn.turn_id.to_owned());
         if self.phase == Phase::Starting {
             self.phase = Phase::Running;
         }
+        Ok(())
+    }
+
+    pub fn native_run_id(&self) -> Option<&str> {
+        self.native_run_id.as_deref()
+    }
+
+    fn owns(&self, turn: NativeTurn<'_>) -> bool {
+        turn.binding == &self.binding
+            && self.intent_id == turn.intent_id
+            && self.turn_id.as_deref() == Some(turn.turn_id)
+            && self.native_run_id.as_deref() == turn.run_id
+    }
+
+    /// Transport event or reconciled run status, never an inference from a
+    /// failed read. Drain outstanding commands separately from the turn.
+    pub fn observe_terminal(
+        &mut self,
+        turn: NativeTurn<'_>,
+        status: TerminalStatus,
+    ) -> Result<(), Error> {
+        if !self.owns(turn) {
+            return Err(Error::Stale);
+        }
+        if let Some(prior) = self.terminal {
+            return if prior == status {
+                Ok(())
+            } else {
+                Err(Error::DuplicateConflict)
+            };
+        }
+        self.phase = match self.phase {
+            Phase::Running => Phase::Draining,
+            Phase::Fenced => Phase::Fenced,
+            _ => return Err(Error::Stale),
+        };
+        self.terminal = Some(status);
         Ok(())
     }
 
@@ -119,7 +206,11 @@ impl ProviderSession {
         {
             return Ok(());
         }
-        if generation != self.generation || !matches!(self.phase, Phase::Starting | Phase::Running)
+        if generation != self.generation
+            || !matches!(
+                self.phase,
+                Phase::Starting | Phase::Running | Phase::Draining
+            )
         {
             return Err(Error::Stale);
         }
@@ -139,6 +230,9 @@ impl ProviderSession {
         if self.phase != Phase::Fenced || source != &self.binding || !valid(request_id) {
             return Err(Error::Denied);
         }
+        if self.terminal.is_some() {
+            return Err(Error::Stale);
+        }
         let expected = self.turn_id.as_deref().ok_or(Error::Unknown)?;
         if active_turn.ok_or(Error::Unknown)? != expected {
             return Err(Error::Stale);
@@ -153,14 +247,29 @@ impl ProviderSession {
         turn_id: &str,
         quiescent: bool,
     ) -> Result<(), Error> {
-        if source != &self.binding || self.turn_id.as_deref() != Some(turn_id) {
+        if self.native_run_id.is_some()
+            || source != &self.binding
+            || self.turn_id.as_deref() != Some(turn_id)
+        {
             return Err(Error::Stale);
         }
+        self.finish(quiescent)
+    }
+
+    /// A run-aware host must retain the same identity through process reaping.
+    pub fn settle_run(&mut self, turn: NativeTurn<'_>, quiescent: bool) -> Result<(), Error> {
+        if !self.owns(turn) {
+            return Err(Error::Stale);
+        }
+        self.finish(quiescent)
+    }
+
+    fn finish(&mut self, quiescent: bool) -> Result<(), Error> {
         if !quiescent {
             return Err(Error::Unknown);
         }
         self.phase = match self.phase {
-            Phase::Running | Phase::Idle => Phase::Idle,
+            Phase::Running | Phase::Draining | Phase::Idle => Phase::Idle,
             Phase::Fenced | Phase::Stopped => Phase::Stopped,
             Phase::Starting => return Err(Error::Unknown),
         };
