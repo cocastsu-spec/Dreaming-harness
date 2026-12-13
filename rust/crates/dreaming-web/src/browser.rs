@@ -387,6 +387,19 @@ pub fn mount() -> Result<(), JsValue> {
             .filter(|e| e.id() == "lead")
         {
             SESSION.with_borrow_mut(|s| s.profile = Some(el.value()));
+            // Never replace the composer or its pending input on a profile change.
+            SESSION.with_borrow(|s| {
+                if let Some(info) = element("start-info") {
+                    info.set_inner_html(&view::start_info(s).into_string());
+                }
+                if let Ok(Some(button)) = document().query_selector(".composer button.primary") {
+                    if s.start_profile().is_ok() {
+                        let _ = button.remove_attribute("disabled");
+                    } else {
+                        let _ = button.set_attribute("disabled", "");
+                    }
+                }
+            });
         }
     })?;
     on("input", |ev| {

@@ -79,7 +79,7 @@ def connect(page, origin, code):
         raise AssertionError("Pairing did not result in a visible workspace") from None
 
 
-def profiles(page):
+def profiles(page, args):
     panel = page.locator("aside")
     modal = page.locator("#profile-editor")
     primary = modal.locator('button[type="submit"]')
@@ -117,9 +117,31 @@ def profiles(page):
     # Role-only edits must retain prompt bytes and recompute the active Lead.
     copy.get_by_text("Edit", exact=True).click()
     modal.locator("[data-field=profile-role]").select_option("lead")
+    if args.eligibility:
+        modal.locator("#runtime").fill("codex")
+        modal.locator("#model").fill("requested%3A-model")
+        modal.locator("#provider_instance").fill("qa-unbound")
     primary.click()
     expect(copy).to_contain_text("v2")
     page.locator("#lead").select_option("qa-copy")
+    if args.eligibility:
+        expect(page.locator("#start-info")).to_contain_text("No native runtime is connected")
+        expect(page.locator("#start-info")).to_contain_text("Permissions: 0 · Skills: 1")
+        expect(page.locator(".composer button.primary")).to_be_disabled()
+        # Count only command requests. Never inspect request bodies, cookies or pairing.
+        sent = []
+        def count_command(request):
+            if urlparse(request.url).path == "/api/v1/commands":
+                sent.append(True)
+        page.on("request", count_command)
+        page.locator("#objective").focus()
+        page.keyboard.press("Control+Enter")
+        expect(page.locator("main [role=alert]")).to_contain_text("No native runtime is connected")
+        expect(page.locator("#lead")).to_have_value("qa-copy")
+        expect(page.locator("nav .row")).to_have_count(0)
+        page.remove_listener("request", count_command)
+        assert not sent
+        page.screenshot(path=args.out / "start-blocked.png")
     copy.get_by_text("Edit", exact=True).click()
     expect(modal.locator("#profile-prompt")).to_have_value("\nUpdated instructions β\nLine two <safe>.")
     modal.locator("[data-field=profile-role]").select_option("engineer")
@@ -135,6 +157,35 @@ def profiles(page):
     page.keyboard.press("Escape")
     expect(modal).to_have_count(0)
     expect(row.get_by_text("Edit", exact=True)).to_be_focused()
+    if args.eligibility:
+        planning = panel.locator("article").filter(has_text="Local planning (no native execution)")
+        planning.get_by_text("Duplicate", exact=True).click()
+        modal.locator("#new-id").fill("qa-plan")
+        modal.locator("#profile-name").fill("QA Local Plan")
+        primary.click()
+        expect(panel.locator("article").filter(has_text="QA Local Plan")).to_contain_text("v1")
+        expect(page.locator("#lead")).to_have_value("local-planning")
+
+
+def archived_pin(page, args):
+    panel = page.locator("aside")
+    pin = page.locator("main .lead-pin")
+    expect(pin.locator("summary")).to_contain_text("qa-plan · v1")
+    pin.locator("summary").click()
+    expect(pin).to_contain_text("Effective · Local planning only.")
+    digest = pin.locator("code").text_content()
+    assert digest.startswith("sha256:") and len(digest) == 71
+    page.locator('nav [data-action="profiles"]').click()
+    row = panel.locator("article").filter(has_text="QA Local Plan")
+    row.get_by_text("Archive", exact=True).click()
+    page.locator('#profile-editor button[type="submit"]').click()
+    expect(row).to_have_count(0)
+    page.locator('aside [data-action="inspect"]').click()
+    pin.locator("summary").click()
+    expect(pin).to_contain_text("No longer selectable.")
+    expect(pin.locator("code")).to_have_text(digest)
+    page.screenshot(path=args.out / "pinned-archive.png")
+    return digest
 
 
 def unobscured(target):
@@ -231,7 +282,7 @@ def check(args, browser, root):
         page.locator('nav [data-action="profiles"]').click()
         expect(page.locator("aside article")).not_to_have_count(0)
         if args.profiles:
-            profiles(page)
+            profiles(page, args)
             # A server mutation correctly replaced the old workspace. Test only
             # the local transitions that follow this new authoritative snapshot.
             if args.incremental:
@@ -273,6 +324,11 @@ def check(args, browser, root):
         page.locator('aside [data-action="inspect"]').click()
         expect(page.locator("#objective")).to_have_value(objective)
         steps.append("keyboard search, profiles, router and Supervisor preserve draft")
+        if args.eligibility:
+            page.locator("#lead").select_option("qa-plan")
+            expect(page.locator(".composer button.primary")).to_be_enabled()
+            expect(page.locator("#start-info")).to_contain_text("Local planning only")
+            steps.append("unbound native Lead blocks Start and keyboard submission; explicit planning Lead enabled")
         page.locator("#objective").focus()
         page.keyboard.press("Control+Enter")
         expect(page.locator("main .objective")).to_have_text(objective)
@@ -290,6 +346,8 @@ def check(args, browser, root):
         expect(page.locator("main .status").first).to_have_text("stopped")
         expect(page.locator('button[data-action="stop"]')).to_have_count(0)
         steps.append("start → planning; select through search; stop → stopped; reload")
+        if args.eligibility:
+            archived_digest = archived_pin(page, args)
         page.set_viewport_size({"width": 390, "height": 844})
         page.locator("header .mobile").click()
         expect(page.locator("nav")).to_be_visible()
@@ -308,6 +366,13 @@ def check(args, browser, root):
         expect(page.locator("main .status").first).to_have_text("stopped")
         steps.append("fresh browser session and service restart retain stopped mission")
         page.screenshot(path=args.out / "restart.png")
+        if args.eligibility:
+            pin = page.locator("main .lead-pin")
+            expect(pin.locator("summary")).to_contain_text("qa-plan · v1")
+            pin.locator("summary").click()
+            expect(pin).to_contain_text("No longer selectable.")
+            expect(pin.locator("code")).to_have_text(archived_digest)
+            steps.append("exact planning Lead ID, version and manifest survive profile archival and service restart")
         if args.profiles:
             page.locator('nav [data-action="profiles"]').click()
             row = page.locator("aside article").filter(has_text="QA Engineer β")
@@ -339,6 +404,7 @@ def options():
     parser = argparse.ArgumentParser()
     for key in ("server", "dist", "chromium", "out"):
         parser.add_argument("--" + key, type=lambda s: Path(s).resolve(), required=True)
+    parser.add_argument("--eligibility", action="store_true", help="Require paired eligibility and Lead pins")
     parser.add_argument("--keyboard", action="store_true", help="Require keyboard palette and focus return")
     parser.add_argument("--profiles", action="store_true", help="Require authenticated profile editor")
     parser.add_argument("--incremental", action="store_true", help="Require inspector-only DOM updates")
@@ -346,6 +412,8 @@ def options():
     parser.add_argument("--revision", required=True)
     parser.add_argument("--profile", choices=["debug", "release"], required=True)
     args = parser.parse_args()
+    if args.eligibility and not args.profiles:
+        parser.error("--eligibility requires --profiles")
     args.out.mkdir(parents=True, exist_ok=False)
     return args
 
@@ -358,7 +426,7 @@ def main():
                                     args=["--disable-background-networking"], env=isolated(root))
         try:
             steps = check(args, browser, root)
-            record = {"requirements": ["D02", "D19", "D22"], "spec": "2026-12-13",
+            record = {"requirements": ["D02", "D19", "D22"] + (["D03"] if args.eligibility else []), "spec": "2026-12-13",
                       "candidate": args.revision, "profile": args.profile, "os": platform.platform(),
                       "browser": browser.version, "serverSha256": digest(args.server),
                       "wasmSha256": digest(args.dist / "dreaming_web_bg.wasm"),

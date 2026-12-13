@@ -51,6 +51,36 @@ fn profile_select(s: &Session, w: &Workspace) -> Html {
         }
     }
 }
+pub(crate) fn start_info(s: &Session) -> Html {
+    html! {
+        @if let Some(row) = s.current_profile() {
+            @if let Some(e) = &row.eligibility {
+                p.meta { "Requested · v" (row.version) " · " (e.runtime) " · " (row.permission_mode)
+                    " · Permissions: " (e.requested_grants) " · Skills: " (e.requested_skills) }
+            }
+        }
+        @match s.start_profile() {
+            Ok(_) => { small { "Local planning only. No provider, tool grants or prompt delivery." } }
+            Err(reason) => { small.warning { (reason) } }
+        }
+    }
+}
+fn lead_pin(m: &MissionRow) -> Html {
+    html! {
+        @if let Some(pin) = &m.lead_profile {
+            details.identities.lead-pin {
+                summary { "Lead profile · " (pin.profile_id) " · v" (pin.profile_version) }
+                @if !pin.current { p { "No longer selectable. This mission keeps its original version." } }
+                p { "Requested · " (pin.runtime) " · " (pin.provider) " · " (pin.model) " · " (pin.permission_mode) }
+                @if pin.runtime=="planning" {
+                    p { "Effective · Local planning only. No provider, tool grants or prompt delivery." }
+                } @else { p { "Effective permissions and model delivery are unconfirmed." } }
+                p { "Manifest " code { (pin.manifest_digest) } }
+            }
+        } @else { p.meta { "No verified Lead pin available." } }
+    }
+}
+
 fn reviews(label: &str, rows: &[dreaming_ui_contract::ReviewRow]) -> Html {
     html! {
         @if !rows.is_empty() {
@@ -100,6 +130,7 @@ fn track(s: &Session) -> Html {
                 p { "Mission " code { (m.id) } }
                 p { "Lead " code { (m.lead) } }
             }
+            (lead_pin(m))
             (reviews("Staging reviews",&m.reviews))
             @if m.tasks.is_empty() {
                 div.empty {
@@ -137,6 +168,12 @@ fn profiles(s: &Session, w: &Workspace) -> Html {
                 div.title { strong { (p.name) } small { "v" (p.version) } }
                 p { (p.role) " · " (p.provider) " · " (p.model) }
                 code { (p.permission_mode) }
+                @if let Some(e) = &p.eligibility {
+                    small { "Requested · " (e.runtime) " · Permissions: " (e.requested_grants) " · Skills: " (e.requested_skills) }
+                }
+                @if p.role.eq_ignore_ascii_case("lead") {
+                    small { @if eligible(p) { "Local planning only" } @else { "Start unavailable" } }
+                }
                 div.profile-actions {
                     @for (name,label) in [("profile.edit","Edit"),("profile.duplicate","Duplicate"),("profile.archive","Archive")] {
                         @if s.allowed(name) && (name!="profile.edit" || s.allowed("profile.detail")) {
@@ -366,11 +403,10 @@ pub fn page(s: &Session) -> Html {
                             textarea #objective rows="3" required aria-label="Mission objective" placeholder="Describe the objective for your Lead…" {}
                             div.title {
                                 (profile_select(s,w))
-                                button.primary disabled[!s.allowed("start")||s.current_profile().is_none()] { "Start mission ↑" }
+                                button.primary disabled[s.start_profile().is_err()] aria-describedby="start-info" { "Start mission ↑" }
                             }
                         }
-                        @if s.current_profile().is_none() { small { "Create or restore a Lead in Profiles to start a mission." } }
-                        @else if !s.allowed("start") { small { "Starting a mission is unavailable on this server." } }
+                        div #start-info role="status" { (start_info(s)) }
                     }
                     p #busy role="status" aria-live="polite" {}
                 }

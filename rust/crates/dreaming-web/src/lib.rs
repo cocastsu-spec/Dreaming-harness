@@ -31,6 +31,15 @@ pub struct Session {
     pub drafting: bool,
 }
 
+// This version knows how to explain only the server's local planning mode.
+// New execution modes require an explicit contract; unknown != eligible.
+fn eligible(profile: &ProfileRow) -> bool {
+    profile.role.eq_ignore_ascii_case("lead")
+        && profile
+            .eligibility
+            .as_ref()
+            .is_some_and(|e| e.can_start && e.reason == "planning_only" && e.runtime == "planning")
+}
 impl Session {
     pub fn deny_access(&mut self, action: &str, status: u16) {
         if status == 401 || matches!(action, "refresh" | "pair") {
@@ -87,7 +96,13 @@ impl Session {
                 snapshot
                     .profiles
                     .iter()
-                    .find(|p| p.role.eq_ignore_ascii_case("lead"))
+                    .find(|p| eligible(p))
+                    .or_else(|| {
+                        snapshot
+                            .profiles
+                            .iter()
+                            .find(|p| p.role.eq_ignore_ascii_case("lead"))
+                    })
                     .map(|p| p.id.clone())
             });
         self.paired = true;
@@ -109,6 +124,28 @@ impl Session {
             .profiles
             .iter()
             .find(|profile| &profile.id == id && profile.role.eq_ignore_ascii_case("lead"))
+    }
+
+    pub fn start_profile(&self) -> Result<&ProfileRow, &'static str> {
+        if !self.allowed("start") {
+            return Err("Starting a mission is unavailable on this server.");
+        }
+        let p = self
+            .current_profile()
+            .ok_or("Create or restore a Lead in Profiles to start a mission.")?;
+        if eligible(p) {
+            return Ok(p);
+        }
+        Err(match p.eligibility.as_ref().map(|e| e.reason.as_str()) {
+            Some("native_unbound") => {
+                "No native runtime is connected. Choose a local planning Lead."
+            }
+            Some("unsupported_planning") => {
+                "This configuration cannot run in local planning. Choose a compatible Lead."
+            }
+            Some("not_lead") => "This profile is not a Lead.",
+            _ => "Start eligibility unavailable. Refresh the workspace or choose a different Lead.",
+        })
     }
 
     pub fn supervisor_profiles(&self) -> impl Iterator<Item = &ProfileRow> {
@@ -153,10 +190,7 @@ impl Session {
         };
         match action {
             "start" => {
-                let p = self
-                    .current_profile()
-                    .filter(|p| p.role.eq_ignore_ascii_case("lead"))
-                    .ok_or("Choose a Lead profile first.")?;
+                let p = self.start_profile()?;
                 if text.trim().is_empty() {
                     return Err("Describe your objective.");
                 }
@@ -222,6 +256,14 @@ mod tests {
     use super::*;
     use dreaming_ui_contract::TaskRow;
 
+    fn planning() -> dreaming_ui_contract::Eligibility {
+        dreaming_ui_contract::Eligibility {
+            can_start: true,
+            reason: "planning_only".into(),
+            runtime: "planning".into(),
+            ..Default::default()
+        }
+    }
     fn state() -> Session {
         let mut s = Session::default();
         let mut w = Workspace {
@@ -233,6 +275,7 @@ mod tests {
                 id: "lead@1".into(),
                 role: "Lead".into(),
                 version: 9,
+                eligibility: Some(planning()),
                 ..Default::default()
             }],
             ..Default::default()
@@ -463,6 +506,7 @@ mod tests {
             id: "fallback".into(),
             role: "lead".into(),
             version: 3,
+            eligibility: Some(planning()),
             ..Default::default()
         });
         w.revision += 1;
@@ -525,5 +569,74 @@ mod tests {
         assert!(task.find("quota-digest").unwrap() < task.find("next-head").unwrap());
         s.data.as_mut().unwrap().missions[0].tasks[0].reviews[2].accepted = true;
         assert_eq!(s.render().matches("Lead accepted").count(), 1);
+    }
+
+    #[test]
+    fn selection_prefers_eligible_and_keeps_explicit_unavailable_choices() {
+        let mut s = state();
+        let mut w = s.data.take().unwrap();
+        w.missions.clear();
+        w.profiles.insert(
+            0,
+            ProfileRow {
+                role: "lead".into(),
+                id: "native".into(),
+                eligibility: Some(dreaming_ui_contract::Eligibility {
+                    can_start: false,
+                    reason: "native_unbound".into(),
+                    runtime: "codex".into(),
+                    requested_grants: 2,
+                    requested_skills: 3,
+                }),
+                ..Default::default()
+            },
+        );
+        s.profile = Some("removed".into());
+        assert!(s.receive(w.clone()));
+        assert_eq!(s.start_profile().unwrap().id, "lead@1");
+        s.profile = Some("native".into());
+        assert!(s.receive(w.clone()));
+        assert_eq!(s.current_profile().unwrap().id, "native");
+        assert!(s.command("r".into(), "start", "Plan").is_err());
+        let rendered = s.render();
+        assert!(rendered.contains("No native runtime is connected"));
+        assert!(rendered.contains("Permissions: 2 · Skills: 3"));
+        assert!(rendered.contains(r#"<button class="primary" disabled"#));
+        for gate in [
+            None,
+            Some(dreaming_ui_contract::Eligibility {
+                reason: "future_reason".into(),
+                ..planning()
+            }),
+        ] {
+            w.profiles[0].eligibility = gate;
+            assert!(s.receive(w.clone()));
+            assert!(s.start_profile().is_err());
+            assert!(s.command("r".into(), "start", "Plan").is_err());
+            assert!(s.render().contains("Start eligibility unavailable"));
+        }
+    }
+
+    #[test]
+    fn a_historical_pin_never_follows_the_latest_row_or_blocks_stop() {
+        let mut s = state();
+        assert!(s.command("r".into(), "stop", "").is_ok());
+        assert!(s.render().contains("No verified Lead pin available"));
+        s.data.as_mut().unwrap().missions[0].lead_profile =
+            Some(dreaming_ui_contract::RunProfileView {
+                profile_id: "lead@1".into(),
+                profile_version: 2,
+                runtime: "planning".into(),
+                provider: "local".into(),
+                model: "unavailable".into(),
+                permission_mode: "supervised".into(),
+                manifest_digest: "&digest".into(),
+                current: false,
+            });
+        let html = s.render();
+        assert!(html.contains("lead@1 · v2") && html.contains("No longer selectable"));
+        assert!(html.contains("&amp;digest") && !html.contains("lead@1 · v9"));
+        assert!(html.contains("No provider, tool grants or prompt delivery"));
+        assert!(s.command("r".into(), "stop", "").is_ok());
     }
 }
