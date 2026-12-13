@@ -192,3 +192,227 @@ fn codex_windows_display_is_exact_even_when_quotes_switch() {
         command
     ));
 }
+
+const WORKTREE: &str = r"C:\Đường dẫn\work%3A2";
+const CONTEXT: &str = r#"{"prompt":"đọc câu hỏi\r\n📎","skills":[{"id":"build","version":"3","content":"first\n\n{\"role\":\"lead\"}\nlast"}]}"#;
+fn scope(p: &SendPermit, role: &str) -> Value {
+    json!({"actor":p.actor,"role":role,"mission_id":p.mission_id,"provider":p.binding.provider,
+        "instance_id":p.binding.instance_id,"thread_id":p.binding.thread_id,"session_id":p.binding.session_id,
+        "generation":p.generation,"context_epoch":3,"model":p.model,"injection":"additional_context"})
+}
+fn prepare(
+    p: &SendPermit,
+    kind: &str,
+    data: &Value,
+    scope: &Value,
+    pin: &Value,
+) -> Result<(ProviderSession, PreparedTurn), ProviderError> {
+    let launch = LaunchInput {
+        scope,
+        pin,
+        context_epoch: 3,
+        worktree: WORKTREE,
+        additional_context: CONTEXT,
+    };
+    ProviderSession::begin_with_context(kind, &p.intent_id, p.generation, data, p, &launch)
+}
+
+#[test]
+fn exact_skill_bytes_go_to_a_single_framed_transport_not_session_or_argv() {
+    use std::io::Read;
+    for provider in [Provider::Codex, Provider::Claude] {
+        let (p, data) = selection(provider);
+        let (session, turn) = prepare(
+            &p,
+            "lead.plan",
+            &data,
+            &scope(&p, "lead"),
+            &data["manifest"],
+        )
+        .unwrap();
+        let persist = serde_json::to_string(&session).unwrap();
+        assert!(!persist.contains("câu hỏi") && !persist.contains("first"));
+        let mut session: ProviderSession = serde_json::from_str(&persist).unwrap();
+        assert_eq!(turn.argv().is_some(), provider == Provider::Claude);
+        if let Some(argv) = turn.argv() {
+            assert!(!argv
+                .iter()
+                .any(|s| s.contains("câu hỏi") || s.contains("first")));
+        }
+        let (mut read, mut write) = std::io::pipe().unwrap();
+        turn.handoff(&mut session, &p, 3, &mut write).unwrap();
+        drop(write);
+        let mut received = String::new();
+        read.read_to_string(&mut received).unwrap();
+        assert!(received.ends_with('\n'));
+        assert_eq!(received.lines().count(), 1);
+        let frame: Value = serde_json::from_str(&received).unwrap();
+        let message = match provider {
+            Provider::Codex => &frame["params"]["input"][0]["text"],
+            Provider::Claude => &frame["message"]["content"],
+        };
+        let (sent, work) = message.as_str().unwrap().split_once("\n\n").unwrap();
+        assert_eq!(sent, CONTEXT);
+        assert_eq!(
+            serde_json::from_str::<Value>(work).unwrap()["objective"],
+            data["objective"]
+        );
+    }
+}
+
+#[test]
+fn launch_scope_epoch_worktree_and_profile_cannot_drift() {
+    let (mut p, data) = selection(Provider::Codex);
+    let pin = &data["manifest"];
+    for key in [
+        "role",
+        "actor",
+        "model",
+        "mission_id",
+        "provider",
+        "instance_id",
+        "session_id",
+        "thread_id",
+        "generation",
+        "context_epoch",
+        "injection",
+    ] {
+        let mut context = scope(&p, "lead");
+        context[key] = json!("different");
+        assert!(
+            prepare(&p, "lead.plan", &data, &context, pin).is_err(),
+            "{key}"
+        );
+    }
+    let mut other = pin.clone();
+    other["profile_version"] = json!(9);
+    assert!(matches!(
+        prepare(&p, "lead.plan", &data, &scope(&p, "lead"), &other),
+        Err(Denied)
+    ));
+    let (mut session, turn) = prepare(&p, "lead.plan", &data, &scope(&p, "lead"), pin).unwrap();
+    let mut output = Vec::new();
+    assert_eq!(turn.handoff(&mut session, &p, 4, &mut output), Err(Stale));
+    let (mut session, turn) = prepare(&p, "lead.plan", &data, &scope(&p, "lead"), pin).unwrap();
+    p.model = "new-pin".into();
+    assert_eq!(turn.handoff(&mut session, &p, 3, &mut output), Err(Stale));
+    assert!(output.is_empty());
+}
+
+#[test]
+fn fenced_before_write_is_not_a_failed_or_ambiguous_send() {
+    let (p, data) = selection(Provider::Codex);
+    let start = || {
+        prepare(
+            &p,
+            "lead.plan",
+            &data,
+            &scope(&p, "lead"),
+            &data["manifest"],
+        )
+        .unwrap()
+    };
+    let (mut session, turn) = start();
+    session.fence(2).unwrap();
+    let mut output = Vec::new();
+    assert_eq!(turn.handoff(&mut session, &p, 3, &mut output), Err(Stale));
+    assert!(output.is_empty());
+    assert_eq!(session.phase(), &Phase::Fenced);
+    let (mut session, turn) = start();
+    session.fence(2).unwrap();
+    turn.cancelled_before_write(&mut session, &p.intent_id)
+        .unwrap();
+    assert_eq!(session.phase(), &Phase::Stopped);
+    let (mut session, turn) = start();
+    let mut partial = [0u8; 5];
+    assert_eq!(
+        turn.handoff(&mut session, &p, 3, &mut &mut partial[..]),
+        Err(Unknown)
+    );
+    assert_ne!(partial, [0; 5]);
+    let (_, duplicate) = start();
+    assert_eq!(
+        duplicate.handoff(&mut session, &p, 3, &mut output),
+        Err(Stale)
+    );
+    assert!(output.is_empty());
+    session.fence(2).unwrap();
+    let (_, duplicate) = start();
+    assert_eq!(
+        duplicate.cancelled_before_write(&mut session, &p.intent_id),
+        Err(Stale)
+    );
+    assert_eq!(session.interrupt(&p.binding, None, "wait"), Err(Unknown));
+    assert_eq!(session.phase(), &Phase::Fenced);
+}
+
+#[test]
+fn work_roles_bind_exact_candidates_and_omit_foreign_metadata() {
+    let (mut p, data) = selection(Provider::Codex);
+    let pin = &data["manifest"];
+    let artifact = json!({"digest":"c".repeat(64),"commit":"f".repeat(40)});
+    for (kind, role) in [
+        ("engineer.start", "engineer"),
+        ("engineer.continue", "engineer"),
+        ("engineer.revise", "engineer"),
+        ("review.start", "reviewer"),
+        ("integration.review", "reviewer"),
+        ("integration.stage", "engineer"),
+        ("integration.revise", "engineer"),
+    ] {
+        p.actor = role.into();
+        let scope = scope(&p, role);
+        let binding = json!({"actor":role,"worktree":WORKTREE,"manifest":pin});
+        let mut payload = json!({"mission_id":"ship","generation":2,
+            "criteria":[{"id":"test","oracle":"cargo test","expected":"exit 0"}],
+            "private":"hidden","prior_review":{"reviewer":{"actor":"hidden"},
+            "decision":{"verdict":"request_changes","finding":"preserve opaque ids"}}});
+        if kind.starts_with("integration.") {
+            payload["inputs"] = json!({"task":artifact});
+        } else {
+            payload["task_id"] = json!("t");
+            payload["attempt_id"] = json!("run%3Ax");
+            payload["assignment_id"] = json!("task_assignment");
+            payload["dependencies"] = json!({});
+        }
+        let key = if role == "reviewer" {
+            payload["candidate"] = artifact.clone();
+            payload["reviewer"] = binding;
+            "reviewer"
+        } else if kind.starts_with("integration.") {
+            payload["writer"] = binding;
+            "writer"
+        } else {
+            payload["role"] = json!(role);
+            payload["actor"] = json!(p.actor);
+            payload["manifest"] = pin.clone();
+            payload["worktree"] = json!(WORKTREE);
+            payload["text"] = json!("repair");
+            ""
+        };
+        let (mut session, turn) = prepare(&p, kind, &payload, &scope, pin).unwrap();
+        let mut output = Vec::new();
+        turn.handoff(&mut session, &p, 3, &mut output).unwrap();
+        let frame: Value = serde_json::from_slice(&output).unwrap();
+        let body = frame["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(!body.contains("hidden"));
+        let view: Value = serde_json::from_str(body.split_once("\n\n").unwrap().1).unwrap();
+        assert_eq!(view["kind"], kind);
+        if role == "reviewer" {
+            assert_eq!(view["candidate"], artifact);
+        }
+        if kind.ends_with(".revise") {
+            assert_eq!(view["finding"], "preserve opaque ids");
+        }
+        let assigned = if key.is_empty() {
+            &mut payload
+        } else {
+            &mut payload[key]
+        };
+        assigned["worktree"] = json!("different");
+        assert!(matches!(
+            prepare(&p, kind, &payload, &scope, pin),
+            Err(Denied)
+        ));
+    }
+}

@@ -65,3 +65,26 @@ live provider, or host durability is established by that test.
   and [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).
 * [Paseo provider lifecycle](https://github.com/getpaseo/paseo/tree/58adf69a50a2543c698d4bb45f661d30f5ecfd62/packages/server/src/server/agent/providers)
   and [T3 peer boundary](https://github.com/pingdotgg/t3code/tree/81100db245328093f3e045ddfb18a03878124d9c/apps/server/src/peer).
+
+## Pinned handoff
+
+Use `ProviderSession::begin_with_context` with the **same** authorized
+`LaunchPayload` projections (scope, pin and exact additional-context string).
+Supply the current worktree, epoch and permit independently from host authority.
+Legacy `dispatch` alone does not deliver a fresh instruction context. Only
+additional user context is supported; no system-level enforcement is implied.
+The projected task material does not include the prior reviewer's binding.
+
+Persist the starting session with the intent. In the owner's single dispatch
+callback, revalidate the exact claim, generation, current scope, capabilities,
+effective grants and transport identity. Call `PreparedTurn::handoff` once with
+the same mutable session, current permit/epoch and a deadline-bounded writer
+to the approved native binding. It flushes a single JSON line without retaining
+a closure. Only then record the exact additional-context transport receipt.
+Provider acknowledgment, consumption, approval and task acceptance remain
+separate. On partial write or flush failure the outcome is ambiguous.
+
+Only an unused, still-owned turn **and** an authoritative cancelled intent may
+settle a pre-write Stop. Never mint another turn to prove a negative. Recovery
+depends on the store's durable single claim, not an in-memory flag. This crate
+does not choose a binary, spawn a native model, or assert sandbox enforcement.
