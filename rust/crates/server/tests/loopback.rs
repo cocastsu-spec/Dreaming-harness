@@ -188,3 +188,54 @@ async fn denies_spoofing_and_rejects_stale_or_conflicting_profile_edits() {
     assert_eq!(post(&app, &cookie, duplicate).await.0, 409);
     assert_eq!(post(&app, &cookie, start(id)).await.0, 409);
 }
+
+#[tokio::test]
+async fn owner_only_profile_body_pinned_to_both_versions() {
+    const DETAIL: &str = "/api/v1/profile-detail";
+    let (_dir, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let ws = request(&app, WS, None, &cookie, HOST, "").await.2;
+    assert!(!ws.to_string().contains("system_prompt"));
+    let query = json!({"projectId":ws["projectId"],"expectedRevision":0,"id":"local-planning","profileVersion":1});
+    assert_eq!(
+        request(&app, DETAIL, Some(query.clone()), "", HOST, ORIGIN)
+            .await
+            .0,
+        401
+    );
+    let (_, _, mut profile) =
+        request(&app, DETAIL, Some(query.clone()), &cookie, HOST, ORIGIN).await;
+    assert!(profile["system_prompt"].is_string());
+    profile["system_prompt"] = json!("Edited plan only");
+    let edit = json!({"requestId":"owner/edit","action":"profile.edit","expectedRevision":0,"projectId":ws["projectId"],"payload":{"id":"local-planning","profileVersion":1,"name":"My planning","profile":profile}});
+    assert_eq!(post(&app, &cookie, edit).await.0, 200);
+    let mut next = query;
+    assert_eq!(
+        request(&app, DETAIL, Some(next.clone()), &cookie, HOST, ORIGIN)
+            .await
+            .0,
+        409
+    );
+    next["expectedRevision"] = json!(1);
+    assert_eq!(
+        request(&app, DETAIL, Some(next.clone()), &cookie, HOST, ORIGIN)
+            .await
+            .0,
+        409
+    );
+    next["profileVersion"] = json!(2);
+    assert_eq!(
+        request(&app, DETAIL, Some(next.clone()), &cookie, HOST, ORIGIN)
+            .await
+            .2["system_prompt"],
+        "Edited plan only"
+    );
+    next["projectId"] = json!("other");
+    assert_eq!(
+        request(&app, DETAIL, Some(next), &cookie, HOST, ORIGIN)
+            .await
+            .0,
+        422
+    );
+    assert_eq!(request(&app, "/brand.png", None, "", HOST, "").await.0, 200);
+}

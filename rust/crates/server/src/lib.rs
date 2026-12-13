@@ -14,7 +14,7 @@ use dreaming_store::Error;
 use dreaming_ui_contract::Command;
 use serde::Deserialize;
 use serde_json::json;
-use service::Service;
+use service::{ProfileQuery, Service};
 use std::{
     collections::HashMap,
     fs,
@@ -162,13 +162,23 @@ async fn read(State(host): State<Host>) -> Response {
 async fn write(State(host): State<Host>, Json(cmd): Json<Command>) -> Response {
     run(host, Some(cmd)).await
 }
+async fn profile(State(host): State<Host>, Json(query): Json<ProfileQuery>) -> Response {
+    respond(host, move |service| service.profile(query)).await
+}
 async fn run(host: Host, command: Option<Command>) -> Response {
+    respond(host, move |service| match command {
+        Some(cmd) => service.command(cmd),
+        None => service.view(),
+    })
+    .await
+}
+async fn respond<T: serde::Serialize + Send + 'static>(
+    host: Host,
+    handler: impl FnOnce(&mut Service) -> Result<T, Error> + Send + 'static,
+) -> Response {
     match tokio::task::spawn_blocking(move || {
         let mut service = host.service.lock().map_err(|_| Error::Invalid)?;
-        match command {
-            Some(cmd) => service.command(cmd),
-            None => service.view(),
-        }
+        handler(&mut service)
     })
     .await
     {
@@ -197,6 +207,15 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
         }
         assets.insert(path, (mime, Bytes::from(fs::read(file)?)));
     }
+    assets.insert(
+        "/brand.png",
+        (
+            "image/png",
+            Bytes::from_static(include_bytes!(
+                "../../../../assets/dreaming-slp/icon-192x192.png"
+            )),
+        ),
+    );
     let code = key()?;
     let host = Host {
         service: Arc::new(Mutex::new(service)),
@@ -212,6 +231,7 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
         .route("/api/v1/pair", post(pair))
         .route("/api/v1/workspace", get(read))
         .route("/api/v1/commands", post(write))
+        .route("/api/v1/profile-detail", post(profile))
         .fallback(asset)
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn_with_state(host.clone(), guard))

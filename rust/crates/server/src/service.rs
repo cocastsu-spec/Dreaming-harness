@@ -1,6 +1,6 @@
 //! Shared domain host. The HTTP layer never deserializes an actor, grant,
 //! provider receipt, reviewer verdict or quiescence acknowledgement.
-use dreaming_slp::{sha256, Action, Mission, ProfileService, Status};
+use dreaming_slp::{sha256, Action, Mission, Principal, ProfileService, Status};
 use dreaming_store::{Error, Snapshot, Store};
 use dreaming_ui_contract::{Command, MissionRow, ProfileRow, TaskRow, Workspace};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,15 @@ struct Start {
     objective: String,
     profile_id: String,
     profile_version: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProfileQuery {
+    pub project_id: String,
+    pub expected_revision: u64,
+    pub id: String,
+    pub profile_version: u64,
 }
 
 pub struct Service {
@@ -137,6 +146,7 @@ impl Service {
                 "start",
                 "stop",
                 "profile.create",
+                "profile.detail",
                 "profile.edit",
                 "profile.archive",
                 "profile.duplicate",
@@ -148,6 +158,24 @@ impl Service {
             router: None,
             supervisor: None,
         })
+    }
+
+    /// Owner-only: key the read to both versions so a delayed editor response
+    /// cannot substitute an archived or newly edited profile.
+    pub(crate) fn profile(&self, query: ProfileQuery) -> Result<dreaming_slp::Profile, Error> {
+        if query.project_id != self.id {
+            return Err(Error::Rejected("wrong project"));
+        }
+        let snapshot = self.store.read::<Project>()?;
+        if snapshot.revision != query.expected_revision {
+            return Err(Error::Conflict);
+        }
+        snapshot
+            .state
+            .profiles
+            .detail(&query.id, query.profile_version)
+            .cloned()
+            .map_err(decision)
     }
 
     pub fn command(&mut self, cmd: Command) -> Result<Workspace, Error> {
@@ -174,9 +202,9 @@ impl Service {
                     {
                         return Err(Error::Conflict);
                     }
-                    let lead = mission.lead().to_owned();
+
                     let interrupts = mission
-                        .apply(&lead, expected, Action::Stop)
+                        .apply_as(Principal::Operator, expected, Action::Stop)
                         .map_err(decision)?;
                     if tx.fence(mission.id(), old)? {
                         // There is no launched or uncertain process; cancelled queue
@@ -186,7 +214,7 @@ impl Service {
                             stopped_intents: mission.pending().values().cloned().collect(),
                         };
                         mission
-                            .apply(&lead, mission.revision(), ack)
+                            .apply_as(Principal::Reconciler, mission.revision(), ack)
                             .map_err(decision)?;
                     } else {
                         for item in interrupts {
@@ -217,10 +245,10 @@ impl Service {
                         let id = sha256(&serde_json::to_vec(&(&cmd.project_id, &cmd.request_id))?);
                         let lead = format!("lead:{id}");
                         let mut mission =
-                            Mission::new(id, body.objective, lead.clone(), 1).map_err(decision)?;
+                            Mission::new(id, body.objective, lead, 1).map_err(decision)?;
                         tx.begin(mission.id())?;
                         let plan = mission
-                            .apply(&lead, 0, Action::Start { manifest })
+                            .apply_as(Principal::Operator, 0, Action::Start { manifest })
                             .map_err(decision)?;
                         if mission.status() != Status::Planning || plan.len() != 1 {
                             return Err(Error::Invalid);
