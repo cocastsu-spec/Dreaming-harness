@@ -303,6 +303,30 @@ it.effect.each([
   }),
 );
 
+it.effect("publishes an SLP confirmation only after its response service acknowledges the offer", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const layer = layerExecutorFor({
+      events,
+      respond: () => Ref.update(events, (before) => [...before, "offered"]),
+      threads: {
+        dispatch: (command) => Ref.update(events, (before) => [...before, command.type])
+          .pipe(Effect.as({ sequence: 1, storedEvents: [] })),
+      },
+    });
+    yield* Effect.gen(function* () {
+      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+      const effect = restartEffect(now, { type: "detach" });
+      const response = { type: "runtime-request.respond" as const, providerSessionId: oldSessionId,
+        requestId: RuntimeRequestId.make("question"), decision: "accept" as const };
+      yield* executor.execute({ ...effect, request: response }, { willRetry: false });
+      yield* executor.execute({ ...effect, request: { ...response, resolveOnDelivery: true } }, { willRetry: false });
+    }).pipe(Effect.provide(layer));
+    assert.deepEqual(yield* Ref.get(events), ["offered", "offered", "runtime-request.delivery.confirm"]);
+  }),
+);
+
 it.effect("does not report an answer whose last delivery attempt is interrupted", () =>
   Effect.gen(function* () {
     const now = yield* DateTime.now;

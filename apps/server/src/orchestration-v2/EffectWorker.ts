@@ -502,24 +502,27 @@ export const layerExecutor: Layer.Layer<
                 ),
               );
           case "runtime-request.respond": {
-            const requestId = effect.request.requestId;
+            const { requestId, providerSessionId, decision, feedback, answers, resolveOnDelivery } = effect.request;
+            const response = {
+              threadId: effect.threadId,
+              requestId,
+              ...(decision === undefined ? {} : { decision }),
+              ...(feedback === undefined ? {} : { feedback }),
+              ...(answers === undefined ? {} : { answers }),
+            };
             return runtimeRequests
-              .respond({
-                commandId: effect.commandId,
-                threadId: effect.threadId,
-                providerSessionId: effect.request.providerSessionId,
-                requestId: effect.request.requestId,
-                ...(effect.request.decision === undefined
-                  ? {}
-                  : { decision: effect.request.decision }),
-                ...(effect.request.feedback === undefined
-                  ? {}
-                  : { feedback: effect.request.feedback }),
-                ...(effect.request.answers === undefined
-                  ? {}
-                  : { answers: effect.request.answers }),
-              })
+              .respond({ ...response, providerSessionId, commandId: effect.commandId })
               .pipe(
+                Effect.tap(() =>
+                  resolveOnDelivery
+                    ? threads.dispatch({
+                        type: "runtime-request.delivery.confirm",
+                        commandId: CommandId.make(`${effect.commandId}:delivery-confirmed`),
+                        sourceCommandId: effect.commandId,
+                        ...response,
+                      })
+                    : Effect.void,
+                ),
                 Effect.tapCause((cause) =>
                   willRetry || Cause.hasInterruptsOnly(cause)
                     ? Effect.void

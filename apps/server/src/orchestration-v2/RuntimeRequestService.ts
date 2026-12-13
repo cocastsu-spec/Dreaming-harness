@@ -107,8 +107,23 @@ export const layer: Layer.Layer<
               requestId: input.requestId,
             });
           }
-          // Dispatch persists resolution before this effect runs; pending requests are not executable.
-          if (request.status !== "resolved") {
+          const permit =
+            owned && slpGate && input.commandId
+              ? yield* slpGate.responses
+                  .prepare({ ...input, commandId: input.commandId }, input.providerSessionId)
+                  .pipe(
+                    Effect.mapError(
+                      () =>
+                        new RuntimeRequestResponseExecutionError({
+                          ...input,
+                          reason: "slp-permit-required",
+                        }),
+                    ),
+                  )
+              : undefined;
+          if (permit?.delivered) return;
+          // SLP publishes resolution after its native queue receipt. Other providers resolve at dispatch.
+          if (request.status !== "resolved" && !(owned && request.status === "pending")) {
             return yield* new RuntimeRequestResponseExecutionError({
               reason: "request-not-ready",
               threadId: input.threadId,
@@ -127,21 +142,6 @@ export const layer: Layer.Layer<
               requestId: input.requestId,
             });
           }
-          const permit =
-            owned && slpGate && input.commandId
-              ? yield* slpGate.responses
-                  .prepare({ ...input, commandId: input.commandId }, input.providerSessionId)
-                  .pipe(
-                    Effect.mapError(
-                      () =>
-                        new RuntimeRequestResponseExecutionError({
-                          ...input,
-                          reason: "slp-permit-required",
-                        }),
-                    ),
-                  )
-              : undefined;
-          if (permit?.delivered) return;
           const session = yield* sessions.get(input.providerSessionId);
           if (Option.isNone(session)) {
             return yield* new RuntimeRequestResponseExecutionError({

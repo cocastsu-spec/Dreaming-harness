@@ -4005,6 +4005,17 @@ const OrchestrationV2InternalCommand = Schema.Union([
     requestId: CommandId,
     message: TrimmedNonEmptyString,
   }),
+  /** Publish the recorded SLP decision after the native queue confirms this exact response. */
+  Schema.Struct({
+    type: Schema.Literal("runtime-request.delivery.confirm"),
+    commandId: CommandId,
+    sourceCommandId: CommandId,
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+    decision: Schema.optional(ProviderApprovalDecision),
+    feedback: Schema.optional(Schema.String),
+    answers: Schema.optional(ProviderUserInputAnswers),
+  }),
   /** Delivering the answer to request `requestId` failed on its last attempt. */
   Schema.Struct({
     type: Schema.Literal("runtime-request.delivery.fail"),

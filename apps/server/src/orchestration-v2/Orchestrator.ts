@@ -109,8 +109,6 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import { SqlClient } from "effect/sql/SqlClient";
-import { checkSlpResponseCommand } from "../slp/persistence/SlpRuntimeResponses.ts";
 import * as Exit from "effect/Exit";
 import * as FiberSet from "effect/FiberSet";
 import * as FileSystem from "effect/FileSystem";
@@ -701,6 +699,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "queued-run.cancel":
     case "queued-run.edit":
     case "runtime-request.respond":
+    case "runtime-request.delivery.confirm":
     case "runtime-request.delivery.fail":
     case "thread.user-input.dismiss":
     case "checkpoint.rollback":
@@ -1666,7 +1665,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const taskFolderStore = yield* TaskFolderStore.TaskFolderStore;
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
-  const slpSql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient));
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
   const nextTurnItemOrdinal = (
     projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
@@ -11626,6 +11624,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command: Extract<OrchestrationV2Command, { readonly type: "runtime-request.respond" }>,
       events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
       effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+      confirmation?: Extract<OrchestrationV2InternalCommand, { type: "runtime-request.delivery.confirm" }>,
     ) {
       const context = yield* projectionStore
         .getRuntimeResponseContext(command.threadId, command.requestId)
@@ -11642,10 +11641,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Runtime request ${command.requestId} was not found.`,
         });
       }
-      if (slpSql && !(yield* checkSlpResponseCommand(slpSql,command,runtimeRequest.kind).pipe(Effect.orElseSucceed(() => false)))) {
-        return yield* new OrchestratorDispatchError({commandId:command.commandId,commandType:command.type,
-          cause:"An authenticated operator must authorize this SLP runtime request."});
+      const admission = yield* eventSink.runtimeResponseAdmission(command, confirmation ? "confirm" : "admit");
+      if (admission === "denied") {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId, commandType: command.type,
+          cause: "An authenticated operator must authorize this SLP runtime request.",
+        });
       }
+      // Stop or provider settlement may already have recorded a terminal result.
+      if (confirmation && runtimeRequest.status !== "pending") return;
       if (runtimeRequest.status !== "pending") {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -11678,7 +11682,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runtimeRequest.responseCapability.type === "live"
           ? runtimeRequest.responseCapability.providerSessionId
           : null;
-      if (providerSessionId !== null && (yield* DispatchModeLimit) !== undefined) {
+      if (!confirmation && providerSessionId !== null && (yield* DispatchModeLimit) !== undefined) {
         // The answer goes into the turn that asked, which keeps the modes it started with.
         const live = yield* projectionStore
           .getThreadRecords(command.threadId, ["runs", "attempts"])
@@ -11697,7 +11701,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
       }
       const providerSession = context.session;
-      if (providerSessionId !== null && providerSession === undefined) {
+      if (!confirmation && providerSessionId !== null && providerSession === undefined) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -11714,6 +11718,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ]),
         );
       }
+
+      if (providerSessionId !== null && !confirmation) {
+        yield* Ref.update(effects, (existing) => [
+          ...existing,
+          {
+            id: `effect:${command.commandId}:runtime-request.respond:${command.requestId}`,
+            commandId: command.commandId,
+            threadId: command.threadId,
+            request: {
+              type: "runtime-request.respond",
+              ...(admission === "deferred" ? { resolveOnDelivery: true as const } : {}),
+              providerSessionId,
+              requestId: command.requestId,
+              ...(command.decision === undefined ? {} : { decision: command.decision }),
+              ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
+              ...(answers === undefined ? {} : { answers }),
+            },
+          } satisfies PendingOrchestrationEffectV2,
+        ]);
+      }
+      if (admission === "deferred") return;
 
       const approvalTurnItem = context.item;
       const resolvedNodeStatus =
@@ -11808,7 +11833,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
         ...(answers === undefined ? {} : { answers }),
       };
-      const emitEvent = emit(events, command);
+      const emitEvent = emit(events, confirmation ?? command);
       const requestNode = context.node;
       if (command.feedback !== undefined) {
         const messageId = MessageId.make(`approval-feedback:${command.requestId}`);
@@ -12007,22 +12032,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
       }
-      yield* Ref.update(effects, (existing) => [
-        ...existing,
-        {
-          id: `effect:${command.commandId}:runtime-request.respond:${command.requestId}`,
-          commandId: command.commandId,
-          threadId: command.threadId,
-          request: {
-            type: "runtime-request.respond",
-            providerSessionId,
-            requestId: command.requestId,
-            ...(command.decision === undefined ? {} : { decision: command.decision }),
-            ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
-            ...(answers === undefined ? {} : { answers }),
-          },
-        } satisfies PendingOrchestrationEffectV2,
-      ]);
     },
   );
 
@@ -16468,6 +16477,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "checkpoint.rollback.fail":
         yield* dispatchCheckpointRollbackFail(command, events);
         break;
+      case "runtime-request.delivery.confirm":
+        yield* dispatchRuntimeRequestRespond(
+          { ...command, type: "runtime-request.respond", commandId: command.sourceCommandId },
+          events, effects, command,
+        );
+        break;
       case "runtime-request.delivery.fail":
         yield* dispatchRuntimeRequestDeliveryFail(command, events);
         break;
@@ -16641,6 +16656,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       Effect.filterOrFail(
         (planned) =>
           planned.events.length > 0 ||
+          (command.type === "runtime-request.respond" && planned.effects.some(
+            (effect) => effect.request.type === "runtime-request.respond" && effect.request.resolveOnDelivery,
+          )) ||
+          command.type === "runtime-request.delivery.confirm" ||
           isUnobservedAcknowledgement(command) ||
           command.type === "thread.background-work.settle" ||
           // A stale visit changes no read state.
@@ -16767,6 +16786,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: commandThreadId(command),
         commandType: command.type,
         ...(command.type === "runtime-request.respond" ? { runtimeResponse: command } : {}),
+        ...(command.type === "runtime-request.delivery.confirm"
+          ? { confirmedResponse: { ...command, type: "runtime-request.respond" as const, commandId: command.sourceCommandId } }
+          : {}),
         acceptedAt,
         events:
           cancelledTask === undefined

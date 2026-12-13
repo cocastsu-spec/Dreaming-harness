@@ -15,7 +15,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import type { OrchestrationV2Command } from "@t3tools/contracts";
-import { checkSlpResponseCommand } from "../slp/persistence/SlpRuntimeResponses.ts";
+import { confirmedSlpResponse, slpResponseAdmission } from "../slp/persistence/SlpRuntimeResponses.ts";
 import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as Context from "effect/Context";
@@ -93,6 +93,10 @@ const projectedThreadIds = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =
   );
 
 export interface EventSinkV2Shape {
+  readonly runtimeResponseAdmission: (
+    command: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
+    phase: "admit" | "confirm",
+  ) => Effect.Effect<"ordinary" | "deferred" | "confirmed" | "denied">;
   /** Items that are not provider snapshots, such as a consumer's own control items, never batch. */
   readonly consumeProviderEvents: <A extends { readonly type: string }, E, R, E2, R2>(
     source: Stream.Stream<A, E, R>,
@@ -208,6 +212,7 @@ export interface EventSinkV2Shape {
   >;
   readonly commitCommand: (input: {
     readonly runtimeResponse?: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>;
+    readonly confirmedResponse?: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>;
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
     readonly commandType: string;
@@ -810,17 +815,32 @@ const layerBase: Layer.Layer<
 
           if (input.runtimeResponse) {
             const response = input.runtimeResponse;
-            const resolution = input.events.find(
-              (e) => e.type === "runtime-request.updated" && e.payload.id === response.requestId,
-            );
-            if (
-              resolution?.type === "runtime-request.updated" &&
-              !(yield* checkSlpResponseCommand(sql, response, resolution.payload.kind))
-            ) {
+            const effect = input.effects[0];
+            const queued = effect?.request.type === "runtime-request.respond" ? effect.request : undefined;
+            const admission = yield* slpResponseAdmission(sql, response, undefined, queued);
+            const exactEffectOnly =
+              input.events.length === 0 &&
+              input.effects.length === 1 &&
+              queued?.resolveOnDelivery === true &&
+              effect?.commandId === response.commandId &&
+              effect.threadId === response.threadId &&
+              input.commandId === response.commandId &&
+              input.threadId === response.threadId;
+            if (admission === "denied" || (admission === "deferred" && !exactEffectOnly)) {
               return yield* new EventSinkWriteError({
                 commandId: input.commandId,
                 eventCount: input.events.length,
                 cause: "The SLP response permit changed before admission.",
+              });
+            }
+          }
+          if (input.confirmedResponse) {
+            const proof = yield* confirmedSlpResponse(sql, input.confirmedResponse);
+            if (!proof || proof.status !== "pending") {
+              return yield* new EventSinkWriteError({
+                commandId: input.commandId,
+                eventCount: input.events.length,
+                cause: "The SLP runtime request changed before delivery confirmation.",
               });
             }
           }
@@ -1201,6 +1221,11 @@ const layerBase: Layer.Layer<
     );
 
     return EventSinkV2.of({
+      runtimeResponseAdmission: (command, phase) =>
+        (phase === "confirm"
+          ? confirmedSlpResponse(sql, command).pipe(Effect.map((proof) => proof ? "confirmed" as const : "denied" as const))
+          : slpResponseAdmission(sql, command)
+        ).pipe(Effect.orElseSucceed(() => "denied" as const)),
       consumeProviderEvents: coordinator.consume,
       withProviderBatch,
       write: (input) =>
