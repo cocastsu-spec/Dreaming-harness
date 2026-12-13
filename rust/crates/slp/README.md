@@ -71,3 +71,23 @@ A local-supervisor advisory template has no grants and never launches a provider
 An authenticated chat may use pin_supervisor, not a Lead pin. An ordinary chat
 Supervisor has a real thread and no Mission ID. Moving to a Mission context (or
 changing thread/session) needs a new receipt and grants checked by the host.
+
+### Trusted command admission: D06–D09, D17
+
+For user and provider entry points use Mission::apply_as. Operator can only start
+(with the profile pin resolved by the server) or stop. Reconciler alone may mark
+quiescence after the store and process tree prove all targets idle. Neither can
+inject the Lead's graph. A native command requires the current launch context,
+its real delivery receipt and, for callbacks, the broker's pending intent ID.
+Never deserialize Principal, NativeCommand or Observation from clients. A caller
+must hold the correct current owner/turn, checkout lease and generation while
+observing and committing the decision, before emitting the next side effect.
+
+Apply a slot yield only after actual process confirmation. The repository broker
+must independently resolve the current artifact, every dependency, exact grants
+and canonical checkout before assigning or dispatching; only its verified check
+receipts count for a passing review. Recheck them on acceptance. Integration
+review additionally requires a complete set of per-task criterion checks rerun
+on the staged artifact. Preserve them across recovery and recheck at completion.
+Mission::apply remains the core deterministic transition for already validated
+events, not a public API route. Tests of these types are contract evidence only.

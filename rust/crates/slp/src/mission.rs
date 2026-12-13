@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
 
+mod admission;
+pub use admission::*;
+
 pub const MAX_REVIEW_ROUNDS: u8 = 6;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -30,7 +33,7 @@ impl Artifact {
         matches!(self.commit.len(), 40 | 64) && hex(&self.commit) && digest(&self.digest)
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
     pub criterion: String,
@@ -201,6 +204,8 @@ impl Task {
 struct Stage {
     writer: Binding,
     inputs: Map<String, Artifact>,
+    #[serde(default)]
+    verified_inputs: InputChecks,
     artifact: Option<Artifact>,
     reviews: Vec<Review>,
 }
@@ -278,21 +283,26 @@ fn check_verdict(
 ) -> Result<(), Error> {
     match verdict {
         Verdict::RequestChanges { finding } => require(text(finding), Error::Invalid),
-        Verdict::Pass { evidence } => {
-            require(evidence.len() == criteria.len(), Error::MissingReceipt)?;
-            let mut seen = Set::new();
-            for obs in evidence {
-                require(
-                    obs.artifact == *artifact
-                        && seen.insert(&obs.criterion)
-                        && criteria.iter().any(|c| c.id == obs.criterion)
-                        && digest(&obs.receipt),
-                    Error::Stale,
-                )?;
-            }
-            Ok(())
-        }
+        Verdict::Pass { evidence } => check_evidence(evidence, artifact, criteria),
     }
+}
+fn check_evidence(
+    evidence: &[Evidence],
+    artifact: &Artifact,
+    criteria: &[Criterion],
+) -> Result<(), Error> {
+    require(evidence.len() == criteria.len(), Error::MissingReceipt)?;
+    let mut seen = Set::new();
+    for obs in evidence {
+        require(
+            obs.artifact == *artifact
+                && seen.insert(&obs.criterion)
+                && criteria.iter().any(|c| c.id == obs.criterion)
+                && digest(&obs.receipt),
+            Error::Stale,
+        )?;
+    }
+    Ok(())
 }
 
 impl Mission {
@@ -368,6 +378,8 @@ impl Mission {
             .filter(|t| matches!(t.status, TaskStatus::Running | TaskStatus::Reviewing))
             .count()
     }
+    /// Pure reducer for trusted, prevalidated domain actions. The public runtime
+    /// must call apply_as for operator commands and provider callbacks.
     pub fn apply(
         &mut self,
         actor: &str,
@@ -420,6 +432,15 @@ impl Mission {
             )?;
         }
         Ok(t)
+    }
+    fn accepted_inputs(&self) -> Result<Map<String, Artifact>, Error> {
+        self.tasks
+            .iter()
+            .map(|(id, t)| {
+                require(t.status == TaskStatus::Accepted, Error::Outstanding)?;
+                Ok((id.clone(), t.artifact.clone().ok_or(Error::MissingReceipt)?))
+            })
+            .collect()
     }
     fn bind(
         &self,
@@ -666,18 +687,12 @@ impl Mission {
                 self.require_lead(actor)?;
                 self.expected(Status::Running)?;
                 let writer = self.bind(writer, worktree, manifest)?;
-                let inputs = self
-                    .tasks
-                    .iter()
-                    .map(|(id, t)| {
-                        require(t.status == T::Accepted, Error::Outstanding)?;
-                        Ok((id.clone(), t.artifact.clone().ok_or(Error::MissingReceipt)?))
-                    })
-                    .collect::<Result<Map<_, _>, Error>>()?;
+                let inputs = self.accepted_inputs()?;
                 let payload = json!({"writer":writer,"inputs":inputs,"criteria":self.integration});
                 self.staging = Some(crate::mission::Stage {
                     writer,
                     inputs,
+                    verified_inputs: Map::new(),
                     artifact: None,
                     reviews: vec![],
                 });
@@ -758,7 +773,7 @@ impl Mission {
                 if changes {
                     s.artifact = None;
                     if s.reviews.len() < MAX_REVIEW_ROUNDS as usize {
-                        let payload = json!({"writer":s.writer,"inputs":s.inputs,"prior_review":s.reviews.last()});
+                        let payload = json!({"writer":s.writer,"inputs":s.inputs,"criteria":self.integration,"prior_review":s.reviews.last()});
                         return Ok(Some(self.intent("", "integration.revise", payload)));
                     }
                 }
