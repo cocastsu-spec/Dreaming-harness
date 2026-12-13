@@ -3,6 +3,8 @@ import {
   type SlpCommand,
   type SlpMissionReadback,
   type SlpRoleCommand,
+  type SlpIntegrationResult,
+  type SlpMissionReadTarget,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -22,7 +24,19 @@ export const slpCommunicationError = (error: unknown) =>
   error instanceof SlpCommandError ? error : new SlpCommandError({ code: "STORE_ERROR" });
 const denied = () => new SlpCommandError({ code: "SCOPE_DENIED" });
 
-export function makeSlpMissionCommunication(sql: SqlClient) {
+export interface SlpIntegrationProducer {
+  assignInTransaction(
+    command: Extract<SlpRoleCommand, { action: "slp.integration.assign" }>,
+    actor: SlpAuthenticatedContext,
+    operationId: string,
+  ): Effect.Effect<readonly string[], SlpCommandError>;
+  completionResult(
+    target: SlpMissionReadTarget & { generation: number },
+    operationId: string,
+  ): Effect.Effect<SlpIntegrationResult, SlpCommandError>;
+}
+
+export function makeSlpMissionCommunication(sql: SqlClient, integration?: SlpIntegrationProducer) {
   const inMission = (scope: Scope) =>
     sql`project_id=${scope.projectId} AND mission_id=${scope.missionId} AND generation=${scope.generation}`;
   const transactionRequired = Effect.gen(function* () {
@@ -133,6 +147,26 @@ export function makeSlpMissionCommunication(sql: SqlClient) {
   ) {
     yield* transactionRequired;
     const t = command.target;
+    // The UoW inserted a new staging plan in this transaction. Its task is created by this producer.
+    if (command.action === "slp.integration.assign") {
+      if (!integration) return yield* new SlpCommandError({ code: "RESOURCE_UNAVAILABLE" });
+      const ids = yield* integration.assignInTransaction(command, actor, operationId);
+      const owned = yield* sql<{ id: string }>`SELECT i.intent_id AS id FROM slp_integration_plans p
+        JOIN slp_assignments a ON a.project_id=p.project_id AND a.mission_id=p.mission_id AND a.task_id=p.task_id
+          AND a.attempt_id=p.attempt_id AND a.generation=p.generation AND a.engineer_id=p.engineer_id AND a.active=1
+        JOIN slp_runtime_bindings b ON b.assignment_id=a.assignment_id AND b.project_id=p.project_id AND b.mission_id=p.mission_id
+          AND b.generation=p.generation AND b.revoked=0
+        JOIN slp_dispatch_intents i ON i.binding_id=b.binding_id AND i.project_id=p.project_id AND i.mission_id=p.mission_id
+          AND i.operation_id=p.operation_id AND i.generation=p.generation AND i.thread_id=b.thread_id AND i.action='start' AND i.state='PREPARED'
+        JOIN slp_message_permits permit ON permit.intent_id=i.intent_id AND permit.binding_id=b.binding_id
+          AND permit.thread_id=i.thread_id AND permit.message_id=i.message_id AND permit.enqueue_state IS NULL
+        WHERE p.operation_id=${operationId} AND p.project_id=${t.projectId} AND p.mission_id=${t.missionId}
+          AND p.generation=${t.generation} AND p.task_id=${t.taskId} AND p.attempt_id=${t.attemptId}
+          AND p.engineer_id=${command.payload.engineerId}`;
+      if (ids.length !== 1 || owned.length !== 1 || owned[0]?.id !== ids[0])
+        return yield* new SlpCommandError({ code: "PROOF_REQUIRED" });
+      return ids;
+    }
     const now = yield* Clock.currentTimeMillis;
     if (t.taskId !== null) {
       const [task] =
@@ -259,5 +293,11 @@ export function makeSlpMissionCommunication(sql: SqlClient) {
       ORDER BY w.updated_at DESC,w.rowid`;
     return { messages, incidents, runtimeUpdates: { participants: waits, tasks: [] } };
   }, Effect.mapError(slpCommunicationError));
-  return { afterOperation, execute, read, openIncident };
+  return {
+    afterOperation,
+    execute,
+    read,
+    openIncident,
+    ...(integration ? { completionResult: integration.completionResult } : {}),
+  };
 }

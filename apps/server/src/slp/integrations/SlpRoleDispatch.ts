@@ -1,15 +1,8 @@
-import {
-  CommandId,
-  ModelSelection,
-  ProjectId,
-  ThreadId,
-  type SlpNativeRole,
-} from "@t3tools/contracts";
+import { CommandId, ProjectId, ThreadId, type SlpNativeRole } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 import type { SqlClient } from "effect/sql/SqlClient";
 import type { Fragment } from "effect/sql/Statement";
 
@@ -67,6 +60,10 @@ type RolePermit = Omit<SlpForwardPlan, "input"> &
 type Scope = Pick<RoleWork, "projectId" | "missionId">;
 interface RoleRuntime {
   environmentId: string;
+  selectProfile(
+    scope: Scope & { generation: number; roleActorId: string },
+    defaultModelSelection: string | null,
+  ): Effect.Effect<string | undefined>;
   prepare(
     input: {
       roleActorId: string;
@@ -87,10 +84,11 @@ interface RoleRuntime {
           };
         };
         manifest: {
+          workspaceRef: string;
           baseCommit: string;
           branch: string;
           manifestDigest: string;
-          paths: { workspace: string };
+          paths: { workspace: string; artifacts: string };
         };
       },
     unknown
@@ -108,12 +106,11 @@ interface RoleRuntime {
   ): Effect.Effect<boolean, unknown>;
   bindLease(permit: RolePermit): Effect.Effect<boolean, unknown>;
   withMission: SlpNativeSendGate["Service"]["withMission"];
-  reconcile(scope: Scope): Effect.Effect<unknown, unknown>;
+  reconcile(scope: Scope): Effect.Effect<readonly object[], unknown>;
   slots(scope: Scope): Effect.Effect<readonly { actorId: string; threadId: string }[], unknown>;
 }
 
 const defaultTiming = { noProgressMs: 300_000, waitSlotMs: 60_000, retryMs: 15_000 };
-const fallbackSelection = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
 const roleTarget = (row: RoleWork): SlpRoleTarget => {
   const scope = { projectId: row.projectId, missionId: row.missionId, generation: row.generation };
   return row.taskId !== null && row.attemptId !== null && row.role !== "Lead"
@@ -199,7 +196,8 @@ export function makeSlpRoleDispatch(
   const inspect = Effect.fn("SlpRoleDispatch.inspect")(function* (
     w: RoleWork,
   ): Effect.fn.Return<
-    { prompt: string; automatic?: boolean; baseCommit?: string } | undefined,
+    | { prompt: string; automatic?: boolean; baseCommit?: string; sourceWorkspaceRef?: string }
+    | undefined,
     Effect.Error<ReturnType<typeof readWork>>
   > {
     if (w.taskId !== null) {
@@ -294,9 +292,13 @@ export function makeSlpRoleDispatch(
       decision: string | null;
       reviewId: string | null;
       reviewer: string | null;
+      engineer: string;
+      assignment: string;
+      workspaceRef: string;
     }>`
       SELECT handback_json AS handback,review_request_json AS request,review_decision_json AS decision,review_id AS reviewId,
-        reviewer_id AS reviewer FROM slp_mission_review_attempts WHERE project_id=${w.projectId} AND mission_id=${w.missionId}
+        reviewer_id AS reviewer,engineer_id AS engineer,assignment_id AS assignment,workspace_ref AS workspaceRef
+        FROM slp_mission_review_attempts WHERE project_id=${w.projectId} AND mission_id=${w.missionId}
         AND task_id=${w.taskId} AND attempt_id=${w.attemptId} AND handback_json IS NOT NULL`;
     if (!context) return;
     const handback = JSON.parse(context.handback) as {
@@ -307,6 +309,14 @@ export function makeSlpRoleDispatch(
     const decision = context.decision
       ? (JSON.parse(context.decision) as { decisionId: string; applied: boolean })
       : null;
+    const reviewRequest = context.request
+      ? (JSON.parse(context.request) as {
+          reviewId: string;
+          reviewedCommit: string;
+          reviewerId: string;
+          artifactDigest: string;
+        })
+      : null;
     if (
       w.kind === "handback" &&
       (handback.handbackId !== w.operationId || context.reviewId !== null)
@@ -316,7 +326,15 @@ export function makeSlpRoleDispatch(
       return;
     if (
       w.kind === "review" &&
-      (context.reviewId !== w.operationId || context.reviewer !== w.actorId || decision)
+      (context.reviewId !== w.operationId ||
+        context.reviewer !== w.actorId ||
+        context.engineer === w.actorId ||
+        reviewRequest?.reviewId !== w.operationId ||
+        reviewRequest.reviewerId !== w.actorId ||
+        reviewRequest.reviewedCommit !== handback.commit ||
+        reviewRequest.artifactDigest !== handback.artifactDigest ||
+        context.assignment !== w.assignmentId ||
+        decision)
     )
       return;
     return {
@@ -325,10 +343,12 @@ export function makeSlpRoleDispatch(
         eventTaskId: w.taskId,
         eventAttemptId: w.attemptId,
         handback,
-        reviewRequest: context.request ? JSON.parse(context.request) : null,
+        reviewRequest,
         decision,
       }),
-      ...(w.kind === "review" ? { baseCommit: handback.commit } : {}),
+      ...(w.kind === "review"
+        ? { baseCommit: handback.commit, sourceWorkspaceRef: context.workspaceRef }
+        : {}),
     };
   });
 
@@ -412,6 +432,8 @@ export function makeSlpRoleDispatch(
     selection: AccountLaunchSelection;
     path: string;
     branch: string;
+    workspaceRef: string;
+    outputsPath: string;
   };
   const finalize = Effect.fn("SlpRoleDispatch.finalize")(function* (
     operationId: string,
@@ -426,7 +448,8 @@ export function makeSlpRoleDispatch(
       prepared &&
       (prepared.root !== w.root ||
         w.actorInstance !== prepared.profile ||
-        (data.baseCommit && data.baseCommit !== prepared.plan.workspaceBase))
+        (data.baseCommit && data.baseCommit !== prepared.plan.workspaceBase) ||
+        (data.sourceWorkspaceRef && data.sourceWorkspaceRef === prepared.workspaceRef))
     ) {
       return yield* wait(w, "ACCOUNT_OR_WORKSPACE_CHANGED", now);
     }
@@ -472,7 +495,20 @@ export function makeSlpRoleDispatch(
         key,
         origin: { runId: operationId, workflow: "slp", step: w.kind },
         title: "SLP " + w.role,
-        prompt: data.prompt,
+        prompt:
+          w.kind === "review" && prepared
+            ? JSON.stringify({
+                ...JSON.parse(data.prompt),
+                checkout: {
+                  workspaceRef: prepared.workspaceRef,
+                  cwd: prepared.path,
+                  branch: prepared.branch,
+                  baseCommit: prepared.plan.workspaceBase,
+                  manifestDigest: prepared.plan.effectiveProfileRef,
+                },
+                outputsPath: prepared.outputsPath,
+              })
+            : data.prompt,
         outputSchema: undefined,
         model,
         project: start ? w.projectId : undefined,
@@ -508,11 +544,27 @@ export function makeSlpRoleDispatch(
     const now = yield* Clock.currentTimeMillis;
     const scoped = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       runtime.withMission(w.projectId, w.missionId, effect);
-    yield* scoped(runtime.reconcile(w));
+    const released = yield* scoped(runtime.reconcile(w));
+    if (released.length > 0) yield* onSlotsReleased(w, released);
     if (!firstTurn(w)) {
       yield* scoped(sql.withTransaction(finalize(w.operationId)));
       return;
     }
+    // Account observation can perform provider I/O. Recheck the frozen policy and selected actor in the planning transaction.
+    const freeForStart = yield* scoped(hasCapacity(w));
+    const needsFreshThread = w.actorThread !== null && w.actorPlan !== w.operationId;
+    const selected =
+      !freeForStart || needsFreshThread
+        ? undefined
+        : yield* runtime.selectProfile(
+            {
+              projectId: w.projectId,
+              missionId: w.missionId,
+              generation: w.generation,
+              roleActorId: w.actorId,
+            },
+            w.defaultModel,
+          );
     const snapshot = yield* scoped(
       sql.withTransaction(
         Effect.gen(function* () {
@@ -542,9 +594,25 @@ export function makeSlpRoleDispatch(
             return;
           }
           if (row.actorThread && row.actorPlan !== row.operationId) return { retire: row } as const;
-          const selection = Option.getOrUndefined(fallbackSelection(row.defaultModel));
-          const instance = row.requestedProfile ?? selection?.instanceId;
-          if (!instance || !selection) {
+          const policy = yield* grants.getPolicy({
+            projectId: row.projectId,
+            environmentId: runtime.environmentId,
+          });
+          if (
+            !selected ||
+            !policy ||
+            w.generation !== row.generation ||
+            w.actorId !== row.actorId ||
+            w.root !== row.root ||
+            w.defaultModel !== row.defaultModel ||
+            w.requestedProfile !== row.requestedProfile ||
+            w.policyRevision !== row.policyRevision ||
+            policy.revision !== row.policyRevision ||
+            !policy.orderedIds.includes(selected) ||
+            policy.excludedIds.includes(selected) ||
+            (row.requestedProfile !== null && row.requestedProfile !== selected) ||
+            (row.actorThread !== null && row.actorInstance !== selected)
+          ) {
             yield* wait(row, "ACCOUNT_UNAVAILABLE", now);
             return;
           }
@@ -554,9 +622,9 @@ export function makeSlpRoleDispatch(
             row.operationId,
             row.kind === "review" ? row.assignmentId : null,
             workflowAgentIds("slp-role-v1:" + row.operationId).threadId,
-            instance,
+            selected,
           );
-          return { row, data, instance } as const;
+          return { row, data, instance: selected } as const;
         }),
       ),
     );
@@ -600,49 +668,82 @@ export function makeSlpRoleDispatch(
     }
     const { lease, manifest } = prepared;
     const ref = lease.request.accountGrantRef;
-    const grant =
-      ref &&
-      (yield* grants.current(
-        { ...row, environmentId: runtime.environmentId, principal: row.actorId },
-        ref.grantId,
-        ref.policyRevision,
-      ));
     if (
       !ref ||
-      !grant ||
-      grant.driver !== "codex" ||
-      grant.identityRef !== ref.accountId ||
-      grant.effective.instanceId !== instance ||
-      grant.policyRevision !== row.policyRevision ||
-      (data.baseCommit && manifest.baseCommit !== data.baseCommit)
+      ref.permissionGeneration !== row.generation ||
+      ref.policyRevision !== row.policyRevision ||
+      (data.baseCommit && manifest.baseCommit !== data.baseCommit) ||
+      (row.kind === "review" &&
+        (manifest.workspaceRef === data.sourceWorkspaceRef ||
+          manifest.paths.artifacts === manifest.paths.workspace))
     ) {
       yield* wait(row, "ACCOUNT_OR_WORKSPACE_CHANGED", now);
       return;
     }
     yield* scoped(
       sql.withTransaction(
-        finalize(row.operationId, {
-          path: manifest.paths.workspace,
-          branch: manifest.branch,
-          root: row.root,
-          profile: instance,
-          plan: {
-            bindingId: row.operationId + ":role-binding",
-            environmentId: runtime.environmentId,
-            grantRevision: grant.policyRevision,
-            accountUseGrantRef: grant.grantId,
-            resourceLeaseRef: lease.id,
-            requestedProfileRef: lease.request.requirements.profile,
-            effectiveProfileRef: manifest.manifestDigest,
-            workspaceBase: manifest.baseCommit,
-          },
-          selection: grant.effective,
+        Effect.gen(function* () {
+          const grant = yield* grants.current(
+            { ...row, environmentId: runtime.environmentId, principal: row.actorId },
+            ref.grantId,
+            ref.policyRevision,
+          );
+          if (
+            !grant ||
+            grant.driver !== "codex" ||
+            grant.identityRef !== ref.accountId ||
+            grant.effective.instanceId !== instance
+          ) {
+            yield* wait(row, "ACCOUNT_OR_WORKSPACE_CHANGED", now);
+            return;
+          }
+          yield* finalize(row.operationId, {
+            path: manifest.paths.workspace,
+            branch: manifest.branch,
+            workspaceRef: manifest.workspaceRef,
+            outputsPath: manifest.paths.artifacts,
+            root: row.root,
+            profile: instance,
+            plan: {
+              bindingId: row.operationId + ":role-binding",
+              environmentId: runtime.environmentId,
+              grantRevision: grant.policyRevision,
+              accountUseGrantRef: grant.grantId,
+              resourceLeaseRef: lease.id,
+              requestedProfileRef: lease.request.requirements.profile,
+              effectiveProfileRef: manifest.manifestDigest,
+              workspaceBase: manifest.baseCommit,
+            },
+            selection: grant.effective,
+          });
         }),
       ),
     );
   });
 
+  const settleSupervisor = Effect.fn("SlpRoleDispatch.settleSupervisor")(function* () {
+    // An ended Supervisor turn without a recommendation needs operator attention. Do not start another turn for it.
+    const [ended] = yield* sql<{
+      id: string;
+    }>`SELECT incident.operation_id AS id FROM slp_supervisor_incidents incident
+      WHERE incident.state IN ('OPEN','WAITING_FOR_CAPACITY') AND incident.recommendation_id IS NULL
+        AND EXISTS(SELECT 1 FROM slp_role_work w JOIN slp_dispatch_intents i ON i.intent_id=w.intent_id AND i.operation_id=w.operation_id
+          JOIN slp_missions m ON m.project_id=w.project_id AND m.mission_id=w.mission_id AND m.generation=w.generation
+          WHERE w.operation_id=incident.operation_id AND w.kind='supervisor' AND m.status IN ('DRAFT','RUNNING')
+            AND (i.state IN ('REJECTED','CANCELLED') OR (i.state='ACCEPTED' AND EXISTS(
+              SELECT 1 FROM slp_turn_slots s JOIN slp_role_launches l ON l.actor_id=s.actor_id AND l.run_id=s.run_id
+                AND l.thread_id=s.thread_id AND l.generation=s.generation AND l.provider_session_id=s.mcp_session_id
+              WHERE s.actor_id=w.actor_id AND s.binding_id=i.binding_id AND s.generation=w.generation
+                AND s.message_id=i.message_id AND s.run_id=i.native_run_id AND s.state='RELEASED' AND l.planned_operation_id=w.operation_id))))
+      LIMIT 1`;
+    if (!ended) return;
+    const changed =
+      yield* sql`UPDATE slp_supervisor_incidents SET state='NEEDS_OPERATOR',updated_at=${yield* Clock.currentTimeMillis}
+      WHERE operation_id=${ended.id} AND state IN ('OPEN','WAITING_FOR_CAPACITY') AND recommendation_id IS NULL RETURNING operation_id`;
+    if (changed.length > 0) yield* notify;
+  });
   const step = Effect.fn("SlpRoleDispatch.step")(function* () {
+    yield* settleSupervisor();
     const admitted = yield* rules.admitOne();
     if (admitted) yield* notify;
     const now = yield* Clock.currentTimeMillis;
@@ -654,8 +755,7 @@ export function makeSlpRoleDispatch(
         return w;
       }),
     );
-    if (!row) return;
-    if (preparing.has(row.operationId)) return;
+    if (!row || preparing.has(row.operationId)) return false;
     preparing.add(row.operationId);
     yield* process(row).pipe(
       Effect.ensuring(Effect.sync(() => preparing.delete(row.operationId))),
@@ -669,6 +769,7 @@ export function makeSlpRoleDispatch(
     const [materialized] = yield* sql`SELECT 1 FROM slp_role_work
       WHERE operation_id=${row.operationId} AND intent_id IS NOT NULL`;
     if (materialized) yield* notify;
+    return materialized !== undefined;
   });
   const nextClaimableAt = Effect.gen(function* () {
     const [work] = yield* sql<{ due: number | null }>`SELECT MIN(w.due_at) AS due ${candidates}`;
@@ -681,9 +782,12 @@ export function makeSlpRoleDispatch(
   // Reconciliation has released these exact runs. A wake never grants a slot or bypasses final admission.
   const onSlotsReleased = Effect.fn("SlpRoleDispatch.onSlotsReleased")(function* (
     scope: Scope,
-    released: readonly { readonly runId: string }[],
+    released: readonly object[],
   ) {
-    if (released.length === 0) return;
+    const runIds = released.flatMap((row) =>
+      "runId" in row && typeof row.runId === "string" ? [row.runId] : [],
+    );
+    if (runIds.length === 0) return;
     const now = yield* Clock.currentTimeMillis;
     const due = yield* sql`UPDATE slp_role_work AS w SET due_at=${now}
       WHERE w.project_id=${scope.projectId} AND w.mission_id=${scope.missionId}
@@ -692,9 +796,42 @@ export function makeSlpRoleDispatch(
         AND EXISTS(SELECT 1 FROM slp_turn_slots s JOIN slp_missions m USING(project_id,mission_id,generation)
           WHERE s.project_id=w.project_id AND s.mission_id=w.mission_id AND s.generation=w.generation
             AND s.state='RELEASED' AND m.status IN ('DRAFT','RUNNING')
-            AND s.run_id IN (SELECT value FROM json_each(${JSON.stringify(released.map((r) => r.runId))})))
+            AND s.run_id IN (SELECT value FROM json_each(${JSON.stringify(runIds)})))
         RETURNING operation_id`;
     if (due.length > 0) yield* notify;
   });
-  return { step, nextClaimableAt, onSlotsReleased };
+  // Use the existing authenticated source to claim and execute every SLP intent, including a materialized role turn.
+  const schedule = <
+    T extends {
+      claim: SlpIntentStore["claim"];
+      nextClaimableAt: ReturnType<SlpIntentStore["nextClaimableAt"]>;
+    },
+  >(
+    source: T,
+  ) => ({
+    ...source,
+    claim: Effect.fn("SlpRoleDispatch.claim")(function* (
+      workerId: string,
+      mode: "normal" | "recovery",
+    ) {
+      const queued = yield* source.claim(workerId, mode);
+      if (queued || mode === "recovery") return queued;
+      const added = yield* step().pipe(
+        Effect.catchTag("SlpCommandError", (error) =>
+          Effect.logWarning("SLP role planning is unavailable", error.code).pipe(Effect.as(false)),
+        ),
+      );
+      return added ? yield* source.claim(workerId, mode) : undefined;
+    }),
+    nextClaimableAt: Effect.gen(function* () {
+      const dispatchDue = yield* source.nextClaimableAt;
+      const roleDue = yield* nextClaimableAt;
+      if (Option.isNone(roleDue)) return dispatchDue;
+      if (Option.isNone(dispatchDue)) return roleDue;
+      return DateTime.toEpochMillis(roleDue.value) < DateTime.toEpochMillis(dispatchDue.value)
+        ? roleDue
+        : dispatchDue;
+    }),
+  });
+  return { step, nextClaimableAt, onSlotsReleased, schedule };
 }

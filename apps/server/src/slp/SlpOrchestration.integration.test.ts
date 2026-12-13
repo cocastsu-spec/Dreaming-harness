@@ -5,6 +5,7 @@ import {
   type SlpRoleCommand,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 import { SqlClient } from "effect/sql/SqlClient";
 
@@ -118,8 +119,9 @@ const setup = Effect.gen(function* () {
     communication,
     {
       environmentId: "env",
+      selectProfile: () => Effect.succeed("codex"),
       withMission: gate.withMission,
-      reconcile: () => Effect.void,
+      reconcile: () => Effect.succeed([]),
       slots: () =>
         Effect.succeed(
           occupied
@@ -230,11 +232,13 @@ it.effect(
 );
 
 it.effect(
-  "materializes the pinned Lead request once, rolling back the permit if its lease binding fails",
+  "selects an eligible profile outside the transaction and rolls back the Lead permit if its lease binding fails",
   () =>
     Effect.gen(function* () {
       const f = yield* setup;
       const actorId = f.actor("Lead");
+      const defaultModel = JSON.stringify({ instanceId: "different-default", model: "fixture" });
+      yield* f.sql`UPDATE projection_projects SET default_model_selection_json=${defaultModel} WHERE project_id=${projectId}`;
       const accountIdentity = slpInstructionDigest("fixture account identity");
       const selection = {
         instanceId: "codex",
@@ -259,6 +263,7 @@ it.effect(
       );
       let leaseReady = false;
       let startPlans = 0;
+      let changeDefaultDuringSelection = true;
       const dispatch = makeSlpRoleDispatch(
         f.sql,
         f.intents,
@@ -266,7 +271,18 @@ it.effect(
         {
           environmentId: "env",
           withMission: f.gate.withMission,
-          reconcile: () => Effect.void,
+          selectProfile: (scope, model) =>
+            Effect.gen(function* () {
+              assert.equal(scope.roleActorId, actorId);
+              assert.equal(model, defaultModel);
+              assert.isTrue(Option.isNone(yield* Effect.serviceOption(f.sql.transactionService)));
+              if (changeDefaultDuringSelection) {
+                changeDefaultDuringSelection = false;
+                yield* f.sql`UPDATE projection_projects SET default_model_selection_json=NULL WHERE project_id=${projectId}`;
+              }
+              return "codex";
+            }),
+          reconcile: () => Effect.succeed([]),
           slots: () => Effect.succeed([]),
           prepare: ({ roleActorId, plannedOperationId, target: logical }) =>
             Effect.gen(function* () {
@@ -291,10 +307,11 @@ it.effect(
                   },
                 },
                 manifest: {
+                  workspaceRef: "fixture:lead-worktree",
                   baseCommit: "b".repeat(40),
                   branch: "fixture-lead",
                   manifestDigest: "manifest:lead",
-                  paths: { workspace: "/fixture/lead" },
+                  paths: { workspace: "/fixture/lead", artifacts: "/fixture/outputs" },
                 },
               };
             }),
@@ -316,14 +333,26 @@ it.effect(
         { noProgressMs: 100, waitSlotMs: 60, retryMs: 75 },
       );
       yield* dispatch.step();
+      assert.equal(startPlans, 0);
+      assert.isFalse((yield* f.ui.readMission(target)).authority!.startPlan.ownsExecution);
+      yield* f.sql`UPDATE projection_projects SET default_model_selection_json=${defaultModel} WHERE project_id=${projectId}`;
+      yield* TestClock.setTime(1_075);
+      yield* dispatch.step();
       assert.isEmpty(
         yield* f.sql`SELECT binding_id FROM slp_runtime_bindings WHERE role_actor_id=${actorId}`,
       );
       assert.isEmpty(yield* f.sql`SELECT * FROM slp_message_permits`);
       assert.isEmpty(yield* f.sql`SELECT intent_id FROM slp_dispatch_intents`);
       leaseReady = true;
-      yield* TestClock.setTime(1_075);
-      yield* dispatch.step();
+      yield* TestClock.setTime(1_150);
+      const worker = dispatch.schedule({
+        claim: f.intents.claim,
+        nextClaimableAt: f.intents.nextClaimableAt(),
+      });
+      assert.isUndefined(yield* worker.claim("worker:recovery", "recovery"));
+      assert.isTrue(Option.isSome(yield* worker.nextClaimableAt));
+      const claimed = yield* worker.claim("worker:1", "normal");
+      assert.equal(claimed?.intent.operationId, f.started.operationId);
       const [work] = yield* f.sql<{
         id: string;
       }>`SELECT intent_id AS id FROM slp_role_work WHERE operation_id=${f.started.operationId}`;
@@ -349,6 +378,222 @@ it.effect(
       yield* dispatch.step();
       assert.equal(startPlans, 2);
       assert.lengthOf(yield* f.sql`SELECT intent_id FROM slp_dispatch_intents`, 1);
+      assert.isEmpty(yield* f.sql`PRAGMA foreign_key_check`);
+    }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect("routes a fresh staging task to its producer and requires its own initial dispatch", () =>
+  Effect.gen(function* () {
+    const f = yield* setup;
+    yield* f.dispatch.step();
+    const leadThread = (yield* f.ui.readMission(target)).authority!.actors.find(
+      (a) => a.role === "Lead",
+    )!.threadId!;
+    const credential = {
+      threadId: leadThread,
+      providerInstanceId: "codex",
+      providerSessionId: "mcp:stage-lead",
+    };
+    const pin = yield* f.roles.instruction(leadThread);
+    yield* f.roles.bindLaunch(
+      credential,
+      "run:lead",
+      pin!.digest,
+      "codex.turn/start.additionalContext.application",
+    );
+    const actor = yield* f.uow.nativeContext({ credential, live: Effect.succeed(true) }, target);
+    const stage = { ...target, taskId: "integration", attemptId: "attempt:integration" };
+    const input: SlpRoleCommand = {
+      ...envelope("integrate", 1),
+      target: stage,
+      action: "slp.integration.assign",
+      payload: {
+        engineerId: f.actor("Engineer"),
+        criteriaIds: ["cross-component"],
+        acceptedHeads: [],
+      },
+    };
+    let calls = 0;
+    const subject = makeSlpMissionCommunication(f.sql, {
+      assignInTransaction: (_command, _actor, op) =>
+        Effect.gen(function* () {
+          calls++;
+          assert.equal(op, "op:stage");
+          assert.equal(_actor.principalId, actor.principalId);
+          assert.isTrue(Option.isSome(yield* Effect.serviceOption(f.sql.transactionService)));
+          yield* f.sql`INSERT INTO slp_tasks VALUES(${projectId},${stage.missionId},${stage.taskId},${stage.attemptId},'ASSIGNED')`;
+          return ["unrelated:dispatch"];
+        }),
+      completionResult: () =>
+        Effect.succeed({
+          taskId: stage.taskId,
+          attemptId: stage.attemptId,
+          commit: "b".repeat(40),
+          branch: "staging",
+          baseCommit: "a".repeat(40),
+          artifactDigest: slpInstructionDigest("candidate"),
+          runInstructions: "node demo.js",
+          acceptedHeads: [],
+        }),
+    });
+    const outside = yield* Effect.flip(subject.execute(input, actor, "op:stage"));
+    assert.equal(outside.code, "TRANSACTION_SCOPE");
+    const incomplete = yield* Effect.flip(
+      f.sql.withTransaction(subject.execute(input, actor, "op:stage")),
+    );
+    assert.equal(calls, 1);
+    assert.isTrue("code" in incomplete && incomplete.code === "PROOF_REQUIRED");
+    assert.isEmpty(yield* f.sql`SELECT 1 FROM slp_tasks WHERE task_id=${stage.taskId}`);
+    assert.equal(
+      (yield* subject.completionResult!(stage, "op:completion")).runInstructions,
+      "node demo.js",
+    );
+  }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect(
+  "prepares the assigned Reviewer at the requested commit with a distinct workspace and outputs",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.dispatch.step();
+      const task = { ...target, taskId: "task:review", attemptId: "attempt:review" };
+      const reviewer = f.actor("Reviewer"),
+        author = f.actor("Engineer"),
+        commit = "b".repeat(40),
+        artifactDigest = slpInstructionDigest("artifact");
+      const operationId = "op:review",
+        assignment = "assignment:author",
+        sourceWorkspace = "workspace:author";
+      const request = {
+        ...envelope("review", 3),
+        action: "slp.review.request" as const,
+        target: task,
+        payload: { reviewerId: reviewer, artifactDigest },
+      };
+      const handback = { commit, artifactDigest, handbackId: "op:handback" };
+      const pinned = {
+        reviewId: operationId,
+        reviewerId: reviewer,
+        reviewedCommit: commit,
+        artifactDigest,
+        criterionVersion: 1,
+        dependencies: [],
+      };
+      // Scoped, accepted UoW state at the review-request boundary. The review queue and dispatch are real.
+      yield* f.sql.withTransaction(
+        Effect.gen(function* () {
+          yield* f.sql`INSERT INTO slp_operations(operation_id,project_id,mission_id,stable_owner_id,action,operation_key,business_payload_hash,receipt_json)
+      VALUES(${operationId},${projectId},${task.missionId},${f.actor("Lead")},'slp.review.request','review','fixture','{}')`;
+          yield* f.sql`INSERT INTO slp_mission_graphs VALUES(${projectId},${task.missionId},1,${f.started.operationId},'{}')`;
+          yield* f.sql`INSERT INTO slp_tasks VALUES(${projectId},${task.missionId},${task.taskId},${task.attemptId},'REVIEWING')`;
+          yield* f.sql`INSERT INTO slp_attempts VALUES(${projectId},${task.missionId},${task.taskId},${task.attemptId})`;
+          yield* f.sql`INSERT INTO slp_assignments VALUES(${assignment},${projectId},${task.missionId},${task.taskId},${task.attemptId},${author},${sourceWorkspace},0,1)`;
+          yield* f.sql`INSERT INTO slp_mission_review_attempts(project_id,mission_id,task_id,attempt_id,graph_version,base_commit,contract_version,criterion_version,
+      assignment_id,engineer_id,workspace_ref,dependencies_json,handback_json,review_id,reviewer_id,review_request_json)
+      VALUES(${projectId},${task.missionId},${task.taskId},${task.attemptId},1,${"a".repeat(40)},1,1,
+        ${assignment},${author},${sourceWorkspace},'[]',${JSON.stringify(handback)},${operationId},${reviewer},${JSON.stringify(pinned)})`;
+          yield* f.communication.afterOperation(request, operationId);
+        }),
+      );
+      const identity = slpInstructionDigest("reviewer account");
+      const model = {
+        instanceId: "codex",
+        model: "fixture",
+        runtimeMode: "approval-required" as const,
+        interactionMode: "default" as const,
+      };
+      assert.isTrue(
+        yield* f.grants.issue({
+          ...target,
+          environmentId: "env",
+          principal: reviewer,
+          grantId: "grant:review",
+          accountId: "codex",
+          identityRef: identity,
+          policyRevision: 1,
+          expiresAt: 100_000,
+          driver: "codex",
+          requested: model,
+          effective: model,
+        }),
+      );
+      let workspace = sourceWorkspace;
+      const dispatch = makeSlpRoleDispatch(
+        f.sql,
+        f.intents,
+        f.communication,
+        {
+          environmentId: "env",
+          withMission: f.gate.withMission,
+          selectProfile: () => Effect.succeed("codex"),
+          reconcile: () => Effect.succeed([]),
+          slots: () => Effect.succeed([]),
+          prepare: (input) =>
+            Effect.sync(() => {
+              assert.equal(input.roleActorId, reviewer);
+              assert.deepEqual(input.target, task);
+              assert.equal(input.plannedOperationId, operationId);
+              assert.equal(input.baseCommit, commit);
+              return {
+                state: "PREPARED" as const,
+                lease: {
+                  id: "lease:review",
+                  request: {
+                    accountGrantRef: {
+                      accountId: identity,
+                      grantId: "grant:review",
+                      policyRevision: 1,
+                      permissionGeneration: 0,
+                    },
+                    requirements: { profile: "WORKTREE" },
+                  },
+                },
+                manifest: {
+                  workspaceRef: workspace,
+                  baseCommit: commit,
+                  branch: "review",
+                  manifestDigest: "manifest:review",
+                  paths: { workspace: "/review/candidate", artifacts: "/review/checks" },
+                },
+              };
+            }),
+          retire: () => Effect.succeed(false),
+          bindLease: () => Effect.succeed(true),
+          bindPermit: (intent, owner) =>
+            Effect.gen(function* () {
+              if (typeof owner === "string" || owner.roleActorId !== reviewer || !intent.messageId)
+                return false;
+              yield* f.sql`INSERT INTO slp_runtime_bindings(binding_id,project_id,mission_id,role_actor_id,environment_id,thread_id,generation,grant_revision,
+        account_use_grant_ref,resource_lease_ref) VALUES(${intent.bindingId},${projectId},${task.missionId},${reviewer},'env',${intent.threadId},0,1,'grant:review','lease:review')`;
+              yield* f.sql`INSERT INTO slp_message_permits(thread_id,message_id,intent_id,binding_id) VALUES(${intent.threadId},${intent.messageId},${intent.intentId},${intent.bindingId})`;
+              return true;
+            }),
+        },
+        Effect.void,
+        { noProgressMs: 100, waitSlotMs: 60, retryMs: 75 },
+      );
+      yield* dispatch.step();
+      assert.isEmpty(
+        yield* f.sql`SELECT 1 FROM slp_dispatch_intents WHERE operation_id=${operationId}`,
+      );
+      workspace = "workspace:reviewer";
+      yield* TestClock.setTime(1_075);
+      // The Lead's previously deferred preparation may also become eligible; isolate this fixture's fake provider to the Reviewer.
+      yield* f.sql`UPDATE slp_role_work SET due_at=100000 WHERE kind='lead'`;
+      yield* dispatch.step();
+      const [row] = yield* f.sql<{
+        id: string;
+      }>`SELECT intent_id AS id FROM slp_role_work WHERE operation_id=${operationId}`;
+      const intent = yield* f.intents.get(row!.id);
+      assert.equal(intent?.input?.launch?.workspace?.type, "existing_worktree");
+      const input = JSON.parse(intent!.input!.prompt);
+      assert.equal(input.checkout.workspaceRef, workspace);
+      assert.equal(input.checkout.baseCommit, commit);
+      assert.equal(input.checkout.cwd, "/review/candidate");
+      assert.equal(input.outputsPath, "/review/checks");
+      assert.deepEqual(input.reviewRequest, pinned);
+      assert.deepEqual(input.handback, handback);
       assert.isEmpty(yield* f.sql`PRAGMA foreign_key_check`);
     }).pipe(Effect.provide(Sqlite.layerMemory)),
 );
