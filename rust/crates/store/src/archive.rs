@@ -12,6 +12,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod attempts;
+pub use attempts::{FrozenAttempt, FrozenReviewRecord};
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct History {
     pub schema: u32,
@@ -41,6 +44,9 @@ pub struct FrozenTask {
     pub review_decisions: Option<u64>,
     pub consumed_review_rounds: Option<u8>,
     pub accepted_attempts: Option<u64>,
+    /// Optional V1 extension. The task's attempt_id is the sole current pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_history: Option<Vec<FrozenAttempt>>,
 }
 
 fn standalone(file: &Path) -> Result<()> {
@@ -93,6 +99,7 @@ fn index(file: &Path, digest: &str, project: &str, owner: &str) -> Result<Histor
     if !table(&db, "slp_missions")? || !table(&db, "slp_tasks")? {
         return Err(Error::Invalid);
     }
+    let attempts = table(&db, "slp_attempts")?;
     let reviews = table(&db, "slp_mission_review_attempts")?;
     let lineages = table(&db, "slp_task_lineages")?;
     let completions = table(&db, "slp_mission_completions")?;
@@ -129,6 +136,7 @@ fn index(file: &Path, digest: &str, project: &str, owner: &str) -> Result<Histor
                 review_decisions: None,
                 consumed_review_rounds: None,
                 accepted_attempts: None,
+                attempt_history: None,
             })
         })?;
         for task in tasks {
@@ -147,6 +155,16 @@ fn index(file: &Path, digest: &str, project: &str, owner: &str) -> Result<Histor
                 if task.consumed_review_rounds.is_some_and(|n| n > 6) {
                     return Err(Error::Invalid);
                 }
+            }
+            if attempts {
+                task.attempt_history = Some(attempts::read(
+                    &db,
+                    project,
+                    &mission.id,
+                    owner,
+                    &task,
+                    reviews,
+                )?);
             }
             mission.tasks.push(task);
         }
