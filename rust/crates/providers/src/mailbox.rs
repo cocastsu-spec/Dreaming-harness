@@ -1,3 +1,4 @@
+pub mod bridge;
 use crate::{protocol, valid, Binding, Dispatch, Provider, ProviderError as Error};
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +41,7 @@ pub struct Grant<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum Payload {
     Question(String),
     Information(String),
@@ -326,6 +328,7 @@ impl Mailbox {
             Activity::Idle => None,
             Activity::Steering { expected_turn }
                 if valid(expected_turn)
+                    && e.route.recipient.link_origin.is_none()
                     && e.route.recipient.binding.provider == Provider::Codex =>
             {
                 Some(expected_turn.to_owned())
@@ -363,6 +366,19 @@ impl Mailbox {
     /// application-owned request ID. Only local endpoints get native commands.
     /// Data never enters the argv, identity, system prompt or a tool policy.
     pub fn prepare(
+        &self,
+        grant: &Grant<'_>,
+        delivery: &Delivery,
+        request_id: &str,
+        model: &str,
+    ) -> Result<Dispatch, Error> {
+        if grant.route.sender.link_origin.is_some() {
+            // A remote sender requires a current authenticated link, not just a historic grant.
+            return Err(Error::Denied);
+        }
+        self.prepare_verified(grant, delivery, request_id, model)
+    }
+    fn prepare_verified(
         &self,
         grant: &Grant<'_>,
         delivery: &Delivery,
