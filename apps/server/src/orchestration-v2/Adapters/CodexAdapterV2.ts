@@ -8143,14 +8143,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           if (boundary === undefined) return undefined;
           return (enqueue: Effect.Effect<void, CodexErrors.CodexAppServerError>) =>
             boundary(enqueue, roleLaunch).pipe(
-              Effect.catchTag("ProviderAdapterProtocolError", (cause) =>
-                Effect.fail(
-                  new CodexErrors.CodexAppServerTransportError({
-                    operation: "write-output-stream",
-                    cause,
-                  }),
-                ),
-              ),
+              Effect.catchTags({
+                ProviderAdapterProtocolError: (cause) =>
+                  Effect.fail(
+                    new CodexErrors.CodexAppServerTransportError({
+                      operation: "write-output-stream",
+                      cause,
+                    }),
+                  ),
+              }),
             );
         };
 
