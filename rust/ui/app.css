@@ -652,3 +652,13 @@ dialog input {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+#start-info {
+  margin: 7px 8px 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.lead-pin p {
+  color: var(--text);
+  margin-block: 5px;
+}

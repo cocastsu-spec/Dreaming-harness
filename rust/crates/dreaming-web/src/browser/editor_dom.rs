@@ -201,6 +201,9 @@ pub(super) fn open(action: &str, id: &str) {
             Ok(_) => {}
             Err(status) => {
                 SESSION.with_borrow_mut(|s| {
+                    if status == 409 {
+                        s.start_stale = true;
+                    }
                     if matches!(status, 401 | 403) {
                         s.deny_access("refresh", status)
                     } else {

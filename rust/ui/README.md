@@ -75,10 +75,10 @@ python3 rust/ui/tests/browser.py \
   --server rust/target/release/dreaming-server --dist rust/ui/dist \
   --chromium "$CHROMIUM" --revision "$(git rev-parse HEAD)" \
   --profile release --out rust/ui/artifacts/local-planning \
-  --advisor --incremental --profiles --keyboard
+  --advisor --incremental --profiles --keyboard --eligibility
 ```
 
-The passing cases prove pairing, panel and keyboard navigation, start,
+The eligibility and profile tests require a server with the same projection. Missing or unknown eligibility blocks Start. Existing missions keep their saved Lead revision; editing or archiving a profile never supplies a replacement pin. The passing cases cover pairing, panel and keyboard navigation, start,
 planning, stop, responsive layout and persisted readback after restarting.
 They do not prove a native provider ran, a desktop build launched, or the
 performance targets were met. Keep diagnostic paths and screenshots private

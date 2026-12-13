@@ -285,3 +285,82 @@ async fn no_broker_binding_means_no_model_catalog_and_no_claim_of_native_executi
     assert!(ws["router"].get("catalog").is_none());
     assert!(ws["router"].get("credentials").is_none());
 }
+
+#[tokio::test]
+async fn editing_or_archiving_does_not_repin_a_mission_or_grant_native_start() {
+    let (dir, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let ws = request(&app, WS, None, &cookie, HOST, "").await.2;
+    let eligibility = |view: &Value| {
+        view["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "local-planning")
+            .unwrap()["eligibility"]
+            .clone()
+    };
+    let id = &ws["projectId"];
+    assert_eq!(eligibility(&ws)["canStart"], true);
+    let started = post(&app, &cookie, start(id)).await;
+    assert_eq!(started.0, 200);
+    let mission = &started.2["missions"][0];
+    let mut pin = mission["leadProfile"].clone();
+    assert_eq!(pin["current"], true);
+    assert_eq!(pin["profileVersion"], 1);
+    assert_eq!(pin["runtime"], "planning");
+    assert!(pin["manifestDigest"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+    let query =
+        json!({"projectId":id,"expectedRevision":1,"id":"local-planning","profileVersion":1});
+    let (_, _, mut profile) = request(
+        &app,
+        "/api/v1/profile-detail",
+        Some(query),
+        &cookie,
+        HOST,
+        ORIGIN,
+    )
+    .await;
+    profile["runtime"] = json!("native");
+    profile["provider_instance"] = json!("unbound");
+    profile["model"] = json!("requested");
+    profile["system_prompt"] = json!("private-prompt");
+    profile["grants"] = json!([{"capability":"read","resource":"private-path"}]);
+    let edit = json!({"requestId":"edit","action":"profile.edit","projectId":id,"expectedRevision":1,
+        "payload":{"id":"local-planning","profileVersion":1,"name":"Native request","profile":profile}});
+    let edited = post(&app, &cookie, edit).await;
+    assert_eq!(edited.0, 200);
+    let status = eligibility(&edited.2);
+    assert_eq!(status["canStart"], false);
+    assert_eq!(status["requestedGrants"], 1);
+    assert_eq!(status["reason"], "native_unbound");
+    assert!(!edited.2.to_string().contains("private-"));
+    pin["current"] = json!(false);
+    assert_eq!(edited.2["missions"][0]["leadProfile"], pin);
+
+    // A forged request bypassing the disabled UI still goes through pin().
+    let mut blocked = start(id);
+    blocked["requestId"] = json!("unsupported");
+    blocked["expectedRevision"] = json!(2);
+    blocked["payload"]["profileVersion"] = json!(2);
+    assert_eq!(post(&app, &cookie, blocked).await.0, 422);
+    let archive = json!({"requestId":"archive","action":"profile.archive","projectId":id,"expectedRevision":2,
+        "payload":{"id":"local-planning","profileVersion":2}});
+    let archived = post(&app, &cookie, archive).await;
+    assert_eq!(archived.0, 200);
+    assert_eq!(archived.2["missions"][0]["leadProfile"], pin);
+    assert_eq!(archived.2["missions"].as_array().unwrap().len(), 1);
+    drop(app);
+    let service = Service::open(&dir.path().join("data"), &dir.path().join("project")).unwrap();
+    let (app, code) = application(service, dir.path(), 39123).unwrap();
+    let cookie = pair(&app, &code).await;
+    let stop = json!({"requestId":"stop","action":"stop","projectId":id,"missionId":mission["id"],
+        "expectedRevision":mission["revision"],"generation":mission["generation"],"payload":{}});
+    let ended = post(&app, &cookie, stop).await;
+    assert_eq!(ended.0, 200);
+    assert_eq!(ended.2["missions"][0]["status"], "stopped");
+    assert_eq!(ended.2["missions"][0]["leadProfile"], pin);
+}

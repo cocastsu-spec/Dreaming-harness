@@ -2,7 +2,9 @@
 //! provider receipt, reviewer verdict or quiescence acknowledgement.
 use dreaming_slp::{sha256, Action, Mission, Principal, ProfileService, ReviewLine, Status};
 use dreaming_store::{Error, Snapshot, Store};
-use dreaming_ui_contract::{Command, MissionRow, ProfileRow, ReviewRow, TaskRow, Workspace};
+use dreaming_ui_contract::{
+    Command, Eligibility, MissionRow, ProfileRow, ReviewRow, RunProfileView, TaskRow, Workspace,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -116,14 +118,24 @@ impl Service {
             .profiles
             .rows()
             .into_iter()
-            .map(|p| ProfileRow {
-                id: p.id,
-                name: p.name,
-                version: p.version,
-                role: p.role,
-                provider: p.provider,
-                model: p.model,
-                permission_mode: p.permission_mode,
+            .map(|p| {
+                let status = snapshot.state.profiles.eligibility(&p.id, p.version);
+                ProfileRow {
+                    eligibility: Some(Eligibility {
+                        can_start: status.can_start,
+                        reason: status.reason,
+                        runtime: status.runtime,
+                        requested_grants: status.requested_grants,
+                        requested_skills: status.requested_skills,
+                    }),
+                    id: p.id,
+                    name: p.name,
+                    version: p.version,
+                    role: p.role,
+                    provider: p.provider,
+                    model: p.model,
+                    permission_mode: p.permission_mode,
+                }
             })
             .collect();
         let missions = snapshot
@@ -158,6 +170,20 @@ impl Service {
                     id: mission.id().to_owned(),
                     objective: mission.objective().to_owned(),
                     lead: mission.lead().to_owned(),
+                    // Resolve the actual stored pin, even when an owner archived
+                    // that profile. Missing metadata must not suppress Stop.
+                    lead_profile: snapshot.state.profiles.lead_view(mission).map(|pin| {
+                        RunProfileView {
+                            profile_id: pin.profile_id,
+                            profile_version: pin.profile_version,
+                            manifest_digest: pin.manifest_digest,
+                            runtime: pin.runtime,
+                            provider: pin.provider,
+                            model: pin.model,
+                            permission_mode: pin.permission_mode,
+                            current: pin.current,
+                        }
+                    }),
                     status: label(mission.status())?,
                     generation: mission.generation(),
                     revision: mission.revision(),

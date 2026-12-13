@@ -28,6 +28,33 @@ pub struct ProfileRow {
     pub provider: String,
     pub model: String,
     pub permission_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eligibility: Option<Eligibility>,
+}
+
+/// Read-only eligibility for the Start action, not a provider or tool grant.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Eligibility {
+    pub can_start: bool,
+    pub reason: String,
+    pub runtime: String,
+    pub requested_grants: usize,
+    pub requested_skills: usize,
+}
+
+/// The exact verified planning revision. Never substitute current profile data.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunProfileView {
+    pub profile_id: String,
+    pub profile_version: u64,
+    pub manifest_digest: String,
+    pub runtime: String,
+    pub provider: String,
+    pub model: String,
+    pub permission_mode: String,
+    pub current: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -36,6 +63,8 @@ pub struct MissionRow {
     pub id: String,
     pub objective: String,
     pub lead: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_profile: Option<RunProfileView>,
     pub status: String,
     pub generation: u64,
     pub revision: u64,
@@ -134,5 +163,33 @@ mod tests {
         assert!(projected.get("reviews").is_none());
         assert_eq!(projected["tasks"][0]["reviews"][0], wire);
         assert_eq!(from_value::<MissionRow>(projected).unwrap(), mission);
+    }
+
+    #[test]
+    fn eligibility_and_pins_are_additive_and_preserve_authority_fields() {
+        let mut m = to_value(MissionRow::default()).unwrap();
+        let mut p = to_value(ProfileRow::default()).unwrap();
+        assert!(m.get("leadProfile").is_none() && p.get("eligibility").is_none());
+        assert!(from_value::<MissionRow>(m.clone())
+            .unwrap()
+            .lead_profile
+            .is_none());
+        assert!(from_value::<ProfileRow>(p.clone())
+            .unwrap()
+            .eligibility
+            .is_none());
+        m["leadProfile"] = json!({"profileId":"lead/v%3A","profileVersion":4,
+            "manifestDigest":"digest","provider":"local","runtime":"planning","model":"unavailable",
+            "permissionMode":"supervised","current":false});
+        p["eligibility"] = json!({"canStart":false,"reason":"native_unbound","runtime":"codex",
+            "requestedGrants":3,"requestedSkills":2});
+        assert_eq!(
+            to_value(from_value::<MissionRow>(m.clone()).unwrap()).unwrap(),
+            m
+        );
+        assert_eq!(
+            to_value(from_value::<ProfileRow>(p.clone()).unwrap()).unwrap(),
+            p
+        );
     }
 }
