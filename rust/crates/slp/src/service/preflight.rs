@@ -54,6 +54,12 @@ impl PreflightDenial {
     }
 }
 
+// Match the host transport selection policy. Never normalize opaque names,
+// infer a default model or trust an ambiguous label just because both agree.
+fn exact_label(value: &str) -> bool {
+    text(value) && value.trim() == value && !value.chars().any(char::is_control)
+}
+
 impl ProfileService {
     /// Verify one current native Lead configuration, before mission creation.
     /// A matching manifest is private input to further host checks, not a
@@ -80,10 +86,19 @@ impl ProfileService {
         let host = host
             .filter(|h| text(&h.context_id))
             .ok_or(OperatorUnbound)?;
-        if p.runtime != host.runtime || p.provider_instance != host.provider_instance {
+        if p.runtime != host.runtime
+            || !exact_label(&p.provider_instance)
+            || p.provider_instance != host.provider_instance
+        {
             return Err(RuntimeMismatch);
         }
-        if p.model == "unavailable" || p.model != host.model || p.reasoning != host.reasoning {
+        if !exact_label(&p.model)
+            || p.model.starts_with('-')
+            || p.model.eq_ignore_ascii_case("default")
+            || p.model.eq_ignore_ascii_case("unavailable")
+            || p.model != host.model
+            || p.reasoning != host.reasoning
+        {
             return Err(ModelUnavailable);
         }
         if host.injection != Injection::AdditionalContext {

@@ -1044,3 +1044,39 @@ fn diagnostic_checks_skill_bytes_and_never_reports_private_bodies() {
         "unsupported_context"
     );
 }
+
+#[test]
+fn matching_host_labels_do_not_make_placeholders_or_ambiguous_selections_valid() {
+    for (instance, model, result) in [
+        ("instance", "Default", "model_unavailable"),
+        ("instance", "UNAVAILABLE", "model_unavailable"),
+        ("instance", "padded ", "model_unavailable"),
+        ("instance", "-option", "model_unavailable"),
+        ("instance", "line\nbreak", "model_unavailable"),
+        (" leading", "exact", "runtime_mismatch"),
+        ("inner\tcontrol", "exact", "runtime_mismatch"),
+        ("native%3A:💡", "model%3A:東京", "exact"),
+    ] {
+        let (mut svc, mut host, lease) = diagnostic(Mode::Ask, "codex");
+        let mut p = svc.detail("lead", 1).unwrap().clone();
+        host.provider_instance = instance.into();
+        p.provider_instance = instance.into();
+        host.model = model.into();
+        p.model = model.into();
+        svc.apply(
+            "profile.edit",
+            json!({"id":"lead","name":"New version","profileVersion":1,"profile":p}),
+        )
+        .unwrap();
+        let checked = svc.preflight("lead", 2, PROJECT, Some(&host), Some(&lease));
+        let code = match checked {
+            Ok(manifest) => {
+                assert_eq!(manifest.snapshot().effective_model, model);
+                assert_eq!(manifest.snapshot().provider_instance, instance);
+                "exact"
+            }
+            Err(reason) => reason.code(),
+        };
+        assert_eq!(code, result);
+    }
+}
