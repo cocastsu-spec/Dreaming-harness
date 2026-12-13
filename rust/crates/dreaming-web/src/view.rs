@@ -1,0 +1,264 @@
+use super::*;
+use maud::{html, Html};
+
+fn label(value: &Value) -> &str {
+    value.as_str().unwrap_or("Unknown")
+}
+fn status(s: &str) -> Html {
+    html! { span.status data-state=(s) { (s) } }
+}
+fn notice(s: &Session) -> Html {
+    html! {
+        @if let Some(n) = &s.notice { p.warning role="alert" { (n) } }
+        @if let Some(n) = s.data.as_ref().and_then(|w| w.notice.as_ref()) {
+            p.notice role="status" { (n) }
+        }
+    }
+}
+
+fn connect(s: &Session) -> Html {
+    html! {
+        main.center {
+            div.connection {
+                div.logo { span.mark aria-hidden="true" { "◒" } " Dreaming" }
+                @if !s.ready {
+                    p role="status" { "Checking workspace…" }
+                } @else if !s.paired {
+                    h1 { "Connect this browser" }
+                    p { "Enter the one-time code printed by your Dreaming server. Keep this window on the same device as your server." }
+                    form data-action="pair" {
+                        label for="token" { "Pairing code" }
+                        input #token type="password" required autofocus autocomplete="off" spellcheck="false" ;
+                        button.primary type="submit" { "Connect" }
+                    }
+                }
+                (notice(s))
+                button.link data-action="refresh" { "Try again" }
+            }
+        }
+    }
+}
+
+fn profile_select(s: &Session, w: &Workspace) -> Html {
+    html! {
+        select #lead aria-label="Lead profile" {
+            @if !w.profiles.iter().any(|p|p.role.eq_ignore_ascii_case("lead")) {
+                option disabled selected { "No Lead profile" }
+            }
+            @for p in w.profiles.iter().filter(|p|p.role.eq_ignore_ascii_case("lead")) {
+                option value=(p.id) selected[s.profile.as_deref()==Some(&p.id)] { (p.name) " · " (p.model) }
+            }
+        }
+    }
+}
+fn track(s: &Session) -> Html {
+    html! {
+        @if let Some(m) = s.mission() {
+            div.title { h2 { "Mission" } (status(&m.status)) }
+            p.objective { (m.objective) }
+            div.meta { "Lead · " (m.lead) " / Generation " (m.generation) " / Revision " (m.revision) }
+            @if m.tasks.is_empty() {
+                div.empty { p { "No tasks yet" } small { "Tasks appear after a verified plan is received." } }
+            }
+            ol.tasks {
+                @for task in &m.tasks {
+                    li {
+                        div.title { strong { (task.title) } (status(&task.status)) }
+                        div.meta { (task.id) " · " (task.owner.as_deref().unwrap_or("Unassigned")) }
+                        @if let Some(path) = &task.worktree { code { (path) } }
+                        @if let Some(sha) = &task.candidate { p { "Candidate " code { (sha) } } }
+                        @if let Some(n) = task.review_rounds { small { "Review " (n) " / 6" } }
+                    }
+                }
+            }
+        } @else {
+            div.empty { span.mark aria-hidden="true" { "◒" } h1 { "New mission" }
+                p { "What would you like the team to accomplish?" } }
+        }
+    }
+}
+fn profiles(w: &Workspace) -> Html {
+    html! {
+        h2 { "Agent profiles" }
+        @if w.profiles.is_empty() { p { "No configured profiles." } }
+        @for p in &w.profiles {
+            article {
+                div.title { strong { (p.name) } small { "v" (p.version) } }
+                p { (p.role) " · " (p.provider) " · " (p.model) }
+                code { (p.permission_mode) }
+            }
+        }
+        p.meta { "Current runs keep their launch configuration. Your selection applies to a new mission only." }
+    }
+}
+fn supervisor(s: &Session, w: &Workspace) -> Html {
+    html! {
+        h2 { "Supervisor" }
+        @if let Some(p) = &w.supervisor {
+            @let active = p["enabled"].as_bool() == Some(true);
+            @let action = if active { "supervisor.disable" } else { "supervisor.enable" };
+            article {
+                div.title { strong { (label(&p["conversationId"])) } button data-action=(action) disabled[!s.allowed(action)] { @if active { "Turn off" } @else { "Turn on" } } }
+                p.meta { "Source chat · " (label(&p["threadId"])) }
+                @if p["pendingCancellation"].as_u64().unwrap_or(0)>0 { p.notice { "Waiting for cancellation" } }
+                @for grant in p["grants"].as_array().into_iter().flatten() {
+                    p { (label(&grant["target"]["agentId"])) " · "
+                        @if grant["observe"] == true { "Observe " }
+                        @if grant["send"] == true { "Send" }
+                    }
+                }
+            }
+            details {
+                summary { "Activity" }
+                @for event in p["observations"].as_array().into_iter().flatten() {
+                    p { (label(&event["target"]["agentId"])) " · " (label(&event["kind"])) }
+                    small { (label(&event["sourceId"])) " · " (event["atMs"]) }
+                }
+            }
+            @for entry in p["history"].as_array().into_iter().flatten() {
+                article { small { (label(&entry["author"])) " · " (label(&entry["state"])) }
+                    p { (label(&entry["text"])) } }
+            }
+            @if s.private_binding().is_some() {
+                form data-action="supervisor.ask" {
+                    label for="question" { "Private question" }
+                    textarea #question required rows="3" placeholder="Ask the Supervisor…" {}
+                    button.primary { "Send" }
+                }
+            }
+        } @else {
+            p { "No Supervisor attached to this chat." }
+        }
+    }
+}
+fn router(w: &Workspace) -> Html {
+    html! {
+        h2 { "Cockpit" }
+        @if let Some(r)=&w.router {
+            @for key in ["catalog","quota","usage"] {
+                @let section=&r[key];
+                article {
+                    div.title { strong { (key) } @if section["stale"] == true { (status("Stale")) } }
+                    @if !section["error"].is_null() { p.warning { (label(&section["error"])) } }
+                    @let data=&section["data"];
+                    @if data.is_null() { p.meta { "Unknown" } }
+                    @else if key=="catalog" {
+                        @for model in data.as_array().into_iter().flatten() {
+                            p { (label(&model["displayName"])) } code { (label(&model["id"])) }
+                        }
+                    }
+                    @else if key=="quota" {
+                        p.meta { (label(&data["scope"])) }
+                        @for (key,name) in [("fiveHour","5 hours"),("weekly","Week")] {
+                            div.title { (name)
+                                @if let Some(basis)=data[key]["remainingBasisPoints"].as_u64().filter(|n|*n<=10000) {
+                                    (format!("{}.{:02}%",basis/100,basis%100))
+                                    progress value=(basis) max="10000" {}
+                                } @else { "Unknown" }
+                            }
+                        }
+                    } @else {
+                        p.meta { (label(&data["scope"])) }
+                        @if let Some(tokens)=data["totalTokens"].as_u64() { p { (tokens) " tokens" } }
+                        @if let Some(usd)=data["estimatedCostUsd"].as_f64() { p { (format!("Estimated cost: ${usd:.2}")) } }
+                    }
+                    @if let Some(at)=section["observedAt"].as_u64() { small { "Observed · " (at) " UTC (s)" } }
+                }
+            }
+        } @else { p { "No router connected. Model availability and quota are unknown." } }
+    }
+}
+fn panel(s: &Session, w: &Workspace) -> Html {
+    html! {
+        div.tabs {
+            @for (id,name,choice) in [("tasks","Tasks",Panel::Tasks),("profiles","Profiles",Panel::Profiles),("supervisor","Supervisor",Panel::Supervisor),("router","Cockpit",Panel::Router)] {
+                button data-action=(id) aria-pressed=(s.panel==choice) { (name) }
+            }
+        }
+        div.detail {
+            @match s.panel {
+                Panel::Tasks => { (track(s)) }
+                Panel::Profiles => { (profiles(w)) }
+                Panel::Supervisor => { (supervisor(s,w)) }
+                Panel::Router => { (router(w)) }
+            }
+        }
+    }
+}
+pub fn page(s: &Session) -> Html {
+    let Some(w) = &s.data else {
+        return connect(s);
+    };
+    let m = s.mission();
+    html! {
+        div.shell data-nav=(s.nav) data-inspect=(s.inspect) {
+            nav aria-label="Project and missions" {
+                div.logo { span.mark aria-hidden="true" { "◒" } "Dreaming" }
+                button.new data-action="new" { span { "+ New mission" } kbd { "Alt N" } }
+                button data-action="palette" { "Search" kbd { "Ctrl K" } }
+                h3 { "Project" }
+                strong.path title=(w.project_path) { (w.project_path.rsplit(['/', '\\']).find(|p|!p.is_empty()).unwrap_or(&w.project_id)) }
+                div.rail {
+                    @for row in &w.missions {
+                        button.row data-action="mission" data-id=(row.id) aria-current=(s.selected.as_ref()==Some(&row.id)) title=(row.objective) {
+                            i data-state=(row.status) {} span { (row.objective) }
+                        }
+                    }
+                }
+                button data-action="profiles" { "Profiles" }
+                button data-action="router" { "Cockpit" }
+            }
+            main {
+                header {
+                    button.mobile data-action="nav" aria-label="Toggle project list" { "☰" }
+                    span.path title=(w.project_path) { (w.project_path) }
+                    button data-action="refresh" aria-label="Refresh workspace" { "↻" }
+                    button data-action="supervisor" { "Supervisor" }
+                    button data-action="inspect" aria-label="Toggle details" { "◫" }
+                }
+                div.feed #feed {
+                    div.column {
+                        (notice(s))
+                        (track(s))
+                    }
+                }
+                div.dock {
+                    @if let Some(row)=m {
+                        div.title {
+                            small { "Version " (row.revision) }
+                            @if s.allowed("stop") && !matches!(row.status.as_str(),"completed"|"stopped"|"stopping") {
+                                button.stop data-action="stop" { "■ Stop mission" }
+                            }
+                        }
+                    } @else {
+                        form.composer data-action="start" {
+                            textarea #objective rows="3" required aria-label="Mission objective" placeholder="Describe the objective for your Lead…" {}
+                            div.title {
+                                (profile_select(s,w))
+                                button.primary disabled[!s.allowed("start")||s.current_profile().is_none()] { "Start mission ↑" }
+                            }
+                        }
+                        @if !s.allowed("start") { small { "Starting a mission is unavailable on this server." } }
+                    }
+                    p #busy role="status" aria-live="polite" {}
+                }
+            }
+            @if s.inspect {
+                aside aria-label="Details" {
+                    div.title { strong { "Details" } button data-action="inspect" aria-label="Close details" { "×" } }
+                    (panel(s,w))
+                }
+            }
+            @if s.menu {
+                dialog open aria-label="Mission search" {
+                    div.title { strong { "Find a mission" } button data-action="palette" { "Esc" } }
+                    input #search aria-label="Filter missions" placeholder="Search by objective…" autocomplete="off";
+                    div #matches {
+                        @for row in &w.missions { button data-action="mission" data-id=(row.id) { (row.objective) } }
+                        @if w.missions.is_empty() { p.meta { "No missions yet." } }
+                    }
+                }
+            }
+        }
+    }
+}

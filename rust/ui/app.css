@@ -1,0 +1,152 @@
+/* T3 ec6317f6: apps/web/src/index.css, Sidebar, ChatView, workspace drawers.
+   Reuse the compact rhythm and neutral colors, without a runtime Tailwind dependency. */
+:root {
+  color-scheme: light dark;
+  font: 14px/1.5 Inter, "Segoe UI", system-ui, sans-serif;
+  --bg: #fcfcfd;
+  --rail: #fafafa;
+  --card: #fff;
+  --text: #18181b;
+  --muted: #60606a;
+  --line: #e4e4e7;
+  --hover: #f1f1f3;
+  --current: #e9e9ec;
+  --focus: #2563eb;
+  --positive: #15803d;
+  --warning: #a34201;
+  --danger: #bb232c;
+  --shadow: 0 2px 4px #00000006, 0 1px 2px #00000008;
+  --drawer: 20rem;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #000;
+    --rail: #0e0e10;
+    --card: #141416;
+    --text: #f4f4f5;
+    --muted: #a1a1aa;
+    --line: #29292d;
+    --hover: #1d1d20;
+    --current: #28282d;
+    --focus: #93c5fd;
+    --positive: #6ee7a1;
+    --warning: #fdba74;
+    --danger: #fda4af;
+  }
+}
+* { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+*::-webkit-scrollbar { width: 6px; height: 6px; }
+*::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: 1.4rem; font-weight: 550; letter-spacing: -.03em; }
+h2 { font-size: 1rem; font-weight: 600; }
+h3, .meta, .notice, small, kbd { color: var(--muted); font-size: 12px; }
+h3 { margin: 18px 10px 4px; font-weight: 500; }
+code, kbd { font-family: ui-monospace, Consolas, monospace; }
+kbd { font: inherit; font-size: 11px; color: var(--muted); }
+button, input, textarea, select { font: inherit; color: inherit; border: 0; border-radius: 8px; }
+button, select, summary { cursor: pointer; }
+button, select {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  font-size: 13px; font-weight: 500; line-height: 20px;
+  text-align: left; min-height: 32px; padding: 6px 10px; background: transparent;
+}
+button:hover:not(:disabled), select:hover { background: var(--hover); }
+button:disabled { opacity: .55; cursor: not-allowed; }
+button[aria-current=true], button[aria-pressed=true] { background: var(--current); }
+button.primary { background: var(--text); color: var(--bg); padding-inline: 14px; }
+button.primary:hover:not(:disabled) { background: var(--text); opacity: .88; }
+button.stop { border: 1px solid var(--line); color: var(--danger); }
+.link { color: var(--muted); }
+input, textarea {
+  width: 100%; padding: 9px; background: var(--card); border: 1px solid var(--line); resize: vertical;
+}
+input::placeholder, textarea::placeholder { color: var(--muted); }
+select { min-width: 60px; max-width: 65%; overflow: hidden; text-overflow: ellipsis; }
+option { background: var(--card); }
+form { display: grid; gap: 8px; }
+.center { display: grid; min-height: 100dvh; place-items: center; padding: 20px; }
+.connection { display: grid; gap: 18px; width: min(26rem, 100%); }
+.connection .logo { padding: 0; }
+.connection p { color: var(--muted); }
+.shell {
+  display: grid; height: 100dvh; grid-template-columns: 256px minmax(0, 1fr);
+  overflow: hidden; overflow-wrap: anywhere;
+}
+.shell[data-inspect=true] { grid-template-columns: 256px minmax(0, 1fr) var(--drawer); }
+nav, aside { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+nav { padding: 0 8px 8px; background: var(--rail); border-right: 1px solid var(--line); }
+nav button { gap: 10px; width: 100%; justify-content: space-between; }
+.logo { display: flex; align-items: center; gap: 8px; height: 52px; padding: 10px; font-weight: 600; letter-spacing: -.02em; }
+.mark { font-size: 22px; line-height: 1; }
+.new { background: var(--card); border: 1px solid var(--line); box-shadow: var(--shadow); margin-bottom: 4px; }
+.rail { flex: 1; overflow-y: auto; padding: 3px; }
+.path, .row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.path { flex: 1; min-width: 0; font-size: 13px; }
+nav .path { flex: none; margin: 4px 10px; font-weight: 550; }
+.row { justify-content: flex-start; font-weight: 400; }
+.row i { flex-shrink: 0; width: 6px; height: 6px; background: currentColor; color: var(--muted); border-radius: 50%; }
+.shell > main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+header { display: flex; align-items: center; height: 52px; flex-shrink: 0; gap: 4px; padding: 0 14px; border-bottom: 1px solid var(--line); }
+header button[aria-label] { font-size: 18px; padding: 6px; min-width: 32px; }
+.mobile { display: none; }
+.feed { flex: 1; min-height: 0; overflow: auto; }
+.column, .dock { margin: auto; max-width: 736px; width: calc(100% - 32px); }
+.column { padding: 32px 0; }
+.title { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.status { display: inline-flex; font-size: 12px; color: var(--muted); align-items: center; gap: 5px; }
+.status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+:is(.row i,.status):is([data-state=running],[data-state=planning]) { color: var(--focus); }
+:is(.row i,.status):is([data-state=accepted],[data-state=completed]) { color: var(--positive); }
+:is(.row i,.status):is([data-state=blocked],[data-state=Stale]), .warning, .connection .warning { color: var(--warning); }
+:is(.row i,.status)[data-state=failed] { color: var(--danger); }
+.warning, .notice { padding: 8px 0; }
+.objective { margin: 12px 0; white-space: pre-wrap; font-size: 15px; }
+.empty { text-align: center; padding: 10vh 0 20px; }
+.empty p { margin-top: 6px; color: var(--muted); }
+.empty .mark { display: inline-block; font-size: 32px; margin-bottom: 12px; }
+.tasks { padding: 0; list-style: none; }
+article, .tasks li { padding: 14px 0; border-bottom: 1px solid var(--line); display: grid; gap: 5px; }
+code { color: var(--muted); font-size: 12px; white-space: pre-wrap; }
+.composer { padding: 10px; border-radius: 16px; border: 1px solid var(--line); background: var(--card); box-shadow: var(--shadow); }
+.composer:focus-within { border-color: var(--muted); }
+.composer textarea { display: block; border: 0; padding: 6px; resize: none; outline: 0; }
+.composer .primary { flex: none; border-radius: 20px; }
+#busy { color: var(--muted); text-align: center; font-size: 12px; min-height: 32px; padding: 7px; }
+aside { border-left: 1px solid var(--line); background: var(--card); font-size: 13px; }
+aside > .title { height: 52px; padding: 0 12px; }
+aside > .title button { font-size: 18px; }
+.tabs { display: flex; overflow: auto; gap: 2px; padding: 6px; border-bottom: 1px solid var(--line); flex-shrink: 0; }
+.tabs button { font-size: 12px; padding-inline: 6px; flex-shrink: 0; }
+.detail { overflow: auto; padding: 16px; }
+.detail h2 { margin-bottom: 10px; }
+.detail p { white-space: pre-wrap; }
+.detail form, .detail details, .detail > .meta { margin-top: 16px; }
+progress { width: 80px; height: 6px; accent-color: var(--positive); }
+dialog {
+  position: fixed; z-index: 5; top: 12vh; width: min(36rem, calc(100% - 32px));
+  max-height: 70dvh; padding: 12px; border-radius: 14px;
+  color: inherit; background: var(--card); border: 1px solid var(--line);
+  box-shadow: 0 12px 48px #0003, 0 0 0 100vmax #0005;
+}
+dialog input { margin: 8px 0; }
+#matches { max-height: 48dvh; overflow: auto; }
+#matches button { display: block; width: 100%; }
+@media (max-width: 980px) {
+  .shell[data-inspect=true] { grid-template-columns: 256px minmax(0, 1fr); }
+  aside { position: fixed; inset: 0 0 0 auto; width: min(90%, 340px); z-index: 2; box-shadow: -6px 0 32px #0002; }
+}
+@media (max-width: 720px) {
+  .shell, .shell[data-inspect=true] { grid-template-columns: minmax(0, 1fr); }
+  nav { display: none; position: fixed; inset: 0 auto 0 0; z-index: 3; width: min(85%, 290px); box-shadow: 6px 0 32px #0002; }
+  .shell[data-nav=true] nav { display: flex; }
+  .mobile { display: inline-flex; }
+  header { gap: 0; padding-inline: 6px; }
+  .column, .dock { width: calc(100% - 20px); }
+  .composer { padding: 6px; }
+  .composer select { max-width: calc(100% - 130px); }
+  input, textarea { font-size: 16px; }
+}

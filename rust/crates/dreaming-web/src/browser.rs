@@ -1,0 +1,331 @@
+use super::*;
+use std::cell::{Cell, RefCell};
+use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
+use wasm_bindgen_futures::{spawn_local, JsFuture};
+use web_sys::{
+    Element, Event, HtmlElement, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement,
+    KeyboardEvent, Request, RequestCache, RequestCredentials, RequestInit, RequestMode,
+    RequestRedirect, Response,
+};
+
+thread_local! {
+    static SESSION: RefCell<Session> = RefCell::new(Session::default());
+    static SEQUENCE: Cell<u32> = const { Cell::new(0) };
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+}
+
+fn document() -> web_sys::Document {
+    web_sys::window().unwrap_throw().document().unwrap_throw()
+}
+fn element(id: &str) -> Option<Element> {
+    document().get_element_by_id(id)
+}
+fn focus(id: &str) {
+    if let Some(el) = element(id).and_then(|e| e.dyn_into::<HtmlElement>().ok()) {
+        let _ = el.focus();
+    }
+}
+fn mark(name: &str) {
+    if let Some(perf) = web_sys::window().and_then(|w| w.performance()) {
+        let _ = perf.mark(name);
+    }
+}
+fn input_text(id: &str) -> Option<HtmlTextAreaElement> {
+    element(id).and_then(|e| e.dyn_into::<HtmlTextAreaElement>().ok())
+}
+fn draw() {
+    let scroll = element("feed").map(|e| e.scroll_top()).unwrap_or_default();
+    let draft = input_text("objective").map(|e| e.value());
+    let question = input_text("question").map(|e| e.value());
+    let root = element("app").unwrap_throw();
+    SESSION.with_borrow(|s| root.set_inner_html(&s.render()));
+    if let Some(el) = element("feed") {
+        el.set_scroll_top(scroll);
+    }
+    for (id, value) in [("objective", draft), ("question", question)] {
+        if let (Some(el), Some(v)) = (input_text(id), value) {
+            el.set_value(&v);
+        }
+    }
+    if let Some(el) = element("busy") {
+        el.set_text_content(BUSY.get().then_some("Waiting for the server…"));
+    }
+    mark("dreaming:dom-commit");
+}
+
+async fn fetch(path: &str, body: Option<String>) -> Result<Response, JsValue> {
+    let init = RequestInit::new();
+    init.set_credentials(RequestCredentials::SameOrigin);
+    init.set_cache(RequestCache::NoStore);
+    init.set_mode(RequestMode::SameOrigin);
+    init.set_redirect(RequestRedirect::Error);
+    if let Some(text) = body.as_deref() {
+        init.set_method("POST");
+        init.set_body_opt_str(Some(text));
+    }
+    let request = Request::new_with_str_and_init(path, &init)?;
+    if body.is_some() {
+        request.headers().set("Content-Type", "application/json")?;
+    }
+    let result = JsFuture::from(
+        web_sys::window()
+            .unwrap_throw()
+            .fetch_with_request(&request),
+    )
+    .await?;
+    result.dyn_into()
+}
+
+enum Failure {
+    Denied(u16),
+    OutOfDate,
+    Invalid,
+    Unconfirmed,
+}
+
+async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failure> {
+    let response = match action {
+        "refresh" => fetch("/api/v1/workspace", None).await,
+        "pair" => {
+            let p = fetch("/api/v1/pair", body)
+                .await
+                .map_err(|_| Failure::Unconfirmed)?;
+            if !p.ok() {
+                return Err(Failure::Denied(403));
+            }
+            fetch("/api/v1/workspace", None).await
+        }
+        _ => fetch("/api/v1/commands", body).await,
+    }
+    .map_err(|_| Failure::Unconfirmed)?;
+    match response.status() {
+        status @ (401 | 403) => Err(Failure::Denied(status)),
+        409 => Err(Failure::OutOfDate),
+        200 => {
+            let promise = response.text().map_err(|_| Failure::Invalid)?;
+            let text = JsFuture::from(promise)
+                .await
+                .map_err(|_| Failure::Invalid)?
+                .as_string()
+                .ok_or(Failure::Invalid)?;
+            serde_json::from_str(&text).map_err(|_| Failure::Invalid)
+        }
+        _ => Err(Failure::Unconfirmed),
+    }
+}
+
+fn submit(action: String, body: Option<String>) {
+    // A Stop can supersede pending readback. Late responses must not resurrect state.
+    if BUSY.get() && action != "stop" {
+        return;
+    }
+    BUSY.set(true);
+    let sequence = SEQUENCE.get().wrapping_add(1);
+    SEQUENCE.set(sequence);
+    if let Some(el) = element("busy") {
+        el.set_text_content(Some("Waiting for the server…"));
+    }
+    spawn_local(async move {
+        let reply = readback(&action, body).await;
+        if SEQUENCE.get() != sequence {
+            return;
+        }
+        BUSY.set(false);
+        SESSION.with_borrow_mut(|s| {
+            let binding = s.private_binding();
+            s.ready = true;
+            match reply {
+                Ok(snapshot) => {
+                    let started = if action == "start" {
+                        snapshot.missions.iter().find(|m|
+                            !s.data.as_ref().is_some_and(|d|d.missions.iter().any(|prev|prev.id==m.id))
+                        ).map(|m|m.id.clone())
+                    } else { None };
+                    if s.receive(snapshot) {
+                        if let Some(id) = started {
+                            s.drafting=false;
+                            s.selected=Some(id);
+                        }
+                        if s.drafting { s.selected=None; }
+                    }
+                }
+                Err(Failure::Denied(status)) => s.deny_access(&action,status),
+                Err(Failure::OutOfDate) => s.notice=Some("The workspace changed. Refresh before trying again.".into()),
+                Err(Failure::Invalid) => s.notice=Some("The server returned an unsupported response.".into()),
+                Err(Failure::Unconfirmed) => s.notice=Some("No confirmation from the server. Refresh to check the current state before trying again.".into()),
+            }
+            if binding != s.private_binding() || (action=="supervisor.ask" && s.notice.is_none()) {
+                if let Some(input)=input_text("question"){input.set_value("");}
+            }
+        });
+        draw();
+        mark("dreaming:readback-dom");
+    });
+}
+
+fn action(name: &str, id: Option<String>) {
+    mark("dreaming:handler");
+    match name {
+        "refresh" => return submit(name.into(), None),
+        "pair" => {
+            if let Some(e) = element("token").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+                let token = e.value();
+                e.set_value("");
+                return submit(name.into(), Some(json!({"token":token.trim()}).to_string()));
+            }
+        }
+        "start" | "stop" | "supervisor.ask" | "supervisor.disable" | "supervisor.enable" => {
+            let input = if name == "start" {
+                "objective"
+            } else {
+                "question"
+            };
+            let text = input_text(input).map(|e| e.value()).unwrap_or_default();
+            let Ok(crypto) = web_sys::window().unwrap_throw().crypto() else {
+                return;
+            };
+            let command = SESSION.with_borrow(|s| s.command(crypto.random_uuid(), name, &text));
+            match command {
+                Ok(c) => {
+                    return submit(name.into(), Some(serde_json::to_string(&c).unwrap_throw()))
+                }
+                Err(message) => SESSION.with_borrow_mut(|s| s.notice = Some(message.to_owned())),
+            }
+        }
+        _ => SESSION.with_borrow_mut(|s| match name {
+            "mission" | "new" => {
+                s.selected = id;
+                s.drafting = name == "new";
+                s.menu = false;
+                s.nav = false;
+            }
+            "nav" => s.nav = !s.nav,
+            "palette" => s.menu = !s.menu,
+            "inspect" => s.inspect = !s.inspect,
+            "dismiss" => {
+                if s.menu {
+                    s.menu = false;
+                } else if s.nav {
+                    s.nav = false;
+                } else {
+                    s.inspect = false;
+                }
+            }
+            "tasks" | "supervisor" | "profiles" | "router" => {
+                s.panel = match name {
+                    "supervisor" => Panel::Supervisor,
+                    "profiles" => Panel::Profiles,
+                    "router" => Panel::Router,
+                    _ => Panel::Tasks,
+                };
+                s.inspect = true;
+                s.nav = false;
+            }
+            _ => {}
+        }),
+    }
+    draw();
+    if name == "palette" {
+        focus("search");
+    }
+    if name == "new" {
+        focus("objective");
+    }
+    if matches!(name, "new" | "mission") {
+        if let Some(feed) = element("feed") {
+            feed.set_scroll_top(0);
+        }
+    }
+}
+
+fn on(event: &str, cb: impl FnMut(Event) + 'static) -> Result<(), JsValue> {
+    let listener = Closure::wrap(Box::new(cb) as Box<dyn FnMut(Event)>);
+    document().add_event_listener_with_callback(event, listener.as_ref().unchecked_ref())?;
+    listener.forget();
+    Ok(())
+}
+
+#[wasm_bindgen(start)]
+pub fn mount() -> Result<(), JsValue> {
+    mark("dreaming:wasm-ready");
+    on("click", |ev| {
+        let Some(target) = ev.target().and_then(|e| e.dyn_into::<Element>().ok()) else {
+            return;
+        };
+        if let Ok(Some(button)) = target.closest("button[data-action]") {
+            if let Some(name) = button.get_attribute("data-action") {
+                ev.prevent_default();
+                action(&name, button.get_attribute("data-id"));
+            }
+        }
+    })?;
+    on("submit", |ev| {
+        ev.prevent_default();
+        if let Some(name) = ev
+            .target()
+            .and_then(|e| e.dyn_into::<Element>().ok())
+            .and_then(|e| e.get_attribute("data-action"))
+        {
+            action(&name, None);
+        }
+    })?;
+    on("change", |ev| {
+        if let Some(el) = ev
+            .target()
+            .and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
+            .filter(|e| e.id() == "lead")
+        {
+            SESSION.with_borrow_mut(|s| s.profile = Some(el.value()));
+        }
+    })?;
+    on("input", |ev| {
+        if let Some(input) = ev
+            .target()
+            .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+            .filter(|e| e.id() == "search")
+        {
+            let filter = input.value().to_lowercase();
+            let mut row = element("matches").and_then(|e| e.first_element_child());
+            while let Some(el) = row {
+                let matches = el
+                    .text_content()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(&filter);
+                if matches {
+                    let _ = el.remove_attribute("hidden");
+                } else {
+                    let _ = el.set_attribute("hidden", "");
+                }
+                row = el.next_element_sibling();
+            }
+        }
+    })?;
+    on("keydown", |ev| {
+        let Some(key) = ev.dyn_ref::<KeyboardEvent>() else {
+            return;
+        };
+        if key.is_composing() || key.repeat() || !SESSION.with_borrow(|s| s.paired) {
+            return;
+        }
+        let name = match key.key().as_str() {
+            "k" | "K" if key.meta_key() || key.ctrl_key() => "palette",
+            "n" | "N" if key.alt_key() => "new",
+            "Escape" => "dismiss",
+            "Enter"
+                if (key.meta_key() || key.ctrl_key())
+                    && document()
+                        .active_element()
+                        .is_some_and(|e| e.id() == "objective") =>
+            {
+                "start"
+            }
+            _ => return,
+        };
+        ev.prevent_default();
+        action(name, None);
+    })?;
+    draw();
+    submit("refresh".into(), None);
+    Ok(())
+}
