@@ -1,4 +1,5 @@
-//! Single-owner SQLite authority. No provider or filesystem work inside a mutation.
+//! Single-owner SQLite authority. No dispatch, Git or checkout capture in a mutation.
+//! A bounded, already-held local custody marker can be checked under the fence.
 //! A claim is durable *before* launch and is never automatically retried after
 //! a crash. All process handoffs must run through the same serialized owner.
 pub mod archive;
@@ -154,6 +155,22 @@ impl Store {
 
     pub fn read<T: DeserializeOwned + Default>(&self) -> Result<Snapshot<T>> {
         snapshot(&self.db)
+    }
+
+    /// Read-only hint to skip expensive preflight work on replays and stale requests.
+    /// Never an authorization or a reservation. Always route the actual decision
+    /// through mutate, which validates the digest and owns the write transaction.
+    pub fn fresh_request(&self, actor: &str, request: &str, revision: u64) -> Result<bool> {
+        required(actor)?;
+        required(request)?;
+        if revision > i64::MAX as u64 {
+            return Ok(false);
+        }
+        Ok(self.db.query_row(
+            "SELECT revision=?3 AND NOT EXISTS(SELECT 1 FROM receipts WHERE actor=?1 AND request=?2) FROM workspace WHERE singleton=1",
+            params![actor,request,revision],
+            |row| row.get(0),
+        )?)
     }
 
     /// The envelope includes every command parameter including its authenticated

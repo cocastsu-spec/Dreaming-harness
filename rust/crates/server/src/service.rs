@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 mod preflight;
-pub use preflight::DiagnosticBinding;
+pub use preflight::{DiagnosticBinding, DiagnosticCheckout};
 
 const OWNER: &str = "local-owner";
 
@@ -273,6 +273,10 @@ impl Service {
         if cmd.project_id != self.id {
             return Err(Error::Rejected("wrong project"));
         }
+        // A host may hold a single approved diagnostic checkout. Any Git
+        // observation happens before the SQLite write lock; ordinary commands
+        // (especially Stop) and the default unbound host never run Git here.
+        let inspected = self.inspect_checkout(&cmd)?;
         let committed = self.store.mutate(
             OWNER,
             &cmd.request_id,
@@ -388,6 +392,7 @@ impl Service {
                             &self.id,
                             cmd.payload.clone(),
                             self.probe.as_ref(),
+                            inspected,
                             &self.clients,
                         )?;
                     }

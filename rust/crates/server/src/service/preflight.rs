@@ -3,12 +3,63 @@
 //! witness. A browser chooses an existing revision, not a capability snapshot.
 use super::{decision, Project, Service, OWNER};
 use dreaming_providers::{Binding, Connection, NativeClients, NativeWriter};
-use dreaming_slp::{LaunchContext, ManifestPin, PreflightLease, Role};
+use dreaming_slp::{
+    checkout::{Custody, CustodyError},
+    LaunchContext, ManifestPin, PreflightLease, Role,
+};
 use dreaming_store::{Error, Snapshot};
-use dreaming_ui_contract::PreflightRow;
+use dreaming_ui_contract::{Command, PreflightRow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf, time::Instant};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
+
+/// A shared reference keeps the one OS lease alive while the trusted host owns
+/// teardown. A failed observation poisons this lease even after a detach, a
+/// later clean snapshot or an attempt to reinstall it. Only a fresh grant can
+/// replace it. The lease is deliberately not a serializable authority.
+pub struct DiagnosticCheckout {
+    guard: Custody,
+    invalidated: AtomicBool,
+}
+impl DiagnosticCheckout {
+    pub fn new(guard: Custody) -> Self {
+        Self {
+            guard,
+            invalidated: AtomicBool::new(false),
+        }
+    }
+
+    /// The host keeps an Arc, detaches, independently confirms quiescence and
+    /// acquires exclusive access via Arc::get_mut before this explicit release.
+    pub fn release(
+        &mut self,
+        owner: &str,
+        project: &str,
+        task: &str,
+        generation: u64,
+    ) -> Result<(), CustodyError> {
+        self.guard.release(owner, project, task, generation)
+    }
+
+    fn check(&self, check: impl FnOnce(&Custody) -> bool) -> bool {
+        if self.invalidated.load(Ordering::Acquire) {
+            return false;
+        }
+        if !check(&self.guard) {
+            self.invalidated.store(true, Ordering::Release);
+            return false;
+        }
+        !self.invalidated.load(Ordering::Acquire)
+    }
+}
 
 /// Host-only, never serialized or loaded from a profile. The caller must
 /// independently authenticate the exact instance, session, model and operator,
@@ -22,6 +73,9 @@ pub struct DiagnosticBinding {
     pub expires: Instant,
     pub context: LaunchContext,
     pub lease: PreflightLease,
+    pub checkout: Arc<DiagnosticCheckout>,
+    pub task: String,
+    pub generation: u64,
     pub executable: PathBuf,
     pub binding: Binding,
 }
@@ -33,6 +87,19 @@ impl DiagnosticBinding {
             && self.approved.profile_id == selected.profile_id
             && self.approved.profile_version == selected.profile_version
             && Instant::now() < self.expires
+    }
+
+    fn checkout_live(&self) -> bool {
+        self.checkout
+            .check(|guard| guard.live(OWNER, &self.project_id, &self.task, self.generation))
+    }
+
+    fn verify_checkout(&self) -> bool {
+        self.checkout.check(|guard| {
+            guard
+                .verify(OWNER, &self.project_id, &self.task, self.generation)
+                .is_ok()
+        })
     }
 
     fn connection(&self) -> Connection<'_> {
@@ -74,6 +141,16 @@ impl Service {
         if manifest.pin() != &witness.approved {
             return Err(Error::Rejected("incorrect diagnostic pin"));
         }
+        let guard = &witness.checkout.guard;
+        // These are registration errors, not an observation of a dirty tree.
+        // A rejected, different owner/task must not invalidate another scope.
+        if guard.repository().as_os_str() != Path::new(&self.path).as_os_str()
+            || guard.worktree_id() != witness.lease.worktree
+            || !guard.live(OWNER, &self.id, &witness.task, witness.generation)
+            || !witness.verify_checkout()
+        {
+            return Err(Error::Rejected("invalid diagnostic checkout"));
+        }
         self.clients
             .attach(witness.connection(), writer)
             .map_err(|_| Error::Rejected("transport not available"))?;
@@ -87,12 +164,39 @@ impl Service {
             )
             .ready()
             || !witness.live_for(&self.id, &selected)
+            || !witness.checkout_live()
         {
             self.clients.detach(&witness.binding);
             return Err(Error::Rejected("invalid diagnostic transport"));
         }
         self.probe = Some(witness);
         Ok(())
+    }
+
+    pub(super) fn inspect_checkout(&self, cmd: &Command) -> Result<bool, Error> {
+        let (Some(witness), Some(expected)) = (self.probe.as_ref(), cmd.expected_revision) else {
+            return Ok(false);
+        };
+        if cmd.action != "profile.preflight" || cmd.mission_id.is_some() || cmd.generation.is_some()
+        {
+            return Ok(false);
+        }
+        let Ok(selected) = serde_json::from_value::<Selection>(cmd.payload.clone()) else {
+            return Ok(false);
+        };
+        if !witness.live_for(&self.id, &selected)
+            || !self.store.fresh_request(OWNER, &cmd.request_id, expected)?
+        {
+            return Ok(false);
+        }
+        let snapshot = self.store.read::<Project>()?;
+        Ok(snapshot.revision == expected
+            && snapshot
+                .state
+                .profiles
+                .detail(&selected.profile_id, selected.profile_version)
+                .is_ok()
+            && witness.verify_checkout())
     }
 
     pub fn clear_diagnostic(&mut self) {
@@ -161,6 +265,7 @@ pub(super) fn record(
     project: &str,
     payload: Value,
     authority: Option<&DiagnosticBinding>,
+    inspected: bool,
     clients: &NativeClients,
 ) -> Result<(), Error> {
     let selected: Selection = serde_json::from_value(payload)
@@ -171,22 +276,24 @@ pub(super) fn record(
         return Err(Error::Rejected("native Lead profile required"));
     }
     let live = authority.filter(|a| a.live_for(project, &selected));
+    let held = live.filter(|a| inspected && a.checkout_live());
     let diagnostic = snap.state.profiles.preflight(
         id,
         version,
         project,
         live.map(|a| &a.context),
-        live.map(|a| &a.lease),
+        held.map(|a| &a.lease),
     );
     let transport = clients.preflight(
         &profile.runtime,
         &profile.provider_instance,
         &profile.model,
-        live.map(DiagnosticBinding::connection).as_ref(),
+        held.map(DiagnosticBinding::connection).as_ref(),
     );
     let (scope, verified) = match diagnostic {
         Err(why) => (why.code(), None),
-        Ok(manifest) => match live {
+        Ok(manifest) => match held {
+            Some(a) if !a.checkout_live() => ("checkout_unbound", None),
             Some(a) if a.live_for(project, &selected) && &a.approved == manifest.pin() => {
                 ("ready", Some(manifest))
             }

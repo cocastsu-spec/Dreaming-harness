@@ -60,3 +60,21 @@ native witness. It must return blocked. An embedded host, not HTTP, may provide
 a non-persistent DiagnosticBinding and an existing authenticated writer under
 an independently held exclusive lease. Clear the binding before releasing that
 lease. Restart preserves check history but not the live host binding.
+
+Only a trusted embedded host may register an approved, clean, linked Git
+worktree with the checkout broker. An assertion of exclusive access in the
+profile or lease metadata is not sufficient. The host wraps one acquired
+Custody in DiagnosticCheckout and keeps a shared Arc for explicit teardown.
+The binding must match the canonical project path, owner, project, task,
+generation and worktree ID. The broker's OS lease stays held through the
+transaction. For a fresh matching request, inspect Git before opening the
+write transaction; recheck the held marker, scope and deadline under CAS.
+Replays and stale revisions do not inspect Git. A failed fresh observation
+invalidates this lease, even if the worktree becomes clean again.
+
+After detaching the transport and independently establishing quiescence,
+the last Arc owner calls release with the exact scope. An unexpected drop
+leaves an uncertainty marker requiring explicit broker reconciliation.
+This cooperative lease is neither a sandbox nor a ref lock, and cannot
+prevent an unrelated program from editing the checkout. The disposable
+Git fixtures exercise diagnostics only, not a live provider or launch.

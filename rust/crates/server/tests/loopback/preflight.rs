@@ -1,12 +1,13 @@
 use super::*;
 use dreaming_providers::{Binding, Connection, NativeWriter, Provider};
-use dreaming_server::service::DiagnosticBinding;
+use dreaming_server::service::{DiagnosticBinding, DiagnosticCheckout};
+use dreaming_slp::checkout::{Custody, Registration};
 use dreaming_slp::{
     sha256, Capability, Grant, Injection, LaunchContext, PreflightLease, ProfileService,
 };
 use std::{
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -129,7 +130,7 @@ async fn preflight_denies_client_authority_wrong_scope_and_conflicts_without_mut
     assert_eq!(post(&app, &cookie, probe(id, 1)).await.0, 200);
 }
 
-// A transport witness only. The test never starts a process or delivers bytes.
+// A transport witness only. Git runs in private fixtures; no model starts or receives bytes.
 struct Observer {
     executable: PathBuf,
     binding: Binding,
@@ -155,6 +156,7 @@ impl NativeWriter for Observer {
 fn authority(
     project: &str,
     online: &Arc<AtomicBool>,
+    checkout: &Arc<DiagnosticCheckout>,
 ) -> (DiagnosticBinding, Box<dyn NativeWriter>) {
     let mut profiles = ProfileService::default();
     profiles
@@ -210,6 +212,9 @@ fn authority(
         DiagnosticBinding {
             project_id: project.into(),
             owner_id: "local-owner".into(),
+            generation: 1,
+            task: "probe-scope".into(),
+            checkout: checkout.clone(),
             approved,
             expires: Instant::now() + Duration::from_secs(60),
             context,
@@ -233,13 +238,24 @@ fn host_probe_never_dispatches_or_confers_start_and_is_not_restored_as_authority
     let id = json!(service.view().unwrap().project_id);
     run(&mut service, setup(&id));
     let online = Arc::new(AtomicBool::new(true));
-    let authorize = || authority(id.as_str().unwrap(), &online);
+    let mut checkout = register(&project, id.as_str().unwrap());
+    let authorize = || authority(id.as_str().unwrap(), &online, &checkout);
     for wrong in [
-        "owner", "project", "lease", "pin", "expired", "instance", "skill",
+        "owner",
+        "project",
+        "lease",
+        "pin",
+        "expired",
+        "instance",
+        "skill",
+        "task",
+        "generation",
     ] {
         let (mut witness, writer) = authorize();
         match wrong {
             "owner" => witness.owner_id = "other".into(),
+            "task" => witness.task = "other".into(),
+            "generation" => witness.generation = 2,
             "project" => witness.project_id = "other".into(),
             "lease" => witness.lease.exclusive = false,
             "pin" => witness.approved.manifest_digest = sha256(b"other"),
@@ -287,4 +303,149 @@ fn host_probe_never_dispatches_or_confers_start_and_is_not_restored_as_authority
     let checked = run(&mut reopened, probe(&id, 5));
     assert_eq!(selected(&checked)["preflight"]["scope"], "operator_unbound");
     assert_eq!(checked["missions"], json!([]));
+    release(&mut checkout, id.as_str().unwrap());
+}
+
+// Test-only registration. The service never discovers a checkout from a browser
+// request, a profile string or a user's existing working copy.
+fn register(project: &Path, id: &str) -> Arc<DiagnosticCheckout> {
+    use std::{env, process::Command};
+    let git = env::split_paths(&env::var_os("PATH").unwrap())
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(if cfg!(windows) { "git.exe" } else { "git" }))
+        .find(|p| p.is_file())
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(&git);
+        cmd.current_dir(project)
+            .env_clear()
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args);
+        #[cfg(windows)]
+        if let Some(root) = env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", root);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "private test repo: {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    run(&["init", "-q", "--template=", "-b", "main"]);
+    std::fs::write(project.join("seed"), b"original").unwrap();
+    run(&["add", "seed"]);
+    run(&["commit", "-q", "-m", "seed"]);
+    let head = run(&["rev-parse", "HEAD"]);
+    run(&["worktree", "add", "-q", "-b", "worker", "../linked", &head]);
+    let guard = Custody::acquire(Registration {
+        owner: "local-owner".into(),
+        project_id: id.into(),
+        task: "probe-scope".into(),
+        generation: 1,
+        worktree_id: "private-checkout".into(),
+        lease_id: "private-fixture".into(),
+        expires: Instant::now() + Duration::from_secs(90),
+        executable: git,
+        head,
+        repository: project.canonicalize().unwrap(),
+        worktree: project
+            .parent()
+            .unwrap()
+            .join("linked")
+            .canonicalize()
+            .unwrap(),
+        branch: Some("worker".into()),
+    })
+    .unwrap();
+    Arc::new(DiagnosticCheckout::new(guard))
+}
+fn release(checkout: &mut Arc<DiagnosticCheckout>, id: &str) {
+    Arc::get_mut(checkout)
+        .unwrap()
+        .release("local-owner", id, "probe-scope", 1)
+        .unwrap();
+}
+#[test]
+fn exact_repository_cannot_be_substituted_by_matching_labels() {
+    let root = tempdir().unwrap();
+    let project = root.path().join("project");
+    let other = root.path().join("other");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let mut s = Service::open(&root.path().join("data"), &project).unwrap();
+    let id = s.view().unwrap().project_id;
+    run(&mut s, setup(&json!(id)));
+    // All labels match, including the project ID, but the repository does not.
+    let mut guard = register(&other, &id);
+    let (w, wrt) = authority(&id, &Arc::new(AtomicBool::new(true)), &guard);
+    assert!(s.install_diagnostic(w, wrt).is_err());
+    let row = run(&mut s, probe(&json!(id), 1));
+    assert_eq!(selected(&row)["preflight"]["scope"], "operator_unbound");
+    release(&mut guard, &id);
+}
+#[test]
+fn dirty_checkout_latches_only_on_a_fresh_check_and_cannot_reinstall() {
+    let root = tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut s = Service::open(&root.path().join("data"), &project).unwrap();
+    let id = s.view().unwrap().project_id;
+    let project_id = json!(id);
+    run(&mut s, setup(&project_id));
+    let mut guard = register(&project, &id);
+    let online = Arc::new(AtomicBool::new(true));
+    let (w, wrt) = authority(&id, &online, &guard);
+    s.install_diagnostic(w, wrt).unwrap();
+    assert_eq!(Arc::strong_count(&guard), 2);
+    let first = run(&mut s, probe(&project_id, 1));
+    assert_eq!(
+        selected(&first)["preflight"]["decision"],
+        "ready_for_recheck"
+    );
+    let seed = root.path().join("linked/seed");
+    std::fs::write(&seed, b"dirty").unwrap();
+    assert_eq!(run(&mut s, probe(&project_id, 1)), first);
+    // Same id with a changed envelope must conflict before a Git walk or
+    // invalidating the guard, even if the submitted revision is current.
+    let mut changed = probe(&project_id, 2);
+    changed["requestId"] = json!("query-1");
+    assert!(matches!(
+        s.command(serde_json::from_value(changed).unwrap()),
+        Err(dreaming_store::Error::Conflict)
+    ));
+    std::fs::write(&seed, b"original").unwrap();
+    let second = run(&mut s, probe(&project_id, 2));
+    assert_eq!(
+        selected(&second)["preflight"]["decision"],
+        "ready_for_recheck"
+    );
+    std::fs::write(&seed, b"dirty").unwrap();
+    let dirty = run(&mut s, probe(&project_id, 3));
+    let record = &selected(&dirty)["preflight"];
+    assert_eq!(record["decision"], "blocked");
+    assert_eq!(record["scope"], "checkout_unbound");
+    assert_eq!(record["checkedRevision"], 4);
+    assert!(record["manifestDigest"].is_null());
+    assert!(!dirty.to_string().contains("private-"));
+    assert_eq!(dirty["missions"], json!([]));
+    std::fs::write(&seed, b"original").unwrap();
+    let cleaned = run(&mut s, probe(&project_id, 4));
+    assert_eq!(selected(&cleaned)["preflight"]["scope"], "checkout_unbound");
+    s.clear_diagnostic();
+    let (w, wrt) = authority(&id, &online, &guard);
+    assert!(s.install_diagnostic(w, wrt).is_err());
+    release(&mut guard, &id);
 }
