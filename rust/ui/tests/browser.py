@@ -79,6 +79,36 @@ def connect(page, origin, code):
         raise AssertionError("Pairing did not result in a visible workspace") from None
 
 
+def stale_readback(tab):
+    # Another tab changed the workspace. Let the actual Rust revision check
+    # respond, then verify no new Start request until a fresh readback arrives.
+    draft = "Keep this draft β"
+    tab.locator("#objective").fill(draft)
+    tab.locator("#objective").evaluate("(el) => {window.draft = el; el.setSelectionRange(2,5)}")
+    sent = []
+
+    def is_command(event):
+        return urlparse(event.url).path == "/api/v1/commands"
+
+    tab.on("request", lambda request: sent.append(True) if is_command(request) else None)
+    with tab.expect_response(is_command) as reply:
+        tab.keyboard.press("Control+Enter")
+    assert reply.value.status == 409
+    expect(tab.locator(".composer button.primary")).to_be_disabled()
+    expect(tab.locator("#start-info")).to_contain_text("Refresh the workspace")
+    expect(tab.locator("#objective")).to_have_value(draft)
+    tab.locator("#objective").focus()
+    tab.keyboard.press("Control+Enter")
+    expect(tab.locator("main [role=alert]")).to_contain_text("Refresh the workspace")
+    assert tab.locator("#objective").evaluate("(el) => el === window.draft && el.selectionStart === 2 && el.selectionEnd === 5")
+    tab.locator('header [data-action="refresh"]').click()
+    expect(tab.locator(".composer button.primary")).to_be_enabled()
+    expect(tab.locator("#objective")).to_have_value(draft)
+    expect(tab.locator("nav .row")).to_have_count(0)
+    assert len(sent) == 1
+    tab.close()
+
+
 def profiles(page, args):
     panel = page.locator("aside")
     modal = page.locator("#profile-editor")
@@ -282,7 +312,14 @@ def check(args, browser, root):
         page.locator('nav [data-action="profiles"]').click()
         expect(page.locator("aside article")).not_to_have_count(0)
         if args.profiles:
+            if args.eligibility:
+                peer_tab = context.new_page()
+                peer_tab.goto(origin, wait_until="domcontentloaded")
+                expect(peer_tab.locator(".composer button.primary")).to_be_enabled()
             profiles(page, args)
+            if args.eligibility:
+                stale_readback(peer_tab)
+                steps.append("two-tab HTTP 409 blocks Start and keyboard resubmit until refreshed; draft retained")
             # A server mutation correctly replaced the old workspace. Test only
             # the local transitions that follow this new authoritative snapshot.
             if args.incremental:

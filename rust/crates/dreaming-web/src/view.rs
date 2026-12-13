@@ -7,7 +7,7 @@ fn label(value: &Value) -> &str {
 fn status(s: &str) -> Html {
     html! { span.status data-state=(s) { (s) } }
 }
-fn notice(s: &Session) -> Html {
+pub(crate) fn notice(s: &Session) -> Html {
     html! {
         @if let Some(n) = &s.notice { p.warning role="alert" { (n) } }
         @if let Some(n) = s.data.as_ref().and_then(|w| w.notice.as_ref()) {
@@ -386,7 +386,7 @@ pub fn page(s: &Session) -> Html {
                 }
                 div.feed #feed tabindex="-1" aria-label="Mission" {
                     div.column {
-                        (notice(s))
+                        div #notices { (notice(s)) }
                         (track(s))
                     }
                 }

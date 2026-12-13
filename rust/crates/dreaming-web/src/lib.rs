@@ -29,6 +29,9 @@ pub struct Session {
     pub nav: bool,
     pub inspect: bool,
     pub drafting: bool,
+    // A denied or indeterminate revision cannot grant another Start. Keep Stop
+    // and drafts available while the owner obtains a current readback.
+    pub start_stale: bool,
 }
 
 // This version knows how to explain only the server's local planning mode.
@@ -74,6 +77,7 @@ impl Session {
         if self.data.as_ref().is_some_and(|old| {
             old.project_id != snapshot.project_id || old.revision > snapshot.revision
         }) {
+            self.start_stale = true;
             self.notice =
                 Some("Readback no longer matches this workspace. Reload to reconnect.".into());
             return false;
@@ -105,6 +109,7 @@ impl Session {
                     })
                     .map(|p| p.id.clone())
             });
+        self.start_stale = false;
         self.paired = true;
         self.ready = true;
         self.notice = None;
@@ -127,6 +132,9 @@ impl Session {
     }
 
     pub fn start_profile(&self) -> Result<&ProfileRow, &'static str> {
+        if self.start_stale {
+            return Err("Refresh the workspace before starting a mission.");
+        }
         if !self.allowed("start") {
             return Err("Starting a mission is unavailable on this server.");
         }
@@ -327,7 +335,13 @@ mod tests {
         let mut wrong = s.data.clone().unwrap();
         wrong.project_id = "other".into();
         assert!(!s.receive(wrong));
-        assert_eq!(s.data.unwrap().revision, 12);
+        assert_eq!(s.data.as_ref().unwrap().revision, 12);
+        assert!(s.command("s".into(), "stop", "").is_ok());
+        s.selected = None;
+        assert!(s.command("r".into(), "start", "Plan").is_err());
+        assert!(s.render().contains(r#"<button class="primary" disabled"#));
+        assert!(s.receive(s.data.clone().unwrap()));
+        assert!(s.command("r".into(), "start", "Plan").is_ok());
     }
 
     #[test]

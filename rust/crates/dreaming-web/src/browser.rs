@@ -119,6 +119,39 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
     }
 }
 
+fn update_start_info() {
+    // Never replace the composer or its pending input on a profile change.
+    SESSION.with_borrow(|s| {
+        if let Some(info) = element("start-info") {
+            info.set_inner_html(&view::start_info(s).into_string());
+        }
+        if let Ok(Some(button)) = document().query_selector(".composer button.primary") {
+            if s.start_profile().is_ok() {
+                let _ = button.remove_attribute("disabled");
+            } else {
+                let _ = button.set_attribute("disabled", "");
+            }
+        }
+    });
+}
+
+// Keep the editing node, its value and selection while displaying a rejected
+// Start. Only a successful workspace readback or lost authorization replaces it.
+fn composer_warning() -> bool {
+    let Some(node) = element("notices").filter(|_| element("objective").is_some()) else {
+        return false;
+    };
+    if !SESSION.with_borrow(|s| s.paired && s.data.is_some() && s.notice.is_some()) {
+        return false;
+    }
+    SESSION.with_borrow(|s| node.set_inner_html(&view::notice(s).into_string()));
+    if let Some(busy) = element("busy") {
+        busy.set_text_content(None);
+    }
+    update_start_info();
+    true
+}
+
 fn submit(action: String, body: Option<String>) {
     // A Stop can supersede pending readback. Late responses must not resurrect state.
     if BUSY.get() && action != "stop" {
@@ -139,6 +172,9 @@ fn submit(action: String, body: Option<String>) {
         SESSION.with_borrow_mut(|s| {
             let binding = s.private_binding();
             s.ready = true;
+            if matches!(reply, Err(Failure::OutOfDate | Failure::Invalid | Failure::Unconfirmed)) {
+                s.start_stale = true;
+            }
             match reply {
                 Ok(snapshot) => {
                     let started = if action == "start" {
@@ -169,10 +205,11 @@ fn submit(action: String, body: Option<String>) {
             .filter(|_| action.starts_with("profile.") && element("profile-editor").is_some())
         {
             editor_dom::report(&message);
+            update_start_info();
             if let Some(busy) = element("busy") {
                 busy.set_text_content(None);
             }
-        } else {
+        } else if !SESSION.with_borrow(|s| s.start_stale) || !composer_warning() {
             draw();
         }
         mark("dreaming:readback-dom");
@@ -322,6 +359,9 @@ fn action(name: &str, id: Option<String>) {
             _ => {}
         }),
     }
+    if name == "start" && composer_warning() {
+        return;
+    }
     if panel_only && update_inspector().is_some() {
         return;
     }
@@ -387,19 +427,7 @@ pub fn mount() -> Result<(), JsValue> {
             .filter(|e| e.id() == "lead")
         {
             SESSION.with_borrow_mut(|s| s.profile = Some(el.value()));
-            // Never replace the composer or its pending input on a profile change.
-            SESSION.with_borrow(|s| {
-                if let Some(info) = element("start-info") {
-                    info.set_inner_html(&view::start_info(s).into_string());
-                }
-                if let Ok(Some(button)) = document().query_selector(".composer button.primary") {
-                    if s.start_profile().is_ok() {
-                        let _ = button.remove_attribute("disabled");
-                    } else {
-                        let _ = button.set_attribute("disabled", "");
-                    }
-                }
-            });
+            update_start_info();
         }
     })?;
     on("input", |ev| {
