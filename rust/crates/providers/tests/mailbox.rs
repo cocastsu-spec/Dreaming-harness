@@ -242,3 +242,138 @@ fn dedup_conflicts_and_backpressure_are_scoped() {
         129
     );
 }
+
+use dreaming_providers::bridge::*;
+fn linked() -> (PeerAccess, Vec<u8>) {
+    let mut inbound = route();
+    inbound.sender.link_origin = Some("trusted-link".into());
+    let allowed = Capabilities {
+        publish: true,
+        receive: true,
+        report_consumption: false,
+    };
+    let access = PeerAccess {
+        owner_id: "owner".into(),
+        channel_id: "channel".into(),
+        origin: "trusted-link".into(),
+        inbound,
+        expires_at_ms: 50,
+        allowed,
+    };
+    let hello=br#"{"protocol":"dreaming-peer/1","capabilities":{"publish":true,"receive":true,"report_consumption":true}}"#;
+    (access, hello.to_vec())
+}
+
+#[test]
+fn no_peer_can_supply_a_grant_change_thread_or_use_stale_launch() {
+    let (a, h) = linked();
+    let g = grant(&a.inbound);
+    let (bridge, _) = PeerBridge::open(&a, &h, 1).unwrap();
+    let mut m = Mailbox::default();
+    let mut submission = serde_json::json!({"message":question("q")});
+    let data = serde_json::to_vec(&submission).unwrap();
+    submission["grant"] = serde_json::json!("all");
+    assert_eq!(
+        bridge.submit(&a, &g, &mut m, &serde_json::to_vec(&submission).unwrap(), 2),
+        Err(Invalid)
+    );
+    let mut wrong = a.clone();
+    wrong.owner_id = "foreign".into();
+    assert_eq!(bridge.submit(&wrong, &g, &mut m, &data, 2), Err(Denied));
+    wrong = a.clone();
+    wrong.inbound.recipient.binding.thread_id = "foreign".into();
+    assert_eq!(bridge.submit(&wrong, &g, &mut m, &data, 2), Err(Denied));
+    assert_eq!(bridge.submit(&a, &g, &mut m, &data, 50), Err(Denied));
+    let (receipt, _) = bridge.submit(&a, &g, &mut m, &data, 2).unwrap();
+    let d = m.claim(&g, receipt.seq, Activity::Idle).unwrap().unwrap();
+    assert_eq!(m.prepare(&g, &d, "local", "m"), Err(Denied));
+    let target = || LocalTarget {
+        request_id: "local",
+        model: "m",
+    };
+    wrong = a.clone();
+    wrong.inbound.recipient.generation += 1;
+    assert_eq!(
+        bridge.prepare_local(&wrong, &g, &m, &d, target(), 5),
+        Err(Denied)
+    );
+    wrong = a.clone();
+    wrong.allowed.publish = false;
+    assert_eq!(
+        bridge.prepare_local(&wrong, &g, &m, &d, target(), 5),
+        Err(Denied)
+    );
+    wrong = a.clone();
+    wrong.channel_id = "reconnected".into();
+    assert_eq!(
+        bridge.prepare_local(&wrong, &g, &m, &d, target(), 5),
+        Err(Denied)
+    );
+    m.stop(&a.inbound.conversation, &a.inbound.sender);
+    assert_eq!(
+        bridge.prepare_local(&a, &g, &m, &d, target(), 5),
+        Err(Stale)
+    );
+}
+
+#[test]
+fn peer_cannot_confirm_consumption_without_capability_or_override_claim() {
+    let (a, h) = linked();
+    let (bridge, accepted) = PeerBridge::open(&a, &h, 1).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&accepted).unwrap()["capabilities"]
+            ["report_consumption"],
+        false
+    );
+    let mut m = Mailbox::default();
+    let r = reverse(&a.inbound);
+    let g = grant(&r);
+    m.enqueue(&g, question("q"), 2).unwrap();
+    assert_eq!(
+        m.claim(
+            &g,
+            1,
+            Activity::Steering {
+                expected_turn: "turn"
+            }
+        ),
+        Ok(None)
+    );
+    let d = m.claim(&g, 1, Activity::Idle).unwrap().unwrap();
+    assert_eq!(m.prepare(&g, &d, "req", "pin"), Err(Unsupported));
+    let observe = |m: &mut Mailbox, attempt, stage| {
+        bridge.observe(
+            &a,
+            &g,
+            m,
+            &d,
+            &serde_json::to_vec(
+                &serde_json::json!({"message_id":"q","attempt":attempt,"stage":stage}),
+            )
+            .unwrap(),
+            9,
+        )
+    };
+    assert_eq!(observe(&mut m, 2, "delivered"), Err(Stale));
+    assert_eq!(observe(&mut m, 1, "cancelled"), Err(Unsupported));
+    assert_eq!(
+        observe(&mut m, 1, "delivered").unwrap().stage,
+        Stage::Delivered
+    );
+    assert_eq!(observe(&mut m, 1, "consumed"), Err(Unsupported));
+    assert_eq!(bridge.offer(&a, &g, &m, &d, 10), Err(Stale));
+}
+#[test]
+fn oversized_incomplete_and_unknown_peer_frames_fail_closed() {
+    let (a, h) = linked();
+    let mut frame = &h[..];
+    assert!(read_peer_frame(&mut frame).is_err());
+    let mut large = vec![b'x'; 524288];
+    large.push(b'\n');
+    assert!(read_peer_frame(&mut large.as_slice()).is_err());
+    let other = String::from_utf8(h).unwrap().replace("peer/1", "peer/2");
+    assert!(matches!(
+        PeerBridge::open(&a, other.as_bytes(), 1),
+        Err(Unsupported)
+    ));
+}
