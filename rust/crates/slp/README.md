@@ -153,3 +153,15 @@ intent. A subsequent explicit Lead request must pass current capacity, grants
 and checkout checks and obtains a new intent. Stale replies are denied by the
 typed admission path. Six consumed rounds block further review, including
 integration review, without blocking independent tasks.
+
+### Owner review history
+
+Only the authenticated owner projection may call Task::review_history for the
+selected task and Mission::integration_history for staging. The latter never
+collects child tasks. The output includes opaque reviewer/attempt IDs, commit,
+artifact digest, findings **as plain text**, and receipt digests, not profiles,
+checkout paths, commands, provider frames or prompts. An unresolved review
+does not assert an active turn. An interruption consumes a round without a
+verdict. Only a recorded Lead acceptance or completion marks the current
+matching passed subject accepted. These rows are not command inputs or proof
+that a particular provider executed the review.

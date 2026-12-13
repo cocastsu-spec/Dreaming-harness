@@ -4,8 +4,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
 
 mod admission;
+mod history;
 mod interruption;
 pub use admission::*;
+pub use history::*;
 pub use interruption::*;
 
 pub const MAX_REVIEW_ROUNDS: u8 = 6;
