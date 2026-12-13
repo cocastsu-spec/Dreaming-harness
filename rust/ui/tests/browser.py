@@ -100,12 +100,22 @@ def check(args, browser, root):
         expect(page.locator("#search")).to_be_focused()
         page.keyboard.press("Escape")
         expect(page.locator("#objective")).to_have_value(objective)
+        if args.incremental:
+            page.locator("#objective").evaluate("(el) => {window.originalComposer = el; el.setSelectionRange(2,5)}")
         page.locator('nav [data-action="profiles"]').click()
         expect(page.locator("aside article")).not_to_have_count(0)
         page.locator('aside [data-action="router"]').click()
         expect(page.locator("aside h2")).to_have_text("Cockpit")
         page.locator('aside [data-action="supervisor"]').click()
         expect(page.locator("aside h2")).to_have_text("Supervisor")
+        if args.incremental:
+            expect(page.locator('aside [data-action="supervisor"]')).to_be_focused()
+            page.keyboard.press("Escape")
+            expect(page.locator("aside")).to_have_count(0)
+            expect(page.locator("#toggle-inspector")).to_be_focused()
+            assert page.locator("#objective").evaluate("(el) => el === window.originalComposer && el.selectionStart === 2 && el.selectionEnd === 5")
+            page.locator('header [data-action="supervisor"]').click()
+            steps.append("panel-only transitions preserve composer identity and selection; Escape returns focus")
         if args.advisor:
             expect(page.locator("#adviser")).to_have_value("local-supervisor")
             expect(page.locator("#lead")).to_have_value("local-planning")
@@ -171,6 +181,7 @@ def options():
     parser = argparse.ArgumentParser()
     for key in ("server", "dist", "chromium", "out"):
         parser.add_argument("--" + key, type=lambda s: Path(s).resolve(), required=True)
+    parser.add_argument("--incremental", action="store_true", help="Require inspector-only DOM updates")
     parser.add_argument("--advisor", action="store_true", help="Require a local Supervisor control surface")
     parser.add_argument("--revision", required=True)
     parser.add_argument("--profile", choices=["debug", "release"], required=True)

@@ -128,9 +128,10 @@ def run(args, p, root, samples, launches):
             frames = page.evaluate("""() => new Promise(done => {
               const a=[]; function frame(t){a.push(t); if(a.length < 31) requestAnimationFrame(frame);
               else done(a.slice(1).map((x,i)=>x-a[i]));} requestAnimationFrame(frame);})""")
+            inspector_only = os.environ.get("DREAMING_INSPECTOR_ONLY") == "1"
             page.add_init_script(script=SCRIPT)
             cdp = page.context.new_cdp_session(page)
-            for i in range(samples):
+            for i in range(1 if inspector_only else samples):
                 for name in ("cold-navigation", "warm-reopen"):
                     if name == "cold-navigation":
                         cdp.send("Network.clearBrowserCache")
@@ -155,12 +156,14 @@ def run(args, p, root, samples, launches):
                     ("select", "#matches button", "main .objective"),
                     ("refresh", 'header [data-action="refresh"]', "main .objective"),
                 ):
+                    if inspector_only and name == "new":
+                        break
                     row = trial(page, name, "service" if name == "refresh" else "local",
                                 target, page.locator(source).first.click)
                     rows.append({"sample": i, **row})
             # Deliberately report size. No provider is launched; planning and
             # stopped are the real server states observed by this client.
-            for i in range(samples):
+            for i in range(0 if inspector_only else samples):
                 page.locator('nav [data-action="new"]').click()
                 editor.fill(f"Plan {i}")
                 for name, source, target in [("start", "form.composer button", "planning"),
@@ -196,6 +199,7 @@ def main():
              "loadBefore": load, "loadAfter": os.getloadavg() if hasattr(os, "getloadavg") else None,
              "scope": "Linux headless, 1440x900 dark release, loopback real Rust, no native provider",
              "frameMs": frames, "observedHz": 1000 / median(frames),
+             "scopeFilter": "four panel transitions only; navigation is warmup" if os.environ.get("DREAMING_INSPECTOR_ONLY")=="1" else "all",
              "dataset": "0 missions on openings; 1 stopped on transitions; incremental 2..N+1 on start/stop",
              "cache": "Process launch separate. Paired, clear HTTP cache before cold nav. Warm same browser; server no-store.",
              "endpoints": "Navigation start or trusted input through confirmed workspace DOM plus frame/task opportunity. Not display hardware or provider completion.",

@@ -249,6 +249,17 @@ fn panel(s: &Session, w: &Workspace) -> Html {
         }
     }
 }
+pub(crate) fn inspector(s: &Session, w: &Workspace) -> Html {
+    html! {
+        @if s.inspect {
+            aside #inspector aria-label="Details" {
+                div.title { strong { "Details" } button data-action="inspect" aria-label="Close details" { "×" } }
+                (panel(s,w))
+            }
+        }
+    }
+}
+
 pub fn page(s: &Session) -> Html {
     let Some(w) = &s.data else {
         return connect(s);
@@ -260,7 +271,7 @@ pub fn page(s: &Session) -> Html {
         .find(|p| !p.is_empty())
         .unwrap_or(&w.project_id);
     html! {
-        div.shell data-nav=(s.nav) data-inspect=(s.inspect) {
+        div.shell #workspace data-nav=(s.nav) data-inspect=(s.inspect) {
             nav aria-label="Project and missions" {
                 div.logo { img.mark alt="" src="/brand.png"; "Dreaming" }
                 button.new data-action="new" { span { "+ New mission" } kbd { "Alt N" } }
@@ -283,7 +294,7 @@ pub fn page(s: &Session) -> Html {
                     span.path title=(w.project_path) { (name) }
                     button data-action="refresh" aria-label="Refresh workspace" { "↻" }
                     button data-action="supervisor" { "Supervisor" }
-                    button data-action="inspect" aria-label="Toggle details" { "◫" }
+                    button #toggle-inspector data-action="inspect" aria-label="Toggle details" aria-expanded=(s.inspect) { "◫" }
                 }
                 div.feed #feed {
                     div.column {
@@ -312,12 +323,7 @@ pub fn page(s: &Session) -> Html {
                     p #busy role="status" aria-live="polite" {}
                 }
             }
-            @if s.inspect {
-                aside aria-label="Details" {
-                    div.title { strong { "Details" } button data-action="inspect" aria-label="Close details" { "×" } }
-                    (panel(s,w))
-                }
-            }
+            (inspector(s,w))
             @if s.menu {
                 dialog open aria-label="Mission search" {
                     div.title { strong { "Find a mission" } button data-action="palette" { "Esc" } }
