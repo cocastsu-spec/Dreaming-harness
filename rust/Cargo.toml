@@ -1,4 +1,4 @@
 [workspace]
-members = ["crates/ui-contract"]
+members = ["crates/cockpit", "crates/ui-contract"]
 exclude = ["desktop"]
 resolver = "2"
