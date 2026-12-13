@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
 import { ThreadManagementService } from "../../../orchestration-v2/ThreadManagementService.ts";
+import { SlpCriterionInput, SlpCriterionOutcome, SlpStageMergeInput, SlpStageMergeOutcome } from "../../../slp/evidence/SlpCriterionRunner.ts";
 import { SlpCommandUow } from "../../../slp/persistence/SlpCommandUow.ts";
 import { McpSessionRegistry } from "../../McpSessionRegistry.ts";
 import { SlpToolRegistry } from "../../../slp/domain/tools/ToolRegistry.ts";
@@ -83,6 +84,22 @@ export const SlpDomainToolkit = Toolkit.make(
   })
     .annotate(Tool.Readonly, false)
     .annotate(Tool.Destructive, true)
+    .annotate(McpSchema.EnabledWhen, hiddenFromOutsideClients),
+  Tool.make("t3_slp_run_criterion", {
+    ...common,
+    dependencies: [...domainDependencies, ThreadManagementService],
+    description: "Run a pinned criterion as the assigned Reviewer or staging Engineer. Execute the returned shellCommand verbatim in the specified cwd through your native shell, then call this tool again to collect the observed receipt. Stage handback requires candidateCommit. A Lead can publish current accepted stage interaction evidence with kind mission-integration.",
+    parameters: SlpCriterionInput.annotate({ parseOptions: { onExcessProperty: "error" } }),
+    success: SlpCriterionOutcome,
+  }).annotate(Tool.Readonly, false).annotate(Tool.Destructive, false)
+    .annotate(McpSchema.EnabledWhen, hiddenFromOutsideClients),
+  Tool.make("t3_slp_stage_merge", {
+    ...common,
+    dependencies: domainDependencies,
+    description: "Get the staging Engineer's next authorized local Git merge. Execute the returned command verbatim in the staging checkout, resolve conflicts and retry this tool to advance the frozen order. No remote is used.",
+    parameters: SlpStageMergeInput.annotate({ parseOptions: { onExcessProperty: "error" } }),
+    success: SlpStageMergeOutcome,
+  }).annotate(Tool.Readonly, true).annotate(Tool.Destructive, false)
     .annotate(McpSchema.EnabledWhen, hiddenFromOutsideClients),
   Tool.make("t3_slp_prepare_assignment", {
     ...common,

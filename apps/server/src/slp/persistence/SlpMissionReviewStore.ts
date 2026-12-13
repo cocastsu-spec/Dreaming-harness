@@ -263,6 +263,42 @@ export function makeSlpMissionReviewStore(
     `;
   });
 
+  // Integration is the sole graph extension after dispatch. Derive it entirely from
+  // the frozen graph and accepted source facts, including every source test on the stage.
+  const stageGraph = Effect.fn("SlpMissionReviewStore.stageGraph")(function* (
+    command: Extract<SlpRoleCommand, { action: "slp.integration.assign" }>,
+  ) {
+    const { target, payload } = command;
+    const graph = yield* latestGraph(target);
+    if (!graph || graph.tasks.some((task) => task.taskId === target.taskId))
+      return yield* deny("INVALID_GRAPH");
+    const manifest = yield* outputManifest(graph);
+    const sources = manifest?.manifest.requiredTasks;
+    if (!sources?.length || sources.length !== payload.acceptedHeads.length ||
+        new Set(payload.acceptedHeads.map((pin) => pin.taskId)).size !== sources.length ||
+        payload.acceptedHeads.some((pin) => !sources.some((source) =>
+          source.taskId === pin.taskId && source.attemptId === pin.attemptId &&
+          source.acceptedCommit === pin.acceptedCommit && source.artifactDigest === pin.artifactDigest &&
+          source.contractVersion === pin.contractVersion && source.criterionVersion === pin.criterionVersion)))
+      return yield* deny("STALE_EVIDENCE");
+    if (!graph.integrationCriteria.length || !payload.criteriaIds.length ||
+        payload.criteriaIds.some((id) => !graph.criteria.some((criterion) => criterion.id === id)))
+      return yield* deny("INVALID_GRAPH");
+    const criteriaIds = [...new Set([
+      ...graph.tasks.filter((task) => graph.requiredTasks.includes(task.taskId)).flatMap((task) => task.criteriaIds),
+      ...graph.integrationCriteria, ...payload.criteriaIds,
+    ])];
+    const stage = {
+      projectId: target.projectId, missionId: target.missionId, taskId: target.taskId,
+      contractVersion: 1, criterionVersion: 1, criteriaIds,
+      dependencies: payload.acceptedHeads.map(({ taskId, contractVersion }) => ({ taskId, contractVersion })),
+    };
+    const next = { ...graph, graphVersion: graph.graphVersion + 1,
+      tasks: [...graph.tasks, stage], requiredTasks: [...graph.requiredTasks, stage.taskId] };
+    if (validateMissionGraph(next).kind === "invalid") return yield* deny("INVALID_GRAPH");
+    return next;
+  });
+
   const assignmentTarget = Effect.fn("SlpMissionReviewStore.assignmentTarget")(function* (
     target: AttemptTarget,
   ) {
@@ -512,6 +548,7 @@ export function makeSlpMissionReviewStore(
     principalId: string,
     now: string,
     captured?: CapturedSlpArtifact,
+    native?: import("./SlpRoleAuthority.ts").SlpNativeCredential,
   ) {
     if (command.action === "slp.graph.update") {
       yield* upsertGraph(command.target, command.payload, operationId);
@@ -601,22 +638,6 @@ export function makeSlpMissionReviewStore(
       ) {
         return yield* deny("PROOF_REQUIRED", "An immutable committed artifact is required.");
       }
-      // A record-only revision has no intent. A queued correction owns this attempt
-      // until its exact message has been consumed and the corresponding run completes.
-      const revision = unpack<NonNullable<Attempt["revision"]>>(row.revisionJson);
-      if (revision) {
-        const [pending] = yield* sql`
-          SELECT 1 FROM slp_dispatch_intents i
-          LEFT JOIN slp_message_permits p ON p.intent_id = i.intent_id
-          LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = i.native_run_id
-            AND r.thread_id = i.thread_id AND json_extract(r.payload_json, '$.userMessageId') = i.message_id
-          WHERE i.operation_id = ${revision.operationId} AND i.project_id = ${target.projectId}
-            AND i.mission_id = ${target.missionId} AND i.action = 'continue'
-            AND (i.state <> 'ACCEPTED' OR p.enqueue_state IS NOT 'ENQUEUED'
-              OR r.status IS NOT 'completed' OR r.completed_at IS NULL)
-        `;
-        if (pending) return yield* deny("VERSION_CONFLICT");
-      }
       const artifactDigest = slpProofDigest(JSON.stringify(captured.manifest));
       if (
         command.payload.artifactDigest !== undefined &&
@@ -631,6 +652,51 @@ export function makeSlpMissionReviewStore(
         handbackId: operationId,
         submittedAt: now,
       };
+      const revision = unpack<NonNullable<Attempt["revision"]>>(row.revisionJson);
+      if (revision && native) {
+        const [submitted] = yield* sql`
+          INSERT INTO slp_pending_handbacks(operation_id,project_id,mission_id,generation,task_id,attempt_id,
+            assignment_id,engineer_id,revision_intent_id,binding_id,thread_id,mcp_session_id,run_id,message_id,
+            handback_json,submitted_at)
+          SELECT ${operationId},i.project_id,i.mission_id,i.generation,${target.taskId},${target.attemptId},
+            b.assignment_id,s.actor_id,i.intent_id,i.binding_id,i.thread_id,s.mcp_session_id,s.run_id,s.message_id,
+            ${JSON.stringify(record)},${now}
+          FROM slp_dispatch_intents i JOIN slp_runtime_bindings b USING(binding_id)
+          JOIN slp_turn_slots s ON s.binding_id=b.binding_id AND s.thread_id=i.thread_id AND s.message_id=i.message_id
+            AND s.run_id=i.native_run_id AND s.generation=i.generation AND s.actor_id=${principalId}
+          JOIN slp_message_permits permit ON permit.intent_id=i.intent_id AND permit.binding_id=i.binding_id
+            AND permit.message_id=i.message_id AND permit.enqueue_state='ENQUEUED'
+          JOIN orchestration_v2_projection_runs run ON run.thread_id=i.thread_id AND run.run_id=s.run_id
+            AND json_extract(run.payload_json,'$.userMessageId')=i.message_id
+          WHERE i.operation_id=${revision.operationId} AND i.project_id=${target.projectId}
+            AND i.mission_id=${target.missionId} AND i.generation=${target.generation}
+            AND i.action='continue' AND i.state='ACCEPTED' AND b.revoked=0 AND b.assignment_id=${row.assignmentId}
+            AND i.thread_id=${native.threadId} AND s.mcp_session_id=${native.providerSessionId}
+            AND s.provider_instance_id=${native.providerInstanceId}
+            AND (s.state='ENQUEUED' OR (s.state='RELEASED' AND run.status='completed'))
+            AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs newer
+              WHERE newer.thread_id=run.thread_id AND newer.ordinal>run.ordinal)
+          ON CONFLICT DO NOTHING RETURNING operation_id`;
+        if (!submitted) return yield* deny("ATTEMPT_ADMISSION_PENDING");
+        yield* sql`UPDATE slp_mission_review_attempts SET artifact_patch=${captured.patch} WHERE ${exact(target)}`;
+        yield* writeStatus(target, "WAITING_FOR_TERMINAL");
+        return;
+      }
+      // A record-only revision has no intent. A queued correction owns this attempt
+      // until its exact message has been consumed and the corresponding run completes.
+      if (revision) {
+        const [pending] = yield* sql`
+          SELECT 1 FROM slp_dispatch_intents i
+          LEFT JOIN slp_message_permits p ON p.intent_id = i.intent_id
+          LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = i.native_run_id
+            AND r.thread_id = i.thread_id AND json_extract(r.payload_json, '$.userMessageId') = i.message_id
+          WHERE i.operation_id = ${revision.operationId} AND i.project_id = ${target.projectId}
+            AND i.mission_id = ${target.missionId} AND i.action = 'continue'
+            AND (i.state <> 'ACCEPTED' OR p.enqueue_state IS NOT 'ENQUEUED'
+              OR r.status IS NOT 'completed' OR r.completed_at IS NULL)
+        `;
+        if (pending) return yield* deny("VERSION_CONFLICT");
+      }
       yield* sql`
         UPDATE slp_mission_review_attempts SET handback_json = ${JSON.stringify(record)},
           artifact_patch = ${captured.patch} WHERE ${exact(target)}
@@ -1001,6 +1067,9 @@ export function makeSlpMissionReviewStore(
     apply,
     completion,
     handbackBase,
+    stageGraph,
+    latestGraph,
+    outputManifest,
     reviewHead,
     matchesIntegrationCommit: (
       target: Scope & { generation: number },

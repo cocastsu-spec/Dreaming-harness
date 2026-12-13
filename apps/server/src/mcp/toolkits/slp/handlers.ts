@@ -75,6 +75,18 @@ export const domainLayer = McpToolAccess.toLayer(SlpDomainToolkit, {
       return yield* uow.commit(command, actor).pipe(Effect.mapError(domainFailure));
     }),
   ),
+  t3_slp_run_criterion: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { uow, actor } = yield* domainCaller(input.target);
+      return yield* uow.runCriterion(input, actor).pipe(Effect.mapError(domainFailure));
+    }),
+  ),
+  t3_slp_stage_merge: McpToolAccess.readsAsCaller(({ target }) =>
+    Effect.gen(function* () {
+      const { uow, actor } = yield* domainCaller(target);
+      return yield* uow.stageMerge(target, actor).pipe(Effect.mapError(domainFailure));
+    }),
+  ),
   t3_slp_prepare_assignment: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const { uow, actor } = yield* domainCaller(input.target);

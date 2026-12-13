@@ -55,6 +55,8 @@ import {
   type SlpNativeCredential,
 } from "./SlpRoleAuthority.ts";
 import { makeSlpWorkspaceProjection } from "./SlpWorkspaceProjection.ts";
+import { makeSlpCriterionRunner, type SlpCriterionInput } from "../evidence/SlpCriterionRunner.ts";
+import type { SlpStageAdmission } from "./SlpMissionCommunication.ts";
 import { makeSlpMissionReviewStore } from "./SlpMissionReviewStore.ts";
 import { finishSlpMissionDrain, readSlpStopRecovery } from "./SlpMissionDrain.ts";
 import { pausedSlpParticipants, planSlpPause } from "./SlpPause.ts";
@@ -162,6 +164,9 @@ export function makeSlpCommandUow(
   }) => Effect.Effect<boolean>,
   extensions?: {
     refreshRecovery?(target: SlpMissionReadTarget & { generation: number }): Effect.Effect<void, SlpCommandError>;
+    admitIdleStageEngineer?(
+      scope: { projectId: string; missionId: string; generation: number }, engineerId: string, threadId: string,
+    ): Effect.Effect<boolean, SlpCommandError>;
     afterOperation?(command: SlpCommand, operationId: string): Effect.Effect<void, SlpCommandError>;
     planResponse?(
       command: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
@@ -176,6 +181,7 @@ export function makeSlpCommandUow(
       command: SlpRoleCommand,
       actor: SlpAuthenticatedContext,
       operationId: string,
+      admission?: SlpStageAdmission,
     ): Effect.Effect<readonly string[], SlpCommandError>;
     read(
       target: SlpMissionReadTarget & { readonly generation: number; readonly version: number },
@@ -194,6 +200,7 @@ export function makeSlpCommandUow(
   const restart = makeSlpRestart(sql, reservations.serverEpoch);
   const workspace = makeSlpWorkspaceProjection(sql, accountLabel);
   const reviews = makeSlpMissionReviewStore(sql, intents, bindings);
+  const criteria = makeSlpCriterionRunner(sql, reviews);
   const storeError = (error: unknown) => (isCommandError(error) ? error : fail("STORE_ERROR"));
   const nativeContext = Effect.fn("SlpCommandUow.nativeContext")(function* (
     native: NonNullable<SlpAuthenticatedContext["native"]>,
@@ -628,6 +635,59 @@ export function makeSlpCommandUow(
         if (launch !== undefined) preparedAssignment = { repository, launch };
       }
     }
+    let stage: { command: Extract<SlpCommand, { action: "slp.task.assign" }>; launch: PreparedAssignment; repository: string } | undefined;
+    let prepareStage: Effect.Effect<void, SlpCommandError> | undefined;
+    if (decoded.action === "slp.integration.assign" && prepareWorkspace && resolvePreparedAssignment &&
+        !(yield* previousOperation().pipe(Effect.mapError(storeError))).length) {
+      const snapshot = yield* gate.withMission(projectId, missionId, sql.withTransaction(Effect.gen(function* () {
+        yield* recheckNative(actor, decoded.target);
+        if ((yield* previousOperation()).length) return undefined;
+        const project = yield* checkProject(actor);
+        const [mission] = yield* readMission();
+        if (!project || !mission || mission.generation !== decoded.target.generation ||
+            mission.version !== decoded.expectedVersion || mission.status !== "RUNNING")
+          return yield* fail("VERSION_CONFLICT");
+        const [earlier] = yield* sql`SELECT 1 FROM slp_integration_plans WHERE project_id=${projectId} AND mission_id=${missionId}`;
+        if (earlier) return yield* fail("VERSION_CONFLICT");
+        yield* reviews.stageGraph(decoded);
+        const [engineer] = yield* sql<{ thread: string | null }>`SELECT thread_id AS thread FROM slp_role_actors
+          WHERE project_id=${projectId} AND mission_id=${missionId} AND generation=${mission.generation}
+          AND actor_id=${decoded.payload.engineerId} AND role='Engineer' AND revoked=0`;
+        if (!engineer) return yield* fail("ROLE_DENIED");
+        return { project, engineer };
+      }))).pipe(Effect.mapError(storeError));
+      if (snapshot?.engineer.thread && (!extensions?.admitIdleStageEngineer ||
+          !(yield* extensions.admitIdleStageEngineer(decoded.target, decoded.payload.engineerId, snapshot.engineer.thread))))
+        return yield* fail("ATTEMPT_ADMISSION_PENDING");
+      if (snapshot) prepareStage = Effect.gen(function* () {
+        if ((yield* previousOperation()).length) return;
+        const project = yield* sql.withTransaction(Effect.gen(function* () {
+          yield* recheckNative(actor, decoded.target);
+          const active = yield* checkProject(actor);
+          const [live] = yield* readMission();
+          if (!active || active.workspaceRoot !== snapshot.project.workspaceRoot || !live || live.status !== "RUNNING" ||
+              live.version !== decoded.expectedVersion || live.generation !== decoded.target.generation)
+            return yield* fail("VERSION_CONFLICT");
+          const [idle] = yield* sql`SELECT 1 FROM slp_role_actors WHERE project_id=${projectId} AND mission_id=${missionId}
+            AND actor_id=${decoded.payload.engineerId} AND role='Engineer' AND revoked=0 AND generation=${live.generation}
+            AND thread_id IS NULL`;
+          if (!idle) return yield* fail("ATTEMPT_ADMISSION_PENDING");
+          return active;
+        }));
+        const assignmentId = "slp:stage:" + digest(operationId);
+        const preparation = yield* prepareWorkspace({
+          target: decoded.target, assignmentId, engineerId: decoded.payload.engineerId, expectedVersion: decoded.expectedVersion,
+        }, project);
+        if (preparation.state !== "PREPARED") return yield* fail("RESOURCE_UNAVAILABLE");
+        const command = {
+          ...decoded, action: "slp.task.assign" as const, operationKey: preparation.operationKey,
+          payload: { engineerId: decoded.payload.engineerId, assignmentId, workspaceRef: preparation.workspaceRef },
+        };
+        const launch = yield* resolvePreparedAssignment({ command, repository: snapshot.project.workspaceRoot });
+        if (!launch || !isFrozenWorkspaceCommit(launch.workspaceBase)) return yield* fail("RESOURCE_UNAVAILABLE");
+        stage = { command, launch, repository: project.workspaceRoot };
+      }).pipe(Effect.mapError(storeError));
+    }
     let checkedHead: string | undefined;
     if (verifyReviewHead && (action === "slp.task.handback" || action === "slp.task.accept" ||
         (action === "slp.task.revise" && decoded.payload.resumeThread))) {
@@ -811,9 +871,40 @@ export function makeSlpCommandUow(
                       if (!recovery?.allowedActions.includes("resume") || recovery.recoveryRef !== decoded.payload.recoveryRef)
                         return yield* fail("STALE_EVIDENCE");
                     }
-                    if (decoded.action === "slp.integration.assign")
+                    if (decoded.action === "slp.integration.assign") {
                       yield* workspace.planIntegration(decoded, operationId);
-                    intentIds.push(...(yield* extensions.execute(decoded, actor, operationId)));
+                      const stageCommand = decoded;
+                      const staged = stage;
+                      const admission: SlpStageAdmission | undefined = staged ? {
+                        admitStage: () => Effect.gen(function* () {
+                          if (activeProject?.workspaceRoot !== staged.repository) return yield* fail("STALE_EVIDENCE");
+                          const graphAttempt = yield* reviews.prepareAssignment(staged.command);
+                          if (!graphAttempt) return yield* fail("INVALID_GRAPH");
+                          const { worktreePath, branch, selection, ...authority } = staged.launch;
+                          const { runtimeMode, interactionMode, ...model } = selection;
+                          const plan: SlpForwardPlan = {
+                            ...authority, bindingId: operationId + ":binding",
+                            input: {
+                              origin: { runId: operationId, workflow: "slp", step: "integration" },
+                              title: "Integrate " + stageCommand.target.taskId,
+                              prompt: JSON.stringify({
+                                objective: mission.objective, target: stageCommand.target, assignment: staged.command.payload,
+                                acceptedHeads: stageCommand.payload.acceptedHeads, criteria: graphAttempt.criteria,
+                                nextAction: "Use t3_slp_stage_merge({target}) and execute each returned shellCommand verbatim in the native shell until MERGES_ATTEMPTED. In this staging worktree merge the frozen accepted SHAs in the supplied order. Resolve conflicts here. Run each source check and the interaction checks on the final commit. Use t3_slp_run_criterion with kind stage-handback and your commit for each. Submit those receipts, changed paths, limitations and tested local runInstructions in slp.task.handback. End your turn.",
+                              }),
+                              outputSchema: undefined, model, project: projectId, environment: authority.environmentId,
+                              thread: undefined, launch: { workspace: { type: "existing_worktree", worktreePath, branch }, runtimeMode, interactionMode },
+                            },
+                          };
+                          const id = yield* assign(staged.command, operationId, plan, now);
+                          yield* reviews.recordAssignment(target, { ...graphAttempt, baseCommit: authority.workspaceBase });
+                          return id;
+                        }).pipe(Effect.mapError(storeError)),
+                      } : undefined;
+                      intentIds.push(...(yield* extensions.execute(decoded, actor, operationId, admission)));
+                    } else {
+                      intentIds.push(...(yield* extensions.execute(decoded, actor, operationId)));
+                    }
                   }
                 }
               } else if (action === "slp.task.assign") {
@@ -1105,12 +1196,16 @@ export function makeSlpCommandUow(
                   !(yield* roles.actorIs(target, decoded.payload.reviewerId, "Reviewer"))
                 )
                   return yield* fail("ROLE_DENIED");
+                if (r1 && decoded.action === "slp.review.record") yield* criteria.checkDecision(decoded, actor);
+                if (r1 && decoded.action === "slp.task.handback")
+                  yield* criteria.checkStageHandback(decoded, actor);
                 const revision = yield* reviews.apply(
                   decoded,
                   operationId,
                   actor.principalId,
                   now,
                   captured,
+                  actor.native?.credential,
                 );
                 if (decoded.action === "slp.task.revise" && decoded.payload.resumeThread) {
                   if (!revision || !checkedHead) return yield* fail("STALE_EVIDENCE");
@@ -1121,7 +1216,10 @@ export function makeSlpCommandUow(
                   const plan = initial?.plan;
                   if (!source || !initial || !plan || !initial.input?.model || plan.revision ||
                       plan.environmentId !== initial.environmentId || plan.skillSelection !== undefined)
-                    return yield* fail("ATTEMPT_ADMISSION_PENDING");
+                    return yield* new SlpCommandError({
+                      code: "ATTEMPT_ADMISSION_PENDING",
+                      detail: "The assigned Engineer's preceding native turn and same-session continuation could not be verified. Keep this assignment and worktree; inspect its terminal or recovery state before retrying.",
+                    });
                   const attemptId = decoded.payload.newAttemptId;
                   if (!(yield* reservations.moveAttemptInTransaction({
                     ...plan, projectId, missionId, generation, assignmentId, engineerId, taskId, attemptId,
@@ -1215,6 +1313,7 @@ export function makeSlpCommandUow(
         missionId,
         Effect.scoped(
           Effect.gen(function* () {
+            if (prepareStage) yield* prepareStage;
             if (!r1 || decoded.action !== "slp.mission.complete") return yield* commitTransaction();
             if (!actor.native || !extensions?.completionResult || !verifyIntegrationGit)
               return yield* fail("PROOF_REQUIRED");
@@ -1525,8 +1624,22 @@ export function makeSlpCommandUow(
       )
       .pipe(Effect.mapError(storeError));
   });
+  const runCriterion = (input: typeof SlpCriterionInput.Type, actor: SlpAuthenticatedContext) =>
+    gate.withMission(input.target.projectId, input.target.missionId, sql.withTransaction(Effect.gen(function* () {
+      yield* recheckNative(actor, input.target);
+      yield* checkProject(actor);
+      return yield* criteria.runCriterion(input, actor);
+    }))).pipe(Effect.mapError(storeError));
+  const stageMerge = (target: typeof SlpCriterionInput.Type["target"], actor: SlpAuthenticatedContext) =>
+    gate.withMission(target.projectId, target.missionId, sql.withTransaction(Effect.gen(function* () {
+      yield* recheckNative(actor, target);
+      yield* checkProject(actor);
+      return yield* criteria.merge(target, actor);
+    }))).pipe(Effect.mapError(storeError));
   return {
     commit,
+    runCriterion,
+    stageMerge,
     prepareAssignment,
     readMission,
     publishEvidence,
