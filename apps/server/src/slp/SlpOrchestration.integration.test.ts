@@ -364,6 +364,9 @@ it.effect(
       assert.isFalse(yield* retain(new Set([ThreadId.make("foreign-thread")])));
       assert.isTrue(yield* f.intents.canForward(claimed!));
       assert.equal(intent?.action, "start");
+      const instructions = JSON.parse(intent!.input!.prompt).nextAction;
+      assert.include(instructions, "Inspect the repository");
+      assert.notInclude(instructions, "feature.test.mjs");
       assert.deepEqual(JSON.parse(intent!.input!.prompt).readTarget, {
         projectId,
         missionId: target.missionId,
