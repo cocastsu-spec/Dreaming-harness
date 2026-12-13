@@ -416,3 +416,133 @@ fn work_roles_bind_exact_candidates_and_omit_foreign_metadata() {
         ));
     }
 }
+
+struct SyntheticTransport {
+    executable: std::path::PathBuf,
+    binding: Binding,
+    model: String,
+    connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    fail_flush: bool,
+}
+impl std::io::Write for SyntheticTransport {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes
+            .fetch_add(buf.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.fail_flush {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+impl NativeWriter for SyntheticTransport {
+    fn connected(&self) -> Option<Connection<'_>> {
+        self.connected
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then_some(Connection {
+                binding: &self.binding,
+                model: &self.model,
+                executable: &self.executable,
+            })
+    }
+}
+
+#[test]
+fn startup_hints_never_enable_a_worker_or_disclose_paths() {
+    let clients = NativeClients::default();
+    for provider in [Provider::Codex, Provider::Claude] {
+        assert!(matches!(
+            clients.readiness(provider),
+            Readiness::NotDetected | Readiness::NotApproved
+        ));
+    }
+    let notice = clients.planning_notice();
+    assert!(notice.contains("Codex: UNAVAILABLE") && notice.contains("Claude: UNAVAILABLE"));
+    assert!(!notice.contains(['/', '\\']));
+    let (p, data) = selection(Provider::Codex);
+    let (mut session, turn) = prepare(
+        &p,
+        "lead.plan",
+        &data,
+        &scope(&p, "lead"),
+        &data["manifest"],
+    )
+    .unwrap();
+    assert_eq!(
+        NativeClients::default().handoff(turn, &mut session, &p, 3),
+        Err(Denied)
+    );
+}
+
+#[test]
+fn in_process_binding_rechecks_live_identity_and_fences_ambiguous_writes() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        Arc,
+    };
+    let mut clients = NativeClients::default();
+    let (p, data) = selection(Provider::Codex);
+    // A real metadata target, never executed. This transport is a unit fixture only.
+    let executable = std::env::current_exe().unwrap();
+    let connected = Arc::new(AtomicBool::new(true));
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let wire = |model: &str, fail_flush| {
+        Box::new(SyntheticTransport {
+            executable: executable.clone(),
+            binding: p.binding.clone(),
+            model: model.into(),
+            connected: connected.clone(),
+            bytes: bytes.clone(),
+            fail_flush,
+        })
+    };
+    let approved = || Connection {
+        binding: &p.binding,
+        executable: &executable,
+        model: &p.model,
+    };
+    assert_eq!(
+        clients.attach(approved(), wire("other", false)),
+        Err(Denied)
+    );
+    clients.attach(approved(), wire(&p.model, false)).unwrap();
+    assert_eq!(clients.readiness(Provider::Codex), Readiness::Ready);
+    assert!(!clients.planning_notice().contains(&p.binding.thread_id));
+    assert!(!clients.planning_notice().contains(&p.model));
+    assert_eq!(
+        clients.attach(approved(), wire(&p.model, false)),
+        Err(DuplicateConflict)
+    );
+    let start = || {
+        prepare(
+            &p,
+            "lead.plan",
+            &data,
+            &scope(&p, "lead"),
+            &data["manifest"],
+        )
+        .unwrap()
+    };
+    let (mut session, turn) = start();
+    connected.store(false, Relaxed);
+    assert_eq!(clients.readiness(Provider::Codex), Readiness::Disconnected);
+    assert_eq!(clients.handoff(turn, &mut session, &p, 3), Err(Denied));
+    assert_eq!(bytes.load(Relaxed), 0);
+    connected.store(true, Relaxed);
+    let (mut session, turn) = start();
+    clients.handoff(turn, &mut session, &p, 3).unwrap();
+    assert!(bytes.load(Relaxed) > 0);
+    clients.detach(&p.binding);
+    clients.attach(approved(), wire(&p.model, true)).unwrap();
+    let (mut session, turn) = start();
+    assert_eq!(clients.handoff(turn, &mut session, &p, 3), Err(Unknown));
+    assert_eq!(clients.readiness(Provider::Codex), Readiness::Disconnected);
+    let written = bytes.load(Relaxed);
+    let (mut session, turn) = start();
+    assert_eq!(clients.handoff(turn, &mut session, &p, 3), Err(Denied));
+    assert_eq!(bytes.load(Relaxed), written);
+}

@@ -5,9 +5,11 @@
 //! never deserialized from a peer. A queue receipt is not a provider receipt.
 mod mailbox;
 mod protocol;
+mod readiness;
 mod session;
 pub use mailbox::*;
 pub use protocol::*;
+pub use readiness::*;
 pub use session::*;
 
 use serde::{Deserialize, Serialize};
