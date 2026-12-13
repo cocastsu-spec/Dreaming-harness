@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 const OWNER: &str = "local-owner";
-const NOTICE: &str = "Local planning only. No native provider is connected. Planning requests stay queued until stopped; they will not launch automatically.";
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +37,7 @@ pub(crate) struct ProfileQuery {
 
 pub struct Service {
     store: Store,
+    clients: dreaming_providers::NativeClients,
     id: String,
     path: String,
 }
@@ -82,7 +82,12 @@ impl Service {
         let path = canonical.to_str().ok_or(Error::Invalid)?.to_owned();
         let id = sha256(path.as_bytes());
         let store = Store::open(root, &id, OWNER)?;
-        let service = Self { store, id, path };
+        let service = Self {
+            store,
+            id,
+            path,
+            clients: dreaming_providers::NativeClients::default(),
+        };
         service.view()?;
         Ok(service)
     }
@@ -159,8 +164,10 @@ impl Service {
             .into_iter()
             .map(str::to_string)
             .collect(),
-            notice: Some(NOTICE.into()),
-            router: None,
+            notice: Some(self.clients.planning_notice()),
+            router: Some(serde_json::to_value(
+                dreaming_cockpit::RouterView::unconfigured(),
+            )?),
             supervisor: Some(snapshot.state.advisor.workspace(
                 OWNER,
                 &self.id,

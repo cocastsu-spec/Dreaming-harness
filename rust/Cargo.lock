@@ -189,6 +189,8 @@ name = "dreaming-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "dreaming-cockpit",
+ "dreaming-providers",
  "dreaming-slp",
  "dreaming-store",
  "dreaming-supervisor",

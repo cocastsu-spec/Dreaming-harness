@@ -268,3 +268,20 @@ async fn operator_attach_is_non_mission_local_and_profile_revocation_is_atomic()
     assert_eq!(archived.2["supervisor"]["profileAvailable"], false);
     assert_eq!(archived.2["supervisor"]["enabled"], false);
 }
+
+#[tokio::test]
+async fn no_broker_binding_means_no_model_catalog_and_no_claim_of_native_execution() {
+    let (_dir, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let ws = request(&app, WS, None, &cookie, HOST, "").await.2;
+    let notice = ws["notice"].as_str().unwrap();
+    assert!(
+        notice.starts_with("Local planning only.")
+            && notice.contains("Plans never launch automatically.")
+    );
+    assert_eq!(ws["router"]["status"], "unconfigured");
+    assert_eq!(ws["router"]["source"], "cockpit-tools");
+    assert!(ws["router"]["pin"].is_null() && ws["router"]["quota"].is_null());
+    assert!(ws["router"].get("catalog").is_none());
+    assert!(ws["router"].get("credentials").is_none());
+}
