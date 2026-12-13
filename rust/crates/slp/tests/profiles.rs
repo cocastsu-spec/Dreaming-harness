@@ -218,3 +218,17 @@ fn ask_permits_granted_edits_but_requires_operator_for_flagged_action() {
     );
     assert_eq!(d.decide(&m, &other, &h.system, true), Ok(Outcome::Permit));
 }
+
+#[test]
+fn accepted_digest_must_match_its_own_bytes() {
+    let (mut ps, h) = fixture(Mode::Ask);
+    let mut copy = ps.current("p").unwrap().1.clone();
+    copy.skills[0].digest = sha256(b"fixture bytes")[7..].to_string();
+    assert_eq!(ps.save("plain", 0, copy), Ok(1));
+    {
+        assert!(
+            ps.resolve("plain", &h).is_ok(),
+            "valid raw SHA256 accepted on save fails on resolve"
+        );
+    }
+}

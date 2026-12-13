@@ -113,7 +113,7 @@ impl Profiles {
         &mut self,
         id: &str,
         expected_version: u64,
-        profile: Profile,
+        mut profile: Profile,
     ) -> Result<u64, Error> {
         profile.validate()?;
         require(text(id) && !self.archived.contains(id), Error::Invalid)?;
@@ -121,6 +121,12 @@ impl Profiles {
             self.current(id).map_or(0, |v| v.0) == expected_version,
             Error::Conflict,
         )?;
+        // Accept both lower-case SHA256 wire forms, persist a single canonical form.
+        for skill in &mut profile.skills {
+            if !skill.digest.starts_with("sha256:") {
+                skill.digest.insert_str(0, "sha256:");
+            }
+        }
         self.versions.entry(id.into()).or_default().push(profile);
         Ok(expected_version + 1)
     }

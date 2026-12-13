@@ -395,3 +395,100 @@ fn stop_fences_late_submit_and_requires_exact_receipts() {
     assert_eq!(m.status(), Status::Stopped);
     assert_eq!(m.active(), 0);
 }
+
+#[test]
+fn sixth_integration_rejection_has_no_seventh_writer() {
+    let mut m = single();
+    submit(&mut m, 1);
+    run(&mut m, LEAD, review(1, "reviewer"));
+    let pass = decision(&m, 1, passed(1));
+    run(&mut m, "reviewer", pass);
+    run(
+        &mut m,
+        LEAD,
+        Accept {
+            task: "x".into(),
+            artifact: artifact(1),
+        },
+    );
+    run(
+        &mut m,
+        LEAD,
+        Stage {
+            writer: "writer".into(),
+            worktree: "stage".into(),
+            manifest: pin(),
+        },
+    );
+    let stage = |n| Staged {
+        inputs: BTreeMap::from([("x".into(), artifact(1))]),
+        artifact: artifact(n),
+    };
+    for round in 1..=6 {
+        run(&mut m, "writer", stage(round + 1));
+        run(
+            &mut m,
+            LEAD,
+            RequestIntegrationReview {
+                reviewer: "external".into(),
+                checkout: "other".into(),
+                manifest: pin(),
+                artifact: artifact(round + 1),
+            },
+        );
+        let repair = run(
+            &mut m,
+            "external",
+            ReviewIntegration {
+                artifact: artifact(round + 1),
+                verdict: Verdict::RequestChanges {
+                    finding: format!("repair {round}"),
+                },
+            },
+        );
+        assert_eq!(repair.is_empty(), round == 6);
+        m = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+    }
+    assert_eq!(m.integration_rounds(), 6);
+    assert!(m.integration_blocked());
+    assert!(m.pending().is_empty());
+    assert!(
+        m.apply("writer", m.revision(), stage(8)).is_err(),
+        "accepted an unsolicited staging handback after cap"
+    );
+}
+
+#[test]
+fn active_actor_cannot_review_at_the_same_time() {
+    let mut m = start();
+    run(&mut m, LEAD, plan(vec![task("x", &[]), task("y", &[])]));
+    run(&mut m, LEAD, assign("x", "codex%3A:1", "one"));
+    run(&mut m, LEAD, assign("y", "reviewer", "two"));
+    submit(&mut m, 1);
+    assert!(
+        m.apply(LEAD, m.revision(), review(1, "reviewer")).is_err(),
+        "reviewer already executing y was issued a second concurrent intent"
+    );
+}
+
+#[test]
+fn reviewer_cannot_simultaneously_take_an_engineering_task() {
+    let mut m = start();
+    run(&mut m, LEAD, plan(vec![task("x", &[]), task("y", &[])]));
+    run(&mut m, LEAD, assign("x", "codex%3A:1", "one"));
+    submit(&mut m, 1);
+    run(&mut m, LEAD, review(1, "reviewer"));
+    fail(
+        &mut m,
+        LEAD,
+        assign("y", "reviewer", "two"),
+        Error::Conflict,
+    );
+    fail(
+        &mut m,
+        LEAD,
+        assign("y", "other", "review-tree"),
+        Error::Conflict,
+    );
+    run(&mut m, LEAD, assign("y", "other", "two"));
+}

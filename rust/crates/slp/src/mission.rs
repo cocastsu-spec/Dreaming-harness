@@ -348,6 +348,20 @@ impl Mission {
     pub fn task(&self, id: &str) -> Option<&Task> {
         self.tasks.get(id)
     }
+    pub fn integration_rounds(&self) -> usize {
+        self.staging.as_ref().map_or(0, |stage| stage.reviews.len())
+    }
+    pub fn integration_blocked(&self) -> bool {
+        self.status == Status::Integrating
+            && self.integration_rounds() >= MAX_REVIEW_ROUNDS as usize
+            && self
+                .staging
+                .as_ref()
+                .and_then(|stage| stage.reviews.last())
+                .is_some_and(|review| {
+                    matches!(review.decision, Some(Verdict::RequestChanges { .. }))
+                })
+    }
     pub fn active(&self) -> usize {
         self.tasks
             .values()
@@ -421,10 +435,11 @@ impl Mission {
         require(
             !self.tasks.values().any(|t| {
                 t.worktree() == Some(&worktree)
+                    || (t.engineer() == Some(&actor) && t.status != TaskStatus::Accepted)
                     || (t.status == TaskStatus::Reviewing
-                        && t.reviews
-                            .last()
-                            .is_some_and(|r| r.reviewer.worktree == worktree))
+                        && t.reviews.last().is_some_and(|r| {
+                            r.reviewer.worktree == worktree || r.reviewer.actor == actor
+                        }))
             }),
             Error::Conflict,
         )?;
@@ -501,12 +516,6 @@ impl Mission {
                     require(parent.status == T::Accepted, Error::Dependency)?;
                     pins.insert(d.clone(), parent.artifact.clone().ok_or(Error::Dependency)?);
                 }
-                require(
-                    !self.tasks.values().any(|other| {
-                        other.engineer() == Some(&engineer) && other.status != T::Accepted
-                    }),
-                    Error::Conflict,
-                )?;
                 let binding = self.bind(engineer, worktree, manifest)?;
                 let attempt_id = self.key("attempt");
                 let assignment_id = self.key("assignment");
@@ -677,9 +686,16 @@ impl Mission {
             }
             Staged { inputs, artifact } => {
                 self.expected(Status::Integrating)?;
+                require(!self.integration_blocked(), Error::ReviewLimit)?;
+                require(self.pending.contains_key(""), Error::Stale)?;
                 let s = self.staging.as_mut().ok_or(Error::Invalid)?;
                 require(s.writer.actor == actor, Error::Denied)?;
-                require(s.inputs == inputs && s.artifact.is_none(), Error::Stale)?;
+                require(
+                    s.inputs == inputs
+                        && s.artifact.is_none()
+                        && !s.reviews.iter().any(|r| r.artifact == artifact),
+                    Error::Stale,
+                )?;
                 require(artifact.valid(), Error::Invalid)?;
                 s.artifact = Some(artifact);
                 self.pending.clear();
