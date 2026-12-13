@@ -898,8 +898,25 @@ fn checked_mission_reverifies_checkout_and_every_staged_task_before_completion()
         complete.clone(),
         Error::MissingReceipt,
     );
+    let before = m.integration_history();
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|r| !r.accepted));
+    assert_eq!(before[0].reason, Some(Interruption::Quota));
+    assert_eq!(before[0].decision, ReviewDecision::Interrupted);
+    assert_eq!(before[0].receipt_digests, [sha256(b"integration quota")]);
+    assert_eq!(before[1].decision, ReviewDecision::Pass);
+    assert_eq!(before[1].commit, merged.commit);
+    assert_ne!(before[0].attempt_id, before[1].attempt_id);
     authorized(&mut m, lead.command(None, verified()), complete);
     assert_eq!(m.status(), Status::Completed);
+    let after = m.integration_history();
+    assert!(!after[0].accepted);
+    assert!(after[1].accepted);
+    let reached = m.task("x").unwrap().review_history();
+    assert_eq!(reached[0].receipt_digests, [sha256(b"quota")]);
+    assert_eq!(reached[0].attempt_id, reached[1].attempt_id);
+    assert_eq!(reached[1].commit, candidate.commit);
+    assert!(reached[1].accepted);
 }
 
 fn ended<'a>(task: Option<&'a str>, intent: &'a str, receipt: &'a str) -> TerminalReview<'a> {
@@ -1093,4 +1110,89 @@ fn exhausted_staging_without_verdict_does_not_complete_or_schedule_repair() {
         m.interrupted_integration().unwrap().reason,
         Interruption::EndedWithoutVerdict
     );
+}
+
+#[test]
+fn history_is_scoped_and_a_verdict_is_not_an_acceptance() {
+    let mut m = start();
+    run(
+        &mut m,
+        LEAD,
+        plan(vec![task("x", &[]), task("private-y", &[])]),
+    );
+    run(&mut m, LEAD, assign("x", "codex%3A:1", "private-worktree"));
+    submit(&mut m, 1);
+    let reviewer = "native%3A:độc lập/🔥";
+    let original = attempt(&m, "x");
+    run(&mut m, LEAD, review(1, reviewer));
+    assert_eq!(
+        m.task("x").unwrap().review_history()[0].decision,
+        ReviewDecision::Unresolved
+    );
+    let finding = "Preserve literal <diff> & Unicode 🗂";
+    let repair = decision(
+        &m,
+        1,
+        Verdict::RequestChanges {
+            finding: finding.into(),
+        },
+    );
+    run(&mut m, reviewer, repair);
+    run(&mut m, LEAD, Revise { task: "x".into() });
+    submit(&mut m, 2);
+    run(&mut m, LEAD, review(2, reviewer));
+    let pass = decision(&m, 2, passed(2));
+    run(&mut m, reviewer, pass);
+    assert!(m.integration_history().is_empty());
+    assert!(m.task("private-y").unwrap().review_history().is_empty());
+    let before = serde_json::to_vec(&m).unwrap();
+    let lines = m.task("x").unwrap().review_history();
+    assert!(lines.iter().all(|line| !line.accepted));
+    let public = serde_json::to_value(lines).unwrap();
+    assert_eq!(
+        public,
+        serde_json::json!([
+            {"round":1,"reviewer":reviewer,"attemptId":original,"commit":artifact(1).commit,
+            "digest":artifact(1).digest,"decision":"request_changes","finding":finding,
+            "reason":null,"receiptDigests":[],"accepted":false},
+            {"round":2,"reviewer":reviewer,"attemptId":attempt(&m,"x"),"commit":artifact(2).commit,
+            "digest":artifact(2).digest,"decision":"pass","finding":null,
+            "reason":null,"receiptDigests":[sha256(b"receipt")],"accepted":false}
+        ])
+    );
+    assert_eq!(serde_json::to_vec(&m).unwrap(), before);
+    run(
+        &mut m,
+        LEAD,
+        Accept {
+            task: "x".into(),
+            artifact: artifact(2),
+        },
+    );
+    let restored: Mission = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+    let history = restored.task("x").unwrap().review_history();
+    assert!(!history[0].accepted);
+    assert!(history[1].accepted);
+    assert_eq!(history[0].finding, Some(finding));
+}
+
+#[test]
+fn stopped_review_is_unresolved_not_implicitly_passed_or_rejected() {
+    let mut m = single();
+    submit(&mut m, 1);
+    let requested = run(&mut m, LEAD, review(1, "reviewer"));
+    run(&mut m, LEAD, Stop);
+    let generation = m.generation();
+    run(
+        &mut m,
+        LEAD,
+        Quiesced {
+            generation,
+            stopped_intents: [requested[0].id.clone()].into(),
+        },
+    );
+    let history = m.task("x").unwrap().review_history();
+    assert_eq!(history[0].decision, ReviewDecision::Unresolved);
+    assert!(!history[0].accepted);
+    assert!(history[0].receipt_digests.is_empty());
 }
