@@ -881,6 +881,11 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly interruptTurn: (
     input: ProviderAdapterV2InterruptInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /** Request Stop for a turn observed on a fresh session; the caller must read back settlement. */
+  readonly interruptRecoveredTurn?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly providerTurn: OrchestrationV2ProviderTurn;
+  }) => Effect.Effect<void, ProviderAdapterV2Error>;
   readonly stopSubagent?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly nativeTaskId: string;
