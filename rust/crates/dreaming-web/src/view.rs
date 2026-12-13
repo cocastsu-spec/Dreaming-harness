@@ -347,7 +347,7 @@ pub fn page(s: &Session) -> Html {
                     button data-action="supervisor" { "Supervisor" }
                     button #toggle-inspector data-action="inspect" aria-label="Toggle details" aria-expanded=(s.inspect) { "◫" }
                 }
-                div.feed #feed {
+                div.feed #feed tabindex="-1" aria-label="Mission" {
                     div.column {
                         (notice(s))
                         (track(s))
@@ -376,16 +376,27 @@ pub fn page(s: &Session) -> Html {
                 }
             }
             (inspector(s,w))
-            @if s.menu {
-                dialog open aria-label="Mission search" {
-                    div.title { strong { "Find a mission" } button data-action="palette" { "Esc" } }
-                    input #search aria-label="Filter missions" placeholder="Search by objective…" autocomplete="off";
-                    div #matches {
-                        @for row in &w.missions { button data-action="mission" data-id=(row.id) { (row.objective) } }
-                        @if w.missions.is_empty() { p.meta { "No missions yet." } }
-                    }
+            @if s.menu { (palette(w)) }
+        }
+    }
+}
+
+pub(crate) fn palette(w: &Workspace) -> Html {
+    html! {
+        dialog #mission-search aria-labelledby="palette-title" {
+            div.title { strong #palette-title { "Find a mission" } button data-action="palette" aria-label="Close search" { "Esc" } }
+            input #search role="combobox" aria-autocomplete="list" aria-controls="matches" aria-expanded="true"
+                aria-label="Filter missions" placeholder="Search by objective…" autocomplete="off" autofocus;
+            div #matches role="listbox" aria-label="Matching missions" {
+                @for (i,row) in w.missions.iter().enumerate() {
+                    button id=(format!("mission-result-{i}")) type="button" role="option" tabindex="-1" aria-selected="false"
+                        data-action="mission" data-id=(row.id) { (row.objective) }
                 }
             }
+            p.meta #no-matches role="status" hidden {
+                @if w.missions.is_empty() { "No missions yet." } @else { "No matching missions." }
+            }
+            small { "↑ ↓ Navigate · Enter Open · Esc Close" }
         }
     }
 }

@@ -117,6 +117,9 @@ pub(super) fn report(message: &str) {
 }
 pub(super) fn close() {
     if let Some(dialog) = element("profile-editor") {
+        if let Some(modal) = dialog.dyn_ref::<HtmlDialogElement>() {
+            modal.close();
+        }
         dialog.remove();
     }
 }
@@ -188,6 +191,7 @@ pub(super) fn open(action: &str, id: &str) {
             Ok(p)
                 if SESSION.with_borrow(|s| {
                     s.inspect
+                        && !s.menu
                         && s.panel == Panel::Profiles
                         && s.profile_query(&row.id).as_ref() == Ok(&query)
                 }) =>
