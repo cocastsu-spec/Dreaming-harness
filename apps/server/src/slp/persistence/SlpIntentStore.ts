@@ -479,7 +479,16 @@ export function makeSlpIntentStore(
             (mission.status='DRAFT' AND binding.assignment_id IS NULL AND EXISTS(
               SELECT 1 FROM slp_mission_start_plans p JOIN slp_role_actors a USING(project_id,mission_id)
               WHERE p.project_id=intent.project_id AND p.mission_id=intent.mission_id AND p.execution_owner=1
-                AND a.role='Lead' AND a.planned_operation_id=p.operation_id AND a.actor_id=binding.role_actor_id AND a.thread_id=intent.thread_id AND a.generation=intent.generation AND a.revoked=0)))
+                AND ((a.role='Lead' AND a.planned_operation_id=p.operation_id) OR
+                  (a.role='Supervisor' AND a.planned_operation_id=intent.operation_id AND intent.action='start'
+                    AND EXISTS(SELECT 1 FROM slp_supervisor_incidents incident
+                      JOIN slp_role_work w ON w.operation_id=incident.operation_id
+                      WHERE incident.operation_id=intent.operation_id AND incident.project_id=p.project_id
+                        AND incident.mission_id=p.mission_id AND incident.generation=intent.generation
+                        AND incident.state='OPEN' AND incident.recommendation_id IS NULL
+                        AND w.kind='supervisor' AND w.cancelled=0 AND w.intent_id=intent.intent_id
+                        AND w.actor_id=a.actor_id)))
+                AND a.actor_id=binding.role_actor_id AND a.thread_id=intent.thread_id AND a.generation=intent.generation AND a.revoked=0)))
             AND intent.generation = mission.generation)
         )
     `;

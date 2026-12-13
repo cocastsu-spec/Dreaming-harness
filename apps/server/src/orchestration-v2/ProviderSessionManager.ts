@@ -1,3 +1,4 @@
+import { makeSlpThreadRetention } from "../slp/integrations/SlpNativeSendGate.ts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -495,6 +496,7 @@ export const layerWithOptions = (
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const retainSlpThreads = yield* makeSlpThreadRetention;
       const agentScope = yield* AgentScope;
       const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
       // Labs flag, read live: Codex per turn (its shared session outlives a toggle), Claude per query.
@@ -1666,6 +1668,10 @@ export const layerWithOptions = (
           }
           // Capture runtime identity before yielding; replacements can reuse the session id.
           const probedRuntime = entry.runtime;
+          if (yield* retainSlpThreads(entry.attachedThreadIds)) {
+            yield* Effect.sleep(Duration.millis(idleTimeoutFor(probedRuntime)));
+            return yield* releaseIfStillIdle(input);
+          }
           const hasPendingWork =
             (probedRuntime.hasPendingBackgroundWork === undefined
               ? false
@@ -2302,7 +2308,8 @@ export const layerWithOptions = (
                   : yield* entry.runtime
                       .hasPendingBackgroundWorkForThread(pending.providerThread)
                       .pipe(Effect.catchCause(() => Effect.succeed(false)));
-              if (hasPendingWork) return { retryAfterMs: idleTimeoutFor(entry.runtime) };
+              if (hasPendingWork || (yield* retainSlpThreads(new Set([input.threadId]))))
+                return { retryAfterMs: idleTimeoutFor(entry.runtime) };
               const child = yield* delegatedChildArchive(input.threadId);
               // Unloading now would miss the archive once the parent takes the result.
               if (child === "awaiting_delivery") {
