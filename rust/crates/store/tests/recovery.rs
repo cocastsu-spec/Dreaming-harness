@@ -1,0 +1,138 @@
+use dreaming_store::{Error, Replay, Store};
+use serde_json::{json, Value};
+use tempfile::tempdir;
+
+const STREAM: &str = "work/ 目录:%f";
+fn begin(db: &mut Store) {
+    let result = db
+        .mutate::<Value>("owner", "r-1", &"create", |s, tx| {
+            assert_eq!(s.revision, 0);
+            s.state = json!({"mission":STREAM,"generation":1,"rounds":4});
+            tx.begin(STREAM)?;
+            tx.enqueue(STREAM, 1, "e", "lead.plan", &s.state)
+        })
+        .unwrap();
+    assert_eq!(result, Replay::New(1));
+}
+#[test]
+fn retry_replays_receipt_but_never_reapplies_transition() {
+    let p = tempdir().unwrap();
+    let mut db = Store::open(p.path(), "p", "owner").unwrap();
+    begin(&mut db);
+    drop(db);
+    let mut db = Store::open(p.path(), "p", "owner").unwrap();
+    assert_eq!(db.read::<Value>().unwrap().state["rounds"], 4);
+    assert_eq!(
+        db.mutate::<Value>("owner", "r-1", &"create", |_, _| panic!())
+            .unwrap(),
+        Replay::Duplicate(1)
+    );
+    assert!(matches!(
+        db.mutate::<Value>("owner", "r-1", &"change", |_, _| panic!()),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(
+        db.mutate::<Value>("other", "r-1", &"separate", |_, _| Ok(()))
+            .unwrap(),
+        Replay::New(2)
+    );
+}
+#[test]
+fn failed_operation_rolls_back_state_enqueues_streams_and_request_ids() {
+    let p = tempdir().unwrap();
+    let mut db = Store::open(p.path(), "p", "o").unwrap();
+    assert!(db
+        .mutate::<Value>("owner", "r-1", &"create", |s, tx| {
+            s.state = json!("dirty");
+            tx.begin(STREAM)?;
+            tx.enqueue(STREAM, 1, "e", "lead.plan", &s.state)?;
+            Err(Error::Conflict)
+        })
+        .is_err());
+    assert!(db.read::<Value>().unwrap().state.is_null());
+    assert!(db.dispatch("e", |_| panic!()).is_err());
+    begin(&mut db);
+}
+
+#[test]
+fn stop_cancels_queued_and_blocks_old_generation_even_after_restart() {
+    let p = tempdir().unwrap();
+    let mut db = Store::open(p.path(), "p", "o").unwrap();
+    begin(&mut db);
+    db.mutate::<Value>("owner", "stop", &"stop", |s, tx| {
+        assert!(tx.fence(STREAM, 1)?);
+        s.state["generation"] = json!(2);
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    let mut db = Store::open(p.path(), "p", "o").unwrap();
+    assert!(db.dispatch("e", |_| panic!()).is_err());
+    assert!(db
+        .mutate::<Value>("owner", "late", &"late", |_, tx| tx
+            .enqueue(STREAM, 1, "e2", "launch", &"late"))
+        .is_err());
+    assert_eq!(db.read::<Value>().unwrap().state["generation"], 2);
+}
+#[test]
+fn ambiguous_handoff_is_not_retried_and_late_result_cannot_advance_work() {
+    let p = tempdir().unwrap();
+    let mut db = Store::open(p.path(), "p", "o").unwrap();
+    begin(&mut db);
+    db.dispatch("e", |claim| assert_eq!(claim.payload["mission"], STREAM))
+        .unwrap();
+    assert!(db.dispatch("e", |_| panic!()).is_err());
+    drop(db);
+    let mut db = Store::open(p.path(), "p", "o").unwrap();
+    assert_eq!(db.outstanding(STREAM).unwrap(), ["e"]);
+    assert!(db.dispatch("e", |_| panic!()).is_err());
+    db.mutate::<Value>("owner", "stop", &"stop", |s, tx| {
+        assert!(!tx.fence(STREAM, 1)?);
+        s.state["generation"] = json!(2);
+        Ok(())
+    })
+    .unwrap();
+    assert!(db
+        .mutate::<Value>("trusted", "false", &"done", |_, tx| tx
+            .settle("else", "e", 1, "receipt")
+            .map(drop))
+        .is_err());
+    db.mutate::<Value>("trusted", "complete", &"done", |_, tx| {
+        assert!(!tx.settle(STREAM, "e", 1, "receipt")?);
+        assert!(tx.quiet(STREAM)?);
+        Ok(())
+    })
+    .unwrap();
+    assert!(db.outstanding(STREAM).unwrap().is_empty());
+}
+#[test]
+fn refuses_shared_foreign_or_future_schema() {
+    let p = tempdir().unwrap();
+    let db = Store::open(p.path(), "p", "o").unwrap();
+    assert!(Store::open(p.path(), "p", "o").is_err());
+    drop(db);
+    assert!(Store::open(p.path(), "p", "other").is_err());
+    assert!(Store::open(p.path(), "other", "o").is_err());
+    rusqlite::Connection::open(p.path().join("dreaming.sqlite3"))
+        .unwrap()
+        .execute_batch("PRAGMA user_version=77")
+        .unwrap();
+    assert!(Store::open(p.path(), "p", "o").is_err());
+    let foreign = tempdir().unwrap();
+    let file = foreign.path().join("database.db");
+    std::fs::write(&file, b"private").unwrap();
+    assert!(Store::open(foreign.path(), "p", "o").is_err());
+    assert_eq!(std::fs::read(file).unwrap(), b"private");
+    assert_eq!(std::fs::read_dir(foreign.path()).unwrap().count(), 1);
+}
+#[test]
+#[cfg(unix)]
+fn rejects_links_to_outside_data() {
+    let tree = tempdir().unwrap();
+    let data = tempdir().unwrap();
+    let file = tree.path().join("var");
+    std::fs::write(&file, b"private").unwrap();
+    std::os::unix::fs::symlink(&file, data.path().join(".dreaming.lock")).unwrap();
+    assert!(Store::open(data.path(), "p", "o").is_err());
+    assert_eq!(std::fs::read(file).unwrap(), b"private");
+}
