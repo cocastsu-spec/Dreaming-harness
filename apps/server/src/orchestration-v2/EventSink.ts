@@ -14,6 +14,8 @@ import {
   type ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
+import type { OrchestrationV2Command } from "@t3tools/contracts";
+import { checkSlpResponseCommand } from "../slp/persistence/SlpRuntimeResponses.ts";
 import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as Context from "effect/Context";
@@ -205,6 +207,7 @@ export interface EventSinkV2Shape {
     EventSinkV2Error
   >;
   readonly commitCommand: (input: {
+    readonly runtimeResponse?: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>;
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
     readonly commandType: string;
@@ -805,6 +808,22 @@ const layerBase: Layer.Layer<
             return { ...existing, committed: false as const, cancelledEffectIds: [] };
           }
 
+          if (input.runtimeResponse) {
+            const response = input.runtimeResponse;
+            const resolution = input.events.find(
+              (e) => e.type === "runtime-request.updated" && e.payload.id === response.requestId,
+            );
+            if (
+              resolution?.type === "runtime-request.updated" &&
+              !(yield* checkSlpResponseCommand(sql, response, resolution.payload.kind))
+            ) {
+              return yield* new EventSinkWriteError({
+                commandId: input.commandId,
+                eventCount: input.events.length,
+                cause: "The SLP response permit changed before admission.",
+              });
+            }
+          }
           // Planning does not lock the source. Once deletion commits, maintenance
           // can remove its checkpoints, so a new fork must not revive that history.
           if (input.commandType === "thread.fork") {

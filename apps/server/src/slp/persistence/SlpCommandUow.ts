@@ -161,7 +161,7 @@ export function makeSlpCommandUow(
     planResponse?(
       command: Extract<OrchestrationV2Command, { type: "runtime-request.respond" }>,
       actor: SlpAuthenticatedContext,
-    ): Effect.Effect<void, SlpCommandError>;
+    ): Effect.Effect<void | OrchestrationV2Command["commandId"], SlpCommandError>;
     completionResult?(
       target: SlpMissionReadTarget & { generation: number },
       operationId: string,
@@ -1375,7 +1375,7 @@ export function makeSlpCommandUow(
             )
               return yield* fail("SCOPE_DENIED");
             if (!extensions?.planResponse) return yield* fail("RESOURCE_UNAVAILABLE");
-            yield* extensions.planResponse(command, actor);
+            return yield* extensions.planResponse(command, actor);
           }),
         ),
       )

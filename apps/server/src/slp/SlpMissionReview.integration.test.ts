@@ -45,10 +45,15 @@ import { makeSlpAssignmentPreparation } from "./integrations/SlpAssignmentPrepar
 import {
   makeSlpDispatchWorkSource,
   makeSlpPreparedAssignmentResolver,
+  makeRoleRetirement,
   makeSlpStopReconciler,
 } from "./integrations/SlpDispatchWorkSource.ts";
 import { makeSlpNativeSendGate } from "./integrations/SlpNativeSendGate.ts";
-import { makeSlpRunbox, SlpRunboxError } from "./integrations/runboxes/SlpRunbox.ts";
+import {
+  makeSlpRunbox,
+  SlpRunboxError,
+  type SlpRunbox,
+} from "./integrations/runboxes/SlpRunbox.ts";
 import { makeSlpAccountGrants } from "./persistence/SlpAccountGrants.ts";
 import {
   makeSlpCommandUow,
@@ -783,6 +788,58 @@ it.effect(
         "SCOPE_DENIED",
       );
       assert.isTrue(yield* gate.ownsThread(ThreadId.make("thread:reviewer")));
+      // Accepted journal and T3 terminal fixtures. Physical retention itself is covered by SlpRunbox integration.
+      const physical: string[] = [];
+      const retire = makeRoleRetirement(
+        sql,
+        gate,
+        {
+          stop: (owner, leaseId) =>
+            Effect.sync(() => {
+              physical.push(leaseId);
+              assert.strictEqual(owner.authority.principal, id("Engineer"));
+              return { lease: { state: "RELEASED" }, dirtyRetained: true } as Effect.Success<
+                ReturnType<SlpRunbox["Service"]["stop"]>
+              >;
+            }),
+        },
+        "environment:fixture",
+      );
+      yield* sql`UPDATE slp_tasks SET status='ACCEPTED' WHERE project_id=${scope.projectId} AND mission_id=${target.missionId} AND task_id=${taskA}`;
+      yield* sql`UPDATE slp_mission_review_attempts SET acceptance_json='{"fixture":"accepted"}'
+        WHERE project_id=${scope.projectId} AND mission_id=${target.missionId} AND task_id=${taskA}`;
+      const retireEngineer = () => retire(target, id("Engineer"), binding.threadId, 0);
+      assert.isFalse(yield* retire(target, id("Reviewer"), binding.threadId, 0));
+      assert.isFalse(yield* retireEngineer());
+      assert.isEmpty(physical);
+      yield* sql`UPDATE orchestration_v2_projection_runs SET status='completed',completed_at='now' WHERE run_id='run:Engineer'`;
+      yield* sql`UPDATE slp_turn_slots SET state='RELEASED' WHERE run_id='run:Engineer'`;
+      yield* intents.settle(claimed!, {
+        state: "ACCEPTED",
+        runId: RunId.make("run:Engineer"),
+        receiptRef: "native:fixture",
+      });
+      const [lineage] = yield* sql<{
+        id: string;
+      }>`SELECT task_lineage_id AS id FROM slp_task_lineages
+        WHERE project_id=${scope.projectId} AND mission_id=${target.missionId} AND task_id=${taskA}`;
+      yield* sql`INSERT INTO slp_integration_plans VALUES(${scope.projectId},${target.missionId},${taskA},${attempt1},
+        ${id("Engineer")},${reviewId},${lineage!.id},1,0,'[]')`;
+      assert.isFalse(yield* retireEngineer()); // Staging result not published.
+      yield* sql`DELETE FROM slp_integration_plans WHERE operation_id=${reviewId}`;
+      assert.isTrue(yield* retireEngineer());
+      assert.deepEqual(physical, [binding.plan!.resourceLeaseRef]);
+      assert.lengthOf(
+        yield* sql`SELECT 1 FROM slp_mission_review_attempts WHERE assignment_id=${"assignment:" + taskA}
+        AND acceptance_json IS NOT NULL AND artifact_patch IS NOT NULL`,
+        1,
+      );
+      assert.lengthOf(
+        yield* sql`SELECT 1 FROM slp_assignments WHERE assignment_id=${"assignment:" + taskA}`,
+        1,
+      );
+      assert.isUndefined(yield* roleStore.instruction(binding.threadId));
+
       assert.lengthOf(
         yield* sql`SELECT 1 FROM slp_dispatch_intents WHERE mission_id=${target.missionId}`,
         1,

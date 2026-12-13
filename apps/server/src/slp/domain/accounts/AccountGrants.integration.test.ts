@@ -16,6 +16,8 @@ import { makeSlpIntentStore } from "../../persistence/SlpIntentStore.ts";
 import type { SlpIntentIdentity } from "../../persistence/SlpIntentStore.ts";
 import { makeSlpDispatchWorkSource } from "../../integrations/SlpDispatchWorkSource.ts";
 import * as DateTime from "effect/DateTime";
+import * as EventSink from "../../../orchestration-v2/EventSink.ts";
+import * as EventStore from "../../../orchestration-v2/EventStore.ts";
 import * as Projections from "../../../orchestration-v2/ProjectionStore.ts";
 import { checkSlpResponseCommand } from "../../persistence/SlpRuntimeResponses.ts";
 import {
@@ -368,8 +370,8 @@ for (const maxConcurrent of [1, 2]) {
   );
 }
 
-const boundRole = Effect.gen(function* () {
-  const { sql, authority, service, resources, store, accountA, pathA, setFixture, offer } =
+const boundRoleFixture = (unpinned = false) => Effect.gen(function* () {
+  const { sql, authority, service, resources, store, accountA, accountB, pathA, setFixture, offer } =
     yield* nativePool;
   const roles = makeSlpRoleAuthority(sql),
     bindings = makeSlpRuntimeBindings(sql);
@@ -391,12 +393,13 @@ const boundRole = Effect.gen(function* () {
     authority.withPolicy,
   );
   yield* setFixture(pathA, "same-verified-role-account", 10);
+  const policyInstance = unpinned ? accountB : accountA;
   assert.isTrue(
-    yield* store.setPolicy({ ...policy, revision: 2, orderedIds: [accountA], maxConcurrent: 2 }, 1),
+    yield* store.setPolicy({ ...policy, revision: 2, orderedIds: [policyInstance], maxConcurrent: 2 }, 1),
   );
   const operationId = "op/lead";
   yield* sql`INSERT INTO slp_operations VALUES(${operationId},${scope.projectId},${scope.missionId},'human','slp.mission.create','key','hash','{}')`;
-  yield* roles.create(scope, operationId, scope.environmentId, accountA);
+  yield* roles.create(scope, operationId, scope.environmentId, unpinned ? undefined : accountA);
   const [actor] = yield* sql<{
     id: string;
   }>`SELECT actor_id AS id FROM slp_role_actors WHERE role='Lead'`;
@@ -405,13 +408,15 @@ const boundRole = Effect.gen(function* () {
     bindingId = "binding/lead",
     leaseId = "lease/lead",
     grantId = "grant/lead";
+  const selected = yield* service.selectProfile({ ...scope, principal: actorId }, offer.requested);
+  assert.strictEqual(selected, policyInstance);
   yield* roles.planThread(
     { ...scope, taskId: null, attemptId: null },
     actorId,
     operationId,
     null,
     threadId,
-    accountA,
+    policyInstance,
   );
   const capacity = { cpuUnits: 1, ramMiB: 64, diskMiB: 16, pids: 1, gpuSlots: 0 };
   const host: HostBudget = {
@@ -537,9 +542,9 @@ const boundRole = Effect.gen(function* () {
       ownership: "slp" as const,
       threadId,
       messageId: intent.messageId!,
-      selection: { ...selection, instanceId: accountA },
+      selection: { ...selection, instanceId: policyInstance },
       launch: {
-        providerInstanceId: accountA,
+        providerInstanceId: policyInstance,
         providerSessionId: "mcp/lead",
         nativeSessionId: "session/shared",
         instruction: pin!.instruction,
@@ -570,6 +575,32 @@ const boundRole = Effect.gen(function* () {
     manifest,
   };
 });
+
+const boundRole = boundRoleFixture();
+
+it.effect(
+  "resolves one eligible policy instance for both pre-graph Lead planning and grant admission",
+  () =>
+    Effect.gen(function* () {
+      const { sql, store, gate, actorId, grantId, accountA, enqueue } =
+        yield* boundRoleFixture(true);
+      const grant = yield* store.current({ ...scope, principal: actorId }, grantId, 2);
+      assert.strictEqual(grant!.requested.instanceId, accountA);
+      assert.notStrictEqual(grant!.effective.instanceId, accountA);
+      const wire = yield* enqueue("start", 1);
+      assert.strictEqual(wire.launch.providerInstanceId, grant!.effective.instanceId);
+      assert.isTrue(
+        yield* gate
+          .send({ ...wire, selection: { ...wire.selection, instanceId: accountA } }, Effect.void)
+          .pipe(Effect.isFailure),
+      );
+      yield* gate.send(wire, Effect.void);
+      const [sent] = yield* sql<{
+        id: string;
+      }>`SELECT provider_instance_id AS id FROM slp_turn_slots WHERE state=\'ENQUEUED\'`;
+      assert.strictEqual(sent?.id, grant!.effective.instanceId);
+    }).pipe(Effect.provide(runtimeFixture)),
+);
 
 it.effect("renews a bound role more than twice past its original preparation deadline", () =>
   Effect.gen(function* () {
@@ -626,7 +657,10 @@ it.effect("renews a bound role more than twice past its original preparation dea
 
 const runtimeFixture = Layer.merge(
   NodeServices.layer,
-  Projections.layer.pipe(Layer.provideMerge(Sqlite.layerMemory)),
+  EventSink.layer.pipe(
+    Layer.provideMerge(Layer.merge(Projections.layer, EventStore.layer)),
+    Layer.provideMerge(Sqlite.layerMemory),
+  ),
 );
 type TestLaunch = Effect.Success<ReturnType<Effect.Success<typeof boundRole>["enqueue"]>>;
 const projectNativeRun = Effect.fn(function* (launch: TestLaunch, status: "running" | "completed") {
@@ -759,8 +793,39 @@ it.effect("binds one Human response to its native request, and rechecks Stop at 
       "running",
     );
     const projections = yield* Projections.ProjectionStoreV2;
+    yield* projections.apply({
+      ...event,
+      id: EventId.make("fixture/thread"),
+      type: "thread.created",
+      payload: {
+        id: threadId,
+        projectId: ProjectId.make(scope.projectId),
+        title: "Role",
+        createdBy: "user",
+        creationSource: "web",
+        providerInstanceId: event.providerInstanceId,
+        modelSelection: { instanceId: event.providerInstanceId, model: selection.model },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+        forkedFrom: null,
+        createdAt: event.occurredAt,
+        updatedAt: event.occurredAt,
+        archivedAt: null,
+        deletedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        snoozedUntil: null,
+        snoozedAt: null,
+        lastVisitedAt: null,
+      },
+    });
     let responses = 0;
     let replayAfterFence = Effect.void;
+    let deniedClickAfterFence = Effect.void;
     for (const [ordinal, kind] of ["command", "file-change", "user_input", "command"].entries()) {
       const requestId = RuntimeRequestId.make("request/" + ordinal);
       const project = (status: "resolved" | "pending") =>
@@ -791,6 +856,64 @@ it.effect("binds one Human response to its native request, and rechecks Stop at 
           : { decision: ordinal === 1 ? ("decline" as const) : ("accept" as const) }),
       };
       assert.isFalse(yield* checkSlpResponseCommand(sql, command, kind));
+      if (ordinal === 0) {
+        const sink = yield* EventSink.EventSinkV2;
+        const rejected = {
+          ...command,
+          commandId: CommandId.make("rejected"),
+          decision: "decline" as const,
+        };
+        const interrupted = { ...rejected, commandId: CommandId.make("interrupted") };
+        assert.isTrue(
+          yield* gate.responses
+            .plan({ ...rejected, feedback: "unsupported by this native request" })
+            .pipe(Effect.isFailure),
+        );
+        yield* gate.responses.plan(rejected);
+        yield* sink.commitRejectedCommand({
+          commandId: rejected.commandId,
+          threadId,
+          commandType: command.type,
+          rejectedAt: event.occurredAt,
+          error: "fixture rejection before admission",
+        });
+        yield* gate.responses.plan(interrupted);
+        assert.isFalse(yield* checkSlpResponseCommand(sql, rejected, kind));
+        yield* gate.responses.plan(command);
+        assert.isFalse(yield* checkSlpResponseCommand(sql, interrupted, kind));
+        const pending = (yield* projections.getRuntimeRequest(threadId, requestId))!;
+        const commit = (answer: typeof command) =>
+          sink.commitCommand({
+            commandId: answer.commandId,
+            threadId,
+            commandType: answer.type,
+            runtimeResponse: answer,
+            acceptedAt: event.occurredAt,
+            events: [
+              {
+                ...event,
+                id: EventId.make("resume/" + answer.commandId),
+                type: "runtime-request.updated",
+                payload: {
+                  ...pending,
+                  status: "resolved",
+                  resolvedAt: event.occurredAt,
+                  ...("decision" in answer ? { decision: answer.decision } : {}),
+                },
+              },
+            ],
+            effects: [],
+          });
+        assert.isTrue(yield* commit(interrupted).pipe(Effect.isFailure));
+        assert.strictEqual(
+          (yield* projections.getRuntimeRequest(threadId, requestId))?.status,
+          "pending",
+        );
+        assert.isEmpty(
+          yield* sql`SELECT * FROM orchestration_command_receipts WHERE command_id=${interrupted.commandId}`,
+        );
+        assert.isTrue((yield* commit(command)).committed);
+      }
       yield* gate.responses.plan(command);
       assert.isTrue(yield* checkSlpResponseCommand(sql, command, kind));
       assert.isFalse(
@@ -817,11 +940,26 @@ it.effect("binds one Human response to its native request, and rechecks Stop at 
       } else {
         yield* permitted.send(Effect.sync(() => responses++));
         assert.isTrue((yield* gate.responses.prepare(command, providerSessionId)).delivered);
-        yield* gate.responses.plan(command);
-        replayAfterFence = gate.responses.prepare(command, providerSessionId).pipe(Effect.map(p => assert.isTrue(p.delivered)), Effect.orDie);
+        if (ordinal === 0) {
+          assert.strictEqual(yield* gate.responses.plan(command), command.commandId);
+          const click = { ...command, commandId: CommandId.make("second-ui-click") };
+          assert.strictEqual(yield* gate.responses.plan(click), command.commandId);
+          assert.isTrue(
+            yield* gate.responses.plan({ ...click, decision: "decline" }).pipe(Effect.isFailure),
+          );
+          deniedClickAfterFence = gate.responses.plan(click).pipe(
+            Effect.isFailure,
+            Effect.map((denied) => assert.isTrue(denied)),
+          );
+        }
+        replayAfterFence = gate.responses.prepare(command, providerSessionId).pipe(
+          Effect.map((p) => assert.isTrue(p.delivered)),
+          Effect.orDie,
+        );
       }
     }
     yield* replayAfterFence;
+    yield* deniedClickAfterFence;
     assert.strictEqual(responses, 3);
   }).pipe(Effect.provide(runtimeFixture)),
 );

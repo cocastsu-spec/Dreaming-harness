@@ -1,4 +1,5 @@
 import {
+  CommandId,
   MessageId,
   SlpCommandError,
   type OrchestrationV2Command,
@@ -72,6 +73,7 @@ export function makeSlpRuntimeResponses(
     const [row] = yield* sql<{
       kind: string;
       requestStatus: string;
+      supportsFeedback: number | null;
       runId: string;
       messageId: string;
       generation: number;
@@ -80,7 +82,7 @@ export function makeSlpRuntimeResponses(
       projectId: string;
       missionId: string;
     }>`
-      SELECT q.kind,q.status AS requestStatus,s.run_id AS runId,s.message_id AS messageId,s.generation,
+      SELECT q.kind,q.status AS requestStatus,json_extract(q.payload_json,'$.responseCapability.supportsFeedback') AS supportsFeedback,s.run_id AS runId,s.message_id AS messageId,s.generation,
         s.provider_session_id AS providerSessionId,s.provider_instance_id AS providerInstanceId,s.project_id AS projectId,s.mission_id AS missionId
       FROM orchestration_v2_projection_runtime_requests q
       JOIN orchestration_v2_projection_nodes n ON n.node_id=q.node_id AND n.thread_id=q.thread_id
@@ -126,29 +128,62 @@ export function makeSlpRuntimeResponses(
     function* (response: ResponseCommand) {
       if (response.attachmentsByQuestionId && Object.keys(response.attachmentsByQuestionId).length)
         return yield* deny();
-      if (yield* delivered(response)) return;
+      const now = yield* Clock.currentTimeMillis;
+      const [canonical] = yield* sql<{ commandId: string; kind: string; hash: string }>`
+        SELECT p.command_id AS commandId,q.kind,p.response_digest AS hash FROM slp_runtime_response_permits p
+        JOIN orchestration_v2_projection_runtime_requests q ON q.thread_id=p.thread_id AND q.runtime_request_id=p.request_id AND q.status='resolved'
+        JOIN slp_turn_slots s ON s.run_id=p.run_id AND s.thread_id=p.thread_id AND s.generation=p.generation
+        JOIN slp_missions m ON m.project_id=s.project_id AND m.mission_id=s.mission_id AND m.generation=s.generation AND m.status IN ('RUNNING','DRAFT')
+        JOIN slp_runtime_bindings b ON b.binding_id=s.binding_id AND b.revoked=0
+        JOIN slp_role_actors a ON a.actor_id=s.actor_id AND a.thread_id=s.thread_id AND a.generation=s.generation AND a.revoked=0
+        JOIN slp_account_grants g ON g.grant_id=b.account_use_grant_ref AND g.revoked_at IS NULL AND g.expires_at>${now}
+        JOIN slp_account_policies policy ON policy.project_id=b.project_id AND policy.environment_id=b.environment_id AND policy.revision=g.policy_revision
+        JOIN slp_resource_reservations res ON res.lease_id=b.resource_lease_ref AND res.binding_id=b.binding_id AND res.state='ACTIVE' AND res.expiry>${now}
+        JOIN orchestration_command_receipts r ON r.command_id=p.command_id AND r.status='accepted'
+          AND r.aggregate_kind='thread' AND r.aggregate_id=p.thread_id AND r.command_type='runtime-request.respond'
+        WHERE p.thread_id=${response.threadId} AND p.request_id=${response.requestId} AND p.state='ENQUEUED'
+          AND NOT EXISTS(SELECT 1 FROM orchestration_command_receipts another WHERE another.command_id=${response.commandId} AND another.command_id<>p.command_id)`;
+      if (canonical) {
+        if (canonical.hash !== digest(canonical.kind, response)) return yield* deny();
+        return CommandId.make(canonical.commandId);
+      }
       const row = yield* target(response);
       const hash = digest(row.kind, response);
       const [prior] = yield* stored(response);
       if (
-        prior &&
+        prior && prior.state === "PLANNED" &&
         prior.commandId === response.commandId &&
         prior.digest === hash &&
         prior.runId === row.runId
       )
         return;
       if (
-        prior ||
         row.requestStatus !== "pending" ||
+        (response.feedback !== undefined &&
+          (row.supportsFeedback !== 1 ||
+            row.kind === "user_input" ||
+            response.decision !== "decline" ||
+            !response.feedback.trim())) ||
         (row.kind === "user_input"
           ? response.answers === undefined || response.decision !== undefined
           : !["accept", "decline", "cancel"].includes(response.decision ?? "") ||
             response.answers !== undefined)
       )
         return yield* deny();
-      yield* sql`INSERT INTO slp_runtime_response_permits(thread_id,request_id,run_id,provider_session_id,provider_instance_id,
+      // An admitted or partially delivered answer is immutable. A superseded planner is fenced again in the T3 commit transaction.
+      const written =
+        yield* sql`INSERT INTO slp_runtime_response_permits AS p(thread_id,request_id,run_id,provider_session_id,provider_instance_id,
       generation,response_digest,command_id,state,updated_at) VALUES(${response.threadId},${response.requestId},${row.runId},${row.providerSessionId},
-      ${row.providerInstanceId},${row.generation},${hash},${response.commandId},'PLANNED',${yield* Clock.currentTimeMillis})`;
+      ${row.providerInstanceId},${row.generation},${hash},${response.commandId},'PLANNED',${yield* Clock.currentTimeMillis})
+      ON CONFLICT(thread_id,request_id) DO UPDATE SET command_id=excluded.command_id,response_digest=excluded.response_digest,updated_at=excluded.updated_at
+      WHERE p.state='PLANNED' AND p.command_id<>excluded.command_id AND p.run_id=excluded.run_id AND p.generation=excluded.generation
+        AND p.provider_session_id=excluded.provider_session_id AND p.provider_instance_id=excluded.provider_instance_id
+        AND NOT EXISTS(SELECT 1 FROM orchestration_command_receipts r WHERE r.command_id=p.command_id AND
+          (r.status<>'rejected' OR r.aggregate_kind<>'thread' OR r.aggregate_id<>p.thread_id OR r.command_type<>'runtime-request.respond'))
+        AND NOT EXISTS(SELECT 1 FROM orchestration_v2_effect_outbox e WHERE e.command_id=p.command_id)
+        AND NOT EXISTS(SELECT 1 FROM orchestration_command_receipts r WHERE r.command_id=excluded.command_id)
+      RETURNING request_id`;
+      if (written.length !== 1) return yield* deny();
     },
     Effect.mapError(() => deny()),
   );

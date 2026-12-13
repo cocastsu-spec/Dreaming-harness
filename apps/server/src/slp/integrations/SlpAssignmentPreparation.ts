@@ -129,7 +129,7 @@ export const makeSlpAssignmentPreparation = Effect.fn("SlpAssignmentPreparation.
       const instanceId = rolePlan?.profile ?? selection.value.instanceId;
       const policy = yield* accounts.getPolicy(scope);
       if (!Schema.is(ProviderInstanceId)(instanceId)) return retry("ACCOUNT_UNAVAILABLE");
-      const driver = yield* accounts.getNativeDriver(instanceId);
+      const driver = rolePlan ? "codex" : yield* accounts.getNativeDriver(instanceId);
       if (policy === undefined || (driver !== "codex" && driver !== "pi"))
         return retry("ACCOUNT_UNAVAILABLE");
 
@@ -275,6 +275,24 @@ export const makeSlpAssignmentPreparation = Effect.fn("SlpAssignmentPreparation.
       ),
     );
   return Object.assign(assignment, {
+    selectProfile: Effect.fn("SlpRolePreparation.selectProfile")(
+      function* (
+        scope: { projectId: string; missionId: string; generation: number; roleActorId: string },
+        defaultModelSelection: string | null,
+      ) {
+        const selection = yield* Effect.option(decodeSelection(defaultModelSelection));
+        if (Option.isNone(selection)) return undefined;
+        return yield* accounts.selectProfile(
+          { ...scope, environmentId, principal: scope.roleActorId },
+          {
+            ...selection.value,
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+          },
+        );
+      },
+      Effect.orElseSucceed(() => undefined),
+    ),
     role: (
       input: Extract<Parameters<typeof prepare>[0], { roleActorId: string }>,
       project: Parameters<typeof prepare>[1],

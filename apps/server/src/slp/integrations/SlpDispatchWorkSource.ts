@@ -311,10 +311,10 @@ export const makeSlpDispatchWorkSource = Effect.fn("SlpDispatchWorkSource.make")
   return Effect.succeed({ claim, execute, nextClaimableAt });
 });
 
-const makeRoleRetirement = (
+export const makeRoleRetirement = (
   sql: Parameters<typeof makeSlpRoleAuthority>[0],
   gate: SlpNativeSendGate["Service"],
-  runbox: SlpRunbox["Service"],
+  runbox: Pick<SlpRunbox["Service"], "stop">,
   environmentId: string,
 ) => {
   const roles = makeSlpRoleAuthority(sql),
@@ -345,10 +345,27 @@ const makeRoleRetirement = (
         SELECT b.binding_id AS bindingId,b.resource_lease_ref AS leaseId,b.account_use_grant_ref AS grantId,b.grant_revision AS revision,
           p.workspace_root AS repository,r.host_epoch AS hostEpoch,b.revoked,r.state
         FROM slp_runtime_bindings b JOIN slp_resource_reservations r ON r.binding_id=b.binding_id AND r.lease_id=b.resource_lease_ref
-          AND r.role_actor_id=b.role_actor_id AND r.principal=b.role_actor_id
+          AND r.project_id=b.project_id AND r.mission_id=b.mission_id AND r.environment_id=b.environment_id
+          AND r.mission_generation=b.generation AND r.principal=${actorId}
+        JOIN slp_binding_slot_owners o ON o.binding_id=b.binding_id AND o.actor_id=${actorId}
+        JOIN slp_role_actors actor ON actor.actor_id=o.actor_id AND actor.project_id=b.project_id AND actor.mission_id=b.mission_id
         JOIN projection_projects p ON p.project_id=b.project_id
         WHERE b.project_id=${scope.projectId} AND b.mission_id=${scope.missionId} AND b.generation=${generation} AND b.thread_id=${threadId}
-          AND b.role_actor_id=${actorId} AND b.environment_id=${environmentId} AND b.assignment_id IS NULL`;
+          AND b.environment_id=${environmentId}
+          AND EXISTS(SELECT 1 FROM slp_missions m WHERE m.project_id=b.project_id AND m.mission_id=b.mission_id
+            AND m.generation=b.generation)
+          AND (b.revoked<>0 OR (actor.generation=b.generation AND actor.revoked=0 AND actor.thread_id=b.thread_id
+            AND (actor.role<>'Engineer' OR actor.assignment_id=b.assignment_id))) AND (
+            (b.assignment_id IS NULL AND b.role_actor_id=actor.actor_id AND r.role_actor_id=b.role_actor_id)
+            OR (actor.role='Engineer' AND r.assignment_id=b.assignment_id AND EXISTS(
+              SELECT 1 FROM slp_mission_review_attempts review JOIN slp_tasks task USING(project_id,mission_id,task_id)
+              WHERE review.project_id=b.project_id AND review.mission_id=b.mission_id AND review.assignment_id=b.assignment_id
+                AND review.engineer_id=actor.actor_id AND review.attempt_id=task.current_attempt_id AND task.status='ACCEPTED'
+                AND review.acceptance_json IS NOT NULL AND NOT EXISTS (
+                  SELECT 1 FROM slp_integration_plans stage WHERE stage.project_id=b.project_id AND stage.mission_id=b.mission_id
+                    AND stage.task_id=task.task_id AND NOT EXISTS(SELECT 1 FROM slp_integration_results published
+                      WHERE published.project_id=stage.project_id AND published.mission_id=stage.mission_id))
+            )))`;
             if (!binding) return undefined;
             if (!binding.revoked) {
               yield* gate.slots.reconcile(scope);
@@ -393,6 +410,7 @@ export class SlpRolePreparation extends Context.Service<
   SlpRolePreparation,
   Effect.Success<ReturnType<typeof makeSlpAssignmentPreparation>>["role"] & {
     retire: ReturnType<typeof makeRoleRetirement>;
+    selectProfile: Effect.Success<ReturnType<typeof makeSlpAssignmentPreparation>>["selectProfile"];
   }
 >()("t3/slp/integrations/SlpRolePreparation") {}
 
@@ -562,6 +580,7 @@ export const layer = Layer.effectContext(
         SlpRolePreparation,
         Object.assign(prepareAssignment.role, {
           retire: makeRoleRetirement(sql, gate, runbox, environmentId),
+          selectProfile: prepareAssignment.selectProfile,
         }),
       ),
       Context.add(SlpAccountAuthority, accountManagement),

@@ -2189,15 +2189,14 @@ export const layerWsRpc = (
             Effect.andThen(
               startup
                 .enqueueCommand(
-                  (command.type === "runtime-request.respond" && slpHandler
-                    ? slpHandler.planResponse(command)
-                    : Effect.void
-                  ).pipe(
-                    Effect.andThen(
-                      command.type === "prepared-run.retry"
-                        ? threadLaunch.retryPreparation(command)
-                        : ThreadMessageIntake.dispatchCommand(
-                            ThreadManagementService.withCreationProvenance(command, {
+                  Effect.gen(function* () {
+                    const canonical = command.type === "runtime-request.respond" && slpHandler
+                      ? yield* slpHandler.planResponse(command)
+                      : undefined;
+                    return yield* command.type === "prepared-run.retry"
+                      ? threadLaunch.retryPreparation(command)
+                      : ThreadMessageIntake.dispatchCommand(
+                            ThreadManagementService.withCreationProvenance(canonical ? { ...command, commandId: canonical } : command, {
                               createdBy: "user",
                               creationSource:
                                 "creationSource" in command ? command.creationSource : "web",
@@ -2206,10 +2205,8 @@ export const layerWsRpc = (
                               managesProviders:
                                 currentSession.scopes.includes(AuthProvidersManageScope),
                             },
-                          ),
-                    ),
-                    Effect.provide(intakeContext),
-                  ),
+                          );
+                  }).pipe(Effect.provide(intakeContext)),
                 )
                 .pipe(
                   Effect.tap((result) =>

@@ -16766,6 +16766,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         threadId: commandThreadId(command),
         commandType: command.type,
+        ...(command.type === "runtime-request.respond" ? { runtimeResponse: command } : {}),
         acceptedAt,
         events:
           cancelledTask === undefined
