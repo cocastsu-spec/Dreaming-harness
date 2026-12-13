@@ -25,6 +25,7 @@ pub(super) fn read(
     db: &Connection,
     project: &str,
     mission: &str,
+    owner: &str,
     task: &FrozenTask,
     reviews: bool,
 ) -> Result<Vec<FrozenAttempt>> {
@@ -46,6 +47,7 @@ pub(super) fn read(
         return Err(Error::Invalid);
     }
     if reviews {
+        let operations = super::table(db, "slp_operations")?;
         let mut stmt = db.prepare(
             "SELECT attempt_id, previous_attempt_id, assignment_id, review_id,
                     review_decision_json IS NOT NULL, acceptance_json IS NOT NULL
@@ -58,7 +60,7 @@ pub(super) fn read(
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let at = attempts.get_mut(&id).ok_or(Error::Invalid)?;
-            let item = FrozenReviewRecord {
+            let mut item = FrozenReviewRecord {
                 previous_attempt_id: row.get(1)?,
                 assignment_id: row.get(2)?,
                 review_id: row.get(3)?,
@@ -70,6 +72,12 @@ pub(super) fn read(
                 required(reference)?;
                 if !ids.insert(reference.clone()) {
                     return Err(Error::Invalid);
+                }
+                if operations {
+                    check_request(db, project, mission, owner, reference)?;
+                } else {
+                    // A partial legacy export cannot establish operation scope.
+                    item.review_id = None;
                 }
             }
             if at.replace(item).is_some() {
@@ -99,6 +107,47 @@ pub(super) fn read(
         .into_iter()
         .map(|(id, review)| FrozenAttempt { id, review })
         .collect())
+}
+
+// Migration 122 references only operation_id. Re-check the original scope
+// before disclosing that ID. In R1 a native Lead, not the human operator,
+// owns its request (SlpCommandUow.ts). Retired bindings remain historical
+// evidence only; no current principal, grant or provider session is restored.
+fn check_request(
+    db: &Connection,
+    project: &str,
+    mission: &str,
+    owner: &str,
+    reference: &str,
+) -> Result<()> {
+    let mut stmt = db.prepare_cached(
+        "SELECT stable_owner_id FROM main.slp_operations
+         WHERE operation_id COLLATE BINARY=?1 AND project_id COLLATE BINARY=?2
+           AND mission_id COLLATE BINARY=?3 AND action COLLATE BINARY='slp.review.request'",
+    )?;
+    let mut rows = stmt.query([reference, project, mission])?;
+    let requester: String = rows.next()?.ok_or(Error::Invalid)?.get(0)?;
+    required(&requester)?;
+    if rows.next()?.is_some() {
+        return Err(Error::Invalid);
+    }
+    if requester == owner {
+        return Ok(());
+    }
+    if !super::table(db, "slp_role_actors")? {
+        return Err(Error::Invalid);
+    }
+    let actors: u64 = db.query_row(
+        "SELECT count(*) FROM main.slp_role_actors
+         WHERE actor_id COLLATE BINARY=?1 AND project_id COLLATE BINARY=?2
+           AND mission_id COLLATE BINARY=?3 AND role COLLATE BINARY='Lead'",
+        [requester.as_str(), project, mission],
+        |row| row.get(0),
+    )?;
+    if actors != 1 {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }
 
 // A predecessor must have its own 122 snapshot, not merely a 120 attempt.

@@ -59,3 +59,10 @@ The index omits raw bodies, checkouts, patches and grant data. Duplicate or
 orphaned attempt links, a missing current attempt or predecessor cycles in
 the selected scope prevent completion. No migration writes to the source;
 old and new exports use the same sealed rollback bytes and marker.
+
+A review ID is shown only for a `slp.review.request` operation in the selected
+project and Mission, owned by the same operator or an exact historical Lead
+actor from migration 134 in that scope. Revocation does not rewrite historical
+identity or restore permission. If the operations table is absent, the ID is
+omitted (null), not inferred. A contradictory or dangling operation link in
+a known schema prevents publication of the index and completion marker.

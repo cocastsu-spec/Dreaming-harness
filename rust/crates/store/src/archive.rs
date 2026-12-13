@@ -157,8 +157,14 @@ fn index(file: &Path, digest: &str, project: &str, owner: &str) -> Result<Histor
                 }
             }
             if attempts {
-                task.attempt_history =
-                    Some(attempts::read(&db, project, &mission.id, &task, reviews)?);
+                task.attempt_history = Some(attempts::read(
+                    &db,
+                    project,
+                    &mission.id,
+                    owner,
+                    &task,
+                    reviews,
+                )?);
             }
             mission.tasks.push(task);
         }

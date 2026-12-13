@@ -54,9 +54,14 @@ fn snapshot(root: &Path, reviews: bool, change: &str) -> (PathBuf, String) {
         let authority = include_str!(
             "../../../../apps/server/src/persistence/Migrations/134_SlpRoleAuthority.ts"
         );
+        install(&db, core, "slp_operations");
         install(&db, review, "slp_mission_review_attempts");
         install(&db, authority, "slp_task_lineages");
+        install(&db, authority, "slp_role_actors");
         db.execute_batch("
+            INSERT INTO slp_operations VALUES
+                ('r-old','p','m','owner','slp.review.request','k1','hash','{}'),
+                ('r-current','p','m','owner','slp.review.request','k2','hash','{}');
             INSERT INTO slp_task_lineages VALUES ('L','p','m','task',6);
             INSERT INTO slp_mission_review_attempts
                 (project_id,mission_id,task_id,attempt_id,previous_attempt_id,
@@ -167,4 +172,70 @@ fn missing_current_or_duplicate_or_orphan_or_cycle_cannot_publish_an_index() {
         assert_eq!(fs::read(archive.join("original.sqlite3")).unwrap(),raw);
         assert_eq!(fs::read(&src).unwrap(),raw);
     }
+}
+
+#[test]
+fn only_scoped_review_operations_and_historical_native_leads_are_linked() {
+    let lead = "INSERT INTO slp_role_actors(actor_id,project_id,mission_id,role,ordinal,generation,revoked)
+                    VALUES('native-lead','p','m','Lead',1,2,1);
+                UPDATE slp_operations SET stable_owner_id='native-lead' WHERE operation_id='r-old';";
+    for (setup, adjustment, valid) in [
+        (
+            "",
+            "UPDATE slp_operations SET stable_owner_id='foreign'",
+            false,
+        ),
+        ("", "UPDATE slp_operations SET project_id='P'", false),
+        ("", "UPDATE slp_operations SET mission_id='M'", false),
+        (
+            "",
+            "UPDATE slp_operations SET action='slp.review.record'",
+            false,
+        ),
+        (
+            "",
+            "DELETE FROM slp_operations WHERE operation_id='r-current'",
+            false,
+        ),
+        ("", "DROP TABLE slp_role_actors", true),
+        (lead, "", true),
+        (lead, "UPDATE slp_role_actors SET role='Engineer'", false),
+        (lead, "UPDATE slp_role_actors SET project_id='P'", false),
+        (lead, "UPDATE slp_role_actors SET mission_id='M'", false),
+        (lead, "DROP TABLE slp_role_actors", false),
+    ] {
+        let root = tempdir().unwrap();
+        let (src, digest) = snapshot(root.path(), true, &format!("{setup}{adjustment}"));
+        let raw = fs::read(&src).unwrap();
+        let archive = root.path().join("archive");
+        let result = migrate(&src, &archive, &digest, "p", "owner");
+        assert_eq!(result.is_ok(), valid, "{setup}{adjustment}");
+        assert_eq!(archive.join("COMPLETE.v1").exists(), valid);
+        assert_eq!(archive.join("history.v1.json").exists(), valid);
+        if let Ok(index) = result {
+            let body = serde_json::to_string(&index).unwrap();
+            assert!(body.contains("r-old"));
+            assert!(!body.contains("native-lead"));
+        }
+        assert_eq!(fs::read(&src).unwrap(), raw);
+        assert_eq!(fs::read(archive.join("original.sqlite3")).unwrap(), raw);
+    }
+}
+
+#[test]
+fn partial_legacy_export_keeps_counts_without_exposing_unscoped_operation_ids() {
+    let root = tempdir().unwrap();
+    let (src, digest) = snapshot(root.path(), true, "DROP TABLE slp_operations");
+    let h = migrate(&src, &root.path().join("archive"), &digest, "p", "owner").unwrap();
+    let t = &h.missions[0].tasks[0];
+    assert_eq!(t.consumed_review_rounds, Some(6));
+    assert_eq!(
+        (t.review_decisions, t.accepted_attempts),
+        (Some(2), Some(1))
+    );
+    let attempts = t.attempt_history.as_ref().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts
+        .iter()
+        .all(|a| a.review.as_ref().unwrap().review_id.is_none()));
 }
