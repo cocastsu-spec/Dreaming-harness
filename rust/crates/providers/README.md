@@ -88,3 +88,17 @@ Only an unused, still-owned turn **and** an authoritative cancelled intent may
 settle a pre-write Stop. Never mint another turn to prove a negative. Recovery
 depends on the store's durable single claim, not an in-memory flag. This crate
 does not choose a binary, spawn a native model, or assert sandbox enforcement.
+
+## Readiness
+
+`NativeClients::default().planning_notice()` is a safe, path-free projection:
+a CLI detected at startup is **not** an approved connection. Missing, unapproved
+and disconnected are all unavailable. READY identifies a transport only, never a
+grant or authorization to execute a pending plan.
+
+Only the runtime owner can attach an existing authenticated writer with an
+independently approved executable, native binding and model. Its handshake
+snapshot must reflect disconnects, expiry and revocation without a network call.
+The owner retains process lifetime and rechecks all policy on each claim.
+An ambiguous write quarantines that writer until owner reconciliation. No
+writer is installed from PATH, browser data, stored workspace state or tests.

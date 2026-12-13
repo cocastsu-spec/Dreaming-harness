@@ -119,6 +119,19 @@ pub fn dispatch(
     continuation(&permit.binding, intent_id, text, &permit.model, None)
 }
 
+pub(crate) fn continuable(binding: &Binding) -> bool {
+    let s = &binding.session_id;
+    binding.provider == Provider::Codex
+        || (s.len() == 36
+            && s.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            }))
+}
+
 pub(crate) fn continuation(
     binding: &Binding,
     intent_id: &str,
@@ -161,15 +174,7 @@ pub(crate) fn continuation(
             // --resume also accepts a transcript path or a session name. An unverified
             // arbitrary identifier must never silently select a different conversation.
             let s = &binding.session_id;
-            if s.len() != 36
-                || !s.bytes().enumerate().all(|(i, b)| {
-                    if matches!(i, 8 | 13 | 18 | 23) {
-                        b == b'-'
-                    } else {
-                        b.is_ascii_hexdigit()
-                    }
-                })
-            {
+            if !continuable(binding) {
                 return Err(Error::Unsupported);
             }
             Ok(Dispatch::Claude {
