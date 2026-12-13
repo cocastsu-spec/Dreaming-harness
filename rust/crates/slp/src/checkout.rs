@@ -1,6 +1,9 @@
 //! Read-only, bounded Git observations on trusted host-owned checkouts.
 //! Not a checkout mutator, process sandbox, OS isolation claim or lock on a live ref.
 //! Hold the host's exclusive repository lease throughout capture + admission.
+mod custody;
+pub use custody::{Custody, CustodyError, Registration};
+
 use crate::{hex, sha256, text, Artifact};
 use serde::Serialize;
 use std::{
@@ -181,6 +184,40 @@ impl Git<'_> {
         }
         canonical(Path::new(common))
     }
+    fn registered(&self, checkout: &Git<'_>, branch: Option<&str>, expected: &str) -> Result<()> {
+        if self.common()? != checkout.common()? {
+            return Err(ReadError::Scope);
+        }
+        let records = self.read(&["worktree", "list", "--porcelain", "-z"], METADATA)?;
+        let records = std::str::from_utf8(&records).map_err(|_| ReadError::Unsupported)?;
+        let branch = branch.map_or_else(
+            || "detached".to_string(),
+            |b| format!("branch refs/heads/{b}"),
+        );
+        let head = format!("HEAD {expected}");
+        let mut matching = records.split("\0\0").filter_map(|entry| {
+            let mut fields = entry.split('\0');
+            let path = fields.next()?.strip_prefix("worktree ")?;
+            (canonical(Path::new(path)).as_deref() == Ok(checkout.dir)).then_some(fields)
+        });
+        let mut fields = matching.next().ok_or(ReadError::Changed)?;
+        if matching.next().is_some()
+            || !fields.clone().any(|f| f == head)
+            || !fields.clone().any(|f| f == branch)
+            || fields.any(|f| f.starts_with("prunable"))
+        {
+            return Err(ReadError::Changed);
+        }
+        checkout.clean()?;
+        if checkout
+            .lines(&["rev-parse", "--verify", "HEAD"])?
+            .trim_end()
+            != expected
+        {
+            return Err(ReadError::Changed);
+        }
+        Ok(())
+    }
     fn clean(&self) -> Result<()> {
         // Do not ask Git to refresh through configured content filters. Reject
         // ambiguous sparse/assume-unchanged or submodule views instead of claiming clean.
@@ -329,38 +366,7 @@ impl Checkout<'_> {
             dir: self.worktree,
             ..repo
         };
-        let identity = || -> Result<()> {
-            if repo.common()? != checkout.common()? {
-                return Err(ReadError::Scope);
-            }
-            let records = repo.read(&["worktree", "list", "--porcelain", "-z"], METADATA)?;
-            let records = std::str::from_utf8(&records).map_err(|_| ReadError::Unsupported)?;
-            let branch = self.branch.map_or_else(
-                || "detached".to_string(),
-                |b| format!("branch refs/heads/{b}"),
-            );
-            let head = format!("HEAD {expected}");
-            let registered = records.split("\0\0").any(|entry| {
-                let mut fields = entry.split('\0');
-                let path = fields.next().and_then(|s| s.strip_prefix("worktree "));
-                path.is_some_and(|path| canonical(Path::new(path)).as_deref() == Ok(self.worktree))
-                    && fields.clone().any(|f| f == head)
-                    && fields.clone().any(|f| f == branch)
-                    && !fields.any(|f| f.starts_with("prunable"))
-            });
-            if !registered {
-                return Err(ReadError::Changed);
-            }
-            checkout.clean()?;
-            if checkout
-                .lines(&["rev-parse", "--verify", "HEAD"])?
-                .trim_end()
-                != expected
-            {
-                return Err(ReadError::Changed);
-            }
-            Ok(())
-        };
+        let identity = || repo.registered(&checkout, self.branch, expected);
         identity()?;
         let mut captured = checkout.artifact(base, expected)?;
         let mut verified = BTreeMap::new();

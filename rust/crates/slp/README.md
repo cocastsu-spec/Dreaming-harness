@@ -196,3 +196,28 @@ transport, provider/model binding and any separate operator authorization.
 Never accept a host or lease from the UI, infer one from PATH, or serialize the
 manifest into a public view. A service may report only a safe diagnostic code
 or the pin digest. Fresh authorization and resolution are required at dispatch.
+
+### Cooperative linked-worktree custody
+
+Only a local privileged registry can construct checkout::Registration. Require
+an administrator-owned, canonical Git executable, non-bare main repository,
+distinct registered linked worktree, exact branch (or explicit detached HEAD)
+and full commit ID. Use a new durable lease ID per grant, plus a run-scoped task
+and its current generation. Journal expected_receipt before acquire. Custody
+holds a nonblocking exclusive OS file lock in that worktree's Git admin directory
+and syncs a bounded receipt/fence there. It never cleans the worktree, updates
+refs or changes the index. Other linked worktrees have independent slots.
+
+Use verify on a blocking worker immediately before admission; live rechecks
+only the scope, held marker and deadline under the owner transaction. The host
+must still check the current durable task generation, authorization and process
+state. Release explicitly after quiescence. Expiry never steals a lock. Drop
+or process exit leaves uncertainty: block reuse until the trusted host confirms
+the prior process is gone and calls reconcile with its exact prior registration
+and receipt. Dirty or moved checkouts, a changed HEAD, or an ambiguous record
+require manual resolution. Reconciliation never launches or implies acceptance.
+
+This is a cooperating-host lock on a trusted local filesystem, not distributed
+coordination or isolation from other Git programs. The host must protect Git
+metadata and refs from independent writers and exclude unsupported filesystems.
+No native process containment, Windows execution or force-cleanup claim.
