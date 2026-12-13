@@ -14,6 +14,7 @@ import {
 } from "@t3tools/contracts";
 import { seedPreR1Mission } from "./preR1Mission.testkit.ts";
 import { makeSlpRoleAuthority } from "./persistence/SlpRoleAuthority.ts";
+import { finishSlpMissionDrain } from "./persistence/SlpMissionDrain.ts";
 import { decodeSlpCommand, decodeSlpPrepareAssignmentInput } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as Clock from "effect/Clock";
@@ -1586,7 +1587,7 @@ it.effect(
     }).pipe(Effect.provide(Sqlite.layerMemory)),
 );
 
-it.live("prepares and assigns a real WORKTREE through authenticated SLP commands", () =>
+const checkManagedAssignment = (stopBeforeClaim: boolean) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -1750,6 +1751,7 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
         }).pipe(Effect.andThen(resolve(input))),
       (input, project) =>
         prepare(input, project).pipe(Effect.provideService(Clock.Clock, preparationClock)),
+      (intentId) => runbox.reconcileStop(intentId, environmentId).pipe(Effect.orDie, Effect.asVoid),
     );
     const owner = {
       sessionId: AuthSessionId.make("session:assignment"),
@@ -2105,6 +2107,31 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
     assert.isUndefined(forwarded);
     yield* fs.writeFileString(manifestPath, manifest);
     const receipt = yield* handler().commit(input);
+    if (stopBeforeClaim) {
+      const startId = receipt.intentIds[0]!;
+      assert.equal((yield* intents.get(startId))?.state, "PREPARED");
+      const kept = path.join(prepared.paths.workspace, "unfinished.txt");
+      yield* fs.writeFileString(kept, "private unfinished work");
+      const commandToStop = command("slp.mission.stop", receipt.version, { reason: "Before claim" });
+      const stopped = yield* operator.commit(commandToStop);
+      assert.deepEqual(yield* operator.commit(commandToStop), stopped);
+      assert.isUndefined(yield* source.claim("worker:released-barrier", "normal"));
+      assert.isUndefined(forwarded);
+      assert.equal((yield* intents.get(startId))?.state, "CANCELLED");
+      assert.deepEqual(yield* sql`SELECT state FROM slp_resource_reservations WHERE binding_id IS NOT NULL`, [{ state: "RELEASED" }]);
+      const view = yield* operator.readMission(target);
+      assert.equal(view.tasks.find((item) => item.taskId === taskA)?.status, "STOPPED");
+      assert.equal(view.mission.status, "STOPPING");
+      // The prior Lead launch is a fixture. Its terminal projection gates global ownership separately.
+      yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,completed_at,payload_json)
+        VALUES('run:lead',${credential.threadId},1,'codex','completed','now','now','{}')`;
+      assert.isTrue(yield* finishSlpMissionDrain(sql, { ...target, generation: stopped.generation }));
+      assert.equal((yield* operator.readMission(target)).mission.status, "STOPPED");
+      assert.isFalse((yield* operator.readMission(target)).authority!.startPlan.ownsExecution);
+      assert.equal(yield* fs.readFileString(kept), "private unfinished work");
+      assert.equal(yield* fs.readFileString(manifestPath), manifest);
+      return;
+    }
     const claim = yield* source.claim("worker:fixture", "normal");
     if (claim === undefined) throw new Error("Assignment did not create a dispatch intent");
     assert.equal(receipt.intentIds[0], claim.intent.intentId);
@@ -2220,6 +2247,15 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
     assert.equal((yield* Effect.exit(runbox.reconcileStop(stopId, environmentId)))._tag, "Failure");
     assert.isDefined(yield* candidate);
     yield* fs.writeFileString(manifestPath, manifest);
+    const recoveredRunbox = yield* makeSlpRunbox(reservations, gate, git, path.join(root, "runboxes"));
+    const oldOwner = {
+      scope: allocationScope, repository,
+      authority: { principal: engineer.principalId, hostEpoch: prepared.handle.hostEpoch, jobGeneration: 0, authorityRevision: 1 },
+    };
+    assert.isFalse(yield* recoveredRunbox.rehydrateAssignment(oldOwner, prepared.handle.leaseId, "workspace:foreign"));
+    assert.isTrue(yield* recoveredRunbox.rehydrateAssignment(oldOwner, prepared.handle.leaseId, prepared.workspaceRef));
+    assert.equal((yield* recoveredRunbox.inspect(oldOwner, prepared.handle.leaseId)).manifest?.manifestDigest,
+      prepared.manifestDigest);
     moveProjectDuringDrain = true;
     assert.equal((yield* Effect.exit(runbox.reconcileStop(stopId, environmentId)))._tag, "Failure");
     moveProjectDuringDrain = false;
@@ -2241,5 +2277,10 @@ it.live("prepares and assigns a real WORKTREE through authenticated SLP commands
         Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       ),
     ),
-  ),
-);
+  );
+
+it.live("prepares and assigns a real WORKTREE through authenticated SLP commands", () =>
+  checkManagedAssignment(false));
+
+it.live("drains a bound PREPARED Engineer when the operator stops before the worker claim", () =>
+  checkManagedAssignment(true));

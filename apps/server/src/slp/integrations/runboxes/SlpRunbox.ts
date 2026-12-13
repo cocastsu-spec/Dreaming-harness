@@ -23,6 +23,7 @@ import type {
   ResourceLease,
 } from "../../domain/allocations/ResourceAdmission.ts";
 import { SlpResourceReservations } from "../../persistence/SlpResourceReservations.ts";
+import { finishSlpMissionDrain } from "../../persistence/SlpMissionDrain.ts";
 import { SlpNativeSendGate } from "../SlpNativeSendGate.ts";
 import { startWindowsJob, type RunboxCommand } from "./WindowsJob.ts";
 
@@ -133,6 +134,23 @@ export const makeSlpRunbox = Effect.fn("SlpRunbox.make")(function* (
       yield* fs.makeDirectory(root, { recursive: true }).pipe(fromOs);
     }
     return yield* exactDirectory(root);
+  });
+  const allocationLayout = Effect.fn("SlpRunbox.allocationLayout")(function* (
+    scope: RunboxOwner["scope"], lease: ResourceLease, repository: string,
+  ) {
+    const root = yield* runboxRoot();
+    if (contains(repository, root) || contains(root, repository)) return yield* fail("SCOPE_DENIED");
+    const identity = yield* encodeJson([
+      scope.projectId, scope.missionId, scope.environmentId, scope.generation, lease.id, lease.allocationId,
+    ]).pipe(fromOs);
+    const key = digest(identity).slice(7, 31);
+    const allocation = path.join(root, key);
+    const paths = {
+      root: allocation, workspace: path.join(allocation, "src"), runtime: path.join(allocation, "runtime"),
+      temp: path.join(allocation, "temp"), home: path.join(allocation, "home"),
+      browser: path.join(allocation, "browser"), artifacts: path.join(allocation, "artifacts"),
+    };
+    return { paths, branch: "slp-runbox/" + key };
   });
   const readAvailableDiskMiB = runboxRoot().pipe(
     Effect.flatMap((root) =>
@@ -263,30 +281,8 @@ export const makeSlpRunbox = Effect.fn("SlpRunbox.make")(function* (
           .resolveCommit({ cwd: repository, revision: lease.request.baseCommit })
           .pipe(fromOs);
         if (commit.commitSha !== lease.request.baseCommit) return yield* fail("VALIDATION_ERROR");
-        const root = yield* runboxRoot();
-        if (contains(repository, root) || contains(root, repository))
-          return yield* fail("SCOPE_DENIED");
-        const { projectId, missionId, environmentId, generation } = owner.scope;
-        const identity = yield* encodeJson([
-          projectId,
-          missionId,
-          environmentId,
-          generation,
-          lease.id,
-          lease.allocationId,
-        ]).pipe(fromOs);
-        const key = digest(identity).slice(7, 31);
-        const allocation = path.join(root, key);
-        const branch = "slp-runbox/" + key;
-        const paths = {
-          root: allocation,
-          workspace: path.join(allocation, "src"),
-          runtime: path.join(allocation, "runtime"),
-          temp: path.join(allocation, "temp"),
-          home: path.join(allocation, "home"),
-          browser: path.join(allocation, "browser"),
-          artifacts: path.join(allocation, "artifacts"),
-        };
+        const { paths, branch } = yield* allocationLayout(owner.scope, lease, repository);
+        const allocation = paths.root;
         const handle = leaseHandle(lease);
         const workspace = yield* reservations
           .beginProvisioning(owner.scope, handle, owner.authority)
@@ -453,6 +449,45 @@ export const makeSlpRunbox = Effect.fn("SlpRunbox.make")(function* (
     });
     if (isRegistered) return manifest;
   });
+
+  const rehydrateAssignment = Effect.fn("SlpRunbox.rehydrateAssignment")(
+    function* (owner: RunboxOwner, leaseId: string, workspaceRef: string) {
+      return yield* lock.withLock(leaseId, Effect.gen(function* () {
+        const lease = yield* owned(owner, leaseId);
+        const receipt = lease.allocationEvidence;
+        if ((lease.state !== "DRAINING" && lease.state !== "QUARANTINED") ||
+            receipt?.profile !== "WORKTREE" || lease.request.requirements.profile !== "WORKTREE" ||
+            receipt.leaseId !== leaseId || receipt.allocationId !== lease.allocationId ||
+            receipt.hostEpoch !== lease.hostEpoch || receipt.fencingToken >= lease.fencingToken) return false;
+        const repository = yield* fs.realPath(owner.repository).pipe(fromOs);
+        const { paths, branch } = yield* allocationLayout(owner.scope, lease, repository);
+        const evidence: Omit<RunboxManifest, "manifestDigest"> = {
+          workspaceRef,
+          handle: {
+            leaseId, allocationId: receipt.allocationId, hostEpoch: receipt.hostEpoch,
+            fencingToken: receipt.fencingToken,
+          },
+          paths, branch, baseCommit: lease.request.baseCommit, profile: receipt.profile,
+          effectiveLimits: receipt.effectiveLimits,
+          ...(lease.request.requirements.portRange === undefined ? {} : { reservedPorts: lease.request.requirements.portRange }),
+        };
+        if (digest(yield* encodeJson(evidence).pipe(fromOs)) !== receipt.manifestDigest) return false;
+        const manifest = { ...evidence, manifestDigest: receipt.manifestDigest } satisfies RunboxManifest;
+        const entry = { repository, scope: owner.scope, paths, principal: lease.principal, manifest };
+        yield* Effect.forEach(Object.values(paths), exactDirectory);
+        if (!(yield* readAssignmentWorkspace(entry, lease, repository, true))) return false;
+        const prior = tracked.get(leaseId);
+        const claimed = workspaceLeases.get(workspaceRef);
+        if ((claimed !== undefined && claimed !== leaseId) ||
+            (prior !== undefined && prior.manifest?.manifestDigest !== receipt.manifestDigest)) return false;
+        // Rebuilding lookups confers no current execution authority and never rewrites the checkout.
+        if (!prior) tracked.set(leaseId, entry);
+        workspaceLeases.set(workspaceRef, leaseId);
+        return true;
+      }));
+    },
+    Effect.orElseSucceed(() => false),
+  );
 
   // Revisions keep the same assignment and worktree. The store binds the current attempt.
   const verifyReviewHead = Effect.fn("SlpRunbox.verifyReviewHead")(
@@ -770,10 +805,12 @@ export const makeSlpRunbox = Effect.fn("SlpRunbox.make")(function* (
         authorityRevision: lease.request.authorityRevision,
       },
     }, lease.id, { stopId, workspaceRef, repository, leaseJson: proof.leaseJson });
+    yield* finishSlpMissionDrain(gate.sql, { projectId, missionId, generation: generation + 1 });
     return true;
   });
 
   return {
+    rehydrateAssignment,
     reconcileStop,
     hostId,
     readAvailableDiskMiB,

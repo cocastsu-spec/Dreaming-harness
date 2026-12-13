@@ -411,7 +411,15 @@ it.effect(
   "pins four role instructions, replays saves and retains the exact old bytes across reconnect",
   () =>
     Effect.gen(function* () {
-      const { sql, ui, uow, roleStore } = yield* setup;
+      let recoveryStopAllowed = false;
+      const { sql, ui, uow, roleStore } = yield* makeSetup({
+        execute: () => Effect.succeed([]),
+        read: (scope) => Effect.succeed({
+          recovery: scope.generation === 1 && recoveryStopAllowed
+            ? { recoveryRef: "recovery:fence", reason: "Inspect stopped work", allowedActions: ["stop"] }
+            : null,
+        }),
+      });
       const local = yield* ui.readIdentity({ projectId });
       assert.isTrue(local.isEnrolled);
       const reconnected = makeSlpAuthenticatedHandler(
@@ -648,6 +656,13 @@ it.effect(
         payload: { reason: "Operator stop" },
       });
       assert.equal(stopped.generation, 1);
+      assert.equal((yield* ui.readMission(target)).mission.status, "STOPPING");
+      const recoveryStop = {
+        ...command, target: { ...target, generation: stopped.generation },
+        action: "slp.mission.stop", operationKey: "stop-after-recovery", expectedVersion: stopped.version,
+        payload: { reason: "Reconcile this fence" },
+      };
+      assert.equal((yield* Effect.flip(ui.commit(recoveryStop))).code, "STALE_EVIDENCE");
       assert.equal((yield* ui.readMission(target)).authority?.startPlan.ownsExecution, true);
       assert.isFalse(yield* roleStore.releaseExecution(target, stopped.generation));
       for (const [ordinal, run] of ["run:one", "run:two"].entries()) {
@@ -662,7 +677,16 @@ it.effect(
         ${credential.threadId},'msg:uncertain','run:uncertain','mcp-session','t3-session','codex','binding:lead','ENQUEUING',1000)`;
       assert.isFalse(yield* roleStore.releaseExecution(target, stopped.generation));
       yield* sql`UPDATE slp_turn_slots SET state='RELEASED' WHERE run_id='run:uncertain'`;
-      assert.isTrue(yield* roleStore.releaseExecution(target, stopped.generation));
+      recoveryStopAllowed = true;
+      assert.equal((yield* Effect.flip(ui.commit({ ...recoveryStop, expectedVersion: stopped.version - 1 }))).code,
+        "VERSION_CONFLICT");
+      const reconciled = yield* ui.commit(recoveryStop);
+      assert.deepEqual(yield* ui.commit(recoveryStop), reconciled);
+      assert.equal(reconciled.version, stopped.version + 1);
+      assert.equal(reconciled.generation, stopped.generation);
+      assert.deepEqual(reconciled.intentIds, []);
+      assert.equal((yield* ui.readMission(target)).mission.status, "STOPPED");
+      assert.isFalse((yield* ui.readMission(target)).authority!.startPlan.ownsExecution);
       yield* roleStore.planThread(
         other,
         secondLead.actorId,

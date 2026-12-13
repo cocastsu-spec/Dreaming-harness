@@ -56,6 +56,7 @@ import {
 } from "./SlpRoleAuthority.ts";
 import { makeSlpWorkspaceProjection } from "./SlpWorkspaceProjection.ts";
 import { makeSlpMissionReviewStore } from "./SlpMissionReviewStore.ts";
+import { finishSlpMissionDrain, readSlpStopRecovery } from "./SlpMissionDrain.ts";
 import type { SlpResourceReservations } from "./SlpResourceReservations.ts";
 import type { SlpRuntimeBindings } from "./SlpRuntimeBindings.ts";
 
@@ -667,8 +668,9 @@ export function makeSlpCommandUow(
             const intentIds: Array<string> = [];
             let cancelled: readonly { intentId: string }[] = [];
             const version = (mission?.version ?? 0) + 1;
+            const recoveryStop = r1 && action === "slp.mission.stop" && mission?.status === "STOPPING";
             const fencesMission =
-              action === "slp.mission.stop" || action === "slp.mission.complete";
+              (action === "slp.mission.stop" && !recoveryStop) || action === "slp.mission.complete";
             const generation = (mission?.generation ?? 0) + (fencesMission ? 1 : 0);
 
             if (action === "slp.mission.create") {
@@ -705,7 +707,7 @@ export function makeSlpCommandUow(
                 return yield* fail("VERSION_CONFLICT");
               if (
                 (mission.status === "STOPPED" || mission.status === "STOPPING") &&
-                action !== "slp.mission.resume"
+                action !== "slp.mission.resume" && !recoveryStop
               ) {
                 return yield* fail("STALE_GENERATION");
               }
@@ -718,7 +720,24 @@ export function makeSlpCommandUow(
                   return yield* fail("STALE_EVIDENCE");
               }
               let status: MissionRow["status"] = mission.status;
-              if (Schema.is(SlpRoleCommand)(decoded)) {
+              if (recoveryStop) {
+                if (actor.role !== "Human" || taskId !== null || attemptId !== null)
+                  return yield* fail("SCOPE_DENIED");
+                const scoped = { ...target, version: mission.version };
+                const fence = yield* readSlpStopRecovery(sql, scoped);
+                const recovery = extensions ? (yield* extensions.read(scoped, actor)).recovery : undefined;
+                if (!fence || !(recovery === undefined ? fence : recovery)?.allowedActions.includes("stop"))
+                  return yield* fail("STALE_EVIDENCE");
+                // The original fence still owns these interrupts. Retry inspection without issuing a new start.
+                const uncertain = yield* sql<{ intentId: string }>`SELECT intent_id AS intentId FROM slp_dispatch_intents
+                  WHERE project_id=${projectId} AND mission_id=${missionId} AND state='UNCERTAIN'
+                    AND (generation=${generation - 1} OR (generation=${generation} AND action='stop'))`;
+                for (const item of uncertain) yield* intents.requestReconciliation(item.intentId);
+                cancelled = yield* sql<{ intentId: string }>`SELECT intent_id AS intentId FROM slp_dispatch_intents
+                  WHERE project_id=${projectId} AND mission_id=${missionId}
+                    AND ((generation=${generation - 1} AND action='start' AND state='CANCELLED')
+                      OR (generation=${generation} AND action='stop' AND state='ACCEPTED'))`;
+              } else if (Schema.is(SlpRoleCommand)(decoded)) {
                 if (
                   decoded.action === "slp.message.send" &&
                   decoded.payload.recipientId !== mission.stableOwnerId
@@ -976,11 +995,18 @@ export function makeSlpCommandUow(
                     projectId, missionId, generation, assignmentId,
                   ))) return yield* fail("TRANSACTION_SCOPE");
                 } else {
-                  yield* intents.cancelPrepared(projectId, missionId, target.generation);
+                  cancelled = yield* intents.cancelPrepared(projectId, missionId, target.generation);
                   yield* bindings.revoke(projectId, missionId, target.generation);
                   if (!(yield* reservations.fenceMissionInTransaction(
                     projectId, missionId, target.generation,
                   ))) return yield* fail("TRANSACTION_SCOPE");
+                  if (action === "slp.mission.stop")
+                    yield* sql`UPDATE slp_tasks AS t SET status='STOPPED'
+                      WHERE t.project_id=${projectId} AND t.mission_id=${missionId}
+                        AND t.status NOT IN ('STOPPED','ACCEPTED') AND EXISTS (
+                          SELECT 1 FROM slp_assignments a WHERE a.project_id=t.project_id
+                            AND a.mission_id=t.mission_id AND a.task_id=t.task_id
+                            AND a.attempt_id=t.current_attempt_id AND a.generation=${target.generation} AND a.active=1)`;
                   yield* sql`
                     UPDATE slp_assignments SET active = 0
                     WHERE project_id = ${projectId} AND mission_id = ${missionId}
@@ -1013,7 +1039,9 @@ export function makeSlpCommandUow(
                   );
                   intentIds.push(intentId);
                 }
-                if (fencesMission) {
+                if (fencesMission && r1) {
+                  status = "STOPPING";
+                } else if (fencesMission) {
                   const [pending] = yield* sql`
                     SELECT 1 FROM slp_dispatch_intents
                     WHERE project_id = ${projectId} AND mission_id = ${missionId}
@@ -1077,8 +1105,8 @@ export function makeSlpCommandUow(
             UPDATE slp_missions SET version = ${version}, generation = ${generation}, status = ${status}
             WHERE project_id = ${projectId} AND mission_id = ${missionId}
           `;
-              if (r1 && fencesMission && status === "STOPPED")
-                yield* roles.releaseExecution(target, generation);
+              if (r1 && (fencesMission || recoveryStop))
+                yield* finishSlpMissionDrain(sql, { projectId, missionId, generation }, true);
             }
 
             const [event] = yield* sql<{ readonly sequence: number }>`
@@ -1223,6 +1251,9 @@ export function makeSlpCommandUow(
               )
             : {};
           const canReadRecovery = actor.role === "Human" && target.taskId === null;
+          const availableRecovery = canReadRecovery && recovery === undefined && view.mission.status === "STOPPING"
+            ? yield* readSlpStopRecovery(sql, view.mission)
+            : recovery;
           const incidents = [
             ...(communication.incidents ?? []),
             ...(yield* roles.blockedReviews(target, target.taskId)),
@@ -1244,7 +1275,7 @@ export function makeSlpCommandUow(
             ...visible,
             runtime,
             ...(integrationResult ? { integrationResult } : {}),
-            ...(canReadRecovery && recovery !== undefined ? { recovery } : {}),
+            ...(canReadRecovery && availableRecovery !== undefined ? { recovery: availableRecovery } : {}),
           };
         }),
       )
