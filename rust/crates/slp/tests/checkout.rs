@@ -293,3 +293,6 @@ fn detached_review_is_explicit_and_content_filter_configuration_is_refused() {
         Some(ReadError::Unsupported)
     );
 }
+
+#[path = "checkout/custody.rs"]
+mod custody;
