@@ -542,6 +542,10 @@ fn in_process_binding_rechecks_live_identity_and_fences_ambiguous_writes() {
     assert_eq!(clients.handoff(turn, &mut session, &p, 3), Err(Unknown));
     assert_eq!(clients.readiness(Provider::Codex), Readiness::Disconnected);
     let written = bytes.load(Relaxed);
+    assert_eq!(
+        clients.preflight("codex", &p.binding.instance_id, &p.model, Some(&approved())),
+        TransportCheck::Uncertain
+    );
     let (mut session, turn) = start();
     assert_eq!(clients.handoff(turn, &mut session, &p, 3), Err(Denied));
     assert_eq!(bytes.load(Relaxed), written);
@@ -691,4 +695,189 @@ fn windows_codex_cached_pwsh_matches_only_exact_review_and_staging_display() {
         shell,
         &expected.replace("qa", "other")
     ));
+}
+
+#[test]
+fn selected_transport_requires_current_exact_connection_not_a_path_hint() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        Arc,
+    };
+    use TransportCheck as T;
+    for (runtime, provider) in [("codex", Provider::Codex), ("claude", Provider::Claude)] {
+        let mut clients = NativeClients::default();
+        let (p, _) = selection(provider);
+        let binding = &p.binding;
+        let model = &p.model;
+        let instance = &binding.instance_id;
+        let path = std::env::current_exe().unwrap();
+        let approved = Connection {
+            binding,
+            model,
+            executable: &path,
+        };
+        let connected = Arc::new(AtomicBool::new(true));
+        let bytes = Arc::new(AtomicUsize::new(0));
+        assert!(matches!(
+            clients.preflight(runtime, instance, model, None),
+            T::NotApproved | T::NotDetected
+        ));
+        assert_eq!(
+            clients.preflight(runtime, instance, model, Some(&approved)),
+            T::Disconnected
+        );
+        clients
+            .attach(
+                Connection { ..approved },
+                Box::new(SyntheticTransport {
+                    executable: path.clone(),
+                    binding: binding.clone(),
+                    model: model.clone(),
+                    connected: connected.clone(),
+                    bytes: bytes.clone(),
+                    fail_flush: false,
+                }),
+            )
+            .unwrap();
+        let check = |conn: &Connection<'_>| clients.preflight(runtime, instance, model, Some(conn));
+        assert!(check(&approved).ready());
+        assert_eq!(check(&approved).code(), "ready");
+        assert_eq!(
+            clients.preflight(runtime, instance, model, None),
+            T::NotApproved
+        );
+        assert_eq!(
+            clients.preflight("planning", instance, model, Some(&approved)),
+            T::UnsupportedRuntime
+        );
+        assert_eq!(
+            clients.preflight(runtime, "other", model, Some(&approved)),
+            T::BindingMismatch
+        );
+        assert_eq!(
+            clients.preflight(runtime, instance, "other", Some(&approved)),
+            T::BindingMismatch
+        );
+        for invalid in ["unavailable", "default", "-option", "", " spaced"] {
+            assert_eq!(
+                clients.preflight(runtime, instance, invalid, Some(&approved)),
+                T::InvalidSelection
+            );
+        }
+        for changed in [
+            Binding {
+                thread_id: binding.thread_id.replace("%3A", ":"),
+                ..binding.clone()
+            },
+            Binding {
+                session_id: "00000000-0000-0000-0000-000000000000".into(),
+                ..binding.clone()
+            },
+            Binding {
+                provider: if provider == Provider::Codex {
+                    Provider::Claude
+                } else {
+                    Provider::Codex
+                },
+                ..binding.clone()
+            },
+        ] {
+            assert!(!check(&Connection {
+                binding: &changed,
+                ..approved
+            })
+            .ready());
+        }
+        assert_eq!(
+            check(&Connection {
+                model: "replacement",
+                ..approved
+            }),
+            T::BindingMismatch
+        );
+        let mut alias = path.as_os_str().to_owned();
+        alias.push(std::path::MAIN_SEPARATOR_STR);
+        let alias = std::path::PathBuf::from(alias);
+        assert_eq!(
+            check(&Connection {
+                executable: &alias,
+                ..approved
+            }),
+            T::BindingMismatch
+        );
+        connected.store(false, Relaxed);
+        assert_eq!(check(&approved), T::Disconnected);
+        clients.detach(binding);
+        assert_eq!(
+            clients.preflight(runtime, instance, model, Some(&approved)),
+            T::Disconnected
+        );
+        assert_eq!(bytes.load(Relaxed), 0);
+    }
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn replacing_or_removing_pinned_executable_blocks_without_writes() {
+    use std::{
+        fs,
+        io::Write,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+            Arc,
+        },
+    };
+    let mut clients = NativeClients::default();
+    let (p, data) = selection(Provider::Codex);
+    let path = std::env::temp_dir().join(format!(
+        "dreaming-transport-test-{}.exe",
+        std::process::id()
+    ));
+    // Synthetic metadata only. Open exclusively; never execute a fixture.
+    let mut file = fs::File::create_new(&path).unwrap();
+    file.write_all(b"fixture").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+    let approved = Connection {
+        binding: &p.binding,
+        model: &p.model,
+        executable: &path,
+    };
+    let bytes = Arc::new(AtomicUsize::new(0));
+    clients
+        .attach(
+            Connection { ..approved },
+            Box::new(SyntheticTransport {
+                executable: path.clone(),
+                binding: p.binding.clone(),
+                model: p.model.clone(),
+                connected: Arc::new(AtomicBool::new(true)),
+                bytes: bytes.clone(),
+                fail_flush: false,
+            }),
+        )
+        .unwrap();
+    let check = |clients: &NativeClients| {
+        clients.preflight("codex", &p.binding.instance_id, &p.model, Some(&approved))
+    };
+    assert_eq!(check(&clients), TransportCheck::Ready);
+    file.write_all(b" changed").unwrap();
+    drop(file);
+    assert_eq!(check(&clients), TransportCheck::ExecutableUnavailable);
+    let (mut session, turn) = prepare(
+        &p,
+        "lead.plan",
+        &data,
+        &scope(&p, "lead"),
+        &data["manifest"],
+    )
+    .unwrap();
+    assert_eq!(clients.handoff(turn, &mut session, &p, 3), Err(Denied));
+    fs::remove_file(path.as_path()).unwrap();
+    assert_eq!(check(&clients), TransportCheck::ExecutableUnavailable);
+    assert_eq!(bytes.load(Relaxed), 0);
 }
