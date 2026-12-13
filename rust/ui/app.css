@@ -618,3 +618,19 @@ dialog input {
   flex-shrink: 0;
   white-space: nowrap;
 }
+
+.review-log {
+  margin: 10px 0;
+}
+.review-log > summary {
+  font-size: 13px;
+  font-weight: 600;
+}
+.review-log article {
+  padding-left: 14px;
+  border-left: 2px solid var(--line);
+}
+.finding {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

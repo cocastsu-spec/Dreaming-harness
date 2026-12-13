@@ -51,6 +51,45 @@ fn profile_select(s: &Session, w: &Workspace) -> Html {
         }
     }
 }
+fn reviews(label: &str, rows: &[dreaming_ui_contract::ReviewRow]) -> Html {
+    html! {
+        @if !rows.is_empty() {
+            details.review-log {
+                summary { (label) " · " (rows.len()) }
+                @for row in rows {
+                    article {
+                        div.title { strong { "Round " (row.round) " · " (row.reviewer) }
+                           (status(&row.decision))
+                        }
+                        p.meta { "Attempt " code { (row.attempt_id) } }
+                        p { "Commit " code { (row.commit) } }
+                        p.meta { "Artifact " code { (row.digest) } }
+                        @if let Some(reason)=&row.reason {
+                            p.warning {
+                                @match reason.as_str(){
+                                    "quota"=>{"Quota interrupted the review. No verdict."}
+                                    "ended_without_verdict"=>{"The review ended without a verdict."}
+                                    _=>{(reason)}
+                                }
+                            }
+                        }
+                        @if let Some(finding)=&row.finding {
+                            p.finding { (finding) }
+                        }
+                        @if !row.receipt_digests.is_empty(){
+                            details {
+                                summary { "Receipts · " (row.receipt_digests.len()) }
+                                @for receipt in &row.receipt_digests { p { code { (receipt) } } }
+                            }
+                        }
+                        @if row.accepted && row.decision=="pass" && row.reason.is_none() && row.finding.is_none() {strong { "Lead accepted" }}
+                        @else if row.decision=="pass"{small { "Reviewer passed · no Lead acceptance confirmed" }}
+                    }
+                }
+            }
+        }
+    }
+}
 fn track(s: &Session) -> Html {
     html! {
         @if let Some(m) = s.mission() {
@@ -61,6 +100,7 @@ fn track(s: &Session) -> Html {
                 p { "Mission " code { (m.id) } }
                 p { "Lead " code { (m.lead) } }
             }
+            (reviews("Staging reviews",&m.reviews))
             @if m.tasks.is_empty() {
                 div.empty {
                     @if m.status=="stopped" { p { "Stopped before any tasks were created." } }
@@ -75,6 +115,7 @@ fn track(s: &Session) -> Html {
                         @if let Some(path) = &task.worktree { code { (path) } }
                         @if let Some(sha) = &task.candidate { p { "Candidate " code { (sha) } } }
                         @if let Some(n) = task.review_rounds { small { "Review " (n) " / 6" } }
+                        (reviews("Task reviews",&task.reviews))
                     }
                 }
             }
