@@ -134,6 +134,70 @@ def profiles(page):
     expect(modal.locator("[data-field=resource]")).to_have_count(0)
     page.keyboard.press("Escape")
     expect(modal).to_have_count(0)
+    expect(row.get_by_text("Edit", exact=True)).to_be_focused()
+
+
+def unobscured(target):
+    assert target.evaluate("""(el) => {
+      const b = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+      return hit !== null && el.contains(hit);
+    }"""), "Target center covered by an overlay"
+
+
+def keyboard(page, args, objective):
+    # Add a second real persisted mission. Never mutate a test snapshot in JS.
+    page.locator('header [data-action="supervisor"]').click()
+    page.keyboard.press("Alt+n")
+    # At wide widths the inspector stays docked beside the composer.
+    expect(page.locator("#inspector")).to_be_visible()
+    unobscured(page.locator("#objective"))
+    second = "Compare interfaces · thứ hai"
+    page.locator("#objective").fill(second)
+    page.keyboard.press("Control+Enter")
+    expect(page.locator("main .objective")).to_have_text(second)
+    page.locator('button[data-action="stop"]').click()
+    expect(page.locator("main .status").first).to_have_text("stopped")
+    page.keyboard.press("Control+k")
+    search = page.locator("#search")
+    result = page.locator('#matches [aria-selected="true"]')
+    expect(search).to_be_focused()
+    options = page.get_by_role("option")
+    expect(options).to_have_count(2)
+    expect(result).to_have_text(options.nth(0).text_content())
+    page.keyboard.press("ArrowUp")
+    expect(result).to_have_text(options.nth(1).text_content())
+    expect(search).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    expect(result).to_have_text(options.nth(0).text_content())
+    search.fill("no such objective")
+    expect(result).to_have_count(0)
+    expect(page.locator("#no-matches")).to_be_visible()
+    page.keyboard.press("Enter")
+    expect(search).to_be_focused()
+    search.fill(" DỰ ÁN ")
+    expect(result).to_have_text(objective)
+    page.keyboard.press("ArrowUp")
+    expect(result).to_have_text(objective)
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert page.locator("#mission-search").evaluate("(e) => e.scrollWidth <= e.clientWidth")
+    page.screenshot(path=args.out / "search-narrow.png")
+    page.keyboard.press("Enter")
+    expect(page.locator("#mission-search")).to_have_count(0)
+    expect(page.locator("main .objective")).to_have_text(objective)
+    expect(page.locator("#feed")).to_be_focused()
+    expect(page.locator("#inspector")).to_have_count(0)
+    unobscured(page.locator("main .objective"))
+    page.screenshot(path=args.out / "selected-narrow.png")
+    page.locator('header [data-action="supervisor"]').click()
+    expect(page.locator("#inspector")).to_be_visible()
+    page.keyboard.press("Control+k")
+    page.keyboard.press("Escape")
+    unobscured(page.locator(":focus"))
+    page.keyboard.press("Alt+n")
+    expect(page.locator("#objective")).to_be_focused()
+    expect(page.locator("#inspector")).to_have_count(0)
+    unobscured(page.locator("#objective"))
 
 
 def check(args, browser, root):
@@ -153,10 +217,15 @@ def check(args, browser, root):
             page.emulate_media(color_scheme=theme)
             page.screenshot(path=args.out / f"workspace-{theme}.png")
         page.locator("#objective").fill(objective)
+        if args.keyboard:
+            page.locator("#objective").evaluate("(el) => {window.searchOrigin = el; el.setSelectionRange(2,5)}")
         page.keyboard.press("Control+k")
         expect(page.locator("#search")).to_be_focused()
         page.keyboard.press("Escape")
         expect(page.locator("#objective")).to_have_value(objective)
+        if args.keyboard:
+            expect(page.locator("#objective")).to_be_focused()
+            assert page.locator("#objective").evaluate("(el) => el === window.searchOrigin && el.selectionStart === 2 && el.selectionEnd === 5")
         if args.incremental:
             page.locator("#objective").evaluate("(el) => {window.originalComposer = el; el.setSelectionRange(2,5)}")
         page.locator('nav [data-action="profiles"]').click()
@@ -232,6 +301,7 @@ def check(args, browser, root):
     context.close()
     # New process, new pairing, same data root. No browser cache can reconstruct the mission.
     page = browser.new_page(viewport={"width": 1440, "height": 900}, color_scheme="dark")
+    page.on("pageerror", lambda exc: failures.append(exc.name))
     with service(args, root) as (origin, code):
         connect(page, origin, code)
         expect(page.locator("main .objective")).to_have_text(objective)
@@ -257,6 +327,9 @@ def check(args, browser, root):
             expect(page.locator("aside article")).to_contain_text("Enabled")
             expect(page.locator("#question")).to_have_count(0)
             steps.append("restart restored local advisory attachment without native chat")
+        if args.keyboard:
+            keyboard(page, args, objective)
+            steps.append("modal search preserves selection; two persisted missions, arrow wrap and filtered Enter at narrow width")
     page.context.close()
     assert not failures, failures
     return steps
@@ -266,6 +339,7 @@ def options():
     parser = argparse.ArgumentParser()
     for key in ("server", "dist", "chromium", "out"):
         parser.add_argument("--" + key, type=lambda s: Path(s).resolve(), required=True)
+    parser.add_argument("--keyboard", action="store_true", help="Require keyboard palette and focus return")
     parser.add_argument("--profiles", action="store_true", help="Require authenticated profile editor")
     parser.add_argument("--incremental", action="store_true", help="Require inspector-only DOM updates")
     parser.add_argument("--advisor", action="store_true", help="Require a local Supervisor control surface")

@@ -478,11 +478,29 @@ dialog {
 dialog input {
   margin: 8px 0;
 }
+#mission-search {
+  inset: 10vh auto auto 50%;
+  margin: 0;
+  transform: translateX(-50%);
+  box-shadow: 0 12px 48px #0004;
+}
+#mission-search::backdrop {
+  background: #0006;
+}
 #matches {
+  position: relative;
+  margin-bottom: 8px;
   max-height: 48dvh;
   overflow: auto;
 }
+#matches [aria-selected="true"] {
+  background: var(--current);
+  box-shadow: inset 2px 0 var(--focus);
+}
 #matches button {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
   display: block;
   width: 100%;
 }

@@ -30,7 +30,9 @@ The layout references T3 at `ec6317f6`, specifically
 forward the 256px project rail, 52px toolbar, 736px conversation column,
 compact rows, dark/light neutrals, bottom composer and keyboard search.
 Use Ctrl/Cmd+K for search, Alt+N for a new mission, Ctrl/Cmd+Enter to start
-and Escape to dismiss a flyout. Stop targets the selected mission's own
+and Escape to dismiss a flyout. In mission search, type part of the objective,
+move with ↑ or ↓ and press Enter to open a result. Escape returns focus to the
+previous control. Stop targets the selected mission's own
 generation and revision. Profile selection applies to a new launch only.
 The Rust UI is additive: legacy and remote routes stay in place.
 
@@ -72,7 +74,8 @@ cargo build --locked --release --manifest-path rust/Cargo.toml -p dreaming-serve
 python3 rust/ui/tests/browser.py \
   --server rust/target/release/dreaming-server --dist rust/ui/dist \
   --chromium "$CHROMIUM" --revision "$(git rev-parse HEAD)" \
-  --profile release --out rust/ui/artifacts/local-planning
+  --profile release --out rust/ui/artifacts/local-planning \
+  --advisor --incremental --profiles --keyboard
 ```
 
 The passing cases prove pairing, panel and keyboard navigation, start,

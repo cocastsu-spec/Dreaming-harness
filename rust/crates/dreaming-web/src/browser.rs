@@ -1,4 +1,5 @@
 mod editor_dom;
+mod palette;
 use super::*;
 use std::cell::{Cell, RefCell};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
@@ -40,6 +41,7 @@ fn draw() {
     let question = input_text("question").map(|e| e.value());
     let root = element("app").unwrap_throw();
     SESSION.with_borrow(|s| root.set_inner_html(&s.render()));
+    palette::activate();
     if let Some(el) = element("feed") {
         el.set_scroll_top(scroll);
     }
@@ -214,6 +216,15 @@ fn update_inspector() -> Option<()> {
     Some(())
 }
 
+// Mirrors the overlay breakpoint in app.css. A docked inspector can stay open;
+// an overlay must not steal the selected mission or the new composer's focus.
+fn overlays_main() -> bool {
+    web_sys::window()
+        .and_then(|w| w.inner_width().ok())
+        .and_then(|n| n.as_f64())
+        .is_some_and(|w| w <= 980.0)
+}
+
 fn action(name: &str, id: Option<String>) {
     mark("dreaming:handler");
     let panel_only = SESSION.with_borrow(|s| {
@@ -225,6 +236,7 @@ fn action(name: &str, id: Option<String>) {
     });
     match name {
         "refresh" => return submit(name.into(), None),
+        "palette" => return palette::toggle(),
         "close-editor" => return editor_dom::close(),
         "add-grant" | "add-skill" => {
             let (list, markup) = if name == "add-grant" {
@@ -279,9 +291,11 @@ fn action(name: &str, id: Option<String>) {
                 s.drafting = name == "new";
                 s.menu = false;
                 s.nav = false;
+                if overlays_main() {
+                    s.inspect = false;
+                }
             }
             "nav" => s.nav = !s.nav,
-            "palette" => s.menu = !s.menu,
             "inspect" => {
                 s.inspect = !s.inspect;
                 s.nav = false;
@@ -312,8 +326,8 @@ fn action(name: &str, id: Option<String>) {
         return;
     }
     draw();
-    if name == "palette" {
-        focus("search");
+    if name == "mission" {
+        focus("feed");
     }
     if name == "new" {
         focus("objective");
@@ -389,21 +403,7 @@ pub fn mount() -> Result<(), JsValue> {
             .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
             .filter(|e| e.id() == "search")
         {
-            let filter = input.value().to_lowercase();
-            let mut row = element("matches").and_then(|e| e.first_element_child());
-            while let Some(el) = row {
-                let matches = el
-                    .text_content()
-                    .unwrap_or_default()
-                    .to_lowercase()
-                    .contains(&filter);
-                if matches {
-                    let _ = el.remove_attribute("hidden");
-                } else {
-                    let _ = el.set_attribute("hidden", "");
-                }
-                row = el.next_element_sibling();
-            }
+            palette::filter(&input.value());
         }
     })?;
     on("keydown", |ev| {
@@ -411,6 +411,10 @@ pub fn mount() -> Result<(), JsValue> {
             return;
         };
         if key.is_composing() || key.repeat() || !SESSION.with_borrow(|s| s.paired) {
+            return;
+        }
+        if element("mission-search").is_some() {
+            palette::key(key);
             return;
         }
         if element("profile-editor").is_some() {
