@@ -388,6 +388,7 @@ code {
   white-space: pre-wrap;
 }
 .composer {
+  grid-template-columns: minmax(0, 1fr);
   padding: 10px;
   border-radius: 16px;
   border: 1px solid var(--line);
@@ -407,6 +408,15 @@ code {
 .composer .primary {
   flex: none;
   border-radius: 20px;
+}
+#updates {
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+#updates button {
+  color: var(--focus);
+  text-decoration: underline;
 }
 #busy {
   color: var(--muted);

@@ -406,6 +406,7 @@ pub fn page(s: &Session) -> Html {
                     }
                 }
                 div.dock {
+                    div #updates role="status" aria-live="polite" {}
                     @if let Some(row)=m {
                         div.title {
                             small { "Version " (row.revision) }

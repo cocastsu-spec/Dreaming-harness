@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import queue
+import re
 import shutil
 import subprocess
 import tempfile
@@ -197,7 +198,7 @@ def profiles(page, args):
         expect(page.locator("#lead")).to_have_value("local-planning")
 
 
-def archived_pin(page, args):
+def archived_pin(page, args, failures):
     panel = page.locator("aside")
     pin = page.locator("main .lead-pin")
     expect(pin.locator("summary")).to_contain_text("qa-plan · v1")
@@ -208,8 +209,37 @@ def archived_pin(page, args):
     page.locator('nav [data-action="profiles"]').click()
     row = panel.locator("article").filter(has_text="QA Local Plan")
     row.get_by_text("Archive", exact=True).click()
+    if args.events:
+        observer = page.context.new_page()
+        observer.on("pageerror", lambda exc: failures.append(exc.name))
+        attempts = []
+        observer.on("request", lambda req: attempts.append(req.method)
+                    if urlparse(req.url).path == "/api/v1/events" else None)
+        # Fail only the first handshake in the browser. Do not synthesize a
+        # response or invoke Refresh: native EventSource must retry itself.
+        observer.route("**/api/v1/events", lambda route: route.abort("internetdisconnected"), times=1)
+        observer.goto(page.url, wait_until="domcontentloaded")
+        expect(observer.locator("nav .row")).to_have_count(1)
+        observer.keyboard.press("Alt+n")
+        expect(observer.locator("#lead")).to_contain_text("QA Local Plan")
+        observer.locator("#objective").fill("Draft while disconnected")
+        expect(observer.locator("#updates")).to_have_attribute("data-channel","connecting")
     page.locator('#profile-editor button[type="submit"]').click()
     expect(row).to_have_count(0)
+    if args.events:
+        assert attempts == ["GET"], "Archive must commit while the stream is disconnected"
+        channel = observer.locator("#updates")
+        expect(channel).to_have_attribute("data-channel","connected",timeout=9000)
+        expect(channel).to_have_attribute("data-pending", re.compile("[0-9]+"))
+        expect(observer.locator("#lead")).to_contain_text("QA Local Plan")
+        expect(observer.locator("#objective")).to_be_focused()
+        expect(observer.locator(".composer button.primary")).to_be_disabled()
+        assert attempts == ["GET","GET"]
+        channel.get_by_role("button").click()
+        expect(observer.locator("#lead")).not_to_contain_text("QA Local Plan")
+        expect(observer.locator("#objective")).to_have_value("Draft while disconnected")
+        expect(observer.locator(".composer button.primary")).to_be_enabled()
+        observer.close()
     page.locator('aside [data-action="inspect"]').click()
     pin.locator("summary").click()
     expect(pin).to_contain_text("No longer selectable.")
@@ -356,6 +386,83 @@ def keyboard(page, args, objective):
     return second
 
 
+def watch_changes(context, origin, failures):
+    tab = context.new_page()
+    tab.on("pageerror", lambda exc: failures.append(exc.name))
+    streams, reads, commands = [], [], []
+
+    def count(req):
+        path = urlparse(req.url)
+        if path.path == "/api/v1/events":
+            assert req.url == origin.rstrip("/") + "/api/v1/events"
+            streams.append(req.method)
+        if path.path == "/api/v1/workspace":
+            reads.append(req.method)
+        if path.path == "/api/v1/commands":
+            commands.append(req.method)
+
+    tab.on("request", count)
+    tab.goto(origin, wait_until="domcontentloaded")
+    expect(tab.locator("#updates")).to_have_attribute("data-channel", "connected")
+    expect(tab.locator(".composer button.primary")).to_be_enabled()
+    tab.locator("#objective").fill("Keep this separate draft β")
+    tab.locator("#objective").evaluate("(e) => {window.draft = e; e.setSelectionRange(1,7,'backward')}")
+    assert streams == reads == ["GET"]
+    return tab, streams, reads, commands
+
+
+def live_change(args, state, objective):
+    tab, streams, reads, commands = state
+    status = tab.locator("#updates")
+    expect(status).to_have_attribute("data-pending", re.compile("[0-9]+"))
+    expect(status).to_contain_text("Workspace changed")
+    pending = int(status.get_attribute("data-pending"))
+    draft = tab.locator("#objective")
+    expect(draft).to_be_focused()
+    expect(draft).to_have_value("Keep this separate draft β")
+    expect(tab.locator(".composer button.primary")).to_be_disabled()
+    tab.keyboard.press("Control+Enter")
+    expect(tab.locator("main [role=alert]")).to_contain_text("Refresh the workspace")
+    assert draft.evaluate("""(e) => e===window.draft && e===document.activeElement &&
+        e.selectionStart===1 && e.selectionEnd===7 && e.selectionDirection==='backward'""")
+    expect(tab.locator("nav .row")).to_have_count(0)
+    assert streams == reads == ["GET"] and not commands
+    tab.set_viewport_size({"width":390, "height":844})
+    unobscured(status.get_by_role("button"))
+    assert tab.locator(".composer").evaluate("(form) => form.scrollWidth <= form.clientWidth")
+    assert tab.locator(".composer button.primary").evaluate("(btn) => btn.getBoundingClientRect().right < innerWidth")
+    tab.screenshot(path=args.out / "update-narrow.png")
+    status.get_by_role("button").click()
+    expect(tab.locator(".composer button.primary")).to_be_enabled()
+    expect(draft).to_have_value("Keep this separate draft β")
+    assert draft.evaluate("(e) => e.selectionStart===1 && e.selectionEnd===7 && e.selectionDirection==='backward'")
+    expect(status).to_be_empty()
+    tab.set_viewport_size({"width":1440,"height":900})
+    tab.locator("nav .row").filter(has_text=objective).click()
+    expect(tab.locator("main .status").first).to_have_text("planning")
+    assert reads == ["GET","GET"] and not commands
+    return pending
+
+
+def stop_from_peer(page, state, previous):
+    tab, streams, reads, commands = state
+    status = tab.locator("#updates")
+    expect(status).to_have_attribute("data-pending", re.compile("[0-9]+"))
+    # The attachment changed only the workspace. Stale Stop still targets the exact Mission.
+    tab.wait_for_function("prior => Number(document.querySelector('#updates').dataset.pending) > prior", arg=previous)
+    assert streams == ["GET"] and reads == ["GET","GET"] and not commands
+    stop = tab.locator('button[data-action="stop"]')
+    expect(stop).to_be_enabled()
+    stop.click()
+    expect(tab.locator("main .status").first).to_have_text("stopped")
+    expect(page.locator("#updates")).to_have_attribute("data-pending", re.compile("[0-9]+"))
+    expect(page.locator("main .status").first).to_have_text("planning")
+    page.locator('#updates button').click()
+    expect(page.locator("main .status").first).to_have_text("stopped")
+    assert commands == ["POST"]
+    tab.close()
+
+
 def check(args, browser, root):
     context = browser.new_context(viewport={"width": 1440, "height": 900},
                                   color_scheme="dark", reduced_motion="reduce")
@@ -389,6 +496,9 @@ def check(args, browser, root):
         if args.profiles:
             if args.eligibility:
                 peer_tab = context.new_page()
+                # Hold only this tab's event request so the original HTTP
+                # conflict path is exercised even on a server with live hints.
+                peer_tab.route("**/api/v1/events", lambda route: route.abort("blockedbyclient"))
                 peer_tab.goto(origin, wait_until="domcontentloaded")
                 expect(peer_tab.locator(".composer button.primary")).to_be_enabled()
             profiles(page, args)
@@ -444,11 +554,16 @@ def check(args, browser, root):
             expect(page.locator(".composer button.primary")).to_be_enabled()
             expect(page.locator("#start-info")).to_contain_text("Local planning only")
             steps.append("unbound native Lead blocks Start and keyboard submission; explicit planning Lead enabled")
+        if args.events:
+            watcher = watch_changes(context, origin, failures)
         page.locator("#objective").focus()
         page.keyboard.press("Control+Enter")
         expect(page.locator("main .objective")).to_have_text(objective)
         expect(page.locator("main .status").first).to_have_text("planning")
         page.screenshot(path=args.out / "planning.png")
+        if args.events:
+            first_revision = live_change(args, watcher, objective)
+            steps.append("live revision hint blocks stale Start, preserves focused draft and reverse range; explicit refresh discovers first Mission")
         if args.mission_advisor:
             page.locator('header [data-action="supervisor"]').click()
             assert current_conversation(page, "Enabled") == primary_chat
@@ -462,14 +577,20 @@ def check(args, browser, root):
         page.locator("#search").fill("dự án")
         page.locator("#matches button").click()
         expect(page.locator("main .objective")).to_have_text(objective)
-        page.locator('button[data-action="stop"]').click()
+        if args.events:
+            stop_from_peer(page, watcher, first_revision)
+            steps.append("other tab stops active Mission while workspace hint is pending; explicit readback confirms Stop in original tab")
+        else:
+            page.locator('button[data-action="stop"]').click()
         expect(page.locator("main .status").first).to_have_text("stopped")
         page.reload(wait_until="domcontentloaded")
         expect(page.locator("main .status").first).to_have_text("stopped")
         expect(page.locator('button[data-action="stop"]')).to_have_count(0)
         steps.append("start → planning; select through search; stop → stopped; reload")
         if args.eligibility:
-            archived_digest = archived_pin(page, args)
+            archived_digest = archived_pin(page, args, failures)
+            if args.events:
+                steps.append("browser rejects first SSE handshake; automatic reconnect receives a missed archival; explicit readback preserves unfinished objective")
         page.set_viewport_size({"width": 390, "height": 844})
         page.locator("header .mobile").click()
         expect(page.locator("nav")).to_be_visible()
@@ -544,6 +665,7 @@ def options():
     parser = argparse.ArgumentParser()
     for key in ("server", "dist", "chromium", "out"):
         parser.add_argument("--" + key, type=lambda s: Path(s).resolve(), required=True)
+    parser.add_argument("--events", action="store_true", help="Require live events and draft-safe two-tab readback")
     parser.add_argument("--mission-advisor", action="store_true", help="Require primary + two Mission Supervisor scopes")
     parser.add_argument("--eligibility", action="store_true", help="Require paired eligibility and Lead pins")
     parser.add_argument("--keyboard", action="store_true", help="Require keyboard palette and focus return")
@@ -555,6 +677,8 @@ def options():
     args = parser.parse_args()
     if args.mission_advisor and not (args.profiles and args.advisor and args.keyboard):
         parser.error("--mission-advisor requires --profiles --advisor --keyboard")
+    if args.events and not (args.eligibility and args.mission_advisor):
+        parser.error("--events requires --eligibility --mission-advisor")
     if args.eligibility and not args.profiles:
         parser.error("--eligibility requires --profiles")
     args.out.mkdir(parents=True, exist_ok=False)

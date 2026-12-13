@@ -35,6 +35,9 @@ pub struct Session {
     // A denied or indeterminate revision cannot grant another Start. Keep Stop
     // and drafts available while the owner obtains a current readback.
     pub start_stale: bool,
+    /// A revision hint never grants authority. Only a matching server
+    /// readback may clear it, including when a request races another tab.
+    pub pending_revision: Option<u64>,
 }
 
 // This version knows how to explain only the server's local planning mode.
@@ -108,6 +111,26 @@ impl Session {
         ))
     }
 
+    /// The channel is bound to a single paired workspace. Only accept the
+    /// canonical decimal pair sent by the service; never parse it as JS f64.
+    pub fn hint(&mut self, project: &str, id: &str, data: &str) -> bool {
+        let Some(w) = &self.data else {
+            return false;
+        };
+        if !self.paired || w.project_id != project || id != data || data.len() > 20 {
+            return false;
+        }
+        let Ok(revision) = data.parse::<u64>() else {
+            return false;
+        };
+        if revision.to_string() != data || revision <= self.pending_revision.unwrap_or(w.revision) {
+            return false;
+        }
+        self.pending_revision = Some(revision);
+        self.start_stale = true;
+        true
+    }
+
     pub fn receive(&mut self, snapshot: Workspace) -> bool {
         if self.data.as_ref().is_some_and(|old| {
             old.project_id != snapshot.project_id || old.revision > snapshot.revision
@@ -144,7 +167,8 @@ impl Session {
                     })
                     .map(|p| p.id.clone())
             });
-        self.start_stale = false;
+        self.pending_revision = self.pending_revision.filter(|&rev| rev > snapshot.revision);
+        self.start_stale = self.pending_revision.is_some();
         self.paired = true;
         self.ready = true;
         self.notice = None;
@@ -359,6 +383,53 @@ mod tests {
         assert_eq!((c.generation, c.expected_revision), (Some(4), Some(8)));
         s.data.as_mut().unwrap().capabilities.clear();
         assert!(s.command("r".into(), "stop", "").is_err());
+    }
+
+    #[test]
+    fn revision_hint_is_monotonic_scoped_and_never_a_snapshot() {
+        let mut s = state();
+        for value in [
+            "",
+            "0",
+            "12",
+            "13 ",
+            " 13",
+            "+13",
+            "013",
+            "-1",
+            "13.0",
+            "hello",
+            "18446744073709551616",
+        ] {
+            assert!(!s.hint("p%3A1", value, value));
+        }
+        assert!(!s.hint("p%3A1", "14", "13"));
+        assert!(!s.hint("q", "13", "13"));
+        assert!(s.start_profile().is_ok());
+        let before = s.data.clone().unwrap();
+        assert!(s.hint("p%3A1", "14", "14"));
+        assert!(!s.hint("p%3A1", "14", "14"));
+        assert!(!s.hint("p%3A1", "13", "13"));
+        assert!(s.command("s".into(), "start", "new").is_err());
+        assert_eq!(
+            s.command("r".into(), "stop", "").unwrap().expected_revision,
+            Some(8)
+        );
+        assert_eq!(s.data.as_ref().unwrap(), &before);
+        let mut reply = before;
+        reply.revision = 13;
+        assert!(s.receive(reply.clone()));
+        assert!(s.start_stale);
+        assert_eq!(s.pending_revision, Some(14));
+        reply.revision = 14;
+        assert!(s.receive(reply));
+        assert!(s.start_profile().is_ok());
+        assert_eq!(s.pending_revision, None);
+        let max = u64::MAX.to_string();
+        assert!(s.hint("p%3A1", &max, &max));
+        s.deny_access("refresh", 403);
+        assert!(!s.hint("p%3A1", &max, &max));
+        assert_eq!(s.pending_revision, None);
     }
 
     #[test]
