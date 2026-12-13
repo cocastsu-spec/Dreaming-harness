@@ -30,3 +30,12 @@ The tool never switches an installed app or edits the source. Verify the new
 snapshot independently before using the source app's normal restore process.
 The archive is a compatibility step, not evidence of production cutover,
 automatic conversion of every provider binding, or recovery of dirty worktrees.
+
+WAL-header exports must already be standalone, without journals or sidecars.
+Indexing opens a separate disposable copy in the new private directory.
+Allow space for both that copy and the sealed original. The raw mission status
+and presence of a completion record are distinct. Decision and acceptance
+rows are not consumed review rounds: the latter come from migration 134's
+lineage table and remain unknown for older snapshots. No archived flag can
+prove operating-system processes have stopped or approve new work. Restore
+publishes verified bytes with no overwrite only after checking for sidecars.

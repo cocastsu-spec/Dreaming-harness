@@ -95,3 +95,75 @@ fn refuses_live_names_symlinks_or_sqlite_sidecars() {
     }
     assert!(!archive.exists());
 }
+
+// Exercise the actual T3 DDL (including WAL header) without opening a user's DB.
+fn install(db: &Connection, source: &str, table: &str) {
+    let start = format!("CREATE TABLE {table} (");
+    let (_, tail) = source.split_once(&start).unwrap();
+    let (definition, _) = tail.split_once('\x60').unwrap();
+    db.execute_batch(&format!("{start}{definition}")).unwrap();
+}
+
+#[test]
+fn t3_wal_snapshot_is_sealed_and_completion_is_not_raw_status() {
+    let root = tempdir().unwrap();
+    let src = root.path().join("t3.snapshot.sqlite3");
+    let backup = root.path().join("archive");
+    let db = Connection::open(&src).unwrap();
+    db.execute_batch("PRAGMA journal_mode=wal; PRAGMA foreign_keys=OFF;")
+        .unwrap();
+    let core = include_str!("../../../../apps/server/src/persistence/Migrations/120_SlpCore.ts");
+    let review =
+        include_str!("../../../../apps/server/src/persistence/Migrations/122_SlpMissionReview.ts");
+    let authority =
+        include_str!("../../../../apps/server/src/persistence/Migrations/134_SlpRoleAuthority.ts");
+    for name in ["slp_missions", "slp_tasks"] {
+        install(&db, core, name);
+    }
+    for name in ["slp_mission_review_attempts", "slp_mission_completions"] {
+        install(&db, review, name);
+    }
+    install(&db, authority, "slp_task_lineages");
+    db.execute_batch(
+        "INSERT INTO slp_missions VALUES ('p','m%3A🚀','owner','synthetic','{}',2,0,'RUNNING');
+        INSERT INTO slp_tasks VALUES ('p','m%3A🚀','task','attempt','BLOCKED');
+        INSERT INTO slp_task_lineages VALUES ('lineage','p','m%3A🚀','task',6);
+        INSERT INTO slp_mission_completions VALUES ('p','m%3A🚀','operation','{}','{}');",
+    )
+    .unwrap();
+    drop(db);
+    let raw = fs::read(&src).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&raw));
+    let history = migrate(&src, &backup, &digest, "p", "owner").unwrap();
+    let m = &history.missions[0];
+    assert_eq!(m.raw_status, "RUNNING");
+    assert_eq!(m.completion_recorded, Some(true));
+    assert!(!m.reconciliation_required);
+    assert_eq!(m.tasks[0].consumed_review_rounds, Some(6));
+    assert_eq!(m.tasks[0].review_decisions, Some(0));
+    assert_eq!(fs::read_dir(&backup).unwrap().count(), 3);
+    assert_eq!(fs::read(&src).unwrap(), raw);
+    let out = root.path().join("restored.snapshot.sqlite3");
+    rollback(&backup, &out, &digest).unwrap();
+    assert_eq!(fs::read(out).unwrap(), raw);
+}
+
+#[test]
+fn no_restore_published_beside_any_existing_sidecar() {
+    let root = tempdir().unwrap();
+    let (file, digest) = fixture(root.path(), true);
+    let archive = root.path().join("archive");
+    migrate(&file, &archive, &digest, "p", "owner").unwrap();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("restored.snapshot.sqlite3");
+        let pending = dir
+            .path()
+            .join(format!("restored.snapshot.sqlite3{suffix}"));
+        fs::write(&pending, b"existing").unwrap();
+        assert!(rollback(&archive, &dest, &digest).is_err());
+        assert!(!dest.exists());
+        assert_eq!(fs::read(pending).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}

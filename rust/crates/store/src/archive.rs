@@ -2,7 +2,7 @@
 //! archive is never a runnable mission. No old access grant, handshake or
 //! process is trusted by the new runtime. Keep every original byte for rollback.
 use crate::{required, Error, Result};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -26,7 +26,8 @@ pub struct FrozenMission {
     pub objective: String,
     pub version: u64,
     pub generation: u64,
-    pub status: String,
+    pub raw_status: String,
+    pub completion_recorded: Option<bool>,
     pub reconciliation_required: bool,
     pub tasks: Vec<FrozenTask>,
 }
@@ -38,6 +39,7 @@ pub struct FrozenTask {
     /// Unknown when the export predates the dedicated review table. A
     /// decision is counted from its original row, never from the task state.
     pub review_decisions: Option<u64>,
+    pub consumed_review_rounds: Option<u8>,
     pub accepted_attempts: Option<u64>,
 }
 
@@ -45,11 +47,16 @@ fn standalone(file: &Path) -> Result<()> {
     if !file.symlink_metadata()?.is_file() {
         return Err(Error::Invalid);
     }
+    no_sidecars(file)
+}
+fn no_sidecars(file: &Path) -> Result<()> {
     for ext in ["-wal", "-shm", "-journal"] {
         let mut sidecar = OsString::from(file);
         sidecar.push(ext);
-        if PathBuf::from(sidecar).try_exists()? {
-            return Err(Error::Invalid);
+        match PathBuf::from(sidecar).symlink_metadata() {
+            Ok(_) => return Err(Error::Invalid),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(())
@@ -87,7 +94,9 @@ fn index(file: &Path, digest: &str, project: &str, owner: &str) -> Result<Histor
         return Err(Error::Invalid);
     }
     let reviews = table(&db, "slp_mission_review_attempts")?;
-    let mut stmt=db.prepare("SELECT mission_id,objective,version,generation,status FROM main.slp_missions WHERE project_id=?1 AND stable_owner_id=?2 ORDER BY mission_id")?;
+    let lineages = table(&db, "slp_task_lineages")?;
+    let completions = table(&db, "slp_mission_completions")?;
+    let mut stmt=db.prepare("SELECT mission_id,objective,version,generation,status FROM main.slp_missions WHERE project_id COLLATE BINARY=?1 AND stable_owner_id COLLATE BINARY=?2 ORDER BY mission_id")?;
     let items = stmt.query_map([project, owner], |r| {
         let status: String = r.get(4)?;
         Ok(FrozenMission {
@@ -96,20 +105,29 @@ fn index(file: &Path, digest: &str, project: &str, owner: &str) -> Result<Histor
             version: r.get(2)?,
             generation: r.get(3)?,
             reconciliation_required: !matches!(status.as_str(), "DRAFT" | "STOPPED"),
-            status,
+            raw_status: status,
+            completion_recorded: None,
             tasks: vec![],
         })
     })?;
     let mut missions = Vec::new();
     for item in items {
         let mut mission = item?;
-        let mut ts=db.prepare("SELECT task_id,current_attempt_id,status FROM main.slp_tasks WHERE project_id=?1 AND mission_id=?2 ORDER BY task_id")?;
+        if completions {
+            let completed:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.slp_mission_completions WHERE project_id COLLATE BINARY=?1 AND mission_id COLLATE BINARY=?2)",[project,&mission.id],|row|row.get(0))?;
+            mission.completion_recorded = Some(completed);
+            if completed {
+                mission.reconciliation_required = false;
+            }
+        }
+        let mut ts=db.prepare("SELECT task_id,current_attempt_id,status FROM main.slp_tasks WHERE project_id COLLATE BINARY=?1 AND mission_id COLLATE BINARY=?2 ORDER BY task_id")?;
         let tasks = ts.query_map([project, &mission.id], |r| {
             Ok(FrozenTask {
                 id: r.get(0)?,
                 attempt_id: r.get(1)?,
                 status: r.get(2)?,
                 review_decisions: None,
+                consumed_review_rounds: None,
                 accepted_attempts: None,
             })
         })?;
@@ -117,10 +135,18 @@ fn index(file: &Path, digest: &str, project: &str, owner: &str) -> Result<Histor
             let mut task = task?;
             if reviews {
                 let (decisions,accepted)=db.query_row(
-                    "SELECT count(review_decision_json),count(acceptance_json) FROM main.slp_mission_review_attempts WHERE project_id=?1 AND mission_id=?2 AND task_id=?3",
+                    "SELECT count(review_decision_json),count(acceptance_json) FROM main.slp_mission_review_attempts WHERE project_id COLLATE BINARY=?1 AND mission_id COLLATE BINARY=?2 AND task_id COLLATE BINARY=?3",
                     [project,&mission.id,&task.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
                 task.review_decisions = Some(decisions);
                 task.accepted_attempts = Some(accepted);
+            }
+            if lineages {
+                task.consumed_review_rounds=db.query_row(
+                    "SELECT review_rounds FROM main.slp_task_lineages WHERE project_id COLLATE BINARY=?1 AND mission_id COLLATE BINARY=?2 AND task_id COLLATE BINARY=?3",
+                    [project,&mission.id,&task.id],|r|r.get(0)).optional()?;
+                if task.consumed_review_rounds.is_some_and(|n| n > 6) {
+                    return Err(Error::Invalid);
+                }
             }
             mission.tasks.push(task);
         }
@@ -184,7 +210,13 @@ pub fn migrate(
     dir.create(target)?;
     let backup = target.join("original.sqlite3");
     copy_verified(source, &backup, digest)?;
-    let history = index(&backup, digest, project, owner)?;
+    // WAL-header databases may create sidecars even with READ_ONLY. Give
+    // SQLite a private disposable copy; never open the sealed backup itself.
+    let scratch = tempfile::tempdir_in(target)?;
+    let working = scratch.path().join("index.sqlite3");
+    copy_verified(&backup, &working, digest)?;
+    let history = index(&working, digest, project, owner)?;
+    scratch.close()?;
     verify(&backup, digest)?;
     let mut out = File::create_new(target.join("history.v1.json"))?;
     serde_json::to_writer_pretty(&out, &history)?;
@@ -203,5 +235,23 @@ pub fn rollback(archive: &Path, destination: &Path, digest: &str) -> Result<()> 
     {
         return Err(Error::Invalid);
     }
-    copy_verified(&archive.join("original.sqlite3"), destination, digest)
+    // Publish only once the exact bytes have passed all checks. Preserve
+    // abandoned journals and dangling links just as conservatively as a DB.
+    no_sidecars(destination)?;
+    let source = archive.join("original.sqlite3");
+    verify(&source, digest)?;
+    let dir = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::copy(&mut File::open(&source)?, temporary.as_file_mut())?;
+    temporary.as_file_mut().sync_all()?;
+    verify(temporary.path(), digest)?;
+    verify(&source, digest)?;
+    no_sidecars(destination)?;
+    temporary
+        .persist_noclobber(destination)
+        .map_err(|err| Error::File(err.error))?;
+    Ok(())
 }
