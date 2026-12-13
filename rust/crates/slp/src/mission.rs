@@ -4,7 +4,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
 
 mod admission;
+mod interruption;
 pub use admission::*;
+pub use interruption::*;
 
 pub const MAX_REVIEW_ROUNDS: u8 = 6;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,6 +154,7 @@ pub enum TaskStatus {
     Waiting,
     Handback,
     Reviewing,
+    ReviewPaused,
     RevisionRequired,
     Reviewed,
     Blocked,
@@ -170,6 +173,8 @@ struct Review {
     artifact: Artifact,
     reviewer: Binding,
     decision: Option<Verdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interrupted: Option<PausedReview>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
@@ -369,7 +374,8 @@ impl Mission {
                 .as_ref()
                 .and_then(|stage| stage.reviews.last())
                 .is_some_and(|review| {
-                    matches!(review.decision, Some(Verdict::RequestChanges { .. }))
+                    review.interrupted.is_some()
+                        || matches!(review.decision, Some(Verdict::RequestChanges { .. }))
                 })
     }
     pub fn active(&self) -> usize {
@@ -377,6 +383,7 @@ impl Mission {
             .values()
             .filter(|t| matches!(t.status, TaskStatus::Running | TaskStatus::Reviewing))
             .count()
+            + usize::from(self.staging.is_some() && self.pending.contains_key(""))
     }
     /// Pure reducer for trusted, prevalidated domain actions. The public runtime
     /// must call apply_as for operator commands and provider callbacks.
@@ -598,11 +605,14 @@ impl Mission {
                 self.require_lead(actor)?;
                 self.slot()?;
                 let t = self.current(&task)?;
-                t.transition(T::Handback)?;
                 t.matches(&artifact)?;
                 require(
                     t.review_rounds() < MAX_REVIEW_ROUNDS as usize,
                     Error::ReviewLimit,
+                )?;
+                require(
+                    matches!(t.status, T::Handback | T::ReviewPaused),
+                    Error::Conflict,
                 )?;
                 require(t.engineer() != Some(&reviewer), Error::Denied)?;
                 let reviewer = self.bind(reviewer, checkout, manifest)?;
@@ -614,7 +624,9 @@ impl Mission {
                     reviewer,
                     attempt_id: t.attempt_id.clone(),
                     decision: None,
+                    interrupted: None,
                 });
+                t.wait_reason = None;
                 t.status = T::Reviewing;
                 Ok(Some(self.intent(&task, "review.start", payload)))
             }
@@ -738,7 +750,8 @@ impl Mission {
                 require(
                     s.artifact.as_ref() == Some(&artifact)
                         && s.reviews.last().is_none_or(|r| {
-                            matches!(r.decision, Some(Verdict::RequestChanges { .. }))
+                            r.interrupted.is_some()
+                                || matches!(r.decision, Some(Verdict::RequestChanges { .. }))
                         }),
                     Error::Conflict,
                 )?;
@@ -752,6 +765,7 @@ impl Mission {
                     reviewer,
                     attempt_id,
                     decision: None,
+                    interrupted: None,
                 });
                 Ok(Some(self.intent("", "integration.review", payload)))
             }
@@ -762,6 +776,7 @@ impl Mission {
                 require(r.reviewer.actor == actor, Error::Denied)?;
                 require(
                     r.decision.is_none()
+                        && r.interrupted.is_none()
                         && r.artifact == artifact
                         && s.artifact.as_ref() == Some(&artifact),
                     Error::Stale,
@@ -829,7 +844,10 @@ impl Mission {
                 for t in self.tasks.values_mut() {
                     if matches!(
                         t.status,
-                        TaskStatus::Running | TaskStatus::Reviewing | TaskStatus::Waiting
+                        TaskStatus::Running
+                            | TaskStatus::Reviewing
+                            | TaskStatus::Waiting
+                            | TaskStatus::ReviewPaused
                     ) {
                         t.status = TaskStatus::Stopped;
                         t.wait_reason = None;

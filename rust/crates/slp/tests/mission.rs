@@ -747,9 +747,27 @@ fn checked_mission_reverifies_checkout_and_every_staged_task_before_completion()
     let pending = authorized(
         &mut m,
         lead.command(None, reviewer.target(&empty, Some(&candidate))),
+        request.clone(),
+    );
+    let first = &pending[0].id;
+    m.reconcile_review(
+        Principal::Reconciler,
+        m.revision(),
+        ended(Some("x"), first, &sha256(b"quota")),
+    )
+    .unwrap();
+    let pending = authorized(
+        &mut m,
+        lead.command(None, reviewer.target(&empty, Some(&candidate))),
         request,
     );
     let pass = decision(&m, 1, passed(1));
+    refused(
+        &mut m,
+        reviewer.command(Some(first), seen()),
+        pass.clone(),
+        Error::Stale,
+    );
     authorized(&mut m, reviewer.command(Some(&pending[0].id), seen()), pass);
     let accept = Accept {
         task: "x".into(),
@@ -815,12 +833,36 @@ fn checked_mission_reverifies_checkout_and_every_staged_task_before_completion()
     let pending = authorized(
         &mut m,
         lead.command(None, reviewer.target(&inputs, Some(&merged))),
+        review.clone(),
+    );
+    let first = &pending[0].id;
+    m.reconcile_review(
+        Principal::Reconciler,
+        m.revision(),
+        ended(None, first, &sha256(b"integration quota")),
+    )
+    .unwrap();
+    assert_eq!(
+        m.interrupted_integration().unwrap().reason,
+        Interruption::Quota
+    );
+    assert_eq!(m.active(), 0);
+    let pending = authorized(
+        &mut m,
+        lead.command(None, reviewer.target(&inputs, Some(&merged))),
         review,
     );
+    assert_eq!(m.active(), 1);
     let verdict = ReviewIntegration {
         artifact: merged.clone(),
         verdict: passed(2),
     };
+    refused(
+        &mut m,
+        reviewer.command(Some(first), verified()),
+        verdict.clone(),
+        Error::Stale,
+    );
     let review_id = &pending[0].id;
     refused(
         &mut m,
@@ -858,4 +900,197 @@ fn checked_mission_reverifies_checkout_and_every_staged_task_before_completion()
     );
     authorized(&mut m, lead.command(None, verified()), complete);
     assert_eq!(m.status(), Status::Completed);
+}
+
+fn ended<'a>(task: Option<&'a str>, intent: &'a str, receipt: &'a str) -> TerminalReview<'a> {
+    TerminalReview {
+        mission_id: "mission",
+        generation: 1,
+        task,
+        reviewer: "reviewer",
+        intent_id: intent,
+        receipt_digest: receipt,
+        reason: Interruption::Quota,
+    }
+}
+
+#[test]
+fn quota_releases_only_the_terminated_review_and_keeps_its_consumed_round() {
+    let mut m = Mission::new("mission".into(), "objective".into(), LEAD.into(), 1).unwrap();
+    run(&mut m, LEAD, Start { manifest: pin() });
+    run(&mut m, LEAD, plan(vec![task("x", &[]), task("y", &[])]));
+    run(&mut m, LEAD, assign("x", "codex%3A:1", "one"));
+    submit(&mut m, 1);
+    let first = attempt(&m, "x");
+    let assignment = m.task("x").unwrap().assignment_id.clone();
+    let mut previous = String::new();
+    for round in 1..=6 {
+        let intent = run(&mut m, LEAD, review(1, "reviewer"));
+        let id = &intent[0].id;
+        let receipt = sha256(id.as_bytes());
+        let revision = m.revision();
+        let terminal = || ended(Some("x"), id, &receipt);
+        if round > 1 {
+            assert_eq!(
+                m.reconcile_review(
+                    Principal::Reconciler,
+                    revision,
+                    ended(Some("x"), id, &previous)
+                ),
+                Err(Error::Duplicate)
+            );
+        }
+        previous = receipt[7..].to_string();
+        assert_eq!(
+            m.reconcile_review(Principal::Operator, revision, terminal()),
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            m.reconcile_review(
+                Principal::Reconciler,
+                revision,
+                TerminalReview {
+                    reviewer: "other",
+                    ..terminal()
+                }
+            ),
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            m.reconcile_review(
+                Principal::Reconciler,
+                revision,
+                TerminalReview {
+                    intent_id: "other",
+                    ..terminal()
+                }
+            ),
+            Err(Error::Stale)
+        );
+        assert_eq!(m.active(), 1);
+        m.reconcile_review(Principal::Reconciler, revision, terminal())
+            .unwrap();
+        assert_eq!(
+            m.reconcile_review(Principal::Reconciler, revision, terminal()),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            m.reconcile_review(Principal::Reconciler, m.revision(), terminal()),
+            Err(Error::Stale)
+        );
+        m = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+        assert_eq!(m.active(), 0);
+        assert!(!m.pending().contains_key("x"));
+        let t = m.task("x").unwrap();
+        assert_eq!(t.review_rounds(), round);
+        assert_eq!(t.interrupted_review().unwrap().receipt_digest, receipt);
+        assert_eq!(t.assignment_id, assignment);
+        assert_eq!(t.attempt_id, first);
+        assert_eq!(t.engineer(), Some("codex%3A:1"));
+        assert_eq!(t.artifact, Some(artifact(1)));
+        if round < 6 {
+            assert_eq!(t.status, TaskStatus::ReviewPaused);
+        }
+        let pass = decision(&m, 1, passed(1));
+        fail(&mut m, "reviewer", pass, Error::Conflict);
+        if round == 1 {
+            run(&mut m, LEAD, assign("y", "worker", "two"));
+            fail(&mut m, LEAD, review(1, "reviewer"), Error::Capacity);
+            let id = attempt(&m, "y");
+            run(
+                &mut m,
+                "worker",
+                Wait {
+                    task: "y".into(),
+                    attempt_id: id,
+                    reason: "input".into(),
+                },
+            );
+        }
+    }
+    assert_eq!(m.task("x").unwrap().status, TaskStatus::Blocked);
+    fail(&mut m, LEAD, review(1, "reviewer"), Error::ReviewLimit);
+    run(&mut m, LEAD, Resume { task: "y".into() });
+    assert_eq!(m.active(), 1);
+}
+
+#[test]
+fn exhausted_staging_without_verdict_does_not_complete_or_schedule_repair() {
+    let mut m = single();
+    submit(&mut m, 1);
+    run(&mut m, LEAD, review(1, "reviewer"));
+    let pass = decision(&m, 1, passed(1));
+    run(&mut m, "reviewer", pass);
+    run(
+        &mut m,
+        LEAD,
+        Accept {
+            task: "x".into(),
+            artifact: artifact(1),
+        },
+    );
+    run(
+        &mut m,
+        LEAD,
+        Stage {
+            writer: "writer".into(),
+            worktree: "stage".into(),
+            manifest: pin(),
+        },
+    );
+    run(
+        &mut m,
+        "writer",
+        Staged {
+            inputs: BTreeMap::from([("x".into(), artifact(1))]),
+            artifact: artifact(2),
+        },
+    );
+    let request = RequestIntegrationReview {
+        reviewer: "reviewer".into(),
+        checkout: "qa".into(),
+        manifest: pin(),
+        artifact: artifact(2),
+    };
+    for n in 1..=6 {
+        let review = run(&mut m, LEAD, request.clone());
+        let id = &review[0].id;
+        let receipt = sha256(id.as_bytes());
+        m.reconcile_review(
+            Principal::Reconciler,
+            m.revision(),
+            TerminalReview {
+                reason: Interruption::EndedWithoutVerdict,
+                ..ended(None, id, &receipt)
+            },
+        )
+        .unwrap();
+        assert_eq!(m.integration_rounds(), n);
+        assert!(m.pending().is_empty());
+        assert_eq!(m.active(), 0);
+        fail(
+            &mut m,
+            "reviewer",
+            ReviewIntegration {
+                artifact: artifact(2),
+                verdict: passed(2),
+            },
+            Error::Stale,
+        );
+        fail(
+            &mut m,
+            LEAD,
+            Complete {
+                artifact: artifact(2),
+            },
+            Error::Stale,
+        );
+        m = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+    }
+    assert!(m.integration_blocked());
+    fail(&mut m, LEAD, request, Error::ReviewLimit);
+    assert_eq!(
+        m.interrupted_integration().unwrap().reason,
+        Interruption::EndedWithoutVerdict
+    );
 }
