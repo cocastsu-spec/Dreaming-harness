@@ -10,9 +10,11 @@ use std::collections::{BTreeMap, VecDeque};
 
 mod activity;
 mod dispatch;
+mod runtime;
 
 pub use activity::{Activity, Observation};
 pub use dispatch::{Author, Delivery, Effect, Message, Reply};
+pub use runtime::{Page, PageCursor, Scope, WorkspacePanel};
 
 #[cfg(test)]
 mod tests;
@@ -206,6 +208,13 @@ fn check_grants(grants: &[Grant], ceiling: &[Grant]) -> Result<(), Error> {
 
 impl Chat {
     fn panel(&self) -> Panel {
+        let mut panel = self.header();
+        panel.history = self.history.clone();
+        panel.observations = self.recent.iter().cloned().collect();
+        panel
+    }
+
+    fn header(&self) -> Panel {
         Panel {
             thread_id: self.key.thread_id.clone(),
             conversation_id: self.conversation_id.clone(),
@@ -214,13 +223,13 @@ impl Chat {
             profile: self.profile.clone(),
             grants: self.grants.clone(),
             stall_ms: self.stall_ms,
-            observations: self.recent.iter().cloned().collect(),
+            observations: Vec::new(),
             pending_cancellation: self
                 .history
                 .iter()
                 .filter(|m| m.state == Delivery::Cancelling)
                 .count(),
-            history: self.history.clone(),
+            history: Vec::new(),
         }
     }
 
@@ -275,6 +284,14 @@ impl Registry {
             project_id: ctx.project_id.clone(),
             thread_id: command.thread_id().to_owned(),
         };
+        self.apply(ctx, key.clone(), command)?;
+        self.panel(&key).ok_or(Error::NotAttached)
+    }
+
+    fn apply(&mut self, ctx: &Context, key: ChatKey, command: Command) -> Result<(), Error> {
+        if key.thread_id != command.thread_id() {
+            return Err(Error::Denied);
+        }
         if !valid(&key.owner_id)
             || !valid(&key.project_id)
             || !valid(&key.thread_id)
@@ -338,9 +355,8 @@ impl Registry {
                 {
                     return Err(Error::Conflict);
                 }
-                let panel = chat.panel();
                 self.chats.push(chat);
-                return Ok(panel);
+                return Ok(());
             }
         };
         if let Some((generation, original)) = chat.requests.get(&ctx.request_id) {
@@ -348,7 +364,7 @@ impl Registry {
                 return Err(Error::Conflict);
             }
             check_grants(&chat.grants, &ctx.grant_ceiling)?;
-            return Ok(chat.panel());
+            return Ok(());
         }
         if ctx.generation != chat.generation {
             return Err(Error::StaleGeneration);
@@ -377,17 +393,13 @@ impl Registry {
             Command::Disable { .. } if chat.enabled => {
                 chat.fence()?;
                 chat.enabled = false;
-                chat.grants.retain(|g| permitted(&ctx.grant_ceiling, g));
-                chat.watches.retain(|w| {
-                    chat.grants
-                        .iter()
-                        .any(|g| g.observe && g.target == w.last.target)
-                });
-                chat.recent.retain(|e| {
-                    chat.grants
-                        .iter()
-                        .any(|g| g.observe && g.target == e.target)
-                });
+                let retained = chat
+                    .grants
+                    .iter()
+                    .filter(|g| permitted(&ctx.grant_ceiling, g))
+                    .cloned()
+                    .collect();
+                chat.replace_grants(retained);
             }
             Command::Enable { .. } | Command::Disable { .. } => {
                 check_grants(&chat.grants, &ctx.grant_ceiling)?
@@ -401,11 +413,8 @@ impl Registry {
                 check_grants(grants, &ctx.grant_ceiling)?;
                 if &chat.grants != grants || chat.stall_ms != *stall_ms {
                     chat.fence()?;
-                    chat.grants = grants.clone();
+                    chat.replace_grants(grants.clone());
                     chat.stall_ms = *stall_ms;
-                    let visible = |t: &Target| grants.iter().any(|g| g.observe && &g.target == t);
-                    chat.watches.retain(|w| visible(&w.last.target));
-                    chat.recent.retain(|e| visible(&e.target));
                 }
             }
             Command::Ask { text, .. } => chat.queue(ctx, None, text)?,
@@ -415,6 +424,6 @@ impl Registry {
         }
         chat.requests
             .insert(ctx.request_id.clone(), (ctx.generation, command));
-        Ok(chat.panel())
+        Ok(())
     }
 }
