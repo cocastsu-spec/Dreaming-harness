@@ -181,6 +181,9 @@ fn submit(action: String, body: Option<String>) {
     if BUSY.get() && action != "stop" {
         return;
     }
+    let check_target = (action == "profile.preflight")
+        .then(|| SESSION.with_borrow(|s| s.profile.clone()))
+        .flatten();
     BUSY.set(true);
     let sequence = SEQUENCE.get().wrapping_add(1);
     SEQUENCE.set(sequence);
@@ -194,6 +197,13 @@ fn submit(action: String, body: Option<String>) {
         }
         BUSY.set(false);
         let refreshed = action == "refresh" && reply.is_ok();
+        // An earlier SSE hint may already have disabled and removed the
+        // trigger. Never steal focus back from a draft or a different Lead.
+        let restore_check = check_target.is_some()
+            && reply.is_ok()
+            && document()
+                .active_element()
+                .is_some_and(|el| el.id() == "check-lead" || el.tag_name() == "BODY");
         SESSION.with_borrow_mut(|s| {
             let binding = s.private_binding();
             s.ready = true;
@@ -209,7 +219,7 @@ fn submit(action: String, body: Option<String>) {
                     } else { None };
                     // An explicit refresh may discover the first Mission while
                     // the owner is still composing a different objective.
-                    let editing = action == "refresh" && input_text("objective").is_some_and(|el| !el.value().is_empty());
+                    let editing = matches!(action.as_str(),"refresh"|"profile.preflight") && input_text("objective").is_some_and(|el| !el.value().is_empty());
                     if s.receive(snapshot) {
                         if editing { s.drafting=true; }
                         if let Some(id) = started {
@@ -241,6 +251,13 @@ fn submit(action: String, body: Option<String>) {
             }
         } else if !SESSION.with_borrow(|s| s.start_stale) || !composer_warning() {
             draw();
+        }
+        if restore_check
+            && SESSION.with_borrow(|s| {
+                s.profile == check_target && !s.menu && !s.nav && (!s.inspect || !overlays_main())
+            })
+        {
+            focus("check-lead");
         }
         if refreshed {
             events::sync(true);
@@ -336,14 +353,16 @@ fn action(name: &str, id: Option<String>) {
                 return submit(name.into(), Some(json!({"token":token.trim()}).to_string()));
             }
         }
-        "start" | "stop" | "supervisor.attach" | "supervisor.ask" | "supervisor.disable"
-        | "supervisor.enable" => {
+        "profile.preflight" | "start" | "stop" | "supervisor.attach" | "supervisor.ask"
+        | "supervisor.disable" | "supervisor.enable" => {
             let input = if name == "start" {
                 "objective"
             } else {
                 "question"
             };
-            let text = if name == "supervisor.attach" {
+            let text = if name == "profile.preflight" {
+                None
+            } else if name == "supervisor.attach" {
                 element("adviser")
                     .and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
                     .map(|e| e.value())

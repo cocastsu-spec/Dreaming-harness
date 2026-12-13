@@ -118,7 +118,12 @@ impl Session {
         id: &str,
         mut fields: Value,
     ) -> Result<Command, &'static str> {
-        if !self.allowed(action) || !fields.is_object() {
+        if !matches!(
+            action,
+            "profile.create" | "profile.duplicate" | "profile.edit" | "profile.archive"
+        ) || !self.allowed(action)
+            || !fields.is_object()
+        {
             return Err("This action is unavailable.");
         }
         let w = self.data.as_ref().ok_or("Connect first.")?;
