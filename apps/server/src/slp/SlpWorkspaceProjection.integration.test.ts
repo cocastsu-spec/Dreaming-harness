@@ -38,6 +38,8 @@ import { SqlClient } from "effect/sql/SqlClient";
 import { runMigrations } from "../persistence/Migrations.ts";
 import { layerFromPath, layerMemory } from "../persistence/Sqlite.ts";
 import { makeSlpRoleAuthority } from "./persistence/SlpRoleAuthority.ts";
+import { makeSlpStageProducer } from "./integrations/SlpStageProducer.ts";
+import { checkCorrectedHandback } from "./reviewFlow.testkit.ts";
 import { makeSlpWorkspaceProjection } from "./persistence/SlpWorkspaceProjection.ts";
 import { slpProofDigest } from "./domain/missions/MissionProof.ts";
 import { seedPreR1Mission } from "./preR1Mission.testkit.ts";
@@ -672,7 +674,7 @@ it.live("verifies staging history and atomically completes the Mission", () =>
         acceptedCommit: candidateCommit,
         artifactDigest: stage.digest,
       };
-      yield* sql`UPDATE slp_mission_review_attempts SET handback_json=${JSON.stringify({ commit: candidateCommit, artifact: candidateArtifact, artifactDigest: stage.digest })},
+      yield* sql`UPDATE slp_mission_review_attempts SET handback_json=${JSON.stringify({ commit: candidateCommit, artifact: candidateArtifact, artifactDigest: stage.digest, runInstructions: candidateResult.runInstructions })},
         artifact_patch=${stage.patch},acceptance_json=json_set(acceptance_json,'$.acceptedCommit',${candidateCommit},'$.artifactDigest',${stage.digest}),
         review_decision_json=json_set(review_decision_json,'$.reviewedCommit',${candidateCommit},'$.artifactDigest',${stage.digest})
         WHERE task_id='stage' AND attempt_id='revised'`;
@@ -698,7 +700,7 @@ it.live("verifies staging history and atomically completes the Mission", () =>
         {
           execute: () => Effect.succeed([]),
           read: () => Effect.succeed({}),
-          completionResult: () => Effect.succeed(candidateResult),
+          completionResult: makeSlpStageProducer(sql, gate, () => Effect.succeed(false), intents, bindings).completionResult,
         },
         undefined,
         (candidate) =>
@@ -947,6 +949,14 @@ it.live("verifies staging history and atomically completes the Mission", () =>
     // Each authenticated completion gets an identical pre-completion database and its own actual Git history.
     const baseline = path.join(temp, "accepted.sqlite");
     yield* sql`VACUUM INTO ${baseline}`;
+    for (const terminal of ["completed","interrupted","head-drift"] as const) {
+      const copy = path.join(temp, "corrected-" + terminal + ".sqlite");
+      yield* fs.copyFile(baseline, copy);
+      yield* git(worktree, "reset", "--hard", revisedCommit);
+      yield* checkCorrectedHandback(writer, worktree, revisedCommit, snapshots.get(revisedCommit)!, terminal).pipe(
+        Effect.provide(NodeSqlite.layer({ filename: copy })),
+      );
+    }
     for (const [name, candidate, current, outcome] of [
       ["explicit-merge", committed, committed, "pass"],
       ["fast-forward", one, one, "pass"],

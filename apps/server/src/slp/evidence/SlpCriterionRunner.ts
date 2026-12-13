@@ -58,7 +58,7 @@ function nativeShell(cwd: string, branch: string, argv: readonly string[], head?
   // only reads native command projections. A missing, edited or interrupted command is not a receipt.
   if (process.platform === "win32") {
     const quote = (s: string) => "'" + s.replaceAll("'", "''") + "'";
-    const git = "& (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source";
+    const git = "& (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source";
     const guarded = [
       "$ErrorActionPreference='Stop'", "Set-Location -LiteralPath " + quote(cwd),
       "if ((" + git + " symbolic-ref --short HEAD) -cne " + quote(branch) + ") { exit 125 }",
