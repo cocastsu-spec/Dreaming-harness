@@ -14,9 +14,10 @@ import { makeSlpNativeSendGate } from "./integrations/SlpNativeSendGate.ts";
 import { makeSlpRoleDispatch } from "./integrations/SlpRoleDispatch.ts";
 import { makeSlpCommandUow } from "./persistence/SlpCommandUow.ts";
 import { makeSlpIntentStore } from "./persistence/SlpIntentStore.ts";
+import { makeSlpAccountGrants } from "./persistence/SlpAccountGrants.ts";
 import { makeSlpMissionCommunication } from "./persistence/SlpMissionCommunication.ts";
 import { makeSlpResourceReservations } from "./persistence/SlpResourceReservations.ts";
-import { makeSlpRoleAuthority } from "./persistence/SlpRoleAuthority.ts";
+import { makeSlpRoleAuthority, slpInstructionDigest } from "./persistence/SlpRoleAuthority.ts";
 import { makeSlpRuntimeBindings } from "./persistence/SlpRuntimeBindings.ts";
 import { makeSlpSupervisorRules } from "./persistence/SlpSupervisorRules.ts";
 
@@ -51,6 +52,16 @@ const setup = Effect.gen(function* () {
   yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,default_model_selection_json,scripts_json,created_at,updated_at)
     VALUES(${projectId},'Fixture','/fixture','{"instanceId":"codex","model":"fixture"}','[]','now','now')`;
   const bindings = makeSlpRuntimeBindings(sql);
+  const grants = makeSlpAccountGrants(sql);
+  const policy = {
+    scope: { projectId, environmentId: "env" },
+    revision: 1,
+    orderedIds: ["codex"],
+    excludedIds: [],
+    allowedModels: ["fixture"],
+    maxConcurrent: 2,
+  };
+  assert.isTrue(yield* grants.setPolicy(policy, null));
   const gate = yield* makeSlpNativeSendGate(bindings, () => Effect.succeed(true));
   const intents = makeSlpIntentStore(sql, { serverEpoch: "test-epoch", bindings });
   const reservations = makeSlpResourceReservations(sql, "test-epoch", gate.withMission);
@@ -124,7 +135,8 @@ const setup = Effect.gen(function* () {
           return { state: "RETRYABLE" as const, reason: "ACCOUNT_UNAVAILABLE" };
         }),
       retire: () => Effect.succeed(false),
-      bindPermit: () => Effect.succeed(false),
+      bindPermit: (intent, owner) =>
+        typeof owner === "string" ? bindings.plan(intent, owner) : Effect.succeed(false),
       bindLease: () => Effect.succeed(false),
     },
     Effect.void,
@@ -134,6 +146,9 @@ const setup = Effect.gen(function* () {
     sql,
     gate,
     roles,
+    bindings,
+    intents,
+    grants,
     uow,
     ui,
     actor,
@@ -212,6 +227,263 @@ it.effect(
       assert.equal((yield* Effect.flip(f.ui.commit(stale))).code, "STALE_GENERATION");
       assert.isEmpty(yield* f.sql`PRAGMA foreign_key_check`);
     }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect(
+  "materializes the pinned Lead request once, rolling back the permit if its lease binding fails",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* setup;
+      const actorId = f.actor("Lead");
+      const accountIdentity = slpInstructionDigest("fixture account identity");
+      const selection = {
+        instanceId: "codex",
+        model: "fixture",
+        runtimeMode: "approval-required" as const,
+        interactionMode: "default" as const,
+      };
+      assert.isTrue(
+        yield* f.grants.issue({
+          ...target,
+          environmentId: "env",
+          principal: actorId,
+          grantId: "grant:lead",
+          accountId: "codex",
+          identityRef: accountIdentity,
+          policyRevision: 1,
+          expiresAt: 100_000,
+          driver: "codex",
+          requested: selection,
+          effective: selection,
+        }),
+      );
+      let leaseReady = false;
+      let startPlans = 0;
+      const dispatch = makeSlpRoleDispatch(
+        f.sql,
+        f.intents,
+        f.communication,
+        {
+          environmentId: "env",
+          withMission: f.gate.withMission,
+          reconcile: () => Effect.void,
+          slots: () => Effect.succeed([]),
+          prepare: ({ roleActorId, plannedOperationId, target: logical }) =>
+            Effect.gen(function* () {
+              assert.equal(roleActorId, actorId);
+              assert.equal(plannedOperationId, f.started.operationId);
+              assert.isNull(logical.taskId);
+              assert.isNull(logical.attemptId);
+              assert.isTrue((yield* f.ui.readMission(target)).authority!.startPlan.ownsExecution);
+              startPlans++;
+              return {
+                state: "PREPARED" as const,
+                lease: {
+                  id: "lease:lead",
+                  request: {
+                    accountGrantRef: {
+                      accountId: accountIdentity,
+                      grantId: "grant:lead",
+                      policyRevision: 1,
+                      permissionGeneration: 0,
+                    },
+                    requirements: { profile: "WORKTREE" },
+                  },
+                },
+                manifest: {
+                  baseCommit: "b".repeat(40),
+                  branch: "fixture-lead",
+                  manifestDigest: "manifest:lead",
+                  paths: { workspace: "/fixture/lead" },
+                },
+              };
+            }),
+          retire: () => Effect.succeed(false),
+          // Runtime fixture implements the 135 role-only binding boundary. SLP commits the intent on the actual owner store.
+          bindPermit: (intent, owner) =>
+            Effect.gen(function* () {
+              if (typeof owner === "string" || owner.roleActorId !== actorId || !intent.messageId)
+                return false;
+              yield* f.sql`INSERT INTO slp_runtime_bindings(binding_id,project_id,mission_id,role_actor_id,environment_id,thread_id,
+          generation,grant_revision,account_use_grant_ref,resource_lease_ref)
+          VALUES(${intent.bindingId},${projectId},${target.missionId},${actorId},'env',${intent.threadId},0,1,'grant:lead','lease:lead')`;
+              yield* f.sql`INSERT INTO slp_message_permits(thread_id,message_id,intent_id,binding_id) VALUES(${intent.threadId},${intent.messageId},${intent.intentId},${intent.bindingId})`;
+              return true;
+            }),
+          bindLease: () => Effect.succeed(leaseReady),
+        },
+        Effect.void,
+        { noProgressMs: 100, waitSlotMs: 60, retryMs: 75 },
+      );
+      yield* dispatch.step();
+      assert.isEmpty(
+        yield* f.sql`SELECT binding_id FROM slp_runtime_bindings WHERE role_actor_id=${actorId}`,
+      );
+      assert.isEmpty(yield* f.sql`SELECT * FROM slp_message_permits`);
+      assert.isEmpty(yield* f.sql`SELECT intent_id FROM slp_dispatch_intents`);
+      leaseReady = true;
+      yield* TestClock.setTime(1_075);
+      yield* dispatch.step();
+      const [work] = yield* f.sql<{
+        id: string;
+      }>`SELECT intent_id AS id FROM slp_role_work WHERE operation_id=${f.started.operationId}`;
+      const intent = yield* f.intents.get(work!.id);
+      assert.equal(intent?.action, "start");
+      assert.deepEqual(JSON.parse(intent!.input!.prompt).readTarget, {
+        projectId,
+        missionId: target.missionId,
+        taskId: null,
+      });
+      assert.equal(
+        JSON.parse(intent!.input!.prompt).objective,
+        create(target.missionId).payload.objective,
+      );
+      assert.deepEqual(intent!.input!.launch?.workspace, {
+        type: "existing_worktree",
+        branch: "fixture-lead",
+        worktreePath: "/fixture/lead",
+      });
+      assert.deepEqual(intent!.input!.model, { instanceId: "codex", model: "fixture" });
+      assert.lengthOf(yield* f.sql`SELECT * FROM slp_message_permits`, 1);
+      assert.isEmpty(yield* f.sql`SELECT assignment_id FROM slp_assignments`);
+      yield* dispatch.step();
+      assert.equal(startPlans, 2);
+      assert.lengthOf(yield* f.sql`SELECT intent_id FROM slp_dispatch_intents`, 1);
+      assert.isEmpty(yield* f.sql`PRAGMA foreign_key_check`);
+    }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect("wakes an idle recipient on release and proves the exact dispatched peer message", () =>
+  Effect.gen(function* () {
+    const f = yield* setup;
+    yield* f.dispatch.step();
+    const engineer = f.actor("Engineer");
+    const task = { ...target, taskId: "task:peer", attemptId: "attempt:peer" };
+    const thread = "thread:peer";
+    const credential = {
+      threadId: thread,
+      providerInstanceId: "codex",
+      providerSessionId: "peer:mcp",
+    };
+    // Local projection fixture for an Engineer's existing native assignment; the new peer delivery goes through the producer.
+    yield* f.sql`INSERT INTO slp_tasks VALUES(${projectId},${target.missionId},${task.taskId},${task.attemptId},'ASSIGNED')`;
+    yield* f.sql`INSERT INTO slp_attempts VALUES(${projectId},${target.missionId},${task.taskId},${task.attemptId})`;
+    yield* f.sql`INSERT INTO slp_assignments VALUES('assignment:peer',${projectId},${target.missionId},${task.taskId},${task.attemptId},${engineer},'workspace:peer',0,1)`;
+    yield* f.roles.planThread(
+      task,
+      engineer,
+      f.started.operationId,
+      "assignment:peer",
+      thread,
+      "codex",
+    );
+    const pin = yield* f.roles.instruction(thread);
+    yield* f.roles.bindLaunch(
+      credential,
+      "run:prior",
+      pin!.digest,
+      "codex.turn/start.additionalContext.application",
+    );
+    const plan = {
+      bindingId: "binding:peer",
+      environmentId: "env",
+      grantRevision: 1,
+      accountUseGrantRef: "grant:peer",
+      resourceLeaseRef: "lease:peer",
+      requestedProfileRef: "WORKTREE",
+      effectiveProfileRef: "manifest:peer",
+      workspaceBase: "b".repeat(40),
+    };
+    const packet = JSON.stringify({
+      input: { model: { instanceId: "codex", model: "fixture" } },
+      plan,
+      environmentId: "env",
+    });
+    yield* f.sql`INSERT INTO slp_runtime_bindings(binding_id,project_id,mission_id,assignment_id,environment_id,thread_id,generation,grant_revision,account_use_grant_ref,resource_lease_ref)
+      VALUES(${plan.bindingId},${projectId},${target.missionId},'assignment:peer','env',${thread},0,1,${plan.accountUseGrantRef},${plan.resourceLeaseRef})`;
+    yield* f.sql`INSERT INTO slp_dispatch_intents(intent_id,operation_id,binding_id,project_id,mission_id,generation,action,state,thread_id,command_id,message_id,frozen_json,forward_payload_digest,available_at,native_receipt_ref,native_run_id)
+      VALUES('intent:prior',${f.started.operationId},${plan.bindingId},${projectId},${target.missionId},0,'start','ACCEPTED',${thread},'cmd:prior','msg:prior',${packet},${slpInstructionDigest(packet)},'now','cmd:prior','run:prior')`;
+    yield* f.sql`INSERT INTO slp_message_permits VALUES(${thread},'msg:prior','intent:prior',${plan.bindingId},'ENQUEUED')`;
+    yield* f.sql`INSERT INTO slp_turn_slots VALUES(${projectId},${target.missionId},0,${engineer},${thread},'msg:prior','run:prior','peer:mcp','peer:provider','codex',${plan.bindingId},'ENQUEUED',1000)`;
+    yield* f.sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,active_provider_thread_id,created_at,updated_at,payload_json,provider_instance_id)
+      VALUES(${thread},${projectId},'Peer','codex','approval-required','default','pt:peer','now','now','{}','codex')`;
+    yield* f.sql`INSERT INTO orchestration_v2_projection_provider_threads(provider_thread_id,thread_id,provider,provider_session_id,status,updated_at,payload_json,provider_instance_id)
+      VALUES('pt:peer',${thread},'codex','peer:provider','idle','now','{"nativeThreadRef":{"strength":"strong","nativeId":"native:peer"}}','codex')`;
+    yield* f.sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,provider_thread_id,status,requested_at,completed_at,payload_json)
+      VALUES('run:prior',${thread},1,'codex','codex','pt:peer','completed','now','now','{"userMessageId":"msg:prior"}')`;
+
+    const leadThread = (yield* f.ui.readMission(target)).authority!.actors.find(
+      (a) => a.role === "Lead",
+    )!.threadId!;
+    const leadCredential = {
+      threadId: leadThread,
+      providerInstanceId: "codex",
+      providerSessionId: "lead:mcp",
+    };
+    const leadPin = yield* f.roles.instruction(leadThread);
+    yield* f.roles.bindLaunch(
+      leadCredential,
+      "run:lead",
+      leadPin!.digest,
+      "codex.turn/start.additionalContext.application",
+    );
+    const lead = yield* f.uow.nativeContext(
+      { credential: leadCredential, live: Effect.succeed(true) },
+      target,
+    );
+    const send = f.receipt("native-peer", 1, engineer, "Keep the unsorted input unchanged: 東京.");
+    const receipt = yield* f.uow.commit(send, lead);
+    assert.equal(receipt.actor?.actorId, f.actor("Lead"));
+    assert.deepEqual(yield* f.uow.commit(send, lead), receipt);
+    yield* f.dispatch.step();
+    const queued = () =>
+      f.sql<{
+        id: string | null;
+        due: number;
+      }>`SELECT intent_id AS id,due_at AS due FROM slp_role_work WHERE operation_id=${receipt.operationId}`;
+    assert.isNull((yield* queued())[0]!.id);
+    yield* f.dispatch.onSlotsReleased(target, [{ runId: "run:prior" }]);
+    assert.isAbove((yield* queued())[0]!.due, 1000);
+    yield* f.sql`UPDATE slp_turn_slots SET state='RELEASED' WHERE run_id='run:prior'`;
+    yield* f.dispatch.onSlotsReleased({ ...target, missionId: "foreign" }, [
+      { runId: "run:prior" },
+    ]);
+    assert.isAbove((yield* queued())[0]!.due, 1000);
+    yield* f.dispatch.onSlotsReleased(target, [{ runId: "run:prior" }]);
+    assert.equal((yield* queued())[0]!.due, 1000);
+    yield* f.dispatch.step();
+    const intent = yield* f.intents.get((yield* queued())[0]!.id!);
+    assert.equal(intent?.action, "continue");
+    assert.equal(intent?.threadId, thread);
+    assert.equal(intent?.sourceIntentId, "intent:prior");
+    const prompt = intent!.input!.prompt;
+    assert.equal(JSON.parse(prompt).message.text, "Keep the unsorted input unchanged: 東京.");
+    const msg = intent!.messageId!;
+    assert.isTrue(yield* f.bindings.recordEnqueue(intent!.threadId, msg, "ENQUEUING"));
+    assert.isTrue(yield* f.bindings.recordEnqueue(intent!.threadId, msg, "ENQUEUED"));
+    // Supply only receipt facts from the simulated T3 owner. The scheduler produced the prompt and dispatch identity.
+    const run = "run:delivery";
+    yield* f.sql`UPDATE slp_dispatch_intents SET state='ACCEPTED',native_run_id=${run},native_receipt_ref=command_id WHERE intent_id=${intent!.intentId}`;
+    yield* f.sql`INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,command_type,accepted_at,result_sequence,status)
+      VALUES(${intent!.commandId},'thread',${thread},'message.dispatch','now',2,'accepted')`;
+    yield* f.sql`INSERT INTO slp_turn_slots VALUES(${projectId},${target.missionId},0,${engineer},${thread},${msg},${run},'peer:mcp','peer:provider','codex',${plan.bindingId},'ENQUEUED',1000)`;
+    yield* f.roles.bindLaunch(
+      credential,
+      run,
+      pin!.digest,
+      "codex.turn/start.additionalContext.application",
+    );
+    yield* f.sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,provider_thread_id,status,requested_at,payload_json)
+      VALUES(${run},${thread},2,'codex','codex','pt:peer','running','now',${JSON.stringify({ userMessageId: msg })})`;
+    yield* f.sql`INSERT INTO orchestration_v2_projection_messages(message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+      VALUES(${msg},${thread},${run},'user',0,'now','now','{"text":"unrelated content"}')`;
+    assert.equal((yield* f.ui.readMission(target)).messages![0]!.state, "SENT");
+    yield* f.sql`UPDATE orchestration_v2_projection_messages SET payload_json=${JSON.stringify({ text: prompt })} WHERE message_id=${msg}`;
+    const [delivered] = (yield* f.ui.readMission(target)).messages!;
+    assert.equal(delivered!.state, "DELIVERED");
+    assert.equal(delivered!.deliveryReceipt, intent!.commandId);
+    assert.isEmpty(yield* f.sql`PRAGMA foreign_key_check`);
+  }).pipe(Effect.provide(Sqlite.layerMemory)),
 );
 
 it.effect(
@@ -304,6 +576,38 @@ it.effect(
       json_extract(receipt_json,'$.actor.threadId') AS thread FROM slp_operations WHERE operation_id=${view.incidents![0]!.incidentId}`;
       assert.equal(trigger!.actor, "Adapter");
       assert.isNull(trigger!.thread);
+      // Three historic automatic sends count across worker recreation, including a send with an unknown outcome.
+      const supervisor = f.actor("Supervisor");
+      for (const index of [1, 2, 3]) {
+        const [incident] = yield* f.sql<{
+          id: string;
+        }>`SELECT operation_id AS id FROM slp_supervisor_incidents ORDER BY rowid DESC LIMIT 1`;
+        const binding = "previous-supervisor:" + index;
+        const intent = "previous-start:" + index;
+        const roleThread = "previous-thread:" + index;
+        yield* f.sql`INSERT INTO slp_runtime_bindings(binding_id,project_id,mission_id,role_actor_id,environment_id,thread_id,generation,grant_revision,account_use_grant_ref,resource_lease_ref)
+          VALUES(${binding},${projectId},${target.missionId},${supervisor},'env',${roleThread},0,1,'grant','lease')`;
+        yield* f.sql`INSERT INTO slp_dispatch_intents(intent_id,operation_id,binding_id,project_id,mission_id,generation,action,state,thread_id,command_id,frozen_json,forward_payload_digest,available_at)
+          VALUES(${intent},${incident!.id},${binding},${projectId},${target.missionId},0,'start',${index === 3 ? "UNCERTAIN" : "ACCEPTED"},${roleThread},${"cmd:" + index},'{}',${slpInstructionDigest("{}")},'now')`;
+        yield* f.sql`UPDATE slp_role_work SET intent_id=${intent} WHERE operation_id=${incident!.id}`;
+        yield* f.sql`UPDATE slp_turn_slots SET state='RELEASED' WHERE binding_id='binding:a'`;
+        const run = "run:again:" + index;
+        yield* f.sql`INSERT INTO slp_turn_slots VALUES(${projectId},${target.missionId},0,${engineer},${thread},${"message:" + index},${run},'mcp:a','session:a','codex','binding:a','ENQUEUED',1000)`;
+        yield* f.sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+          VALUES(${run},${thread},${index + 1},'codex','running','1970-01-01T00:00:01Z','{}')`;
+        assert.isTrue(yield* rules.admitOne());
+      }
+      // The first step can service the Lead's due retry, the second services the newly opened fourth incident.
+      yield* f.dispatch.step();
+      yield* f.dispatch.step();
+      const [last] = yield* f.sql<{
+        state: string;
+        id: string | null;
+      }>`SELECT i.state,w.intent_id AS id FROM slp_supervisor_incidents i
+        JOIN slp_role_work w USING(operation_id) ORDER BY i.rowid DESC LIMIT 1`;
+      assert.equal(last!.state, "NEEDS_OPERATOR");
+      assert.isNull(last!.id);
+      assert.isFalse(yield* rules.admitOne());
       assert.isEmpty(yield* f.sql`PRAGMA foreign_key_check`);
     }).pipe(Effect.provide(Sqlite.layerMemory)),
 );

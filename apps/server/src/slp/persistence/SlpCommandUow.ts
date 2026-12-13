@@ -840,6 +840,22 @@ export function makeSlpCommandUow(
                         {
                           objective: mission.objective,
                           scope: mission.scope,
+                          ...(r1
+                            ? {
+                                readTarget: { projectId, missionId, taskId: graphAttempt.taskId },
+                                target: {
+                                  projectId,
+                                  missionId,
+                                  generation,
+                                  taskId: graphAttempt.taskId,
+                                  attemptId: graphAttempt.attemptId,
+                                },
+                                assignmentId: decoded.payload.assignmentId,
+                                engineerId: decoded.payload.engineerId,
+                                nextAction:
+                                  "Pass readTarget to t3_slp_read for the current version, participants and criteria. Use target in messages and handback through t3_slp_commit. End the turn when waiting.",
+                              }
+                            : {}),
                           taskId: graphAttempt.taskId,
                           attemptId: graphAttempt.attemptId,
                           contractVersion: graphAttempt.contractVersion,

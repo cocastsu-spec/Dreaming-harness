@@ -11,9 +11,10 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { SqlClient } from "effect/sql/SqlClient";
+import type { Fragment } from "effect/sql/Statement";
 
 import { workflowAgentIds } from "../../workflows/WorkflowAgentThreads.ts";
-import type { ResourceLease } from "../domain/allocations/ResourceAdmission.ts";
+import type { AccountGrantRef } from "../domain/allocations/ResourceAdmission.ts";
 import {
   makeSlpAccountGrants,
   type AccountLaunchSelection,
@@ -78,7 +79,13 @@ interface RoleRuntime {
     | { state: "RETRYABLE"; reason: string }
     | {
         state: "PREPARED";
-        lease: ResourceLease;
+        lease: {
+          readonly id: string;
+          readonly request: {
+            readonly accountGrantRef?: AccountGrantRef;
+            readonly requirements: { readonly profile: string };
+          };
+        };
         manifest: {
           baseCommit: string;
           branch: string;
@@ -154,7 +161,7 @@ export function makeSlpRoleDispatch(
     JOIN projection_projects project ON project.project_id=w.project_id AND project.deleted_at IS NULL AND project.archived_at IS NULL
     WHERE w.intent_id IS NULL AND w.cancelled=0 AND m.status IN ('DRAFT','RUNNING')
       AND (p.execution_owner=1 OR (w.kind='lead' AND NOT EXISTS(SELECT 1 FROM slp_mission_start_plans WHERE execution_owner=1)))`;
-  const readWork = (condition: ReturnType<typeof sql>) =>
+  const readWork = (condition: Fragment) =>
     sql<RoleWork>`SELECT w.operation_id AS operationId,w.project_id AS projectId,
     w.mission_id AS missionId,w.generation,w.actor_id AS actorId,a.role,w.kind,w.task_id AS taskId,w.attempt_id AS attemptId,
     w.assignment_id AS assignmentId,w.recipient_operation_id AS recipientOperation,a.task_id AS actorTask,a.attempt_id AS actorAttempt,
@@ -189,7 +196,12 @@ export function makeSlpRoleDispatch(
     now: number,
   ) => sql`UPDATE slp_role_work SET cancelled=1,waiting=${reason},
     updated_at=${now} WHERE operation_id=${w.operationId} AND cancelled=0 AND intent_id IS NULL`;
-  const inspect = Effect.fn("SlpRoleDispatch.inspect")(function* (w: RoleWork) {
+  const inspect = Effect.fn("SlpRoleDispatch.inspect")(function* (
+    w: RoleWork,
+  ): Effect.fn.Return<
+    { prompt: string; automatic?: boolean; baseCommit?: string } | undefined,
+    Effect.Error<ReturnType<typeof readWork>>
+  > {
     if (w.taskId !== null) {
       const [current] =
         yield* sql`SELECT 1 FROM slp_tasks WHERE project_id=${w.projectId} AND mission_id=${w.missionId}
@@ -204,6 +216,7 @@ export function makeSlpRoleDispatch(
       taskId: target.taskId,
       attemptId: target.attemptId,
       actorId: w.actorId,
+      readTarget: { projectId: w.projectId, missionId: w.missionId, taskId: target.taskId },
       role: w.role,
       objective: w.objective,
       scope: w.scope,
@@ -231,6 +244,10 @@ export function makeSlpRoleDispatch(
             AND t.task_id=m.task_id AND t.current_attempt_id=m.attempt_id AND t.status<>'STOPPED'))`;
       if (
         !message ||
+        ((w.role === "Supervisor" || w.role === "Reviewer") &&
+          w.actorTask !== null &&
+          message.taskId !== null &&
+          (message.taskId !== w.actorTask || message.attemptId !== w.actorAttempt)) ||
         (w.taskId !== null && (w.actorTask !== w.taskId || w.actorAttempt !== w.attemptId)) ||
         (w.assignmentId !== null && w.assignmentId !== w.actorAssignment) ||
         (w.recipientOperation !== null && w.recipientOperation !== w.actorPlan)
@@ -241,6 +258,7 @@ export function makeSlpRoleDispatch(
           ...base,
           taskId: w.actorTask,
           attemptId: w.actorAttempt,
+          readTarget: { projectId: w.projectId, missionId: w.missionId, taskId: w.actorTask },
           message,
         }),
       };
@@ -377,7 +395,11 @@ export function makeSlpRoleDispatch(
       return yield* Effect.fail("RESOURCE_UNAVAILABLE");
     yield* store.add(intent, new Date(now).toISOString());
     const [changed] =
-      yield* sql`UPDATE slp_role_work SET intent_id=${intent.intentId},waiting=NULL,updated_at=${now}
+      yield* sql`UPDATE slp_role_work SET intent_id=${intent.intentId},waiting=NULL,updated_at=${now},
+        recipient_operation_id=CASE WHEN kind='message' THEN ${w.actorPlan} ELSE recipient_operation_id END,
+        task_id=CASE WHEN kind='message' THEN ${w.actorTask} ELSE task_id END,
+        attempt_id=CASE WHEN kind='message' THEN ${w.actorAttempt} ELSE attempt_id END,
+        assignment_id=CASE WHEN kind='message' THEN ${w.actorAssignment} ELSE assignment_id END
       WHERE operation_id=${w.operationId} AND intent_id IS NULL AND cancelled=0 RETURNING operation_id`;
     if (!changed) return yield* Effect.fail("VERSION_CONFLICT");
     if (w.kind === "supervisor")
@@ -644,6 +666,9 @@ export function makeSlpRoleDispatch(
         }),
       ),
     );
+    const [materialized] = yield* sql`SELECT 1 FROM slp_role_work
+      WHERE operation_id=${row.operationId} AND intent_id IS NOT NULL`;
+    if (materialized) yield* notify;
   });
   const nextClaimableAt = Effect.gen(function* () {
     const [work] = yield* sql<{ due: number | null }>`SELECT MIN(w.due_at) AS due ${candidates}`;
@@ -653,5 +678,23 @@ export function makeSlpRoleDispatch(
       ? Option.some(DateTime.makeUnsafe(due))
       : Option.none<DateTime.Utc>();
   });
-  return { step, nextClaimableAt };
+  // Reconciliation has released these exact runs. A wake never grants a slot or bypasses final admission.
+  const onSlotsReleased = Effect.fn("SlpRoleDispatch.onSlotsReleased")(function* (
+    scope: Scope,
+    released: readonly { readonly runId: string }[],
+  ) {
+    if (released.length === 0) return;
+    const now = yield* Clock.currentTimeMillis;
+    const due = yield* sql`UPDATE slp_role_work AS w SET due_at=${now}
+      WHERE w.project_id=${scope.projectId} AND w.mission_id=${scope.missionId}
+        AND w.intent_id IS NULL AND w.cancelled=0 AND w.due_at>${now}
+        AND w.waiting IN ('WAITING_FOR_RECIPIENT','WAITING_FOR_CAPACITY','SUPERVISOR_WAITING_FOR_CAPACITY','WAITING_FOR_PREVIOUS_ROLE')
+        AND EXISTS(SELECT 1 FROM slp_turn_slots s JOIN slp_missions m USING(project_id,mission_id,generation)
+          WHERE s.project_id=w.project_id AND s.mission_id=w.mission_id AND s.generation=w.generation
+            AND s.state='RELEASED' AND m.status IN ('DRAFT','RUNNING')
+            AND s.run_id IN (SELECT value FROM json_each(${JSON.stringify(released.map((r) => r.runId))})))
+        RETURNING operation_id`;
+    if (due.length > 0) yield* notify;
+  });
+  return { step, nextClaimableAt, onSlotsReleased };
 }

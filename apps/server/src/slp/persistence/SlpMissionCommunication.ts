@@ -210,12 +210,23 @@ export function makeSlpMissionCommunication(sql: SqlClient) {
     actor: SlpAuthenticatedContext,
   ) {
     const broad = actor.role === "Human" || actor.role === "Lead";
+    const occurrenceBound = actor.role === "Reviewer" || actor.role === "Supervisor";
     const messages =
       yield* sql<Message>`SELECT m.message_id AS messageId,m.sender_id AS senderId,m.recipient_id AS recipientId,
       m.generation,m.task_id AS taskId,m.text,m.digest,CASE WHEN d.receipt IS NULL THEN 'SENT' ELSE 'DELIVERED' END AS state,
       d.receipt AS deliveryReceipt FROM slp_role_inbox m LEFT JOIN slp_role_message_delivery d ON d.message_id=m.message_id
-      WHERE m.project_id=${t.projectId} AND m.mission_id=${t.missionId} AND m.generation=${t.generation}
+      WHERE m.project_id=${t.projectId} AND m.mission_id=${t.missionId}
+      AND (m.generation=${t.generation} OR (${actor.role === "Human" ? 1 : 0} AND m.generation<${t.generation}))
       AND (${broad ? 1 : 0} OR m.sender_id=${actor.principalId} OR m.recipient_id=${actor.principalId})
+      AND (${occurrenceBound ? 0 : 1} OR EXISTS(
+        SELECT 1 FROM slp_role_actors a WHERE a.actor_id=${actor.principalId} AND a.revoked=0
+          AND a.project_id=m.project_id AND a.mission_id=m.mission_id AND a.generation=m.generation
+          AND a.thread_id=${actor.native?.credential.threadId ?? null} AND a.provider_session_id=${actor.native?.credential.providerSessionId ?? null}
+          AND ((m.sender_id=a.actor_id AND EXISTS(SELECT 1 FROM slp_operations o WHERE o.operation_id=m.message_id
+                AND json_extract(o.receipt_json,'$.actor.threadId')=a.thread_id
+                AND json_extract(o.receipt_json,'$.actor.providerSessionId')=a.provider_session_id))
+            OR (m.recipient_id=a.actor_id AND EXISTS(SELECT 1 FROM slp_role_work w WHERE w.operation_id=m.message_id
+                AND w.recipient_operation_id=a.planned_operation_id)))))
       AND (${t.taskId} IS NULL OR m.task_id=${t.taskId} OR (m.recipient_id=${actor.principalId}
         AND EXISTS(SELECT 1 FROM slp_role_work w WHERE w.operation_id=m.message_id AND w.task_id=${t.taskId})))
       ORDER BY m.created_at,m.rowid`;
@@ -228,7 +239,7 @@ export function makeSlpMissionCommunication(sql: SqlClient) {
       AND (${t.taskId} IS NULL OR i.task_id=${t.taskId})
       AND (${broad ? 1 : 0} OR EXISTS(SELECT 1 FROM slp_role_actors a WHERE a.actor_id=${actor.principalId}
         AND a.project_id=i.project_id AND a.mission_id=i.mission_id AND a.generation=i.generation AND a.revoked=0
-        AND (a.planned_operation_id=i.operation_id OR (a.task_id=i.task_id AND a.attempt_id=i.attempt_id))))
+        AND (a.planned_operation_id=i.operation_id OR (a.role<>'Supervisor' AND a.task_id=i.task_id AND a.attempt_id=i.attempt_id))))
       ORDER BY i.created_at,i.rowid`;
     const incidents = rows.map(({ evidenceJson, ...row }) => ({
       ...row,

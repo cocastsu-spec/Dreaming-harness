@@ -57,6 +57,8 @@ export default Effect.gen(function* () {
       AND l.generation=s.generation AND l.provider_session_id=s.mcp_session_id
     JOIN orchestration_command_receipts r ON r.command_id=i.native_receipt_ref AND r.command_id=i.command_id
       AND r.aggregate_kind='thread' AND r.aggregate_id=i.thread_id AND r.command_type='message.dispatch' AND r.status='accepted'
+    JOIN orchestration_v2_projection_runs run ON run.run_id=s.run_id AND run.thread_id=i.thread_id
+      AND run.provider_instance_id=s.provider_instance_id AND json_extract(run.payload_json,'$.userMessageId')=i.message_id
     JOIN orchestration_v2_projection_messages n ON n.message_id=i.message_id AND n.thread_id=i.thread_id AND n.run_id=s.run_id
       AND n.role='user' AND n.streaming=0 AND json_extract(n.payload_json,'$.text')=json_extract(i.frozen_json,'$.input.prompt')
     WHERE CASE WHEN json_valid(json_extract(n.payload_json,'$.text')) THEN
