@@ -1,5 +1,6 @@
 //! A claimed job runs one Lead decision or at most two independent role turns.
 //! The worker commits the returned aggregate, pins, receipts and next job together.
+mod approval;
 mod policy;
 mod transport;
 mod workflow;
@@ -49,6 +50,8 @@ pub(crate) struct Plan {
     jobs: Vec<Job>,
     stage: Option<Artifact>,
     receipts: Vec<(String, LaunchReceipt)>,
+    #[serde(default)]
+    approvals: approval::Approvals,
 }
 
 impl Plan {
@@ -77,8 +80,14 @@ pub(crate) fn eligible(
     lead_id: &str,
     lead_version: u64,
     runtime: &NativeRuntime,
+    data: &Path,
 ) -> Result<()> {
     for (_, _, p) in members(profiles, lead_id, lead_version)? {
+        if !p.skills.is_empty() {
+            // Return a useful owner-only eligibility diagnostic before Start.
+            // The actual launch resolves a fresh, scoped manifest independently.
+            context(p, "mission", data)?;
+        }
         if !runtime.available(provider(p)?) {
             return Err(
                 "Configure the approved native CLI executable before starting this mission.",

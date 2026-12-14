@@ -68,6 +68,50 @@ impl Drop for Scheduler {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Decision {
+    id: String,
+    allow: bool,
+}
+
+pub(super) fn approval(
+    snap: &mut Snapshot<Project>,
+    tx: &Mutation<'_>,
+    project: &str,
+    cmd: &Command,
+) -> Result<bool, Error> {
+    let body: Decision = serde_json::from_value(cmd.payload.clone())
+        .map_err(|_| Error::Rejected("Invalid approval decision."))?;
+    let state = &mut snap.state;
+    let m = state
+        .missions
+        .iter_mut()
+        .find(|m| Some(m.id()) == cmd.mission_id.as_deref())
+        .ok_or(Error::Conflict)?;
+    let exec = state.executions.get_mut(m.id()).ok_or(Error::Conflict)?;
+    if Some(m.revision()) != cmd.expected_revision
+        || Some(m.generation()) != cmd.generation
+        || exec.error.is_some()
+        || !exec.plan.current(&state.profiles)
+        || !tx.quiet(m.id())?
+    {
+        return Err(Error::Conflict);
+    }
+    exec.plan
+        .decide(m, &body.id, body.allow)
+        .map_err(|_| Error::Conflict)?;
+    if body.allow {
+        enqueue(tx, m)?;
+    } else {
+        exec.error = Some("The owner declined this action. No further work will run.".into());
+    }
+    state
+        .advisor
+        .mission_changed(OWNER, project, &state.profiles, m);
+    Ok(body.allow)
+}
+
 struct Running {
     id: String,
     stream: String,
@@ -93,15 +137,23 @@ impl Service {
         let abandoned = !active && !self.store.outstanding(m.id())?.is_empty();
         let phase = match m.status() {
             Status::Stopped => "stopped",
+            Status::Completed => "completed",
             _ if abandoned => "recovery",
             Status::Stopping => "stopping",
-            _ if exec.error.is_some() => "blocked",
+            _ if exec.error.is_some() || !exec.plan.current(&project.profiles) => "blocked",
             _ => exec.plan.phase(),
         };
         Ok(Some(ExecutionRow {
             phase: phase.into(),
+            approval: if phase == "awaiting_approval" {
+                exec.plan.approval(m)
+            } else {
+                None
+            },
             error: if abandoned {
                 Some(UNCERTAIN.into())
+            } else if phase == "blocked" && !exec.plan.current(&project.profiles) {
+                Some(REVOKED.into())
             } else {
                 exec.error.clone()
             },
@@ -222,7 +274,7 @@ impl Service {
                             *m = next.mission;
                             exec.plan = next.plan;
                             exec.receipt = Some(receipt.clone());
-                            if !next.done {
+                            if !next.done && exec.plan.approval(m).is_none() {
                                 enqueue(tx, m)?;
                             }
                         }

@@ -77,7 +77,16 @@ pub struct RunProfileView {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct MissionApproval {
+    pub id: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct ExecutionRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<MissionApproval>,
     pub phase: String,
     pub error: Option<String>,
     pub receipt: Option<String>,

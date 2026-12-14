@@ -243,8 +243,14 @@ assignment and review. Editing a template preserves pinned runs. Archiving
 revokes subsequent sends. Use the Codex instance and runtime, an explicit
 model, environment `project` and worktree `mission`. Each role needs identical
 read grants of the form `tracked:src/lib.rs`. The Engineer also needs matching
-write grants on the files it can edit and mode Ask or Full access. Supervised
-writes and Claude SLP require additional authorization support and fail closed.
+write grants on the files it can edit. In Supervised mode the owner must approve
+private checkout creation and any merges of pinned inputs, then approve the exact
+patch and commit. The worker releases its slot while waiting. Approval is bound
+to the mission generation, actor, intent, candidate and patch digest. A restart
+retains that proposal. Decline blocks the job and Stop invalidates the request.
+Ask and Full access permit only the named broker operations. This host cannot
+expand a grant during a run. Claude SLP remains unavailable because its CLI
+cannot confirm session and tool policy before receiving the mission context.
 Install skill bytes under the private data root in `skills/<sha256-hex>.md`.
 
 Only authorize trusted repositories and non-sensitive source files. The broker

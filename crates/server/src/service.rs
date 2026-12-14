@@ -154,6 +154,7 @@ impl Service {
                         &p.id,
                         p.version,
                         &self.runtime,
+                        &self.data,
                     );
                     status.can_start = check.is_ok();
                     status.reason = check.err().unwrap_or("native_ready").into();
@@ -251,6 +252,7 @@ impl Service {
             capabilities: [
                 "start",
                 "stop",
+                "mission.approval",
                 "profile.create",
                 "profile.detail",
                 "profile.preflight",
@@ -311,6 +313,10 @@ impl Service {
             &cmd,
             |snap: &mut Snapshot<Project>, tx| {
                 let expected = cmd.expected_revision.ok_or(Error::Conflict)?;
+                if cmd.action == "mission.approval" {
+                    wake = worker::approval(snap, tx, &self.id, &cmd)?;
+                    return Ok(());
+                }
                 if cmd.action == "stop" {
                     let mission = snap
                         .state
@@ -417,6 +423,7 @@ impl Service {
                                 &body.profile_id,
                                 body.profile_version,
                                 &self.runtime,
+                                &self.data,
                             )
                             .map_err(Error::Rejected)?;
                             let plan = crate::orchestration::start(

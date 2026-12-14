@@ -69,9 +69,6 @@ pub(super) fn members<'a>(
                 _ => return Err(DENIED),
             }
         }
-        if p.role == Role::Engineer && p.mode == Mode::Supervised {
-            return Err("Supervised writes require per-edit approval. Choose Ask with exact file grants to run.");
-        }
         if read.is_empty()
             || read.len() > 24
             || expected.as_ref().is_some_and(|set| *set != read)

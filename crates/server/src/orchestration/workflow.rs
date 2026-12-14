@@ -1,3 +1,4 @@
+use super::approval::Proposal;
 use super::transport::Answer;
 use super::*;
 use dreaming_slp::{TaskSpec, MAX_REVIEW_ROUNDS};
@@ -416,7 +417,7 @@ impl Host<'_> {
         Ok(())
     }
 
-    async fn work(&self, m: &Mission, plan: &Plan, job: &Job) -> Result<Finished> {
+    async fn work(&self, m: &Mission, plan: &Plan, job: &Job) -> Result<Work> {
         self.live()?;
         let task = task_for(m, job)?;
         let staging = task.is_empty();
@@ -462,11 +463,13 @@ impl Host<'_> {
             return Err(DENIED);
         }
         self.live()?;
+        let proposal = plan.approvals.proposals.get(&job.intent.id);
+        let expected = proposal.map_or(expected, |p| p.head.as_str());
         let tree = self
             .repo
-            .tree(&tree_id, expected, !revision)
+            .tree(&tree_id, expected, !revision && proposal.is_none())
             .map_err(|_| GIT)?;
-        let head = if !review && !revision && !deps.is_empty() {
+        let head = if !review && !revision && !deps.is_empty() && proposal.is_none() {
             self.live()?;
             self.repo
                 .merge(
@@ -534,13 +537,13 @@ impl Host<'_> {
                     verdict,
                 }
             };
-            Ok(Finished {
+            Ok(Work::Finished(Box::new(Finished {
                 a,
                 action,
                 proof,
                 deps,
                 artifact: pin.clone(),
-            })
+            })))
         } else {
             let writable: BTreeMap<_, _> = bodies
                 .into_iter()
@@ -552,26 +555,47 @@ impl Host<'_> {
                     (path, (body, allowed))
                 })
                 .collect();
-            let q = json!({"operation":if staging{"stage"}else{"engineer"},"task":task,"objective":scope,"files":writable,
-            "commit":head,"criteria":criteria,"priorReview":job.intent.payload["prior_review"],"inputs":deps,
-            "instructions":if staging{
-                "Inspect the broker's integration of the accepted commits. Return {\"type\":\"staged\",\"edits\":{}} if correct, or supply complete replacement file contents in edits to repair the integrated result. Each files value is [text, writable]."
-            }else{
-                "Implement the objective and address any prior finding. Return {\"type\":\"submit\",\"edits\":{\"relative-path\":\"complete replacement text\"}}. Each files value is [text, writable]. Edit only authorized files. The host commits the result on your task branch."
-            }});
-            let a = self.ask(m, &job.actor, manifest, q).await?;
-            let reply: Reply = serde_json::from_str(&a.text).map_err(|_| INVALID)?;
-            let edits = match reply {
-                Reply::Submit { edits } if !staging && !edits.is_empty() => edits,
-                Reply::Staged { edits } if staging && (!revision || !edits.is_empty()) => edits,
-                _ => return Err(INVALID),
+            let (a, edits) = if let Some(saved) = proposal {
+                (self.restore(m, job, saved)?, saved.edits.clone())
+            } else {
+                let q = json!({"operation":if staging{"stage"}else{"engineer"},"task":task,"objective":scope,"files":writable,
+                "commit":head,"criteria":criteria,"priorReview":job.intent.payload["prior_review"],"inputs":deps,
+                "instructions":if staging{
+                    "Inspect the broker's integration of the accepted commits. Return {\"type\":\"staged\",\"edits\":{}} if correct, or supply complete replacement file contents in edits to repair the integrated result. Each files value is [text, writable]."
+                }else{
+                    "Implement the objective and address any prior finding. Return {\"type\":\"submit\",\"edits\":{\"relative-path\":\"complete replacement text\"}}. Each files value is [text, writable]. Edit only authorized files. The host commits the result on your task branch."
+                }});
+                let a = self.ask(m, &job.actor, manifest, q).await?;
+                let reply: Reply = serde_json::from_str(&a.text).map_err(|_| INVALID)?;
+                let edits = match reply {
+                    Reply::Submit { edits } if !staging && !edits.is_empty() => edits,
+                    Reply::Staged { edits } if staging && (!revision || !edits.is_empty()) => edits,
+                    _ => return Err(INVALID),
+                };
+                (a, edits)
             };
             let allowed = writable
                 .into_iter()
                 .filter_map(|(k, (v, ok))| ok.then_some((k, v)))
                 .collect::<BTreeMap<_, _>>();
             if edits.keys().any(|path| !allowed.contains_key(path)) {
-                return Err(DENIED);
+                return Err("Edit denied. A decision cannot expand your file grants. Update the profile and start a new mission.");
+            }
+            if manifest.snapshot().mode == Mode::Supervised && !edits.is_empty() {
+                let patch = Repository::patch(&allowed, &edits).map_err(|_| DENIED)?;
+                match proposal {
+                    Some(saved) if saved.patch == patch && saved.head == head => {}
+                    Some(_) => return Err(STALE),
+                    None => {
+                        return Ok(Work::Proposed(Box::new(Proposal {
+                            head,
+                            edits,
+                            patch,
+                            delivery: a.delivery,
+                            turn: a.turn,
+                        })))
+                    }
+                }
             }
             self.live()?;
             let commit = if edits.is_empty() {
@@ -610,13 +634,13 @@ impl Host<'_> {
                     artifact: artifact.clone(),
                 }
             };
-            Ok(Finished {
+            Ok(Work::Finished(Box::new(Finished {
                 a,
                 action,
                 proof: Proof::default(),
                 deps,
                 artifact,
-            })
+            })))
         }
     }
 
@@ -639,6 +663,7 @@ impl Host<'_> {
             let a = self.lead(&mut m, &mut plan).await?;
             plan.receipts.push((a.turn, a.delivery));
         } else {
+            plan.require_approval(&m)?;
             let jobs = std::mem::take(&mut plan.jobs);
             let results = match jobs.as_slice() {
                 [one] => vec![self.work(&m, &plan, one).await?],
@@ -653,7 +678,22 @@ impl Host<'_> {
                 }
                 _ => return Err(STALE),
             };
+            plan.approvals.proposals.clear();
             for (job, result) in jobs.iter().zip(results) {
+                let result = match result {
+                    Work::Proposed(p) => {
+                        plan.approvals.proposals.insert(job.intent.id.clone(), *p);
+                        plan.jobs.push(job.clone());
+                        (self.observe)(
+                            m.id(),
+                            &job.actor,
+                            "approval",
+                            "Waiting for owner approval of an exact file patch.",
+                        );
+                        continue;
+                    }
+                    Work::Finished(result) => *result,
+                };
                 self.live()?;
                 let Finished {
                     a,
@@ -687,7 +727,11 @@ impl Host<'_> {
             }
         }
         self.live()?;
-        let receipt = sha256(&serde_json::to_vec(&plan.receipts[count..]).map_err(|_| STALE)?);
+        let waiting = plan.suspend(&mut m)?;
+        let receipt = sha256(
+            &serde_json::to_vec(&(&plan.receipts[count..], plan.approval(&m).map(|a| a.id)))
+                .map_err(|_| STALE)?,
+        );
         let blocked = m.integration_blocked()
             || m.tasks().values().any(|t| {
                 t.status == TaskStatus::Blocked && t.review_rounds() >= MAX_REVIEW_ROUNDS as usize
@@ -701,7 +745,9 @@ impl Host<'_> {
                 _ => true,
             });
         let done = m.status() == Status::Completed || blocked;
-        plan.phase = if blocked {
+        plan.phase = if waiting {
+            "awaiting_approval".into()
+        } else if blocked {
             "blocked.review_limit".into()
         } else if done {
             "completed".into()
@@ -718,6 +764,11 @@ impl Host<'_> {
             receipt,
         })
     }
+}
+
+enum Work {
+    Finished(Box<Finished>),
+    Proposed(Box<Proposal>),
 }
 
 struct Finished {

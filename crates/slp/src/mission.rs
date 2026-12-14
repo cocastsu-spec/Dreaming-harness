@@ -445,6 +445,25 @@ impl Mission {
                         || matches!(review.decision, Some(Verdict::RequestChanges { .. }))
                 })
     }
+    /// Advance the CAS token when an existing, unconsumed role turn is
+    /// suspended for a broker decision. This never authorizes a role action.
+    pub fn permission_checkpoint(
+        &mut self,
+        generation: u64,
+        intents: &Set<String>,
+    ) -> Result<(), Error> {
+        require(
+            self.generation == generation
+                && self.native_lead.is_some()
+                && matches!(self.status, Status::Running | Status::Integrating)
+                && !intents.is_empty()
+                && self.pending.values().cloned().collect::<Set<_>>() == *intents,
+            Error::Stale,
+        )?;
+        self.revision = self.revision.checked_add(1).ok_or(Error::Conflict)?;
+        Ok(())
+    }
+
     pub fn active(&self) -> usize {
         self.tasks
             .values()
