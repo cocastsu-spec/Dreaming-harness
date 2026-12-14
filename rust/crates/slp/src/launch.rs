@@ -169,10 +169,7 @@ impl ProfileService {
             .revision(&pin.profile_id, pin.profile_version)
             .ok_or(Error::Unavailable)?;
         require(scope.role == profile.role, Error::Denied)?;
-        require(
-            profile.runtime != "planning" && profile.model != "unavailable",
-            Error::Unsupported,
-        )?;
+        profile.native_selector()?;
         let current = self
             .profiles
             .resolve_version(&pin.profile_id, pin.profile_version, host)?;
