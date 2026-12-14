@@ -1,6 +1,8 @@
 # Cockpit Tools integration (D15 / D16)
 
-The browser and Tauri desktop use the same authenticated Rust host.
+The browser and Tauri desktop share the Rust workspace projection.
+Interactive refresh and routed native chat are available in the paired
+browser. The embedded desktop retains its private endpoint allowlist.
 The default is `unconfigured`. There is no discovery, account import or
 reading of Cockpit data files. The browser cannot install a grant.
 
