@@ -231,6 +231,7 @@ impl Service {
                 "supervisor.attach",
                 "supervisor.enable",
                 "supervisor.disable",
+                "supervisor.observeMission",
                 "profile.edit",
                 "profile.archive",
                 "profile.duplicate",
@@ -322,6 +323,15 @@ impl Service {
                             )?;
                         }
                     }
+                    // The owner may observe only their explicitly authorized
+                    // Mission's committed lifecycle state. No intermediate
+                    // transition, synthetic agent or second transaction.
+                    snap.state.advisor.mission_changed(
+                        OWNER,
+                        &self.id,
+                        &snap.state.profiles,
+                        mission,
+                    );
                     return Ok(());
                 }
                 if cmd.action.starts_with("supervisor.") {

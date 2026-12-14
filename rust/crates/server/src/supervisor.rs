@@ -2,14 +2,52 @@
 //! The host authenticates the owner, resolves the Mission in this project, and
 //! checks workspace CAS and replay. An attachment does not grant Mission access,
 //! start or resume work, or imply delivery to a provider.
-use dreaming_slp::{sha256, Mission, ProfileService};
+use dreaming_slp::{sha256, Mission, ProfileService, Status};
 use dreaming_store::Error;
-use dreaming_supervisor::{ChatKey, Command as Action, Context, ProfilePin, Registry, Scope};
+use dreaming_supervisor::{
+    Activity, ChatKey, Command as Action, Context, Grant, Observation, ProfilePin, Registry, Scope,
+    Target,
+};
 use dreaming_ui_contract::Command;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const PRIMARY: &str = "primary";
+const OBSERVE_MISSION: &str = "supervisor.observeMission";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Consent {
+    thread_id: String,
+    observe: bool,
+}
+
+// The only source here is the local SLP service, not an agent or its transcript.
+// Never import a target, cursor, clock, actor or permission set from the request.
+fn status_grant(mission: &Mission) -> Grant {
+    Grant {
+        target: Target {
+            mission_id: Some(mission.id().into()),
+            thread_id: thread(Some(mission)),
+            agent_id: "slp.local".into(),
+        },
+        observe: true,
+        send: false,
+    }
+}
+
+fn state_label(state: Status) -> &'static str {
+    match state {
+        Status::Draft => "draft",
+        Status::Planning => "planning",
+        Status::Running => "running",
+        Status::Integrating => "integrating",
+        Status::Completed => "completed",
+        Status::Stopping => "stopping",
+        Status::Stopped => "stopped",
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +93,7 @@ impl Advisor {
         project: &str,
         profiles: &ProfileService,
         thread_id: &str,
+        mission: Option<&Mission>,
     ) -> Context {
         let key = ChatKey {
             owner_id: owner.to_string(),
@@ -67,15 +106,28 @@ impl Advisor {
             pin(profiles, &p.profile.profile_id, p.profile.profile_version)
                 .filter(|current| current == &p.profile)
         });
+        // A matching active profile does not, on its own, grant observation.
+        // Retain only an existing owner opt-in to this one canonical source.
+        let grant_ceiling = mission
+            .filter(|_| approved_profile.is_some())
+            .map(status_grant)
+            .filter(|grant| {
+                prior
+                    .as_ref()
+                    .is_some_and(|p| p.grants == std::slice::from_ref(grant))
+            })
+            .into_iter()
+            .collect();
         Context {
             owner_id: key.owner_id,
             project_id: key.project_id,
             request_id: String::new(),
             generation: prior.map_or(0, |p| p.generation),
-            // Control commands never create a timestamped observation or message.
+            // No message dispatch. A granted lifecycle snapshot uses its own
+            // observation clock in mission_changed, never this command context.
             at_ms: 0,
             approved_profile,
-            grant_ceiling: Vec::new(),
+            grant_ceiling,
         }
     }
 
@@ -87,7 +139,7 @@ impl Advisor {
         mission: Option<&Mission>,
     ) -> Result<Value, Error> {
         let thread_id = thread(mission);
-        let ctx = self.context(owner, project, profiles, &thread_id);
+        let ctx = self.context(owner, project, profiles, &thread_id, mission);
         let mut value = serde_json::to_value(
             self.registry
                 .workspace(authorized(&ctx, &thread_id), None, 25)
@@ -101,6 +153,18 @@ impl Advisor {
             .collect();
         if let Some(m) = mission {
             value["missionId"] = json!(m.id());
+            value["canObserveMission"] = json!(ctx.approved_profile.is_some());
+            value["observingMission"] = json!(!ctx.grant_ceiling.is_empty());
+            // A source ID identifies a snapshot of one SLP revision. Present the
+            // status on its own as well so clients need not parse opaque IDs.
+            if let Some(rows) = value.get_mut("observations").and_then(Value::as_array_mut) {
+                for row in rows {
+                    if row["kind"] == "missionStatus" {
+                        row["status"] =
+                            json!(row["sourceId"].as_str().and_then(|s| s.rsplit('/').next()));
+                    }
+                }
+            }
         }
         value["profileAvailable"] = json!(if ctx.generation == 0 {
             !available.is_empty()
@@ -126,16 +190,30 @@ impl Advisor {
         {
             return Err(Error::Conflict);
         }
-        let action: Action =
-            serde_json::from_value(json!({"action":cmd.action, "payload":cmd.payload}))
-                .map_err(|_| Error::Rejected("invalid Supervisor request"))?;
         let thread_id = thread(mission);
+        let action: Action = if cmd.action == OBSERVE_MISSION {
+            let m = mission.ok_or(Error::Rejected("Mission required"))?;
+            let consent: Consent = serde_json::from_value(cmd.payload.clone())
+                .map_err(|_| Error::Rejected("invalid Mission observation request"))?;
+            Action::Configure {
+                thread_id: consent.thread_id,
+                grants: consent
+                    .observe
+                    .then(|| status_grant(m))
+                    .into_iter()
+                    .collect(),
+                stall_ms: None,
+            }
+        } else {
+            serde_json::from_value(json!({"action":cmd.action, "payload":cmd.payload}))
+                .map_err(|_| Error::Rejected("invalid Supervisor request"))?
+        };
         // Registry::execute also checks this match; reject mismatches before
         // reading the attachment or consulting the selected profile.
         if action.thread_id() != thread_id {
             return Err(reject(dreaming_supervisor::Error::Denied));
         }
-        let mut ctx = self.context(owner, project, profiles, &thread_id);
+        let mut ctx = self.context(owner, project, profiles, &thread_id, mission);
         if cmd.generation != Some(ctx.generation) {
             return Err(Error::Conflict);
         }
@@ -148,6 +226,22 @@ impl Advisor {
                     .and_then(|row| pin(profiles, &row.id, row.version));
             }
             Action::Enable { .. } | Action::Disable { .. } => {}
+            Action::Configure { grants, .. } if cmd.action == OBSERVE_MISSION => {
+                let key = ChatKey {
+                    owner_id: owner.into(),
+                    project_id: project.into(),
+                    thread_id: thread_id.clone(),
+                };
+                let panel = self
+                    .registry
+                    .panel(&key)
+                    .ok_or(Error::Rejected("attach Supervisor first"))?;
+                if !panel.enabled && !grants.is_empty() {
+                    return Err(Error::Rejected("enable Supervisor first"));
+                }
+                // Explicit owner action only. A disabled chat may still revoke.
+                ctx.grant_ceiling.clone_from(grants);
+            }
             _ => {
                 return Err(Error::Rejected(
                     "local attachment only; no provider connected",
@@ -157,7 +251,66 @@ impl Advisor {
         ctx.request_id.clone_from(&cmd.request_id);
         self.registry
             .execute(authorized(&ctx, &thread_id), action)
-            .map_err(reject)
+            .map_err(reject)?;
+        if let Some(m) =
+            mission.filter(|_| matches!(cmd.action.as_str(), OBSERVE_MISSION | "supervisor.enable"))
+        {
+            self.mission_changed(owner, project, profiles, m);
+        }
+        Ok(())
+    }
+
+    /// Owner transaction only. Sample the final state at opt-in, resume or
+    /// lifecycle commit, not intermediate transitions or invented provider activity.
+    /// The clock is the observation time; the cursor is the saved Mission revision.
+    /// Never let an unavailable observation prevent the operator from stopping work.
+    pub(crate) fn mission_changed(
+        &mut self,
+        owner: &str,
+        project: &str,
+        profiles: &ProfileService,
+        mission: &Mission,
+    ) {
+        let thread_id = thread(Some(mission));
+        let ctx = self.context(owner, project, profiles, &thread_id, Some(mission));
+        let Some(grant) = ctx.grant_ceiling.into_iter().next() else {
+            return;
+        };
+        let key = ChatKey {
+            owner_id: ctx.owner_id,
+            project_id: ctx.project_id,
+            thread_id,
+        };
+        let Ok(last) = self.registry.cursor(&key, ctx.generation, &grant.target) else {
+            return;
+        };
+        let cursor = mission.revision();
+        if cursor <= last {
+            return;
+        }
+        let Some(at_ms) = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+        else {
+            return;
+        };
+        let source_id = format!(
+            "slp/{}/{cursor}/{}",
+            key.thread_id,
+            state_label(mission.status())
+        );
+        let _ = self.registry.observe(
+            &key,
+            ctx.generation,
+            Observation {
+                target: grant.target,
+                cursor,
+                at_ms,
+                source_id,
+                kind: Activity::MissionStatus,
+            },
+        );
     }
 
     /// Reconcile primary and each Mission inside the profile mutation's transaction.
@@ -170,7 +323,7 @@ impl Advisor {
         mission: Option<&Mission>,
     ) -> Result<(), Error> {
         let thread_id = thread(mission);
-        let ctx = self.context(owner, project, profiles, &thread_id);
+        let ctx = self.context(owner, project, profiles, &thread_id, mission);
         if ctx.generation != 0 {
             self.registry
                 .narrow(authorized(&ctx, &thread_id))
@@ -474,6 +627,176 @@ mod tests {
         assert_eq!(a.workspace("o", "p", &p, Some(&y)).unwrap(), unaffected);
         assert!(a
             .execute("o", "p", &p, Some(&x), &scoped(&x, "supervisor.enable", 2))
+            .is_err());
+    }
+
+    fn observe_cmd(m: &Mission, generation: u64, allow: bool) -> Command {
+        let mut c = scoped(m, OBSERVE_MISSION, generation);
+        c.payload["observe"] = json!(allow);
+        c
+    }
+
+    fn stopped(m: &mut Mission) {
+        use dreaming_slp::{Action as Run, Principal};
+        let pending = m.pending().values().cloned().collect();
+        m.apply_as(Principal::Operator, m.revision(), Run::Stop)
+            .unwrap();
+        m.apply_as(
+            Principal::Reconciler,
+            m.revision(),
+            Run::Quiesced {
+                generation: m.generation(),
+                stopped_intents: pending,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn lifecycle_revisions_are_local_scoped_and_idempotent() {
+        let p = ProfileService::default();
+        let mut a = Advisor::default();
+        let mut x = mission("scope%3Aβ");
+        let y = mission("scope:β");
+        let panel = |a: &Advisor, m: &Mission| a.workspace("o", "p", &p, Some(m)).unwrap();
+        for m in [&x, &y] {
+            a.execute("o", "p", &p, Some(m), &scoped(m, "supervisor.attach", 0))
+                .unwrap();
+            a.mission_changed("o", "p", &p, m);
+            assert_eq!(panel(&a, m)["observations"], json!([]));
+        }
+        let other = panel(&a, &y);
+        let grant = observe_cmd(&x, 1, true);
+        a.execute("o", "p", &p, Some(&x), &grant).unwrap();
+        let first = panel(&a, &x);
+        assert_eq!(first["generation"], 2);
+        assert_eq!(first["observingMission"], true);
+        assert_eq!(first["grants"][0]["send"], false);
+        assert_eq!(first["observations"][0]["kind"], "missionStatus");
+        assert_eq!(first["observations"][0]["status"], "planning");
+        assert_eq!(first["observations"][0]["cursor"], x.revision());
+        assert_eq!(first["observations"][0]["target"]["missionId"], x.id());
+        assert_eq!(first["observations"][0]["target"]["agentId"], "slp.local");
+        assert_eq!(
+            first["observations"][0]["target"]["threadId"],
+            first["threadId"]
+        );
+        assert!(first["observations"][0]["atMs"].as_u64().unwrap() > 0);
+        assert!(!first.to_string().contains("Same private objective"));
+        a.mission_changed("o", "p", &p, &x);
+        assert_eq!(panel(&a, &x), first);
+        stopped(&mut x);
+        a.mission_changed("other", "p", &p, &x);
+        a.mission_changed("o", "elsewhere", &p, &x);
+        assert_eq!(panel(&a, &x), first);
+        a.mission_changed("o", "p", &p, &x);
+        let mut a: Advisor = serde_json::from_slice(&serde_json::to_vec(&a).unwrap()).unwrap();
+        a.mission_changed("o", "p", &p, &x);
+        let after = panel(&a, &x);
+        assert_eq!(after["observations"].as_array().unwrap().len(), 2);
+        assert_eq!(after["observations"][1]["status"], "stopped");
+        assert_eq!(after["observations"][1]["cursor"], x.revision());
+        assert_eq!(
+            after["observations"][1]["sourceId"],
+            format!("slp/{}/{}/stopped", thread(Some(&x)), x.revision())
+        );
+        assert_eq!(after["observations"][0], first["observations"][0]);
+        assert_eq!(panel(&a, &y), other);
+    }
+
+    #[test]
+    fn disabled_status_stays_frozen_then_catches_up_only_to_current_and_revokes() {
+        let p = ProfileService::default();
+        let mut a = Advisor::default();
+        let mut m = mission("x");
+        let panel = |a: &Advisor, m: &Mission| a.workspace("o", "p", &p, Some(m)).unwrap();
+        for c in [
+            scoped(&m, "supervisor.attach", 0),
+            observe_cmd(&m, 1, true),
+            scoped(&m, "supervisor.disable", 2),
+        ] {
+            a.execute("o", "p", &p, Some(&m), &c).unwrap();
+        }
+        let before = panel(&a, &m);
+        assert_eq!(before["enabled"], false);
+        stopped(&mut m);
+        let mut a: Advisor = serde_json::from_slice(&serde_json::to_vec(&a).unwrap()).unwrap();
+        a.mission_changed("o", "p", &p, &m);
+        assert_eq!(panel(&a, &m), before);
+        assert!(a
+            .execute("o", "p", &p, Some(&m), &observe_cmd(&m, 3, true))
+            .is_err());
+        a.execute("o", "p", &p, Some(&m), &scoped(&m, "supervisor.enable", 3))
+            .unwrap();
+        let active = panel(&a, &m);
+        assert_eq!(active["conversationId"], before["conversationId"]);
+        assert_eq!(active["observations"].as_array().unwrap().len(), 2);
+        assert_eq!(active["observations"][1]["status"], "stopped");
+        for c in [
+            scoped(&m, "supervisor.disable", 4),
+            observe_cmd(&m, 5, false),
+            scoped(&m, "supervisor.enable", 6),
+        ] {
+            a.execute("o", "p", &p, Some(&m), &c).unwrap();
+        }
+        let revoked = panel(&a, &m);
+        assert_eq!(revoked["observingMission"], false);
+        for field in ["observations", "grants", "ceiling"] {
+            assert_eq!(revoked[field], json!([]));
+        }
+        assert_eq!(revoked["enabled"], true);
+    }
+
+    #[test]
+    fn status_requires_owner_opt_in_and_current_pin_and_never_accepts_client_evidence() {
+        let mut p = ProfileService::default();
+        let mut a = Advisor::default();
+        let m = mission("x");
+        a.execute("o", "p", &p, Some(&m), &scoped(&m, "supervisor.attach", 0))
+            .unwrap();
+        a.execute("o", "p", &p, None, &command("supervisor.attach", 0))
+            .unwrap();
+        let before = serde_json::to_vec(&a).unwrap();
+        let mut primary = command(OBSERVE_MISSION, 1);
+        primary.payload["observe"] = json!(true);
+        assert!(a.execute("o", "p", &p, None, &primary).is_err());
+        for field in [
+            "target",
+            "cursor",
+            "sourceId",
+            "atMs",
+            "status",
+            "send",
+            "grants",
+            "agentId",
+            "missionId",
+        ] {
+            let mut c = observe_cmd(&m, 1, true);
+            c.payload[field] = json!("forged");
+            assert!(a.execute("o", "p", &p, Some(&m), &c).is_err());
+        }
+        let mut forged = scoped(&m, "supervisor.configure", 1);
+        forged.payload["grants"] = json!([status_grant(&m)]);
+        assert!(a.execute("o", "p", &p, Some(&m), &forged).is_err());
+        assert!(a
+            .execute("o", "p", &p, Some(&m), &observe_cmd(&m, 0, true))
+            .is_err());
+        assert_eq!(serde_json::to_vec(&a).unwrap(), before);
+        a.execute("o", "p", &p, Some(&m), &observe_cmd(&m, 1, true))
+            .unwrap();
+        p.apply(
+            "profile.archive",
+            json!({"id":LOCAL_SUPERVISOR,"profileVersion":1}),
+        )
+        .unwrap();
+        a.narrow("o", "p", &p, Some(&m)).unwrap();
+        let after = a.workspace("o", "p", &p, Some(&m)).unwrap();
+        assert_eq!(after["profileAvailable"], false);
+        assert_eq!(after["canObserveMission"], false);
+        assert_eq!(after["observingMission"], false);
+        assert_eq!(after["observations"], json!([]));
+        assert!(a
+            .execute("o", "p", &p, Some(&m), &observe_cmd(&m, 3, true))
             .is_err());
     }
 }

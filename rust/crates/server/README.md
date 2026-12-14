@@ -78,3 +78,11 @@ leaves an uncertainty marker requiring explicit broker reconciliation.
 This cooperative lease is neither a sandbox nor a ref lock, and cannot
 prevent an unrelated program from editing the checkout. The disposable
 Git fixtures exercise diagnostics only, not a live provider or launch.
+
+An attached Mission Supervisor sees no activity by default. The paired owner
+can use `supervisor.observeMission` with the exact `missionId`, current workspace
+`expectedRevision`, Supervisor generation and payload `{threadId, observe}`. The
+server samples only that Mission's local SLP status on opt-in, re-enable and
+committed lifecycle changes. The cursor identifies the Mission revision, not
+an agent event stream. Disable pauses collection; revoking consent hides the
+recorded status. This grants neither a message route nor a native launch.

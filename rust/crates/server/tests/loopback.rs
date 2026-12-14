@@ -512,3 +512,6 @@ mod events;
 
 #[path = "loopback/preflight.rs"]
 mod preflight;
+
+#[path = "loopback/mission_status.rs"]
+mod mission_status;
