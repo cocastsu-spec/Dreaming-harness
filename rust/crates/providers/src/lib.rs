@@ -14,7 +14,7 @@ pub use session::*;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     Codex,
@@ -22,7 +22,7 @@ pub enum Provider {
 }
 
 /// Native identifiers are provider-local and opaque (including literal "%3A").
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Binding {
     pub provider: Provider,
     pub instance_id: String,
