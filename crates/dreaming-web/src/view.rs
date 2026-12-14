@@ -192,7 +192,20 @@ fn track(s: &Session) -> Html {
                 }
                 @if let Some(run)=&m.execution {
                     div.run-progress {
-                        strong { (run.phase.replace(['.', '_'], " · ")) }
+                        strong { (run.phase.replace('.', " · ").replace('_'," ")) }
+                        @if let Some(gate)=run.approval.as_ref().filter(|_|run.phase=="awaiting_approval" && s.allowed("mission.approval")) {
+                            section.approval aria-label="Mission approval" {
+                                pre { (gate.summary) }
+                                @if s.start_stale {
+                                    button data-action="refresh" { "Refresh approval" }
+                                } @else {
+                                    div {
+                                        button data-action="mission.approval" data-id="decline" { "Decline" }
+                                        button.primary data-action="mission.approval" data-id="allow" { "Approve once" }
+                                    }
+                                }
+                            }
+                        }
                         @if let Some(reason)=&run.error { p.warning role="alert" { (reason) } }
                         @if let Some(receipt)=&run.receipt {
                             details.identities { summary { "Execution receipt" } code { (receipt) } }

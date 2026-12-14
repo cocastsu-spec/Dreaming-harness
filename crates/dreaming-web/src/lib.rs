@@ -338,8 +338,22 @@ impl Session {
                 command.payload =
                     json!({"objective":text,"profileId":p.id,"profileVersion":p.version});
             }
-            "stop" => {
+            "stop" | "mission.approval" => {
                 let m = self.mission().ok_or("Choose a mission.")?;
+                if action == "mission.approval" {
+                    let gate = m
+                        .execution
+                        .as_ref()
+                        .filter(|r| r.phase == "awaiting_approval" && !self.start_stale)
+                        .and_then(|r| r.approval.as_ref())
+                        .ok_or("Refresh to check the current approval.")?;
+                    let allow = match text {
+                        "allow" => true,
+                        "decline" => false,
+                        _ => return Err("Choose Approve or Decline."),
+                    };
+                    command.payload = json!({"id":gate.id,"allow":allow});
+                }
                 command.mission_id = Some(m.id.clone());
                 command.generation = Some(m.generation);
                 command.expected_revision = Some(m.revision);
@@ -401,6 +415,38 @@ impl Session {
 mod tests {
     use super::*;
     use dreaming_ui_contract::TaskRow;
+
+    #[test]
+    fn mission_approval_targets_only_the_current_authoritative_request() {
+        let mut s = state();
+        let w = s.data.as_mut().unwrap();
+        w.capabilities.push("mission.approval".into());
+        let m = &mut w.missions[0];
+        s.selected = Some(m.id.clone());
+        m.execution = Some(dreaming_ui_contract::ExecutionRow {
+            phase: "awaiting_approval".into(),
+            approval: Some(dreaming_ui_contract::MissionApproval {
+                id: "gate%3A1".into(),
+                summary: "review\n<script>".into(),
+            }),
+            ..Default::default()
+        });
+        let (id, rev, generation) = (m.id.clone(), m.revision, m.generation);
+        let c = s
+            .command("uuid".into(), "mission.approval", "decline")
+            .unwrap();
+        assert_eq!(
+            (c.mission_id, c.expected_revision, c.generation),
+            (Some(id), Some(rev), Some(generation))
+        );
+        assert_eq!(c.payload, json!({"id":"gate%3A1","allow":false}));
+        assert!(s.render().contains("review\n&lt;script&gt;"));
+        s.start_stale = true;
+        assert!(s
+            .command("uuid".into(), "mission.approval", "allow")
+            .is_err());
+        assert!(!s.render().contains("gate%3A1"));
+    }
 
     fn planning() -> dreaming_ui_contract::Eligibility {
         dreaming_ui_contract::Eligibility {

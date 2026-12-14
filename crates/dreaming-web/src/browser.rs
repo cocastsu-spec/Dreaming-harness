@@ -190,7 +190,7 @@ enum Failure {
 
 async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failure> {
     let desktop = SESSION.with_borrow(|s| s.desktop);
-    let bounded = desktop || matches!(action, "start" | "stop");
+    let bounded = desktop || matches!(action, "start" | "stop" | "mission.approval");
     let deadline = bounded
         .then(ReadbackDeadline::arm)
         .transpose()
@@ -569,6 +569,7 @@ fn action(name: &str, id: Option<String>) {
         "profile.preflight"
         | "start"
         | "stop"
+        | "mission.approval"
         | "supervisor.attach"
         | "supervisor.ask"
         | "supervisor.disable"
@@ -579,7 +580,7 @@ fn action(name: &str, id: Option<String>) {
             } else {
                 "question"
             };
-            let text = if name == observation::ACTION {
+            let text = if name == observation::ACTION || name == "mission.approval" {
                 id
             } else if name == "profile.preflight" {
                 None

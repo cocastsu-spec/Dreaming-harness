@@ -60,7 +60,7 @@ pub(crate) fn model_fields(c: &Choices) -> Html {
             details.team-help open {
                 summary { "Set up a Codex team" }
                 p { "Use one Lead, one Engineer and one Reviewer. Choose the mission worktree and the project environment for all three." }
-                p { "Give each role the same Read permissions, one tracked file per row, for example " code { "tracked:src/lib.rs" } ". Add matching Write permissions for the Engineer. Choose Ask or Full access for writes." }
+                p { "Give each role the same Read permissions, one tracked file per row, for example " code { "tracked:src/lib.rs" } ". Add matching Write permissions for the Engineer. Supervised mode asks before applying each change." }
                 p { "Shell, tools, network permissions and automatic Supervisor attachment are unavailable for this team." }
             }
         } @else { p.meta #model-note role="status" hidden[c.model_note.is_empty()] { (c.model_note) } }
