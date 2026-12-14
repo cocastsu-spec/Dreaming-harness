@@ -66,7 +66,7 @@ fn environments_supported(agent: &str) -> bool {
         (Some("0"), Some(177..))
     )
 }
-async fn prepare(t: &NativeTurn, pipe: &mut Pipe) -> Result<(String, Value)> {
+async fn prepare(t: &NativeTurn, pipe: &mut Pipe, system: Option<&str>) -> Result<(String, Value)> {
     let init = rpc(
         pipe,
         "initialize",
@@ -98,6 +98,9 @@ async fn prepare(t: &NativeTurn, pipe: &mut Pipe) -> Result<(String, Value)> {
     let policy = if t.no_tools { "never" } else { "untrusted" };
     let mut params = json!({"cwd":t.cwd,"sandbox":mode,"approvalPolicy":policy,
         "approvalsReviewer":"user","model":t.model,"useSearchMcp":false});
+    if let Some(text) = system {
+        params["developerInstructions"] = json!(text);
+    }
     let method = if let Some(id) = &t.resume {
         params["threadId"] = json!(id);
         "thread/resume"
@@ -159,11 +162,12 @@ pub(super) async fn run(
     pipe: &mut Pipe,
     controls: &mut Receiver<NativeControl>,
     emit: &mut Emit<'_>,
+    system: Option<&str>,
 ) -> Result<NativeEvent> {
     let (thread, start) = tokio::select! {
         biased;
         _=controls.recv()=>return Ok(NativeEvent::Interrupted),
-        result=timeout(Duration::from_secs(60),prepare(t,pipe))=>result.map_err(|_|"Codex initialization timed out.")??,
+        result=timeout(Duration::from_secs(60),prepare(t,pipe,system))=>result.map_err(|_|"Codex initialization timed out.")??,
     };
     emit(NativeEvent::Session(thread.clone()))?;
     emit(NativeEvent::Sending)?;
@@ -361,13 +365,9 @@ pub(super) async fn run(
                 if t.no_tools {
                     return Err(INVALID.into());
                 }
+                let output = p["delta"].as_str().ok_or(INVALID)?;
                 emit(NativeEvent::Tool(
-                    p["delta"]
-                        .as_str()
-                        .ok_or(INVALID)?
-                        .chars()
-                        .take(16_384)
-                        .collect(),
+                    format!("{method} {output}").chars().take(16_384).collect(),
                 ))?;
             }
             _ => {}

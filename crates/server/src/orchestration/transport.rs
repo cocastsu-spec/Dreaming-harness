@@ -88,7 +88,10 @@ impl Host<'_> {
                 }
                 Sending if launch.is_some() && !sent => self.live()?,
                 Sent if launch.is_some() && !sent => sent = true,
-                Started(id) if sent && turn.is_none() => turn = Some(id),
+                Started(id) if sent && turn.is_none() => {
+                    (self.observe)(m.id(), actor, "active", &manifest.snapshot().worktree);
+                    turn = Some(id);
+                }
                 Text(part) if turn.is_some() && text.len() + part.len() <= 524288 => {
                     text.push_str(&part)
                 }
@@ -166,6 +169,22 @@ impl Host<'_> {
         self.live()?;
         if !completed || text.is_empty() {
             return Err(INVALID);
+        }
+        // Emit only public role decisions. Edits, skill bodies and provider metadata
+        // never become part of an observation, even when the model echoes them.
+        if let Ok(Value::Object(reply)) = serde_json::from_str(&text) {
+            let mut visible = serde_json::Map::new();
+            for field in ["type", "task", "commit", "finding"] {
+                if let Some(Value::String(value)) = reply.get(field) {
+                    visible.insert(field.into(), json!(value));
+                }
+            }
+            (self.observe)(
+                m.id(),
+                actor,
+                "decision",
+                &Value::Object(visible).to_string(),
+            );
         }
         let launch = launch.ok_or(INVALID)?;
         let delivery = launch.receipt(&extra, None).map_err(|_| STALE)?;

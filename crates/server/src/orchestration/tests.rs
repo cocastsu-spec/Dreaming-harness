@@ -179,6 +179,7 @@ async fn isolated_replies_drive_git_revision_acceptance_and_integration() {
         },
         cancel: Arc::new(AtomicBool::new(false)),
         runtime: NativeRuntime::from_env(),
+        observe: Arc::new(|_, _, _, _| {}),
         fixture: Some(fixture),
     };
     let mut original = None;

@@ -90,11 +90,28 @@ impl NativeRuntime {
 
     pub async fn run(
         &self,
+        turn: NativeTurn,
+        controls: Receiver<NativeControl>,
+        emit: impl FnMut(NativeEvent) -> Result<()> + Send,
+    ) -> Result<()> {
+        self.run_scoped(turn, controls, emit, None).await
+    }
+
+    /// Only an isolated tools-disabled turn may take owner-supplied instructions.
+    pub async fn run_scoped(
+        &self,
         mut turn: NativeTurn,
         mut controls: Receiver<NativeControl>,
         mut emit: impl FnMut(NativeEvent) -> Result<()> + Send,
+        system: Option<&str>,
     ) -> Result<()> {
-        if turn.prompt.trim().is_empty()
+        if system.is_some_and(|s| {
+            !turn.no_tools
+                || turn.resume.is_some()
+                || s.trim().is_empty()
+                || s.len() > 16384
+                || s.contains('\0')
+        }) || turn.prompt.trim().is_empty()
             || turn.prompt.len() > 2_097_152
             || turn.prompt.contains('\0')
             || !turn.cwd.is_absolute()
@@ -172,6 +189,32 @@ impl NativeRuntime {
             Provider::Codex => codex::configure(&mut command, &turn),
             Provider::Claude => claude::configure(&mut command, &turn)?,
         }
+        // Claude reads private instructions from the isolated working directory.
+        // No prompt text, peer data or session credential enters process arguments.
+        let _instructions = if turn.provider == Provider::Claude {
+            if let Some(text) = system {
+                let file = turn.cwd.join(format!(".system-{}", random_id()?));
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut output = options
+                    .open(&file)
+                    .map_err(|_| "Cannot create private prompt.")?;
+                let cleanup = PromptFile(file);
+                std::io::Write::write_all(&mut output, text.as_bytes())
+                    .map_err(|_| "Cannot write private prompt.")?;
+                command.arg("--system-prompt-file").arg(&cleanup.0);
+                Some(cleanup)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         tree::configure(&mut command);
         let mut child = command
             .spawn()
@@ -190,7 +233,9 @@ impl NativeRuntime {
         };
         let exchange = async {
             match turn.provider {
-                Provider::Codex => codex::run(&turn, &mut pipe, &mut controls, &mut emit).await,
+                Provider::Codex => {
+                    codex::run(&turn, &mut pipe, &mut controls, &mut emit, system).await
+                }
                 Provider::Claude => claude::run(&turn, &mut pipe, &mut controls, &mut emit).await,
             }
         };
@@ -266,4 +311,11 @@ fn random_id() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| "Could not create native request identity.")?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+struct PromptFile(PathBuf);
+impl Drop for PromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }

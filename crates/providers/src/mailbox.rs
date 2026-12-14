@@ -214,6 +214,13 @@ fn valid_payload(message: &Message) -> bool {
 }
 
 impl Mailbox {
+    /// Private owner projection. The host must never forward this iterator to a peer.
+    pub fn entries(&self) -> impl DoubleEndedIterator<Item = (&Route, &Message, &Receipt)> {
+        self.entries
+            .iter()
+            .map(|e| (&e.route, &e.message, &e.receipt))
+    }
+
     fn fenced(&self, r: &Route) -> bool {
         self.fences.iter().any(|f| {
             f.conversation == r.conversation

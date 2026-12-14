@@ -478,6 +478,9 @@ impl Host<'_> {
             expected.to_owned()
         };
         let bodies = files(&self.repo, &head, manifest)?;
+        for path in bodies.keys() {
+            (self.observe)(m.id(), &job.actor, "fileRead", path);
+        }
         let criteria = if staging {
             m.integration_criteria()
         } else {
@@ -578,6 +581,9 @@ impl Host<'_> {
                     .edit(&tree, &head, &allowed, &edits)
                     .map_err(|_| GIT)?
             };
+            for path in edits.keys() {
+                (self.observe)(m.id(), &job.actor, "fileWrite", path);
+            }
             let read = Checkout {
                 executable: self.repo.executable,
                 repository: self.repo.root,

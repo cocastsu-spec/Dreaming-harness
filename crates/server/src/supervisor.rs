@@ -2,6 +2,7 @@
 //! The host authenticates the owner, resolves the Mission in this project, and
 //! checks workspace CAS and replay. An attachment does not grant Mission access,
 //! start or resume work, or imply delivery to a provider.
+pub(crate) use crate::native::supervisor_routes as routes;
 use dreaming_slp::{sha256, Mission, ProfileService, Status};
 use dreaming_store::Error;
 use dreaming_supervisor::{

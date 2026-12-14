@@ -135,7 +135,10 @@ pub(crate) fn start(
     })
 }
 
+pub(crate) type Observe = Arc<dyn Fn(&str, &str, &str, &str) + Send + Sync>;
+
 struct Host<'a> {
+    observe: Observe,
     profiles: &'a ProfileService,
     repo: Repository<'a>,
     cancel: Arc<AtomicBool>,
@@ -154,6 +157,7 @@ impl Host<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn step(
     mission: Mission,
     plan: Plan,
@@ -162,6 +166,7 @@ pub(crate) async fn step(
     data: &Path,
     cancel: Arc<AtomicBool>,
     runtime: NativeRuntime,
+    observe: Observe,
 ) -> Result<Outcome> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let git = std::env::split_paths(&path)
@@ -174,6 +179,7 @@ pub(crate) async fn step(
         .find(|exe| exe.is_file() && !exe.starts_with(checkout) && !exe.starts_with(data))
         .ok_or(GIT)?;
     let host = Host {
+        observe,
         profiles: &profiles,
         repo: Repository {
             executable: &git,

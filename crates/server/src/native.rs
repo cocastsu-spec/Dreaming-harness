@@ -1,5 +1,6 @@
 //! Authenticated, project-local chat. Persist a single-use intent before
 //! launching a process. Only translate operator decisions against live turns.
+mod relay;
 use crate::{service::Service, Host};
 use axum::{
     extract::State,
@@ -13,6 +14,8 @@ use dreaming_providers::{
     Provider,
 };
 use dreaming_store::Error;
+pub(crate) use relay::observer;
+pub(crate) use relay::routes as supervisor_routes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -26,14 +29,19 @@ use tokio::sync::mpsc;
 pub(crate) struct Chat {
     project: String,
     cwd: PathBuf,
+    scratch: PathBuf,
     runtime: NativeRuntime,
     state: Arc<Mutex<History>>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct History {
+    #[serde(default)]
+    relay: relay::Relay,
     threads: Vec<Thread>,
     receipts: HashMap<String, String>,
+    #[serde(default)]
+    selections: HashMap<String, String>,
     #[serde(skip)]
     active: HashMap<String, mpsc::Sender<NativeControl>>,
 }
@@ -52,9 +60,13 @@ struct Thread {
     model: Option<String>,
     effort: Option<String>,
     stopping: bool,
+    #[serde(default)]
+    supervisor_for: Option<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Message {
+    #[serde(default)]
+    at_ms: u64,
     role: String,
     text: String,
 }
@@ -73,6 +85,7 @@ impl Thread {
             }
         }
         self.messages.push(Message {
+            at_ms: relay::now(),
             role: role.into(),
             text,
         });
@@ -88,6 +101,7 @@ impl Thread {
 impl Chat {
     pub(crate) fn new(service: &Service) -> Result<Self, Error> {
         let mut history: History = service.store.chat_read()?;
+        history.relay.recover();
         for t in &mut history.threads {
             if matches!(t.status.as_str(), "running" | "approval") {
                 t.fail("Host restarted during delivery. The turn was not replayed. Start a new conversation.".into());
@@ -96,6 +110,7 @@ impl Chat {
         Ok(Self {
             project: service.id.clone(),
             cwd: service.path.clone().into(),
+            scratch: service.data.clone(),
             runtime: NativeRuntime::from_env(),
             state: Arc::new(Mutex::new(history)),
         })
@@ -118,10 +133,11 @@ impl Chat {
             .map(|t| {
                 json!({"id":t.id,"provider":t.provider,"title":t.title,
             "turnId":t.turn_id,"status":t.status,"messages":t.messages,"approval":t.approval,
-            "model":t.model,"effort":t.effort,"stopping":t.stopping})
+            "model":t.model,"effort":t.effort,"stopping":t.stopping,"supervisorFor":t.supervisor_for})
             })
             .collect::<Vec<_>>();
-        json!({"projectId":self.project,"providers":providers,"threads":threads})
+        json!({"projectId":self.project,"providers":providers,"threads":threads,
+            "supervisors":h.relay.snapshot(h), "inbox":h.relay.inbox()})
     }
 }
 
@@ -248,7 +264,9 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
     let digest = dreaming_slp::sha256(&serde_json::to_vec(&request)?);
     if let Some(prior) = data.receipts.get(&request.request_id) {
         if prior == &digest {
-            return Ok(chat.snapshot(data));
+            let mut view = chat.snapshot(data);
+            view["selectedThreadId"] = json!(data.selections.get(&request.request_id));
+            return Ok(view);
         }
         return Err(Error::Conflict);
     }
@@ -272,7 +290,8 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             .position(|t| &t.id == id)
             .ok_or(Error::Conflict)?;
         let t = &data.threads[index];
-        if t.provider != request.provider
+        if t.supervisor_for.is_some()
+            || t.provider != request.provider
             || t.status != "completed"
             || t.session.is_none()
             || request.model.is_some() && request.model != t.model
@@ -298,6 +317,7 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             model: request.model,
             effort: request.effort,
             stopping: false,
+            supervisor_for: None,
         },
     };
     let turn = NativeTurn {
@@ -316,6 +336,8 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
     if let Some((index, _)) = &prior {
         data.threads.remove(*index);
     }
+    data.selections
+        .insert(request.request_id.clone(), t.id.clone());
     data.threads.insert(0, t);
     data.receipts.insert(request.request_id.clone(), digest);
     if let Err(e) = persist(host, data) {
@@ -324,28 +346,58 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             data.threads.insert(index, t);
         }
         data.receipts.remove(&request.request_id);
+        data.selections.remove(&request.request_id);
         return Err(e);
     }
+    launch(host, data, turn, turn_id, None);
+    let mut view = chat.snapshot(data);
+    view["selectedThreadId"] = json!(data.threads[0].id);
+    Ok(view)
+}
+
+fn launch(
+    host: &Host,
+    data: &mut History,
+    turn: NativeTurn,
+    turn_id: String,
+    system: Option<String>,
+) {
     let (tx, rx) = mpsc::channel(4);
     data.active.insert(turn_id.clone(), tx);
     let worker = host.clone();
     tokio::spawn(async move {
-        let result = worker
-            .native
-            .runtime
-            .run(turn, rx, |event| observe(&worker, &turn_id, event))
-            .await;
+        let scratch = system.as_ref().map(|_| turn.cwd.clone());
+        let result = if scratch
+            .as_ref()
+            .is_some_and(|p| std::fs::create_dir(p).is_err())
+        {
+            Err("Cannot create isolated Supervisor directory.".into())
+        } else {
+            let result = worker
+                .native
+                .runtime
+                .run_scoped(
+                    turn,
+                    rx,
+                    |event| observe(&worker, &turn_id, event),
+                    system.as_deref(),
+                )
+                .await;
+            if let Some(path) = scratch {
+                let _ = std::fs::remove_dir(path);
+            }
+            result
+        };
         if let Err(reason) = result {
             if let Ok(mut h) = worker.native.state.lock() {
                 if let Some(t) = h.threads.iter_mut().find(|t| t.turn_id == turn_id) {
                     t.fail(reason);
                     h.active.remove(&turn_id);
-                    let _ = persist(&worker, &h);
+                    relay::finish(&worker, &mut h, &turn_id, false);
                 }
             }
         }
     });
-    Ok(chat.snapshot(data))
 }
 
 fn control(
@@ -399,12 +451,14 @@ fn observe(host: &Host, turn_id: &str, event: NativeEvent) -> Result<(), String>
         .state
         .lock()
         .map_err(|_| "Chat state unavailable.")?;
+    relay::progress(host, &mut data, turn_id, &event)?;
     let t = data
         .threads
         .iter_mut()
         .find(|t| t.turn_id == turn_id)
         .ok_or("Stale native turn.")?;
     let mut terminal = false;
+    let success = event == NativeEvent::Completed && !t.stopping;
     match event {
         NativeEvent::Session(id) => t.session = Some(id),
         NativeEvent::Sending if t.stopping => return Err("Cancelled before send.".into()),
@@ -445,6 +499,8 @@ fn observe(host: &Host, turn_id: &str, event: NativeEvent) -> Result<(), String>
     }
     if terminal {
         data.active.remove(turn_id);
+        relay::finish(host, &mut data, turn_id, success);
+        return Ok(());
     }
     persist(host, &data).map_err(|_| "Chat persistence failed. Delivery is uncertain.".to_owned())
 }
