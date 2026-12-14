@@ -390,6 +390,9 @@ fn update_inspector() -> Option<()> {
     let value = if visible { "true" } else { "false" };
     shell.set_attribute("data-inspect", value).ok()?;
     shell.set_attribute("data-nav", "false").ok()?;
+    element("toggle-nav")?
+        .set_attribute("aria-expanded", "false")
+        .ok()?;
     toggle.set_attribute("aria-expanded", value).ok()?;
     if visible {
         shell.insert_adjacent_html("beforeend", &markup).ok()?;
@@ -419,6 +422,36 @@ fn overlays_main() -> bool {
         .is_some_and(|w| w <= 980.0)
 }
 
+// A sidebar toggle must not replace the composer, reset focus in an editor,
+// or destroy a draft because the owner's project list is long.
+fn toggle_navigation(desktop: bool) {
+    let (collapsed, mobile) = SESSION.with_borrow_mut(|s| {
+        if desktop {
+            s.collapsed = !s.collapsed;
+            s.nav = false;
+        } else {
+            s.nav = !s.nav;
+        }
+        (s.collapsed, s.nav)
+    });
+    let (Some(shell), Some(rail), Some(nav)) = (
+        element("workspace"),
+        element("toggle-rail"),
+        element("toggle-nav"),
+    ) else {
+        return draw();
+    };
+    let flag = |v: bool| if v { "true" } else { "false" };
+    let _ = shell.set_attribute("data-collapsed", flag(collapsed));
+    let _ = shell.set_attribute("data-nav", flag(mobile));
+    let _ = rail.set_attribute("aria-expanded", flag(!collapsed));
+    let _ = nav.set_attribute("aria-expanded", flag(mobile));
+    if !desktop {
+        focus(if mobile { "close-nav" } else { "toggle-nav" });
+    }
+    mark("dreaming:dom-commit");
+}
+
 fn action(name: &str, id: Option<String>) {
     mark("dreaming:handler");
     // A disabled Start must also be inert on Ctrl/Command+Enter. Do not
@@ -444,6 +477,10 @@ fn action(name: &str, id: Option<String>) {
             ) || (name == "dismiss" && s.inspect && !s.nav))
     });
     match name {
+        "rail" => return toggle_navigation(true),
+        "nav" => return toggle_navigation(false),
+        "dismiss" if SESSION.with_borrow(|s| !s.menu && s.nav) => return toggle_navigation(false),
+        "dismiss" if SESSION.with_borrow(|s| !s.menu && !s.inspect) => return,
         "refresh" => return submit(name.into(), None),
         "palette" => return palette::toggle(),
         "close-editor" => return editor_dom::close(),
@@ -521,7 +558,6 @@ fn action(name: &str, id: Option<String>) {
                     s.inspect = false;
                 }
             }
-            "nav" => s.nav = !s.nav,
             "inspect" => {
                 s.inspect = !s.inspect;
                 s.nav = false;
@@ -529,8 +565,6 @@ fn action(name: &str, id: Option<String>) {
             "dismiss" => {
                 if s.menu {
                     s.menu = false;
-                } else if s.nav {
-                    s.nav = false;
                 } else {
                     s.inspect = false;
                 }

@@ -31,7 +31,9 @@ pub struct Session {
     pub paired: bool,
     pub ready: bool,
     pub menu: bool,
+    /// The mobile overlay never changes the desktop sidebar preference.
     pub nav: bool,
+    pub collapsed: bool,
     pub inspect: bool,
     pub drafting: bool,
     // A denied or indeterminate revision cannot grant another Start. Keep Stop

@@ -697,6 +697,41 @@ def stop_from_peer(page, state, previous):
     tab.close()
 
 
+def check_sidebar(page):
+    # Both modes keep the live composer and its selection. A narrow overlay
+    # does not silently undo a desktop preference or stay open over a draft.
+    rail = page.locator("#toggle-rail")
+    mobile = page.locator("#toggle-nav")
+    project = page.locator("#project-nav")
+    draft = page.locator("#objective")
+    draft.fill("Keep this draft · β")
+    draft.evaluate("el => { window.railDraft = el; el.setSelectionRange(2,5) }")
+    rail.click()
+    expect(rail).to_have_attribute("aria-expanded", "false")
+    expect(project).not_to_be_visible()
+    page.set_viewport_size({"width": 390, "height": 844})
+    mobile.click()
+    expect(project).to_be_visible()
+    expect(mobile).to_have_attribute("aria-expanded", "true")
+    expect(page.locator("#close-nav")).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(mobile).to_be_focused()
+    expect(mobile).to_have_attribute("aria-expanded", "false")
+    mobile.click()
+    page.locator("#close-nav").click()
+    expect(project).not_to_be_visible()
+    expect(mobile).to_be_focused()
+    page.set_viewport_size({"width": 1440, "height": 900})
+    expect(project).not_to_be_visible()
+    rail.click()
+    expect(project).to_be_visible()
+    expect(rail).to_have_attribute("aria-expanded", "true")
+    expect(draft).to_have_value("Keep this draft · β")
+    assert draft.evaluate("el => el === window.railDraft && el.selectionStart === 2 && el.selectionEnd === 5")
+    draft.fill("")
+    page.evaluate("delete window.railDraft")
+
+
 def check(args, browser, root):
     context = browser.new_context(viewport={"width": 1440, "height": 900},
                                   color_scheme="dark", reduced_motion="reduce")
@@ -713,6 +748,9 @@ def check(args, browser, root):
         for theme in ("dark", "light"):
             page.emulate_media(color_scheme=theme)
             page.screenshot(path=args.out / f"workspace-{theme}.png")
+        if args.incremental:
+            check_sidebar(page)
+            steps.append("desktop collapse and mobile dismiss preserve the live draft, selection and return focus")
         page.locator("#objective").fill(objective)
         if args.keyboard:
             page.locator("#objective").evaluate("(el) => {window.searchOrigin = el; el.setSelectionRange(2,5)}")

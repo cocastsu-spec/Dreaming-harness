@@ -31,20 +31,25 @@ fn connect(s: &Session) -> Html {
     html! {
         main.center {
             div.connection {
-                div.logo { img.mark alt="" src="/brand.png"; " Dreaming" }
+                div.logo { img.mark alt="" src="/brand.png"; "Dreaming" }
                 @if !s.ready {
                     p role="status" { "Checking workspace…" }
-                } @else if !s.paired {
-                    h1 { "Connect this browser" }
-                    p { "Enter the one-time code printed by your Dreaming server. Keep this window on the same device as your server." }
-                    form data-action="pair" {
-                        label for="token" { "Pairing code" }
-                        input #token type="password" required autofocus autocomplete="off" spellcheck="false" ;
-                        button.primary type="submit" { "Connect" }
+                } @else {
+                    @if !s.paired {
+                        div {
+                            h1 { "Connect this browser" }
+                            p #pair-help { "Enter the one-time code from the Dreaming server running on this device." }
+                        }
+                        form data-action="pair" {
+                            label for="token" { "Pairing code" }
+                            input #token type="password" required autofocus autocomplete="off"
+                                spellcheck="false" aria-describedby="pair-help";
+                            button.primary type="submit" { "Connect" (icon("M4 12h16m-6-6 6 6-6 6")) }
+                        }
                     }
+                    (notice(s))
+                    button.link data-action="refresh" { "Try again" }
                 }
-                (notice(s))
-                button.link data-action="refresh" { "Try again" }
             }
         }
     }
@@ -390,9 +395,14 @@ pub fn page(s: &Session) -> Html {
         .find(|p| !p.is_empty())
         .unwrap_or(&w.project_id);
     html! {
-        div.shell #workspace data-nav=(s.nav) data-inspect=(s.inspect) {
-            nav aria-label="Project and missions" {
-                div.logo { img.mark alt="" src="/brand.png"; "Dreaming" }
+        div.shell #workspace data-nav=(s.nav) data-inspect=(s.inspect) data-collapsed=(s.collapsed) {
+            nav #project-nav aria-label="Project and missions" {
+                div.logo {
+                    img.mark alt="" src="/brand.png"; "Dreaming"
+                    button.mobile #close-nav data-action="dismiss" aria-label="Close project list" {
+                        (icon("M6 6 18 18M6 18 18 6"))
+                    }
+                }
                 button.new data-action="new" { span { "+ New mission" } kbd { "Alt N" } }
                 button data-action="palette" { "Search" kbd { "Ctrl K" } }
                 h3 { "Project" }
@@ -409,13 +419,32 @@ pub fn page(s: &Session) -> Html {
             }
             main {
                 header {
-                    button.mobile data-action="nav" aria-label="Toggle project list" { "☰" }
-                    span.path title=(w.project_path) { (name) }
+                    button.desktop #toggle-rail data-action="rail" aria-label="Toggle project sidebar"
+                        title="Toggle project sidebar" aria-controls="project-nav" aria-expanded=(!s.collapsed) {
+                        (icon("M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM9 4V20"))
+                    }
+                    button.mobile #toggle-nav data-action="nav" aria-label="Toggle project list"
+                        title="Toggle project list" aria-controls="project-nav" aria-expanded=(s.nav) {
+                        (icon("M4 6h16M4 12h16M4 18h16"))
+                    }
+                    div.breadcrumb {
+                        span.path #project-title title=(w.project_path) dir="auto" { (name) }
+                        span.crumb-divider aria-hidden="true" { "/" }
+                        strong.path #mission-title dir="auto" {
+                            (s.mission().map_or("New mission", |row| row.objective.as_str()))
+                        }
+                    }
                     button data-action="refresh" aria-label="Refresh workspace" title="Refresh workspace" {
                         (icon("M3 10a9 9 0 0 1 15-4l3 3m0-6v6h-6M21 14a9 9 0 0 1-15 4l-3-3m0 6v-6h6"))
                     }
-                    button data-action="supervisor" { "Supervisor" }
-                    button #toggle-inspector data-action="inspect" aria-label="Toggle details" aria-expanded=(s.inspect) { "◫" }
+                    button data-action="supervisor" aria-label="Supervisor" title="Supervisor" {
+                        (icon("M12 3 4 6v5q0 6 8 10 8-4 8-10V6l-8-3ZM9 12l2 2 4-4"))
+                        span { "Supervisor" }
+                    }
+                    button #toggle-inspector data-action="inspect" aria-label="Toggle details"
+                        title="Toggle details" aria-expanded=(s.inspect) {
+                        (icon("M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM15 4V20"))
+                    }
                 }
                 div.feed #feed tabindex="-1" aria-label="Mission" {
                     div.column {
