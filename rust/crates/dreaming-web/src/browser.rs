@@ -1,6 +1,7 @@
 mod editor_dom;
 mod events;
 mod palette;
+mod switch;
 use super::*;
 use std::cell::{Cell, RefCell};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
@@ -31,6 +32,11 @@ fn focus(id: &str) {
 }
 fn mark(name: &str) {
     if let Some(perf) = web_sys::window().and_then(|w| w.performance()) {
+        // Only the most recent local action is queried. Bound these two hot
+        // marks without changing the service's cumulative readback sequence.
+        if matches!(name, "dreaming:handler" | "dreaming:dom-commit") {
+            perf.clear_marks_with_mark_name(name);
+        }
         let _ = perf.mark(name);
     }
 }
@@ -468,6 +474,7 @@ fn action(name: &str, id: Option<String>) {
         return;
     }
     let binding = SESSION.with_borrow(Session::private_binding);
+    let switch_only = name == "mission" && SESSION.with_borrow(switch::eligible);
     let panel_only = SESSION.with_borrow(|s| {
         !s.menu
             && (matches!(
@@ -591,7 +598,9 @@ fn action(name: &str, id: Option<String>) {
         }
         return;
     }
-    draw();
+    if !switch_only || switch::update().is_none() {
+        draw();
+    }
     if name == "mission" {
         focus("feed");
     }
