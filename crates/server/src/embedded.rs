@@ -171,6 +171,7 @@ impl Embedded {
                 let mut p = self.grant.lock().ok()?;
                 p.session = Some(key().ok()?);
                 p.issued = Instant::now();
+                self.chat.invalidate_readbacks();
             }
             lease = RwLockWriteGuard::downgrade(exclusive);
         }
@@ -398,13 +399,29 @@ mod tests {
         );
         assert_eq!(compact(&app, "v1,v1").await, no_hint);
         assert_eq!(compact(&app, &"x".repeat(1024)).await, no_hint);
-        for granted in [true, false] {
+        assert_eq!(compact(&app, key).await["messagePrefix"]["reused"], true);
+        app.grant.lock().unwrap().issued -= SESSION_TTL;
+        let renewed = compact(&app, key).await;
+        assert_eq!(renewed["messagePrefix"]["reused"], false);
+        let mut current = renewed["messagePrefix"]["id"].as_str().unwrap().to_owned();
+        for granted in [true, false, true] {
             assert!(app.set_project_edits(granted));
-            app.grant.lock().unwrap().issued -= SESSION_TTL;
-            let next = compact(&app, key).await;
-            assert_eq!(next["messagePrefix"]["reused"], true);
+            let next = compact(&app, &current).await;
+            assert_eq!(next["messagePrefix"]["reused"], false);
             assert_eq!(next["workspaceWriteAvailable"], granted);
+            current = next["messagePrefix"]["id"].as_str().unwrap().to_owned();
+            assert_eq!(
+                compact(&app, &current).await["messagePrefix"]["reused"],
+                true
+            );
         }
+        // Even a revoke and regrant between two reads is a new boundary.
+        assert!(app.set_project_edits(false));
+        assert!(app.set_project_edits(true));
+        assert_eq!(
+            compact(&app, &current).await["messagePrefix"]["reused"],
+            false
+        );
     }
 
     #[tokio::test]
@@ -526,10 +543,13 @@ mod tests {
         let (dir, app) = fixture();
         assert!(app.set_project_edits(true));
         assert_eq!(state(&app).await["workspaceWriteAvailable"], true);
+        let old = compact(&app, "v1").await;
         let path = dir.path().join("project");
         fs::rename(&path, dir.path().join("old")).unwrap();
         fs::create_dir(&path).unwrap();
-        assert_eq!(state(&app).await["workspaceWriteAvailable"], false);
+        let replacement = compact(&app, old["messagePrefix"]["id"].as_str().unwrap()).await;
+        assert_eq!(replacement["workspaceWriteAvailable"], false);
+        assert_eq!(replacement["messagePrefix"]["reused"], false);
         assert!(!app.set_project_edits(true));
     }
 }

@@ -62,6 +62,15 @@ async fn only_an_authenticated_matching_instance_can_compact_chat_history() {
     delta.as_object_mut().unwrap().remove("messagePrefix");
     delta["threads"][0]["messages"] = legacy["threads"][0]["messages"].clone();
     assert_eq!(delta, legacy);
+    assert_eq!(post(&app, &cookie, start(&ws["projectId"])).await.0, 200);
+    let revised = read(&app, &key, &cookie, ORIGIN, 200).await;
+    assert_eq!(revised["messagePrefix"]["reused"], false);
+    assert_eq!(revised["threads"], legacy["threads"]);
+    let revised_key = revised["messagePrefix"]["id"].as_str().unwrap();
+    assert_eq!(
+        read(&app, revised_key, &cookie, ORIGIN, 200).await["messagePrefix"]["reused"],
+        true
+    );
     read(&app, &key, "", ORIGIN, 401).await;
     read(&app, &key, &cookie, "https://other.invalid", 403).await;
     drop(app);

@@ -181,3 +181,46 @@ Start-Process .\desktop\target\release\Dreaming.exe
   affected step and resume prerequisites. Keep native execution and Windows
   acceptance separate. Close the app before preserving or disposing of VM
   state. Never export the app's private database or credentials with a video.
+
+### Portable candidate preflight (release engineer)
+
+Before sharing a **Dreaming GNU x64 candidate** ZIP, use the reviewed build's
+release UI directory, expected full source revision and independently recorded
+packager digest. This standard-library check opens only the package and
+the five named static files. It does not extract, execute, sign, upload or
+install anything. Use only our own build outputs, not downloaded programs.
+
+```sh
+# Take this from the reviewed browser capture of the exact UI build, NOT
+# from the ZIP or from the UI folder being checked.
+UI_SHA="$(PYTHONPATH=tools/qualification python3 - "$BROWSER_CASES" <<'PYTHON'
+import json, sys
+from windows_package import ui_digest
+with open(sys.argv[1], encoding="utf-8") as f:
+    receipt = json.load(f)
+if not receipt["complete"] or receipt["pageErrors"]:
+    raise SystemExit("Incomplete browser evidence")
+print(ui_digest(receipt["assets"]))
+PYTHON
+)"
+python3 tools/qualification/windows_package.py "$ARCHIVE" \
+  --sha256 "$EXPECTED_SHA256" --revision "$RELEASE_COMMIT" \
+  --dist ui/dist --ui-sha256 "$UI_SHA" \
+  --private-root "$BUILD_ROOT" --private-root "$CARGO_HOME"
+```
+
+Use actual, nonempty absolute build paths as markers, adding additional
+`--private-root` options for any other private source or tool directories.
+The package must have the reviewed member names, file checksums, AMD64 GUI
+executable, pinned loader, expected normal DLL import names, exact embedded
+assets and no occurrence of those markers in the contents. Unexpected
+imports or a loader version change require **new review**, not an automatic
+baseline update. If a path is found, rebuild both UI and desktop with clean
+path mappings and recheck the new artifact. Do not patch the bytes.
+
+The UI digest binds all five inputs to the reviewed browser run. The check
+verifies complete byte sequences are present, **not** that the executable
+loads them at runtime. This narrow regression check is not a signature, general-purpose
+binary verifier or secret scanner. It cannot prove source provenance, runtime
+dependency availability or behavior. `PASS_STATIC_ONLY` leaves Windows and
+WebView2 acceptance outstanding.

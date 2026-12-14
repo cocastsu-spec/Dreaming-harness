@@ -153,6 +153,34 @@ fn provider() {
     if scenario == "resume" {
         assert_eq!(params["threadId"], THREAD);
     }
+    if scenario == "dense" {
+        rpc("turn/start", json!({"turn":{"id":TURN}}));
+        send(
+            json!({"method":"item/started","params":{"threadId":THREAD,"turnId":TURN,
+            "item":{"type":"commandExecution","id":"c","command":"fixture"}}}),
+        );
+        for i in 0..256 {
+            if i == 128 {
+                send(
+                    json!({"method":"item/commandExecution/requestApproval","id":71,
+                    "params":{"threadId":THREAD,"turnId":TURN,"itemId":"c","command":"sample"}}),
+                );
+                assert_eq!(next(), json!({"id":71,"result":{"decision":"decline"}}))
+            }
+            send(
+                json!({"method":"item/commandExecution/outputDelta","params":{"threadId":THREAD,
+                "turnId":TURN,"itemId":"c","delta":format!("{i}: 字\n")}}),
+            );
+        }
+        send(
+            json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":TURN,
+            "item":{"type":"commandExecution","id":"c","status":"completed"}}}),
+        );
+        send(
+            json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"completed"}}}),
+        );
+        return;
+    }
     if scenario == "interleaved" {
         let _ = rpc("turn/start", json!({"turn":{"id":TURN}}));
         let item = |method: &str, item: Value| {
@@ -355,6 +383,32 @@ async fn scenario(runtime: &NativeRuntime, root: &Path, name: &str) {
     )
     .await
     .unwrap();
+    if name == "dense" {
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(events.last(), Some(&NativeEvent::Completed));
+        let mut received = String::new();
+        for event in &events {
+            if let NativeEvent::Tool(text) = event {
+                if let Some(chunk) = text.strip_prefix("Output\n#1 · ") {
+                    if received.is_empty() {
+                        assert_eq!(chunk, "0: 字\n");
+                    }
+                    received.push_str(chunk);
+                } else if text.starts_with("Policy\nDenied") {
+                    received.push_str("[denied]");
+                }
+            }
+        }
+        let mut expected = String::new();
+        for i in 0..256 {
+            if i == 128 {
+                expected.push_str("[denied]");
+            }
+            expected.push_str(&format!("{i}: 字\n"));
+        }
+        assert_eq!(received, expected);
+        return;
+    }
     if name == "interleaved" {
         #[cfg(unix)]
         fs::remove_file(root.join(name).join("PRIVATE-alias")).unwrap();
@@ -489,6 +543,7 @@ async fn main() {
     let runtime = NativeRuntime::from_env();
     for name in [
         "interleaved",
+        "dense",
         "positive",
         "resume",
         "oversize",

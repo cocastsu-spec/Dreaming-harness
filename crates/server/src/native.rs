@@ -24,7 +24,10 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 use tokio::sync::mpsc;
 
@@ -39,7 +42,10 @@ pub(crate) struct Chat {
     // Coalescing, host-local invalidations only. A hint is not a transcript,
     // a grant, or proof a streaming delta has been persisted.
     changes: tokio::sync::watch::Sender<()>,
+    // A browser host can issue only one session. Private desktop rotation
+    // and grant boundaries also advance this non-credential generation.
     prefix_scope: String,
+    read_generation: Arc<AtomicU64>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -142,6 +148,7 @@ impl Chat {
             state: Arc::new(Mutex::new(history)),
             changes: tokio::sync::watch::channel(()).0,
             prefix_scope: crate::key()?,
+            read_generation: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -165,8 +172,18 @@ impl Chat {
         if !ok {
             h.edits = None;
         }
+        self.invalidate_readbacks();
         self.changes.send_replace(());
         ok
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn invalidate_readbacks(&self) {
+        // Private requests hold the existing rotation lease; grant changes
+        // hold the history lock. Saturation disables reuse, never wraps.
+        let _ = self
+            .read_generation
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
     }
 
     #[cfg(feature = "desktop")]
@@ -182,10 +199,20 @@ impl Chat {
         self.snapshot_with_prefix(h, None)
     }
 
-    fn snapshot_with_prefix(&self, h: &History, prior: Option<&str>) -> Value {
-        let prefix = prior
-            .and_then(|key| prefix::Prefix::for_view(&self.prefix_scope, &self.project, h, key));
+    fn snapshot_with_prefix(&self, h: &History, prior: Option<(&str, u64)>) -> Value {
         let edits_allowed = self.edits_allowed(h);
+        let prefix = prior.and_then(|(key, revision)| {
+            let generation = self.read_generation.load(Ordering::Relaxed);
+            if generation == u64::MAX {
+                return None;
+            }
+            // No session value or provider credential enters the comparison.
+            let scope = format!(
+                "{}:{generation}:{revision}:{edits_allowed}",
+                self.prefix_scope
+            );
+            prefix::Prefix::for_view(&scope, &self.project, h, key)
+        });
         let providers=[Provider::Codex,Provider::Claude].map(|provider|{
             let available=self.runtime.available(provider);
             let detail=match (provider,available) {
@@ -251,7 +278,8 @@ async fn read(State(host): State<Host>, headers: axum::http::HeaderMap) -> Respo
     // Only authenticated reads opt in; commands retain their complete receipts.
     let prior = prefix::request(&headers);
     run(host, move |h, data| {
-        Ok(h.native.snapshot_with_prefix(data, prior.as_deref()))
+        let prior = prior.as_deref().map(|key| (key, *h.revisions.borrow()));
+        Ok(h.native.snapshot_with_prefix(data, prior))
     })
     .await
 }

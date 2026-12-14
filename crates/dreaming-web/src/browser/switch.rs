@@ -60,3 +60,53 @@ pub(super) fn update() -> Option<()> {
     mark("dreaming:dom-commit");
     Some(())
 }
+
+/// A chat-to-chat switch does not change the workspace, navigation actions
+/// or inspector. Never reuse an open panel with source-specific commands.
+pub(super) fn retain_chat_shell(s: &Session) -> bool {
+    s.paired
+        && s.chat.open
+        && s.chat.thread().is_some()
+        && !s.chat.pending
+        && s.selected.is_none()
+        && !s.nav
+        && !s.menu
+        && !s.inspect
+        && !s.start_stale
+        && s.pending_revision.is_none()
+        && !BUSY.get()
+}
+
+pub(super) fn change_chat() -> Option<()> {
+    let list = element("chat-list")?;
+    list.closest("details[open]").ok()??;
+    let previous = list.query_selector(".row[aria-current=true]").ok()??;
+    let title = element("mission-title")?;
+    let transcript = element("conversation")?;
+    let (next, heading, html) = SESSION.with_borrow(|s| {
+        let workspace = s.data.as_ref()?;
+        let selected = s.chat.thread()?;
+        let index = s.chat.threads().iter().position(|t| t.id == selected.id)?;
+        // Never interpolate a host-provided id into a selector. A row
+        // missing after a refresh simply falls back to the complete draw.
+        let row = element(&format!("chat-row-{index}"))?;
+        if !list.contains(Some(&row)) || row.get_attribute("data-id").as_ref() != Some(&selected.id)
+        {
+            return None;
+        }
+        Some((
+            row,
+            selected.title.clone(),
+            chat::conversation(s, workspace).into_string(),
+        ))
+    })?;
+    previous.set_attribute("aria-current", "false").ok()?;
+    next.set_attribute("aria-current", "true").ok()?;
+    title.set_text_content(Some(&heading));
+    transcript.set_inner_html(&html);
+    // No cache of old conversation content. Keep the current SSE attachment
+    // and authenticated chat readback, just as with a complete draw.
+    events::sync(false);
+    mark("dreaming:dom-commit");
+    Some(())
+}

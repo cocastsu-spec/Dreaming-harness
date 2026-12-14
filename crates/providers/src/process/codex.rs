@@ -511,20 +511,23 @@ pub(super) async fn run(
                     _ => {}
                 }
             }
-            "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+            workspace::output::DELTA | "item/fileChange/outputDelta" => {
                 if t.no_tools {
                     return Err(INVALID.into());
                 }
-                let output = p["delta"].as_str().ok_or(INVALID)?;
-                emit(NativeEvent::Tool(
-                    if t.writable && method == "item/commandExecution/outputDelta" {
-                        commands.output(&p["itemId"], output)
-                    } else if t.writable {
+                let text = if t.writable && method == workspace::output::DELTA {
+                    let (text, used) = commands.output(&frame, pipe.output.buffer(), controls)?;
+                    pipe.output.consume(used);
+                    text
+                } else {
+                    let output = p["delta"].as_str().ok_or(INVALID)?;
+                    if t.writable {
                         workspace::receipt("Output", output)
                     } else {
                         format!("{method} {output}").chars().take(16_384).collect()
-                    },
-                ))?;
+                    }
+                };
+                emit(NativeEvent::Tool(text))?;
             }
             _ => {}
         }

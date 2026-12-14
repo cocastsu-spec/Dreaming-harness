@@ -174,6 +174,12 @@ state. Receipts are bounded and marked if truncated. A completed turn can
 include failed tests or no diff at all. Review the working tree before
 shipping. Interruption does not roll back edits.
 
+A command's first output fragment is forwarded immediately. When consecutive
+fragments of that same command are already buffered, up to 32 can share one
+output row without changing their text or order. This never waits to fill a
+row, consumes an approval or crosses an item, thread, turn or policy boundary.
+Row count is not a count of commands or network packets.
+
 Run `cargo test --locked -p dreaming-providers --test workspace_loopback`.
 The subprocess exercises policy negotiation, refusal, continuation, Stop
 and activity reporting. It uses no real account and does not establish the

@@ -1,6 +1,7 @@
 //! A server-authorized direct coding turn. Keep the workspace policy at both
 //! protocol boundaries: app-server prepares a thread before turn overrides are
 //! applied. A stricter turn must not quietly repair a broader negotiation.
+pub(super) mod output;
 use super::*;
 
 // Check the configured path before starting app-server, then attest the
@@ -135,9 +136,11 @@ pub(super) fn check_thread(t: &NativeTurn, result: &Value) -> Result<()> {
     Ok(())
 }
 
+const RECEIPT_LIMIT: usize = 32_768;
+
 pub(super) fn receipt(kind: &str, body: &str) -> String {
     // UTF-8 bytes, not character count. Do not retain the original allocation.
-    let end = body.floor_char_boundary(32_768);
+    let end = body.floor_char_boundary(RECEIPT_LIMIT);
     let suffix = if end < body.len() {
         "\n[truncated]"
     } else {
@@ -151,6 +154,7 @@ pub(super) fn receipt(kind: &str, body: &str) -> String {
 #[derive(Default)]
 pub(super) struct Commands {
     numbers: HashMap<String, Option<usize>>,
+    last_output: Option<String>,
 }
 
 impl Commands {
@@ -178,13 +182,6 @@ impl Commands {
         self.numbers
             .insert(id.into(), (event == "item/started").then_some(number));
         format!("#{number}")
-    }
-
-    pub(super) fn output(&mut self, id: &Value, delta: &str) -> String {
-        receipt(
-            "Output",
-            &format!("{} · {delta}", self.number(id, "output")),
-        )
     }
 
     pub(super) fn item(&mut self, project: &Path, method: &str, item: &Value) -> Result<String> {

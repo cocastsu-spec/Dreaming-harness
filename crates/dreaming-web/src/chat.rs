@@ -311,8 +311,8 @@ pub fn rail(chat: &Chat) -> Html {
     html! {
         @if chat.threads().iter().any(|t|t.supervisor_for.is_none()) {
             h3 { "Chats" }
-            @for t in chat.threads().iter().filter(|t|t.supervisor_for.is_none()) {
-                button.row data-action="chat.open" data-id=(t.id) aria-current=(chat.open && chat.selected.as_deref()==Some(&t.id))
+            @for (index,t) in chat.threads().iter().enumerate().filter(|(_,t)|t.supervisor_for.is_none()) {
+                button.row id=(format!("chat-row-{index}")) data-action="chat.open" data-id=(t.id) aria-current=(chat.open && chat.selected.as_deref()==Some(&t.id))
                     aria-description=(format!("{} · {}",name(&t.provider),t.status)) title=(t.title) {
                     span dir="auto" { (t.title) }
                     i data-state=(t.status) aria-hidden="true" {}

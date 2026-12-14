@@ -11,8 +11,15 @@ On subsequent reads, the browser sends the ID in the same header. While
 holding the existing history lock, the host compares it with a digest of:
 
 - a fresh per-host random scope and the current project;
+- workspace revision and current edit availability, plus a generation
+  advanced on private session rotation or any native grant change;
 - the ordered thread, turn, provider and supervisor identifiers;
 - every message except the replaceable assistant tail of a running turn.
+
+The browser host admits at most one pairing. A new browser host starts
+with an unrelated scope. Private renewal or a revoke/regrant cycle forces
+the next read to be complete even when the transcript did not change. No
+secret enters a prefix or hint. Access checks still precede every read.
 
 The host fingerprints settled bodies of 4096 bytes or more once. A private,
 read-only string wrapper invalidates its lazy fingerprint on append. Changing

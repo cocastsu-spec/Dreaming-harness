@@ -86,7 +86,34 @@ def main():
             expect(page.locator(".chat-state .status")).to_have_text("completed")
             send("continue")
             expect(page.locator(".answer p")).to_have_count(2)
-            page.locator("#chat-list .row").filter(has_text="allow").click()
+            # Keep the bounded project rail stable across direct switches.
+            # Only the visible thread, draft and recipient may be active.
+            expect(page.locator(".chat-state .status")).to_have_text("completed")
+            page.locator("#message").fill("Different Claude draft")
+            page.locator("#message").evaluate("e => e.setSelectionRange(2,10,'backward')")
+            page.evaluate("""() => {
+                window.switchRail = document.querySelector('#chat-list');
+                window.priorFeed = document.querySelector('#feed');
+            }""")
+            codex = page.locator("#chat-list .row").filter(has_text="allow")
+            claude = page.locator("#chat-list .row").filter(has_text="initial")
+            codex.click()
+            assert page.evaluate("switchRail === document.querySelector('#chat-list') && !priorFeed.isConnected")
+            expect(page.locator("#chat-list [aria-current=true]")).to_have_count(1)
+            expect(codex).to_have_attribute("aria-current", "true")
+            expect(page.locator("#mission-title")).to_have_text("allow")
+            expect(page.locator("#message")).to_be_focused()
+            expect(page.locator("#message")).to_have_value("Private thread draft β")
+            expect(page.locator(".chat-state strong")).to_have_text("Codex")
+            claude.focus()
+            page.keyboard.press("Enter")
+            expect(page.locator("#message")).to_have_value("Different Claude draft")
+            expect(page.locator("#message")).to_be_focused()
+            assert page.locator("#message").evaluate("e => e.selectionStart===2 && e.selectionEnd===10 && e.selectionDirection==='backward'")
+            expect(page.locator(".chat-state strong")).to_have_text("Claude")
+            expect(page.locator("#chat-history .decision")).to_have_count(0)
+            expect(claude).to_have_attribute("aria-current", "true")
+            codex.click()
             expect(page.locator("#message")).to_have_value("Private thread draft β")
             send("interrupt")
             page.locator('[data-action="chat.interrupt"]').click()
@@ -120,6 +147,7 @@ def main():
                   "serverSha256":digest(args.server), "wasmSha256":digest(args.dist / "dreaming_web_bg.wasm"),
                   "processFixtureSha256":digest(fixture), "nativeModel":False,
                   "passed":["approval and decline", "Codex and Claude continuation", "thread draft isolation",
+                            "same-rail chat switch", "keyboard provider, draft and selection isolation",
                             "interrupt", "narrow viewport", "native roster setup", "local mission start/stop",
                             "reload history", "access revocation"]}
         (args.out / "cases.json").write_text(json.dumps(report,indent=2), encoding="utf-8")

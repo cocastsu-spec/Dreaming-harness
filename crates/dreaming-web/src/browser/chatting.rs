@@ -74,6 +74,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
             focus("chat-model");
         }
         "chat.new" | "chat.open" | "chat.recover" => {
+            let reuse = name == "chat.open" && SESSION.with_borrow(switch::retain_chat_shell);
             remember_selection();
             if name == "chat.recover" && !SESSION.with_borrow_mut(|s| s.chat.copy_to_new()) {
                 return;
@@ -97,7 +98,9 @@ pub(super) fn action(name: &str, id: Option<String>) {
             if let Some(e) = input_text("question") {
                 e.set_value("");
             }
-            draw();
+            if !reuse || switch::change_chat().is_none() {
+                draw();
+            }
             bottom();
             focus(if element("message").is_some() {
                 "message"
