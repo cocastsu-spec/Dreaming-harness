@@ -7,7 +7,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -191,7 +191,40 @@ fn attached(file: &File, slot: &Path) -> Result<()> {
     Ok(())
 }
 
-fn lock(slot: &Path, create: bool) -> Result<(File, Option<Mark>)> {
+// Only the acquiring process may use or release this lock. A concurrent Git
+// fork can retain a duplicate of the open file description until exec, so
+// closing the owner's descriptor alone need not release the OS lease.
+struct SlotLock {
+    pid: u32,
+    file: Mutex<File>,
+}
+
+impl SlotLock {
+    fn handle(&self) -> Result<MutexGuard<'_, File>> {
+        if self.pid != std::process::id() {
+            return Err(Scope);
+        }
+        self.file.lock().map_err(|_| Uncertain)
+    }
+
+    fn save(&self, mark: &Mark) -> Result<()> {
+        let mut file = self.handle()?;
+        write(&mut file, mark)
+    }
+}
+
+impl Drop for SlotLock {
+    fn drop(&mut self) {
+        if self.pid == std::process::id() {
+            // A poisoned writer leaves its mark for reconciliation, not an
+            // inherited lock. Never change, clear or remove a marker here.
+            let file = self.file.get_mut().unwrap_or_else(|e| e.into_inner());
+            let _ = file.unlock();
+        }
+    }
+}
+
+fn lock(slot: &Path, create: bool) -> Result<(SlotLock, Option<Mark>)> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     #[cfg(windows)]
@@ -204,7 +237,7 @@ fn lock(slot: &Path, create: bool) -> Result<(File, Option<Mark>)> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let (mut file, fresh) = match fs::symlink_metadata(slot) {
+    let (file, fresh) = match fs::symlink_metadata(slot) {
         Ok(m) if m.is_file() && canonical(slot)? == slot => (options.open(slot)?, false),
         Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
             (options.create_new(true).open(slot)?, true)
@@ -215,9 +248,21 @@ fn lock(slot: &Path, create: bool) -> Result<(File, Option<Mark>)> {
         fs::TryLockError::WouldBlock => Busy,
         fs::TryLockError::Error(_) => Uncertain,
     })?;
-    attached(&file, slot)?;
-    let prior = if fresh { None } else { Some(read(&mut file)?) };
-    Ok((file, prior))
+    // Arm only on success, before any fallible metadata or journal checks.
+    let held = SlotLock {
+        pid: std::process::id(),
+        file: Mutex::new(file),
+    };
+    let prior = {
+        let mut file = held.handle()?;
+        attached(&file, slot)?;
+        if fresh {
+            None
+        } else {
+            Some(read(&mut file)?)
+        }
+    };
+    Ok((held, prior))
 }
 
 fn read(file: &mut File) -> Result<Mark> {
@@ -256,7 +301,7 @@ pub struct Custody {
     registration: Registration,
     slot: PathBuf,
     mark: Mark,
-    file: Option<Mutex<File>>,
+    lease: Option<SlotLock>,
 }
 
 impl Custody {
@@ -266,7 +311,7 @@ impl Custody {
         }
         let mark = registration.mark()?;
         let slot = registration.slot(true)?;
-        let (mut file, prior) = lock(&slot, true)?;
+        let (lease, prior) = lock(&slot, true)?;
         if let Some(previous) = prior {
             if previous.binding != mark.binding {
                 return Err(Scope);
@@ -280,12 +325,12 @@ impl Custody {
                 return Err(Scope);
             }
         }
-        write(&mut file, &mark)?;
+        lease.save(&mark)?;
         let mut held = Self {
             registration,
             slot,
             mark,
-            file: Some(Mutex::new(file)),
+            lease: Some(lease),
         };
         let r = &held.registration;
         if let Err(reason) = held.verify(&r.owner, &r.project_id, &r.task, r.generation) {
@@ -317,12 +362,7 @@ impl Custody {
         {
             return Err(Scope);
         }
-        let mut file = self
-            .file
-            .as_ref()
-            .ok_or(Scope)?
-            .lock()
-            .map_err(|_| Uncertain)?;
+        let mut file = self.lease.as_ref().ok_or(Scope)?.handle()?;
         attached(&file, &self.slot)?;
         if read(&mut file)? != self.mark {
             return Err(Uncertain);
@@ -366,14 +406,9 @@ impl Custody {
     }
 
     fn retire(&mut self) -> Result<()> {
-        let mut file = self
-            .file
-            .take()
-            .ok_or(Scope)?
-            .into_inner()
-            .map_err(|_| Uncertain)?;
+        let lease = self.lease.take().ok_or(Scope)?;
         self.mark.held = false;
-        write(&mut file, &self.mark)
+        lease.save(&self.mark)
     }
 
     /// Explicit recovery only after independent process reconciliation. An
@@ -385,18 +420,66 @@ impl Custody {
             return Err(Scope);
         }
         let slot = registration.slot(false)?;
-        let (mut file, prior) = lock(&slot, false)?;
+        let (lease, prior) = lock(&slot, false)?;
         if prior.as_ref() != Some(&mark) {
             return Err(Uncertain);
         }
         if registration.slot(true)? != slot {
             return Err(Uncertain);
         }
+        let mut file = lease.handle()?;
         attached(&file, &slot)?;
         if read(&mut file)? != mark {
             return Err(Uncertain);
         }
         mark.held = false;
         write(&mut file, &mark)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abandoned_mark_survives_while_a_copied_descriptor_cannot_hold_the_slot() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "dreaming-slot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let slot = root.join(SLOT);
+        let mark = Mark {
+            binding: sha256(b"owner"),
+            task: sha256(b"task"),
+            generation: 2,
+            receipt: sha256(b"lease"),
+            held: true,
+        };
+        let (first, prior) = lock(&slot, true).unwrap();
+        assert!(prior.is_none());
+        first.save(&mark).unwrap();
+        // A fork before exec holds the same open file description, not ownership.
+        let inherited = first.handle().unwrap().try_clone().unwrap();
+        let foreign = SlotLock {
+            pid: 0,
+            file: Mutex::new(inherited.try_clone().unwrap()),
+        };
+        assert!(matches!(foreign.handle(), Err(Scope)));
+        drop(foreign);
+        assert!(matches!(lock(&slot, false), Err(Busy)));
+        drop(first);
+        let (successor, prior) = lock(&slot, false).unwrap();
+        assert!(prior.as_ref() == Some(&mark));
+        drop(inherited);
+        assert!(matches!(lock(&slot, false), Err(Busy)));
+        drop(successor);
+        assert!(lock(&slot, false).unwrap().1.as_ref() == Some(&mark));
+        fs::remove_file(slot).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 }
