@@ -10,6 +10,7 @@ pub mod editor;
 mod editor_view;
 mod observation;
 mod preflight;
+mod relay;
 mod view;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]

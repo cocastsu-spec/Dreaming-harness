@@ -75,6 +75,7 @@ pub struct Chat {
     pub pending: bool,
     pub error: Option<String>,
     pub retry: Option<Value>,
+    pub relay_retry: Option<Value>,
 }
 
 impl Chat {
@@ -195,6 +196,7 @@ pub fn history(chat: &Chat) -> Html {
                 @match m.role.as_str() {
                     "user" => { p.objective dir="auto" { (m.text) } }
                     "assistant" => { div.answer { strong { (name(&t.provider)) } p dir="auto" { (m.text) } } }
+                    "peer" => { (relay::peer_message(chat,&m.text)) }
                     "tool" => { details.tool { summary { "Tool activity" } code { (m.text) } } }
                     _ => { p.warning dir="auto" { (m.text) } }
                 }

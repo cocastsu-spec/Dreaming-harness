@@ -31,7 +31,7 @@ def isolated(home):
 
 
 @contextlib.contextmanager
-def service(args, root, *, process_fixture=None, terminal=None):
+def service(args, root, *, process_fixture=None, terminal=None, cockpit=None, peer=None):
     data, project = root / "data", root / "Dreaming demo β"
     project.mkdir(exist_ok=True)
     assets = root / "assets"
@@ -42,6 +42,11 @@ def service(args, root, *, process_fixture=None, terminal=None):
         env.update(DREAMING_CODEX_BIN=str(process_fixture), DREAMING_CLAUDE_BIN=str(process_fixture))
     if terminal:
         env.update(DREAMING_TERMINAL_BIN=str(terminal))
+    if cockpit:
+        env.update(DREAMING_COCKPIT_GRANT=json.dumps(cockpit), DREAMING_COCKPIT_KEY_TEST="synthetic-grant-marker")
+    if peer:
+        env.update(DREAMING_PEER_BIN=str(peer), DREAMING_PEER_ID="trusted-test-harness",
+                   DREAMING_PEER_SESSION="peer%3A1", DREAMING_PEER_PROVIDER="claude")
     if not (project / ".git").is_dir():
         subprocess.run(["git", "init", "-q", str(project)], check=True, env=env)
     proc = subprocess.Popen([str(args.server), str(data), str(project), str(assets)],

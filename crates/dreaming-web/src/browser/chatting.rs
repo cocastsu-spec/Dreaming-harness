@@ -189,6 +189,9 @@ async fn exchange(path: &str, body: Option<String>) -> Result<chat::Snapshot, (u
 
 pub(super) fn request(action: &str) {
     let refresh = action == "chat.refresh";
+    let relay_action = action.starts_with("relay.");
+    let configure = matches!(action, "relay.configure" | "relay.disable");
+    let relay_scope = element("relay").and_then(|el| el.get_attribute("data-source"));
     if refresh && LOADING.get() {
         return;
     }
@@ -206,7 +209,18 @@ pub(super) fn request(action: &str) {
             None
         } else {
             let uuid = web_sys::window()?.crypto().ok()?.random_uuid();
-            let body = s.chat.command(project, action, &prompt, &uuid)?;
+            let body = if relay_action {
+                let mut body = relay_dom::command(s, action)?;
+                let mut prior = s.chat.relay_retry.clone().unwrap_or_default();
+                let old_id = prior
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("requestId"));
+                body["requestId"] = if prior == body { old_id? } else { json!(uuid) };
+                s.chat.relay_retry = Some(body.clone());
+                body
+            } else {
+                s.chat.command(project, action, &prompt, &uuid)?
+            };
             s.chat.pending = true;
             Some(body.to_string())
         };
@@ -215,13 +229,20 @@ pub(super) fn request(action: &str) {
         return;
     };
     let path = match action {
+        "relay.configure" | "relay.disable" => "/api/v1/supervisor/configure",
+        "relay.ask" => "/api/v1/supervisor/send",
+        "relay.peer" | "relay.advice" => "/api/v1/messages/send",
         "chat.send" => "/api/v1/chat/send",
         "chat.allow" | "chat.decline" => "/api/v1/chat/approval",
         "chat.interrupt" => "/api/v1/chat/interrupt",
         _ => "/api/v1/chat",
     };
     let sending = action == "chat.send";
-    if !refresh {
+    if relay_action {
+        if let Some(el) = element("relay-error") {
+            el.set_text_content(Some("Waiting for confirmation…"));
+        }
+    } else if !refresh {
         render_controls();
         error(Some(if sending {
             "Sending…"
@@ -229,6 +250,7 @@ pub(super) fn request(action: &str) {
             "Waiting for the provider…"
         }));
     }
+    let action = action.to_owned();
     let sequence = REQUEST.get().wrapping_add(1);
     REQUEST.set(sequence);
     LOADING.set(true);
@@ -244,7 +266,8 @@ pub(super) fn request(action: &str) {
         LOADING.set(false);
         let mut changed = false;
         let mut replace = false;
-        let mut controls = !refresh;
+        let mut relay_changed = relay_action;
+        let mut controls = !refresh && !relay_action;
         let mut rail = false;
         SESSION.with_borrow_mut(|s| {
             let c = &mut s.chat;
@@ -263,6 +286,9 @@ pub(super) fn request(action: &str) {
                 }
             };
             c.error = None;
+            if relay_action {
+                c.relay_retry = None;
+            }
             if sending {
                 c.retry = None;
                 if c.drafts.get(&selection) == Some(&prompt) {
@@ -280,6 +306,7 @@ pub(super) fn request(action: &str) {
                     }
                 }
             }
+            relay_changed |= c.snapshot.as_ref() != Some(&snapshot);
             let old = c.snapshot.replace(snapshot);
             let prev = old.as_ref().and_then(|v| {
                 v.threads
@@ -340,6 +367,9 @@ pub(super) fn request(action: &str) {
                 render_controls();
             }
             SESSION.with_borrow(|s| error(s.chat.error.as_deref()));
+        }
+        if relay_changed || replace || SESSION.with_borrow(|s| s.chat.error.is_some()) {
+            relay_dom::update(&action, relay_scope.as_deref(), configure);
         }
         if SESSION.with_borrow(|s| s.chat.error.is_none()) {
             schedule();

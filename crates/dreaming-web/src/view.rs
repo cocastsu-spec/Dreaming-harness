@@ -367,6 +367,9 @@ fn profiles(s: &Session, w: &Workspace) -> Html {
     }
 }
 fn supervisor(s: &Session) -> Html {
+    if !s.desktop && (s.chat.open || s.mission().is_some_and(|m| m.execution.is_some())) {
+        return relay::panel(s);
+    }
     html! {
         section.advisor aria-label="Supervisor settings" {
             h2 { "Supervisor" }

@@ -5,6 +5,7 @@ mod events;
 mod palette;
 mod picker;
 mod recovery;
+mod relay_dom;
 mod switch;
 use super::*;
 use std::cell::{Cell, RefCell};
@@ -525,6 +526,9 @@ fn action(name: &str, id: Option<String>) {
     {
         return;
     }
+    if name.starts_with("relay.") {
+        return relay_dom::action(name);
+    }
     if name == "cockpit.refresh" {
         return chatting::refresh_router();
     }
@@ -680,6 +684,13 @@ fn action(name: &str, id: Option<String>) {
         if let Some(input) = input_text("question") {
             input.set_value("");
         }
+    }
+    if name == "supervisor"
+        && SESSION.with_borrow(|s| {
+            !s.desktop && (s.chat.open || s.mission().is_some_and(|m| m.execution.is_some()))
+        })
+    {
+        chatting::request("chat.refresh");
     }
     if panel_only && update_inspector().is_some() {
         if matches!(name, "scope-primary" | "scope-mission") {

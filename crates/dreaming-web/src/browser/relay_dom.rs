@@ -1,0 +1,222 @@
+use super::*;
+
+fn field(id: &str) -> Option<String> {
+    let el = element(id)?;
+    if let Some(v) = el.dyn_ref::<HtmlInputElement>() {
+        return Some(v.value());
+    }
+    if let Some(v) = el.dyn_ref::<HtmlSelectElement>() {
+        return Some(v.value());
+    }
+    el.dyn_ref::<HtmlTextAreaElement>().map(|v| v.value())
+}
+fn checked(id: &str) -> bool {
+    element(id)
+        .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+        .is_some_and(|e| e.checked())
+}
+pub(super) fn action(action: &str) {
+    if SESSION.with_borrow(|s| s.desktop || !s.paired) {
+        return;
+    }
+    if action == "relay.expand" {
+        if let Some(el) = element("workspace") {
+            let _ = el.toggle_attribute("data-expanded");
+        }
+    } else {
+        chatting::request(action);
+    }
+}
+
+pub(super) fn command(s: &Session, action: &str) -> Option<Value> {
+    let project = &s.data.as_ref()?.project_id;
+    let source = relay::source(s)?;
+    let a = relay::attachment(s);
+    let generation = a.and_then(|x| x["generation"].as_u64()).unwrap_or_default();
+    let pane = element("relay")?;
+    if pane.get_attribute("data-source")? != source
+        || pane.get_attribute("data-generation")? != generation.to_string()
+    {
+        return None;
+    }
+    let mut body = json!({"projectId":project,"threadId":source,"generation":generation});
+    match action {
+        "relay.configure" | "relay.disable" => {
+            let enabled = action == "relay.configure";
+            let mut selected = Vec::new();
+            if let Some(m) = s.mission() {
+                body["missionId"] = json!(m.id);
+                let inputs = document()
+                    .query_selector_all("input[name=relay-actor]:checked")
+                    .ok()?;
+                let actors = relay::actors(m);
+                for i in 0..inputs.length() {
+                    let value = inputs.item(i)?.dyn_into::<HtmlInputElement>().ok()?.value();
+                    if !actors.contains(&value.as_str()) {
+                        return None;
+                    }
+                    selected.push(value);
+                }
+            }
+            body["actors"] = json!(selected);
+            body["enabled"] = json!(enabled);
+            if enabled {
+                body["provider"] = json!(field("relay-provider")?);
+                body["model"] = json!(field("relay-model").filter(|m| !m.is_empty()));
+                body["systemPrompt"] = json!(field("relay-prompt")?);
+            } else {
+                for key in ["provider", "model", "systemPrompt"] {
+                    body[key] = a?[key].clone();
+                }
+            }
+            for key in [
+                "observeTranscript",
+                "observeTools",
+                "observeFiles",
+                "allowSend",
+            ] {
+                body[key] = json!(enabled && checked(key));
+            }
+        }
+        "relay.ask" if a?["enabled"] == true => body["prompt"] = json!(field("relay-question")?),
+        "relay.peer" | "relay.advice" => {
+            let supervisor = action == "relay.advice";
+            let key = if supervisor { "advice" } else { "peer" };
+            let sender = if supervisor {
+                if a?["allowSend"] != true || a?["enabled"] != true {
+                    return None;
+                }
+                relay::private(s)?
+            } else {
+                s.chat
+                    .thread()
+                    .filter(|t| t.status == "completed" && t.cockpit_pin.is_none())?
+            };
+            body = json!({"projectId":project,"senderThreadId":sender.id,"recipientThreadId":field(&format!("{key}-recipient"))?,
+                        "prompt":field(&format!("{key}-request"))?});
+            if supervisor {
+                body["generation"] = json!(generation);
+            }
+        }
+        _ => return None,
+    }
+    Some(body)
+}
+
+pub(super) fn update(action: &str, origin: Option<&str>, configure: bool) {
+    let Some(content) = element("detail-content").filter(|_| {
+        SESSION.with_borrow(|s| {
+            s.inspect && s.panel == Panel::Supervisor && !s.desktop && relay::source(s).is_some()
+        })
+    }) else {
+        return;
+    };
+    if let Some(reason) = SESSION.with_borrow(|s| s.chat.error.clone()) {
+        if let Some(el) = element("relay-error") {
+            el.set_text_content(Some(&reason));
+        }
+        return;
+    }
+    let same = SESSION.with_borrow(|s| {
+        !configure
+            && origin == relay::source(s)
+            && element("relay").and_then(|e| e.get_attribute("data-generation"))
+                == Some(
+                    relay::attachment(s)
+                        .and_then(|a| a["generation"].as_u64())
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+    });
+    // Never carry private drafts or grant edits to a different source or generation.
+    let mut keep = Vec::new();
+    let mut grants = Vec::new();
+    let mut opened = Vec::new();
+    if same {
+        for id in [
+            "relay-provider",
+            "relay-model",
+            "relay-prompt",
+            "relay-question",
+            "peer-request",
+            "advice-request",
+            "peer-recipient",
+            "advice-recipient",
+        ] {
+            if matches!(
+                (action, id),
+                ("relay.ask", "relay-question")
+                    | ("relay.peer", "peer-request")
+                    | ("relay.advice", "advice-request")
+            ) {
+                continue;
+            }
+            if let Some(value) = field(id) {
+                keep.push((id, value));
+            }
+        }
+        if let Ok(items) = content.query_selector_all("input[type=checkbox]") {
+            for i in 0..items.length() {
+                if let Some(el) = items
+                    .item(i)
+                    .and_then(|n| n.dyn_into::<HtmlInputElement>().ok())
+                {
+                    grants.push((el.id(), el.value(), el.checked()));
+                }
+            }
+        }
+        for id in ["relay-grants", "relay-observations", "relay-peers"] {
+            if let Some(el) = element(id) {
+                opened.push((id, el.has_attribute("open")));
+            }
+        }
+    }
+    let focus_id = document()
+        .active_element()
+        .filter(|e| content.contains(Some(e)))
+        .map(|e| e.id());
+    let scroll = content.scroll_top();
+    SESSION.with_borrow(|s| content.set_inner_html(&relay::panel(s).into_string()));
+    for (id, value) in keep {
+        if let Some(el) = element(id) {
+            if let Some(x) = el.dyn_ref::<HtmlTextAreaElement>() {
+                x.set_value(&value);
+            }
+            if let Some(x) = el.dyn_ref::<HtmlSelectElement>() {
+                x.set_value(&value);
+            }
+            if let Some(x) = el.dyn_ref::<HtmlInputElement>() {
+                x.set_value(&value);
+            }
+        }
+    }
+    if let Ok(items) = content.query_selector_all("input[type=checkbox]") {
+        for i in 0..items.length() {
+            if let Some(el) = items
+                .item(i)
+                .and_then(|n| n.dyn_into::<HtmlInputElement>().ok())
+            {
+                if let Some((_, _, checked)) = grants
+                    .iter()
+                    .find(|(id, v, _)| *id == el.id() && *v == el.value())
+                {
+                    el.set_checked(*checked);
+                }
+            }
+        }
+    }
+    for (id, open) in opened {
+        if let Some(el) = element(id) {
+            let _ = el.toggle_attribute_with_force("open", open);
+        }
+    }
+    if let Some(el) = element("private-history") {
+        el.set_scroll_top(el.scroll_height());
+    }
+    if let Some(id) = focus_id {
+        if !id.is_empty() {
+            focus(&id);
+        }
+    }
+    content.set_scroll_top(scroll);
+}
