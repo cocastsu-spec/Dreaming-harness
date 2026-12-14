@@ -2,6 +2,7 @@ mod drawer;
 mod editor_dom;
 mod events;
 mod palette;
+mod picker;
 mod switch;
 use super::*;
 use std::cell::{Cell, RefCell};
@@ -16,6 +17,7 @@ use web_sys::{
 thread_local! {
     static SESSION: RefCell<Session> = RefCell::new(Session::default());
     static SEQUENCE: Cell<u32> = const { Cell::new(0) };
+    static PAIRING: Cell<u32> = const { Cell::new(0) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
     static STOPS: RefCell<PendingStops> = RefCell::new(PendingStops::default());
 }
@@ -33,11 +35,9 @@ fn focus(id: &str) {
 }
 fn mark(name: &str) {
     if let Some(perf) = web_sys::window().and_then(|w| w.performance()) {
-        // Only the most recent local action is queried. Bound these two hot
-        // marks without changing the service's cumulative readback sequence.
-        if matches!(name, "dreaming:handler" | "dreaming:dom-commit") {
-            perf.clear_marks_with_mark_name(name);
-        }
+        // Polling readers need only the latest mark. Clearing the timeline
+        // leaves entries already queued for PerformanceObserver intact.
+        perf.clear_marks_with_mark_name(name);
         let _ = perf.mark(name);
     }
 }
@@ -45,7 +45,9 @@ fn input_text(id: &str) -> Option<HtmlTextAreaElement> {
     element(id).and_then(|e| e.dyn_into::<HtmlTextAreaElement>().ok())
 }
 fn draw() {
+    picker::clear();
     if !SESSION.with_borrow(|s| s.paired) {
+        PAIRING.set(PAIRING.get().wrapping_add(1));
         STOPS.replace(PendingStops::default());
     }
     let scroll = element("feed").map(|e| e.scroll_top()).unwrap_or_default();
@@ -220,6 +222,9 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
 fn update_start_info() {
     // Never replace the composer or its pending input on a profile change.
     SESSION.with_borrow(|s| {
+        if s.start_stale {
+            picker::invalidate();
+        }
         // A revision hint may be a revocation. Remove the old sample nodes
         // immediately, using the same rule as full and scoped rerenders. Do
         // not rebuild the editor, overwrite drafts or interrupt scoped Stop.
@@ -680,7 +685,9 @@ pub fn mount() -> Result<(), JsValue> {
         if let Ok(Some(button)) = target.closest("button[data-action]") {
             if let Some(name) = button.get_attribute("data-action") {
                 ev.prevent_default();
-                if name == "remove-entry" {
+                if name == "worktree.create" {
+                    picker::create();
+                } else if name == "remove-entry" {
                     editor_dom::remove(&button);
                 } else {
                     action(&name, button.get_attribute("data-id"));
@@ -703,6 +710,9 @@ pub fn mount() -> Result<(), JsValue> {
         }
     })?;
     on("change", |ev| {
+        if let Some(target) = ev.target().and_then(|el| el.dyn_into::<Element>().ok()) {
+            picker::change(&target);
+        }
         if let Some(el) = ev
             .target()
             .and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())

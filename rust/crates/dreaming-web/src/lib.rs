@@ -4,7 +4,9 @@ use serde_json::{json, Value};
 
 #[cfg(target_arch = "wasm32")]
 mod browser;
+mod choices;
 pub mod editor;
+mod editor_view;
 mod observation;
 mod preflight;
 mod view;

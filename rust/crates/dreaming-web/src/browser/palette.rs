@@ -23,6 +23,13 @@ pub(super) fn toggle() {
                     let _ = tab.focus();
                 }
             }
+        } else if document()
+            .active_element()
+            .is_none_or(|el| el.tag_name() == "BODY")
+        {
+            // Either launcher can disappear when a desktop window narrows.
+            // Don't override a valid native return target (especially a draft).
+            focus("toggle-nav");
         }
     } else {
         let markup =

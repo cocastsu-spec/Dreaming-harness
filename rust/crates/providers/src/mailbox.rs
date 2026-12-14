@@ -2,10 +2,11 @@ pub mod bridge;
 pub mod t3;
 use crate::{protocol, valid, Binding, Dispatch, Provider, ProviderError as Error};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 
 /// The runtime resolves these pins from authority. Never take caller identity,
 /// link origin or native session IDs from a received envelope.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Endpoint {
     pub actor: String,
     pub generation: u64,
@@ -22,7 +23,7 @@ impl Endpoint {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Route {
     pub sender: Endpoint,
     pub recipient: Endpoint,
@@ -105,6 +106,51 @@ struct Fence {
 pub struct Mailbox {
     entries: Vec<Entry>,
     fences: Vec<Fence>,
+    // Derived only; old snapshots remain readable and peers cannot supply indexes.
+    #[serde(skip)]
+    lookup: Option<Box<Lookup>>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct Identities {
+    message: HashMap<String, usize>,
+    retry: HashMap<String, usize>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct Lookup {
+    routes: HashMap<Route, Identities>,
+    // Pressure and ordering are per recipient stream, not exact directed route.
+    pending: BTreeSet<usize>,
+}
+
+impl Lookup {
+    fn restore(entries: &[Entry]) -> Box<Self> {
+        let mut index = Box::<Self>::default();
+        for (i, entry) in entries.iter().enumerate() {
+            index.record(i, entry);
+        }
+        index
+    }
+
+    fn record(&mut self, i: usize, entry: &Entry) {
+        let keys = match self.routes.get_mut(&entry.route) {
+            Some(keys) => keys,
+            None => self.routes.entry(entry.route.clone()).or_default(),
+        };
+        keys.message
+            .entry(entry.message.message_id.clone())
+            .or_insert(i);
+        keys.retry
+            .entry(entry.message.idempotency_key.clone())
+            .or_insert(i);
+        if matches!(
+            entry.receipt.stage,
+            Stage::Persisted | Stage::Sending | Stage::Unknown | Stage::Delivered
+        ) {
+            self.pending.insert(i);
+        }
+    }
 }
 
 pub enum Activity<'a> {
@@ -215,43 +261,41 @@ impl Mailbox {
             return Err(Error::Invalid);
         }
         let route = grant.route;
-        if let Some(old) = self.entries.iter().find(|e| {
-            &e.route == route
-                && (e.message.idempotency_key == message.idempotency_key
-                    || e.message.message_id == message.message_id)
+        let lookup = self
+            .lookup
+            .get_or_insert_with(|| Lookup::restore(&self.entries));
+        if let Some(index) = lookup.routes.get(route).and_then(|keys| {
+            keys.message
+                .get(&message.message_id)
+                .or_else(|| keys.retry.get(&message.idempotency_key))
         }) {
+            let old = &self.entries[*index];
             return if old.message == message {
                 Ok(old.receipt.clone())
             } else {
                 Err(Error::DuplicateConflict)
             };
         }
-        if self
-            .entries
+        if lookup
+            .pending
             .iter()
-            .filter(|e| {
-                same_stream(&e.route, route)
-                    && matches!(
-                        e.receipt.stage,
-                        Stage::Persisted | Stage::Sending | Stage::Unknown | Stage::Delivered
-                    )
-            })
-            .count()
-            >= 128
+            .filter(|&&i| same_stream(&self.entries[i].route, route))
+            .nth(127)
+            .is_some()
         {
             return Err(Error::Backpressure);
         }
         let seq = self.entries.len() as u64 + 1;
         match (&message.payload, &message.reply_to, &message.causation_id) {
             (Payload::Reply(_), Some(parent_id), Some(cause)) if parent_id == cause => {
-                let parent = self
-                    .entries
-                    .iter_mut()
-                    .find(|e| {
-                        inverse(&e.route, route)
-                            && &e.message.message_id == parent_id
-                            && e.message.correlation_id == message.correlation_id
-                    })
+                let mut reverse = route.clone();
+                std::mem::swap(&mut reverse.sender, &mut reverse.recipient);
+                let parent = lookup
+                    .routes
+                    .get(&reverse)
+                    .and_then(|keys| keys.message.get(parent_id))
+                    .map(|&i| &mut self.entries[i])
+                    .filter(|e| e.message.correlation_id == message.correlation_id)
                     .ok_or(Error::Denied)?;
                 if parent.receipt.stage != Stage::Consumed
                     || parent.reply.is_some()
@@ -276,14 +320,16 @@ impl Mailbox {
             delivered_at_ms: None,
             consumed_at_ms: None,
         };
-        self.entries.push(Entry {
+        let entry = Entry {
             message,
             route: route.clone(),
             receipt: receipt.clone(),
             epoch: 0,
             expected_turn: None,
             reply: None,
-        });
+        };
+        lookup.record(self.entries.len(), &entry);
+        self.entries.push(entry);
         Ok(receipt)
     }
 
@@ -316,12 +362,12 @@ impl Mailbox {
         if e.receipt.stage != Stage::Persisted {
             return Err(Error::Stale);
         }
-        if self.entries[..idx].iter().any(|entry| {
-            same_stream(&entry.route, grant.route)
-                && matches!(
-                    entry.receipt.stage,
-                    Stage::Persisted | Stage::Sending | Stage::Unknown
-                )
+        let lookup = self
+            .lookup
+            .get_or_insert_with(|| Lookup::restore(&self.entries));
+        if lookup.pending.range(..idx).any(|&i| {
+            let entry = &self.entries[i];
+            entry.receipt.stage != Stage::Delivered && same_stream(&entry.route, grant.route)
         }) {
             return Err(Error::OutOfOrder);
         }
@@ -448,6 +494,11 @@ impl Mailbox {
             | (Stage::Consumed | Stage::Replied, Outcome::Consumed) => {}
             _ => return Err(Error::OutOfOrder),
         }
+        if matches!(r.stage, Stage::Consumed | Stage::Cancelled) {
+            if let Some(lookup) = &mut self.lookup {
+                lookup.pending.remove(&idx);
+            }
+        }
         Ok(r.clone())
     }
 
@@ -475,12 +526,17 @@ impl Mailbox {
             conversation: conversation.into(),
             endpoint: endpoint.clone(),
         });
-        for e in &mut self.entries {
+        for (i, e) in self.entries.iter_mut().enumerate() {
             if e.route.conversation == conversation
                 && (&e.route.sender == endpoint || &e.route.recipient == endpoint)
             {
                 e.receipt.stage = match e.receipt.stage {
-                    Stage::Persisted => Stage::Cancelled,
+                    Stage::Persisted => {
+                        if let Some(lookup) = &mut self.lookup {
+                            lookup.pending.remove(&i);
+                        }
+                        Stage::Cancelled
+                    }
                     Stage::Sending => Stage::Unknown,
                     prior => prior,
                 };

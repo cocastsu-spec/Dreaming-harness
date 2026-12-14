@@ -93,3 +93,17 @@ separate blocking worker, call `install_router` with the reader, and drop
 the writer on revocation. A workspace read never refreshes upstream. Use
 Refresh to observe updates or revocation: this ephemeral view can change
 without a new Mission or workspace revision. Restart requires a new grant.
+
+The paired profile editor reads transport hints and the current authorized
+catalog with `POST /api/v1/profile-options`. The editor can request a local
+checkout with `POST /api/v1/worktrees` on a trusted primary Git project.
+Use a trusted Git on PATH and a private writable parent of the data directory.
+The server generates a new `dreaming/profile-…` branch at committed HEAD and a
+`dreaming-…` sibling of the data directory. Uncommitted edits are not copied.
+The client supplies only the project ID, revision and a fresh request UUID,
+never a branch or filesystem path. An existing matching checkout is returned
+on retry. If the result is uncertain, reload the list before creating another.
+Only unlocked linked worktrees are offered. Git checkout filters, a non-Git
+project or missing HEAD disable creation. Use Git to manage created checkouts;
+closing the editor does not remove files. The profile stores an opaque proposed
+ID, not a launch grant or a custody lease.

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 
+pub(crate) mod options;
 mod preflight;
 mod router;
 pub use preflight::{DiagnosticBinding, DiagnosticCheckout};
@@ -51,6 +52,7 @@ pub struct Service {
     router: Option<dreaming_cockpit::RouterReader>,
     id: String,
     path: String,
+    data: std::path::PathBuf,
 }
 
 fn decision(err: dreaming_slp::Error) -> Error {
@@ -113,6 +115,7 @@ impl Service {
         let service = Self {
             revisions: tokio::sync::watch::Sender::new(0),
             store,
+            data,
             id,
             path,
             clients: dreaming_providers::NativeClients::default(),
@@ -155,6 +158,11 @@ impl Service {
                 }
             })
             .collect();
+        let supervisor =
+            snapshot
+                .state
+                .advisor
+                .projection(OWNER, &self.id, &snapshot.state.profiles);
         let missions = snapshot
             .state
             .missions
@@ -184,12 +192,7 @@ impl Service {
                     })
                     .collect::<Result<_, Error>>()?;
                 Ok(MissionRow {
-                    supervisor: Some(snapshot.state.advisor.workspace(
-                        OWNER,
-                        &self.id,
-                        &snapshot.state.profiles,
-                        Some(mission),
-                    )?),
+                    supervisor: Some(supervisor(Some(mission))?),
                     id: mission.id().to_owned(),
                     objective: mission.objective().to_owned(),
                     lead: mission.lead().to_owned(),
@@ -244,12 +247,7 @@ impl Service {
             .collect(),
             notice: Some(self.clients.planning_notice()),
             router: Some(serde_json::to_value(self.router_view())?),
-            supervisor: Some(snapshot.state.advisor.workspace(
-                OWNER,
-                &self.id,
-                &snapshot.state.profiles,
-                None,
-            )?),
+            supervisor: Some(supervisor(None)?),
         })
     }
 

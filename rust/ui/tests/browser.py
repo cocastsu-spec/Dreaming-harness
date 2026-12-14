@@ -146,6 +146,36 @@ def check_lead(page, profile, version):
     return log.locator("p").first.text_content()
 
 
+def existing_native_request(page):
+    """Set up a legacy *request* in this isolated test database, never a grant.
+
+    There is no catalog in the stock server. The browser must preserve saved
+    identifiers, but a user cannot type these values into a new profile.
+    Use the authenticated, version-checked API and return only the status.
+    """
+    status = page.evaluate("""async () => {
+        const post = (route, body) => fetch('/api/v1/' + route, {
+            method: 'POST', headers: {'Content-Type':'application/json'},
+            credentials:'same-origin', mode:'same-origin', redirect:'error', body:JSON.stringify(body)
+        });
+        const {projectId, revision, profiles} = await (await fetch('/api/v1/workspace')).json();
+        const row = profiles.find(p => p.id === 'qa-copy');
+        if (row?.version !== 1) throw Error('Unexpected test profile version');
+        const detail = await post('profile-detail', {projectId, id:row.id,
+            profileVersion:row.version, expectedRevision:revision});
+        if (!detail.ok) return detail.status;
+        const profile = await detail.json();
+        Object.assign(profile, {runtime:'codex', model:'requested%3A-model',
+                                provider_instance:'qa-unbound'});
+        const reply = await post('commands', {projectId, action:'profile.edit',
+            expectedRevision:revision, requestId:crypto.randomUUID(),
+            payload:{id:row.id, profileVersion:row.version, name:row.name, profile}});
+        return reply.status;
+    }""")
+    assert status == 200
+    assert refresh_readback(page) == 200
+
+
 def preflight(page, args, failures):
     observer = page.context.new_page()
     observer.on("pageerror", lambda exc: failures.append(exc.name))
@@ -154,7 +184,7 @@ def preflight(page, args, failures):
     observer.locator("#lead").select_option("qa-copy")
     peer_check = observer.get_by_role("button",name="Check Lead setup")
     expect(peer_check).to_be_enabled()
-    initial = check_lead(page, "qa-copy", 2)
+    initial = check_lead(page, "qa-copy", 3)
     expect(peer_check).to_be_disabled()
     expect(observer.locator("#lead-check .check-log")).to_have_count(0)
     observer.locator("#updates button").click()
@@ -193,6 +223,12 @@ def profiles(page, args, failures):
     modal = page.locator("#profile-editor")
     primary = modal.locator('button[type="submit"]')
     panel.get_by_role("button", name="+ New profile").click()
+    for key in ("model", "reasoning", "worktree"):
+        expect(modal.locator("select#" + key)).to_be_visible()
+    expect(modal.locator('input[type=radio][name=runtime][value=planning]')).to_be_checked()
+    expect(modal.locator("#model")).to_have_value("unavailable")
+    expect(modal.locator("#reasoning")).to_have_value("")
+    expect(modal.locator("#worktree")).to_have_value("none")
     modal.locator("#new-id").fill("qa-engineer")
     modal.locator("#profile-name").fill("QA Engineer β")
     modal.locator("[data-field=profile-role]").select_option("engineer")
@@ -233,15 +269,18 @@ def profiles(page, args, failures):
     primary.click()
     copy = panel.locator("article").filter(has_text="QA Copy")
     expect(copy).to_contain_text("v1")
+    if args.eligibility:
+        existing_native_request(page)
+        expect(copy).to_contain_text("v2")
     # Role-only edits must retain prompt bytes and recompute the active Lead.
     copy.get_by_text("Edit", exact=True).click()
     modal.locator("[data-field=profile-role]").select_option("lead")
     if args.eligibility:
-        modal.locator("#runtime").fill("codex")
-        modal.locator("#model").fill("requested%3A-model")
-        modal.locator("#provider_instance").fill("qa-unbound")
+        expect(modal.locator('input[type=radio][name=runtime][value=codex]')).to_be_checked()
+        expect(modal.locator("#model")).to_have_value("requested%3A-model")
+        expect(modal.locator("#provider_instance")).to_have_value("qa-unbound")
     primary.click()
-    expect(copy).to_contain_text("v2")
+    expect(copy).to_contain_text("v3" if args.eligibility else "v2")
     page.locator("#lead").select_option("qa-copy")
     if args.eligibility:
         expect(page.locator("#start-info")).to_contain_text("No native runtime is connected")
@@ -278,7 +317,7 @@ def profiles(page, args, failures):
     expect(modal.locator("#profile-prompt")).to_have_value("\nUpdated instructions β\nLine two <safe>.")
     modal.locator("[data-field=profile-role]").select_option("engineer")
     primary.click()
-    expect(copy).to_contain_text("v3")
+    expect(copy).to_contain_text("v4" if args.eligibility else "v3")
     # The provider and model may wrap, but the bounded role must stay legible.
     viewport = page.viewport_size
     page.set_viewport_size({"width": 320, "height": 568})
@@ -566,10 +605,17 @@ def live_change(args, state, objective):
 
 def refresh_readback(page):
     """Wait for the product's completed GET mark, not a spinner disappearing."""
-    previous = page.evaluate("performance.getEntriesByName('dreaming:readback-dom').length")
-    with page.expect_response(lambda r: urlparse(r.url).path == "/api/v1/workspace") as reply:
-        page.get_by_role("button", name="Refresh workspace", exact=True).click()
-    page.wait_for_function("n => performance.getEntriesByName('dreaming:readback-dom').length > n", arg=previous)
+    previous = page.evaluate_handle("performance.getEntriesByName('dreaming:readback-dom').at(-1)")
+    try:
+        with page.expect_response(lambda r: urlparse(r.url).path == "/api/v1/workspace") as reply:
+            page.get_by_role("button", name="Refresh workspace", exact=True).click()
+        page.wait_for_function("""previous => {
+            const latest = performance.getEntriesByName('dreaming:readback-dom').at(-1);
+            return !!latest && latest !== previous;
+        }""", arg=previous)
+    finally:
+        previous.dispose()
+    assert page.evaluate("performance.getEntriesByName('dreaming:readback-dom').length") == 1
     assert reply.value.request.method == "GET"
     return reply.value.status
 

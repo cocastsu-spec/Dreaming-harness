@@ -377,3 +377,46 @@ fn oversized_incomplete_and_unknown_peer_frames_fail_closed() {
         Err(Unsupported)
     ));
 }
+
+#[test]
+fn restored_backlog_counts_only_pending_on_recipient_stream_not_exact_route() {
+    let r = route();
+    let mut other = r.clone();
+    other.sender.actor = "other".into();
+    other.task = Some("another".into());
+    let g = grant(&r);
+    let h = grant(&other);
+    let mut m = Mailbox::default();
+    m.enqueue(&g, question("same"), 1).unwrap();
+    let delivered = m.claim(&g, 1, Activity::Idle).unwrap().unwrap();
+    m.acknowledge(&delivered, Outcome::Delivered, 2).unwrap();
+    let second = m.enqueue(&h, question("same"), 3).unwrap();
+    for n in 2..128 {
+        m.enqueue(&g, question(&format!("q{n}")), 4).unwrap();
+    }
+    let mut m = restore(&m);
+    assert_eq!(m.enqueue(&h, question("same"), 5), Ok(second));
+    let key_collision = Message {
+        idempotency_key: "key:same".into(),
+        ..question("different")
+    };
+    assert_eq!(m.enqueue(&h, key_collision, 5), Err(DuplicateConflict));
+    let id_collision = Message {
+        idempotency_key: "new".into(),
+        ..question("same")
+    };
+    assert_eq!(m.enqueue(&h, id_collision, 5), Err(DuplicateConflict));
+    assert_eq!(m.enqueue(&h, question("free"), 5), Err(Backpressure));
+    assert_eq!(m.claim(&g, 3, Activity::Idle), Err(OutOfOrder));
+    m.acknowledge(&delivered, Outcome::Consumed, 6).unwrap();
+    m.enqueue(&g, question("free"), 7).unwrap();
+    assert_eq!(m.enqueue(&h, question("next"), 8), Err(Backpressure));
+    m.stop(&r.conversation, &r.sender);
+    assert_eq!(m.receipt(&r, 3).unwrap().stage, Stage::Cancelled);
+    m.enqueue(&h, question("next"), 9).unwrap();
+    assert!(m.claim(&h, 2, Activity::Idle).unwrap().is_some());
+    assert_eq!(m.enqueue(&g, question("same"), 10), Err(Stale));
+    let wire = serde_json::to_value(&m).unwrap();
+    assert_eq!(wire.as_object().unwrap().len(), 2);
+    assert!(wire["entries"].is_array() && wire["fences"].is_array());
+}
