@@ -1,11 +1,19 @@
 //! Owner-only controls. Details are fetched on demand and never retained in a workspace.
 use super::*;
+use crate::view::icon;
 use maud::{html, Html};
 
 fn choice(id: &str, values: &[&str], current: &str) -> Html {
     html! { select data-field=(id) {
         @for option in values {
-            option selected[*option==current] value=(option) { (option.replace('_'," ")) }
+            option selected[*option==current] value=(option) {
+                @match *option {
+                    "supervised" => { "Supervised · Approve changes" }
+                    "ask" => { "Ask · Confirm when required" }
+                    "full_access" => { "Full access · Within grants" }
+                    _ => { (option) }
+                }
+            }
         }
     }}
 }
@@ -21,7 +29,7 @@ pub fn grant(row: &Value) -> Html {
             label { "Capability"
                 (choice("grant-type",&["read","write","shell","network","tool","browser","context","observe","message"],text(&row["capability"])))
             }
-            label { "Resource ID" input required data-field="resource" value=(text(&row["resource"])); }
+            label { "Resource ID" input required data-field="resource" spellcheck="false" value=(text(&row["resource"])); }
             button type="button" data-action="remove-entry" { "Remove permission" }
         }
     }
@@ -31,11 +39,47 @@ pub fn skill(row: &Value) -> Html {
     html! {
         fieldset {
             legend { "Skill" }
-            @for (field,caption) in [("id","Skill ID"),("version","Version"),("digest","SHA-256 digest")] {
-                label { (caption) input required data-field=(field) value=(text(&row[field])); }
+            label { "Skill ID" input required data-field="id" spellcheck="false" value=(text(&row["id"])); }
+            label { "Version" input required data-field="version" spellcheck="false" value=(text(&row["version"])); }
+            label.digest {
+                "SHA-256 digest"
+                input required data-field="digest" spellcheck="false" value=(text(&row["digest"]))
+                    pattern="(?:sha256:)?[0-9a-f]{64}" title="64 lowercase hex digits, optionally prefixed with sha256:";
+                small { "64 lowercase hex digits, with or without sha256:" }
             }
-            label { input type="checkbox" data-field="required" checked[row["required"]==true]; " Required for launch" }
+            label.toggle { input type="checkbox" data-field="required" checked[row["required"]==true]; "Required for launch" }
             button type="button" data-action="remove-entry" { "Remove skill" }
+        }
+    }
+}
+
+fn launch_fields(p: &Value) -> Html {
+    html! {
+        section {
+            strong { "Model and workspace" }
+            p.meta { "Enter IDs, not credentials. Saving a model does not connect a provider." }
+            div.profile-grid {
+                @for (key,caption) in [("provider_instance","Provider instance"),("runtime","Runtime"),("model","Exact model ID"),("reasoning","Reasoning (optional)"),("environment","Environment"),("worktree","Worktree")] {
+                    label { (caption) input id=(key) required[key!="reasoning"] spellcheck="false" value=(text(&p[key])); }
+                }
+            }
+        }
+        section {
+            strong { "Permissions" }
+            p.meta { "These are requests. The runtime must enforce each resource grant before launch." }
+            label { "Permission mode" (choice("profile-mode",&["supervised","ask","full_access"],text(&p["mode"]))) }
+            div #grant-items {
+                @for g in p["grants"].as_array().into_iter().flatten() { (grant(g)) }
+            }
+            button #add-grant type="button" data-action="add-grant" aria-controls="grant-items" { "+ Permission" }
+        }
+        section {
+            strong { "Skills" }
+            p.meta { "Pin each skill to a version and digest. Missing required skills block launch." }
+            div #skill-items {
+                @for row in p["skills"].as_array().into_iter().flatten() { (skill(row)) }
+            }
+            button #add-skill type="button" data-action="add-skill" aria-controls="skill-items" { "+ Skill" }
         }
     }
 }
@@ -54,43 +98,39 @@ pub fn dialog(action: &str, row: &ProfileRow, p: &Value) -> Html {
         dialog #profile-editor aria-labelledby="editor-title" {
             div.title {
                 h2 #editor-title { (title) }
-                button type="button" data-action="close-editor" aria-label="Close profile editor" { "×" }
+                button type="button" data-action="close-editor" aria-label="Close profile editor" title="Close (Esc)" {
+                    (icon("M6 6 18 18M6 18 18 6"))
+                }
             }
             form data-action=(action) data-id=(row.id) autocomplete="off" {
-                @if !create {
-                    small { (row.id) " · v" (row.version) }
-                }
-                @if archive {
-                    p { "Archive “" (row.name) "”? Existing runs keep their pinned configuration. New runs cannot select this profile." }
-                } @else {
-                    @if !edit { label { "New profile ID" input #new-id required maxlength="128"; } }
-                    label { "Name" input #profile-name required maxlength="140" value=(row.name); }
-                }
-                @if create || edit {
-                    label { "Role" (choice("profile-role",&["lead","engineer","reviewer","supervisor"],text(&p["role"]))) }
-                    label { "System instructions"
-                        textarea #profile-prompt rows="4" required maxlength="4000" { "\n" (text(&p["system_prompt"])) }
-                    }
-                    p.meta { "Configure a profile, not a credential. Saving a model does not enable a provider." }
-                    div.profile-grid {
-                        @for (key,caption) in [("provider_instance","Provider instance"),("runtime","Runtime"),("model","Exact model ID"),("reasoning","Reasoning (optional)"),("environment","Environment"),("worktree","Worktree")] {
-                            label { (caption) input id=(key) required[key!="reasoning"] value=(text(&p[key])); }
+                div.editor-body {
+                    section {
+                        @if !create { small { (row.id) " · v" (row.version) } }
+                        @if archive {
+                            p { "Archive “" (row.name) "”? Existing runs keep their pinned configuration. New runs cannot select this profile." }
+                        } @else {
+                            div.profile-grid {
+                                @if !edit { label { "New profile ID" input #new-id required autofocus spellcheck="false" maxlength="128"; } }
+                                label { "Name" input #profile-name required autofocus[edit] maxlength="140" value=(row.name); }
+                                @if create || edit {
+                                    label { "Role" (choice("profile-role",&["lead","engineer","reviewer","supervisor"],text(&p["role"]))) }
+                                }
+                            }
+                            @if create || edit {
+                                label { "System instructions"
+                                    textarea #profile-prompt rows="3" required maxlength="4000" { "\n" (text(&p["system_prompt"])) }
+                                }
+                                label.toggle { input #profile-supervises type="checkbox" checked[p["supervisor_default"]==true]; "Supervisor by default" }
+                            }
                         }
                     }
-                    label { "Permission mode" (choice("profile-mode",&["supervised","ask","full_access"],text(&p["mode"]))) }
-                    small { "Permissions describe requests. A runtime must enforce them before launch." }
-                    div #grant-items {
-                        @for g in p["grants"].as_array().into_iter().flatten() { (grant(g)) }
-                    }
-                    button type="button" data-action="add-grant" { "+ Permission" }
-                    div #skill-items {
-                        @for row in p["skills"].as_array().into_iter().flatten() { (skill(row)) }
-                    }
-                    button type="button" data-action="add-skill" { "+ Skill" }
-                    label { input #profile-supervises type="checkbox" checked[p["supervisor_default"]==true]; " Supervisor by default" }
+                    @if create || edit { (launch_fields(p)) }
                 }
-                p #editor-notice role="alert" {}
-                button.primary type="submit" { @if archive {"Archive"} @else {"Save profile"} }
+                div.editor-footer {
+                    p #editor-notice role="alert" {}
+                    button type="button" data-action="close-editor" autofocus[archive] { "Cancel" }
+                    button.primary type="submit" { @if archive {"Archive"} @else {"Save profile"} }
+                }
             }
         }
     }

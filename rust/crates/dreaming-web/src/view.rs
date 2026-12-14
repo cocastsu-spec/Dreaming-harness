@@ -170,35 +170,53 @@ fn track(s: &Session) -> Html {
 }
 fn profiles(s: &Session, w: &Workspace) -> Html {
     html! {
-        div.title {
-            h2 { "Agent profiles" }
-            @if s.allowed("profile.create") {button data-action="profile.create" { "+ New profile" }}
-        }
-        @if w.profiles.is_empty() { p { "No configured profiles." } }
-        @for p in &w.profiles {
-            article {
-                div.title { strong { (p.name) } small { "v" (p.version) } }
-                p { (p.role) " · " (p.provider) " · " (p.model) }
-                code { (p.permission_mode) }
-                @if let Some(e) = &p.eligibility {
-                    small { "Requested · " (e.runtime) " · Permissions: " (e.requested_grants) " · Skills: " (e.requested_skills) }
+        section.profiles aria-labelledby="profiles-title" {
+            div.title {
+                h2 #profiles-title { "Agent profiles" }
+                @if s.allowed("profile.create") {
+                    button.create-profile data-action="profile.create" aria-haspopup="dialog" { "+ New profile" }
                 }
-                @if p.role.eq_ignore_ascii_case("lead") {
-                    small { @if eligible(p) { "Local planning only" } @else { "Start unavailable" } }
-                }
-                @if s.allowed("profile.preflight") {
-                    (preflight::receipt(p,w.revision))
-                }
-                div.profile-actions {
-                    @for (name,label) in [("profile.edit","Edit"),("profile.duplicate","Duplicate"),("profile.archive","Archive")] {
-                        @if s.allowed(name) && (name!="profile.edit" || s.allowed("profile.detail")) {
-                            button data-action=(name) data-id=(p.id) { (label) }
+            }
+            @if w.profiles.is_empty() {
+                p.meta { "No configured profiles." }
+            }
+            @for (i,p) in w.profiles.iter().enumerate() {
+                @let title = format!("profile-name-{i}");
+                article.profile-row aria-labelledby=(title) {
+                    div.title {
+                        strong id=(title) { (p.name) }
+                        small.profile-version { "v" (p.version) }
+                    }
+                    div.profile-identity {
+                        span { (p.role) }
+                        span { (p.provider) " · Model: " (p.model) }
+                    }
+                    small {
+                        "Requested · " (p.permission_mode.replace('_'," "))
+                        @if let Some(e) = &p.eligibility {
+                            " · " (e.runtime)
+                            br;
+                            "Permissions: " (e.requested_grants) " · Skills: " (e.requested_skills)
+                        }
+                    }
+                    @if p.role.eq_ignore_ascii_case("lead") {
+                        @if eligible(p) { small.status { "Local planning only" } }
+                        @else { small.status data-state="blocked" { "Start unavailable" } }
+                    }
+                    @if s.allowed("profile.preflight") {
+                        (preflight::receipt(p,w.revision))
+                    }
+                    div.profile-actions {
+                        @for (name,caption) in [("profile.edit","Edit"),("profile.duplicate","Duplicate"),("profile.archive","Archive")] {
+                            @if s.allowed(name) && (name!="profile.edit" || s.allowed("profile.detail")) {
+                                button data-action=(name) data-id=(p.id) aria-describedby=(title) aria-haspopup="dialog" { (caption) }
+                            }
                         }
                     }
                 }
             }
+            p.meta { "Changes apply to new missions. Existing runs keep their pinned settings." }
         }
-        p.meta { "Current runs keep their launch configuration. Your selection applies to a new mission only." }
     }
 }
 fn supervisor(s: &Session) -> Html {
@@ -278,7 +296,7 @@ fn supervisor(s: &Session) -> Html {
 }
 fn router(w: &Workspace) -> Html {
     html! {
-        h2 { "Cockpit" }
+        h2.cockpit-title { "Cockpit" }
         @if let Some(r)=w.router.as_ref().filter(|r|r["status"]!="unconfigured") {
             @if let Some(reported)=r["status"].as_str() {
                 (status(&reported.replace('_'," ")))
@@ -295,10 +313,10 @@ fn router(w: &Workspace) -> Html {
                 }
             }
             @if let Some(at)=r["refreshAt"].as_u64(){small { "Next refresh · " (at) " UTC (s)" }}
-            @for key in ["catalog","quota","usage"] {
+            @for (key,heading) in [("catalog","Models"),("quota","Remaining quota"),("usage","Usage")] {
                 @let section=&r[key];
-                article {
-                    div.title { strong { (key) } @if section["stale"] == true { (status("Stale")) } }
+                article.router-section {
+                    div.title { strong { (heading) } @if section["stale"] == true { (status("Stale")) } }
                     @if !section["error"].is_null() { p.warning { (label(&section["error"])) } }
                     @let data=&section["data"];
                     @if data.is_null() { p.meta { "Unknown" } }
@@ -326,10 +344,11 @@ fn router(w: &Workspace) -> Html {
                         }
                         @if let Some(at)=data["updatedAt"].as_u64(){small { "Updated · " (at) " UTC (s)" }}
                         @for (key,name) in [("fiveHour","5 hours"),("weekly","Week")] {
-                            div.title { (name)
+                            div.quota-window { span { (name) }
                                 @if let Some(basis)=data[key]["remainingBasisPoints"].as_u64().filter(|n|*n<=10000) {
-                                    (format!("{}.{:02}%",basis/100,basis%100))
-                                    progress value=(basis) max="10000" {}
+                                    @let percent = format!("{}.{:02}%",basis/100,basis%100);
+                                    strong { (percent) }
+                                    progress value=(basis) max="10000" aria-label=(format!("{name} remaining")) aria-valuetext=(percent) {}
                                 } @else { "Unknown" }
                             }
                             @if let (Some(n),Some(d))=(data[key]["remainingPercent"].as_u64(),data[key]["capacityPercent"].as_u64()) {
@@ -348,17 +367,23 @@ fn router(w: &Workspace) -> Html {
                     @if let Some(at)=section["observedAt"].as_u64() { small { "Observed · " (at) " UTC (s)" } }
                 }
             }
-        } @else { p { "No Cockpit router configured. Model availability and quota are unknown." } }
+        } @else {
+            div.router-empty {
+                (icon("M6 3v5m6-5v5M3 8h12v2a6 6 0 0 1-6 6v2a3 3 0 0 0 3 3h5a3 3 0 0 0 3-3v-4"))
+                strong { "No Cockpit router configured" }
+                p.meta { "Model availability, quota and usage are unknown. Connect a router on the server to see them here." }
+            }
+        }
     }
 }
 fn panel(s: &Session, w: &Workspace) -> Html {
     html! {
-        div.tabs {
+        div.tabs role="group" aria-label="Detail views" {
             @for (id,name,choice) in [("tasks","Tasks",Panel::Tasks),("profiles","Profiles",Panel::Profiles),("supervisor","Supervisor",Panel::Supervisor),("router","Cockpit",Panel::Router)] {
-                button data-action=(id) aria-pressed=(s.panel==choice) { (name) }
+                button data-action=(id) aria-pressed=(s.panel==choice) aria-controls="detail-content" { (name) }
             }
         }
-        div.detail {
+        div.detail #detail-content {
             @match s.panel {
                 Panel::Tasks => { (track(s)) }
                 Panel::Profiles => { (profiles(s,w)) }
@@ -372,7 +397,12 @@ pub(crate) fn inspector(s: &Session, w: &Workspace) -> Html {
     html! {
         @if s.inspect {
             aside #inspector aria-label="Details" {
-                div.title { strong { "Details" } button data-action="inspect" aria-label="Close details" { "×" } }
+                div.title {
+                    strong { "Details" }
+                    button data-action="inspect" aria-label="Close details" title="Close details (Esc)" {
+                        (icon("M6 6 18 18M6 18 18 6"))
+                    }
+                }
                 (panel(s,w))
             }
         }

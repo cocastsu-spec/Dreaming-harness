@@ -447,17 +447,7 @@ fn action(name: &str, id: Option<String>) {
         "refresh" => return submit(name.into(), None),
         "palette" => return palette::toggle(),
         "close-editor" => return editor_dom::close(),
-        "add-grant" | "add-skill" => {
-            let (list, markup) = if name == "add-grant" {
-                ("grant-items", editor::grant(&Value::Null))
-            } else {
-                ("skill-items", editor::skill(&Value::Null))
-            };
-            if let Some(items) = element(list) {
-                let _ = items.insert_adjacent_html("beforeend", &markup.into_string());
-            }
-            return;
-        }
+        "add-grant" | "add-skill" => return editor_dom::add(name),
         "profile.create" | "profile.edit" | "profile.archive" | "profile.duplicate" => {
             return editor_dom::open(name, id.as_deref().unwrap_or_default());
         }
@@ -594,9 +584,7 @@ pub fn mount() -> Result<(), JsValue> {
             if let Some(name) = button.get_attribute("data-action") {
                 ev.prevent_default();
                 if name == "remove-entry" {
-                    if let Ok(Some(row)) = button.closest("fieldset") {
-                        row.remove();
-                    }
+                    editor_dom::remove(&button);
                 } else {
                     action(&name, button.get_attribute("data-id"));
                 }
