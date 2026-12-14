@@ -24,11 +24,24 @@ def settle(page, test):
     assert test(), "Timed out waiting for the real response"
 
 
+def stopped_status(page):
+    # innerText includes the capitalization used for the visible heading.
+    # The machine state and DOM text remain canonical across a restart.
+    label = page.locator("main .run-heading .status")
+    expect(label).to_be_visible()
+    expect(label).to_have_attribute("data-state", "stopped")
+    expect(label).to_have_text("Stopped", use_inner_text=True)
+    return label.text_content()
+
+
 def duplicate(page, origin):
     paused=[]
+    commands = []
+    endpoint = origin + "/api/v1/commands"
+    page.on("request", lambda req: commands.append(req.method) if req.url == endpoint else None)
     c=page.context.new_cdp_session(page)
     c.on("Fetch.requestPaused",lambda event:paused.append((event["requestId"],event["responseStatusCode"])))
-    c.send("Fetch.enable",{"patterns":[{"urlPattern":origin+"/api/v1/commands","requestStage":"Response"}]})
+    c.send("Fetch.enable",{"patterns":[{"urlPattern":endpoint,"requestStage":"Response"}]})
     stop=page.locator('button[data-action="stop"]')
     page.evaluate("""() => {
         window.stopClicks=0;
@@ -52,8 +65,8 @@ def duplicate(page, origin):
         expect(page.locator("#busy")).to_be_empty()
         page.wait_for_timeout(150)
         stored=durable(page)
-        return dict(before=before, trustedClicks=2, statuses=[t[1] for t in paused],
-                    current=page.locator("main .status").first.inner_text(),
+        return dict(before=before, trustedClicks=2, commands=commands, statuses=[t[1] for t in paused],
+                    current=stopped_status(page),
                     stopButtons=stop.count(), staleAlerts=page.locator("main [role=alert]").count(),
                     pending=page.locator("#updates").get_attribute("data-pending") is not None,
                     durable=stored)
@@ -81,12 +94,13 @@ def test(args):
                 page=browser.new_page(viewport={"width":1440,"height":900})
                 connect(page,origin,code)
                 result["restart"]=durable(page)
-                result["restartStatus"]=page.locator("main .status").first.inner_text()
+                result["restartStatus"]=stopped_status(page)
             data=dict(candidate=args.revision,browser=browser.version,probeSha256=digest(Path(__file__)),
                       serverSha256=digest(args.server),wasmSha256=digest(args.dist/"dreaming_web_bg.wasm"),
                       result=result)
             (args.out/"duplicate-stop.json").write_text(json.dumps(data,indent=2)+"\n")
             print(json.dumps(data))
+            assert result["commands"] == ["POST"]
             assert result["statuses"]==[200]
             assert result["before"]["revision"]+1==result["durable"]["revision"]
             assert result["durable"]==result["restart"] and result["durable"]["missions"][0][0]=="stopped"
