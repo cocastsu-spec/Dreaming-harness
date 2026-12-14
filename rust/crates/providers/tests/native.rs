@@ -881,3 +881,228 @@ fn replacing_or_removing_pinned_executable_blocks_without_writes() {
     assert_eq!(check(&clients), TransportCheck::ExecutableUnavailable);
     assert_eq!(bytes.load(Relaxed), 0);
 }
+
+#[test]
+fn resolution_first_stays_closed_after_restart_without_aliasing_ids() {
+    let (p, data) = selection(Provider::Codex);
+    let mut state = begin(&p, &data);
+    let turn = NativeTurn {
+        binding: &p.binding,
+        intent_id: &p.intent_id,
+        run_id: Some("run%3A1"),
+        turn_id: "turn%3A1",
+    };
+    state.observe_start(turn).unwrap();
+    let request = |id| Approval {
+        request: id,
+        turn_id: turn.turn_id.into(),
+        action_digest: "a".repeat(64),
+    };
+    let stale = request(RequestId::Number(1));
+    let live = request(RequestId::Text("1".into()));
+    // Rehydrate a pre-guard snapshot; no new constructor, IDs or statuses.
+    let saved = serde_json::to_value(state).unwrap();
+    assert!(saved.get("early_resolutions").is_none());
+    let mut state: ProviderSession = serde_json::from_value(saved).unwrap();
+    for _ in 0..256 {
+        assert_eq!(
+            state.resolve_codex(turn, p.generation, &stale.request),
+            Ok(Resolution::Recorded)
+        );
+    }
+    let saved = serde_json::to_vec(&state).unwrap();
+    let mut state: ProviderSession = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        state.observe_approval(&p.binding, stale.clone()),
+        Err(Stale)
+    );
+    assert_eq!(
+        state.decide_codex(&p.binding, p.generation, &stale, true),
+        Err(Stale)
+    );
+    assert_eq!(state.pending_approvals().count(), 0);
+    state.observe_approval(&p.binding, live.clone()).unwrap();
+    assert_eq!(state.pending_approvals().count(), 1);
+    assert_eq!(state.resolved(&p.binding, &live.request), Err(Stale));
+    assert_eq!(state.pending_approvals().count(), 1);
+    assert_eq!(
+        state.resolve_codex(turn, p.generation, &live.request),
+        Ok(Resolution::Recorded)
+    );
+    state.observe_approval(&p.binding, live.clone()).unwrap();
+    assert_eq!(state.pending_approvals().count(), 0);
+    assert_eq!(
+        state.decide_codex(&p.binding, p.generation, &live, false),
+        Err(Stale)
+    );
+}
+
+#[test]
+fn resolutions_require_observed_turn_run_and_generation() {
+    let (p, data) = selection(Provider::Codex);
+    let mut state = begin(&p, &data);
+    let old = NativeTurn {
+        binding: &p.binding,
+        intent_id: &p.intent_id,
+        run_id: Some("run%3A1"),
+        turn_id: "turn%3A1",
+    };
+    let next = NativeTurn {
+        run_id: Some("run%3A2"),
+        ..old
+    };
+    let mut other = p.binding.clone();
+    other.thread_id.push('!');
+    let request = Approval {
+        request: RequestId::Text("req%3A1".into()),
+        turn_id: old.turn_id.into(),
+        action_digest: "0".repeat(64),
+    };
+    assert_eq!(
+        state.resolve_codex(old, p.generation, &request.request),
+        Err(Stale)
+    );
+    state.observe_start(old).unwrap();
+    state
+        .resolve_codex(old, p.generation, &request.request)
+        .unwrap();
+    state.fence(p.generation).unwrap();
+    assert_eq!(
+        state.resolve_codex(old, p.generation + 1, &request.request),
+        Err(Stale)
+    );
+    state.settle_run(old, true).unwrap();
+    assert!(serde_json::to_value(&state)
+        .unwrap()
+        .get("early_resolutions")
+        .is_none());
+    let mut active = begin(&p, &data);
+    active.observe_start(next).unwrap();
+    for projected in [false, true] {
+        if projected {
+            active
+                .observe_approval(&p.binding, request.clone())
+                .unwrap();
+        }
+        let before = serde_json::to_vec(&active).unwrap();
+        for stale in [
+            old,
+            NativeTurn {
+                binding: &other,
+                ..next
+            },
+            NativeTurn {
+                run_id: None,
+                ..next
+            },
+            NativeTurn {
+                intent_id: "other",
+                ..next
+            },
+            NativeTurn {
+                turn_id: "turn:1",
+                ..next
+            },
+        ] {
+            assert_eq!(
+                active.resolve_codex(stale, p.generation, &request.request),
+                Err(Stale)
+            );
+        }
+        assert_eq!(
+            active.resolve_codex(next, p.generation + 1, &request.request),
+            Err(Stale)
+        );
+        assert_eq!(
+            active.resolve_codex(next, p.generation, &RequestId::Text("".into())),
+            Err(Invalid)
+        );
+        assert_eq!(active.resolved(&p.binding, &request.request), Err(Stale));
+        assert_eq!(serde_json::to_vec(&active).unwrap(), before);
+    }
+    assert_eq!(active.pending_approvals().count(), 1);
+    assert_eq!(
+        active
+            .decide_codex(&p.binding, p.generation, &request, false)
+            .unwrap(),
+        json!({"id":"req%3A1","result":{"decision":"decline"}})
+    );
+    let (c, data) = selection(Provider::Claude);
+    let mut claude = begin(&c, &data);
+    let target = NativeTurn {
+        binding: &c.binding,
+        intent_id: &c.intent_id,
+        ..next
+    };
+    claude.observe_start(target).unwrap();
+    assert_eq!(
+        claude.resolve_codex(target, c.generation, &request.request),
+        Err(Unsupported)
+    );
+}
+
+#[test]
+fn resolution_pressure_fails_closed_until_quiescent_without_evicting_old_ids() {
+    let (p, data) = selection(Provider::Codex);
+    let mut state = begin(&p, &data);
+    let turn = NativeTurn {
+        binding: &p.binding,
+        intent_id: &p.intent_id,
+        run_id: Some("run"),
+        turn_id: "turn",
+    };
+    state.observe_start(turn).unwrap();
+    let pending = Approval {
+        request: RequestId::Number(999),
+        turn_id: "turn".into(),
+        action_digest: "1".repeat(64),
+    };
+    state.observe_approval(&p.binding, pending.clone()).unwrap();
+    for n in 0..127 {
+        assert_eq!(
+            state.resolve_codex(turn, p.generation, &RequestId::Number(n)),
+            Ok(Resolution::Recorded)
+        );
+    }
+    assert_eq!(state.pending_approvals().count(), 1);
+    assert_eq!(
+        state.resolve_codex(turn, p.generation, &RequestId::Number(127)),
+        Ok(Resolution::Suspended)
+    );
+    let before = serde_json::to_vec(&state).unwrap();
+    let mut state: ProviderSession = serde_json::from_slice(&before).unwrap();
+    assert_eq!(state.pending_approvals().count(), 0);
+    for n in 128..256 {
+        assert_eq!(
+            state.resolve_codex(turn, p.generation, &RequestId::Number(n)),
+            Ok(Resolution::Suspended)
+        );
+    }
+    assert_eq!(
+        state.decide_codex(&p.binding, p.generation, &pending, true),
+        Err(Backpressure)
+    );
+    for n in [0, 128, 256] {
+        assert_eq!(
+            state.observe_approval(
+                &p.binding,
+                Approval {
+                    request: RequestId::Number(n),
+                    ..pending.clone()
+                }
+            ),
+            Err(Backpressure)
+        );
+    }
+    assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+    state
+        .observe_terminal(turn, TerminalStatus::Completed)
+        .unwrap();
+    assert_eq!(state.settle_run(turn, false), Err(Unknown));
+    assert_eq!(state.phase(), &Phase::Draining);
+    state.settle_run(turn, true).unwrap();
+    assert!(serde_json::to_value(state)
+        .unwrap()
+        .get("early_resolutions")
+        .is_none());
+}
