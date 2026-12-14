@@ -82,9 +82,13 @@ pub(super) fn section(s: &Session, p: &Value) -> Html {
         return html! {};
     }
     html! {
-        section.mission-watch aria-label="Mission status access" {
+        section.mission-watch #mission-watch aria-label="Mission status access" {
             h3 { "Mission status" }
-            @if granted {
+            @if granted && s.start_stale {
+                p.warning role="status" { "Refresh to confirm status access." }
+                // A stale request can only narrow access, never switch to Allow.
+                button data-action=(ACTION) data-id="revoke" { "Revoke status access" }
+            } @else if granted {
                 @if !available(p) {
                     p.warning { "Status access unavailable." }
                 } @else if p["enabled"] != true {

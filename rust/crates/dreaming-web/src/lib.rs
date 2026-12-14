@@ -437,6 +437,56 @@ mod tests {
     }
 
     #[test]
+    fn pending_hint_hides_status_until_an_authoritative_revision_without_rebinding() {
+        let mut s = state();
+        s.panel = Panel::Supervisor;
+        s.inspect = true;
+        s.supervisor_mission = s.selected.clone();
+        let mut w = s.data.clone().unwrap();
+        w.capabilities.push(observation::ACTION.into());
+        let target = json!({"threadId":"local-one","missionId":s.selected,"agentId":"slp.local"});
+        w.missions[0].supervisor = Some(
+            json!({"missionId":s.selected,"threadId":"local-one","generation":5,
+            "localOnly":true,"attached":true,"enabled":true,"pendingCancellation":0,"profileAvailable":true,
+            "canObserveMission":true,"observingMission":true,"observations":[{
+            "target":target,"kind":"missionStatus","status":"planning","sourceId":"planning-private",
+            "atMs":1234567890000u64,"cursor":7}]}),
+        );
+        assert!(s.receive(w.clone()));
+        assert!(s.render().contains("planning-private"));
+        assert!(s.render().contains("Recording local"));
+        assert!(s.hint("p%3A1", "14", "14"));
+        for _ in 0..2 {
+            let html = s.render();
+            assert!(html.contains("Refresh to confirm status access"));
+            assert!(!html.contains("planning-private") && !html.contains("Recording local"));
+            assert!(s.command("r".into(), observation::ACTION, "allow").is_err());
+            let revoke = s
+                .command("r".into(), observation::ACTION, "revoke")
+                .unwrap();
+            assert_eq!(
+                revoke.payload,
+                json!({"observe":false,"threadId":"local-one"})
+            );
+            assert_eq!(revoke.expected_revision, Some(w.revision));
+            assert_eq!(
+                s.command("r".into(), "stop", "").unwrap().expected_revision,
+                Some(8)
+            );
+            w.revision += 1;
+            assert!(s.receive(w.clone()));
+        }
+        assert!(s.render().contains("planning-private"));
+        s.start_stale = true; // command returned 409 while the channel was offline
+        assert!(!s.render().contains("planning-private"));
+        w.revision += 1;
+        w.missions[0].supervisor.as_mut().unwrap()["observingMission"] = json!(false);
+        assert!(s.receive(w));
+        assert!(!s.render().contains("planning-private"));
+        assert!(s.render().contains("Allow status updates"));
+    }
+
+    #[test]
     fn start_pins_server_profile_and_workspace_revision() {
         let s = state();
         let c = s.command("r".into(), "start", "Build an app").unwrap();

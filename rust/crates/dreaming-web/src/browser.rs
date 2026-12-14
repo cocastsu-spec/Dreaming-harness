@@ -146,11 +146,16 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
 fn update_start_info() {
     // Never replace the composer or its pending input on a profile change.
     SESSION.with_borrow(|s| {
-        // Never grant from an out-of-date panel. Revocation is still handled
-        // by the service's generation and workspace revision checks.
+        // A revision hint may be a revocation. Remove the old sample nodes
+        // immediately, using the same rule as full and scoped rerenders. Do
+        // not rebuild the editor, overwrite drafts or interrupt scoped Stop.
         if s.start_stale {
-            if let Some(grant) = element("allow-status") {
-                let _ = grant.set_attribute("disabled", "");
+            if let Some(watch) = element("mission-watch") {
+                let markup = s
+                    .advisor_panel()
+                    .map(|p| observation::section(s, p).into_string())
+                    .unwrap_or_default();
+                watch.set_outer_html(&markup);
             }
         }
         if let Some(info) = element("start-info") {

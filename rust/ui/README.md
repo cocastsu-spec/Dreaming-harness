@@ -58,7 +58,8 @@ agent monitoring are enabled. Editing or archiving a pinned profile can
 disable its attachment and clear status access.
 
 The paired browser listens for revision hints at the same origin. A newer
-revision shows **Workspace changed** and pauses Start. Stop still targets
+revision shows **Workspace changed**, pauses Start and hides earlier Mission
+status samples until a fresh readback confirms access. Stop still targets
 the selected Mission's own revision. Use **Refresh** to fetch the current
 workspace. An event never runs a command or overwrites a draft. If the
 stream is interrupted the browser retries, or asks you to refresh on a
