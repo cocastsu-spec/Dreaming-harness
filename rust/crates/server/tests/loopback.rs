@@ -515,3 +515,6 @@ mod preflight;
 
 #[path = "loopback/mission_status.rs"]
 mod mission_status;
+
+#[path = "loopback/cockpit.rs"]
+mod cockpit;

@@ -4,10 +4,12 @@
 use serde::Serialize;
 use std::num::NonZeroU64;
 
+mod feed;
 #[cfg(feature = "https")]
 pub mod https;
 mod view;
 mod wire;
+pub use feed::{RouterFeed, RouterReader};
 pub use view::{ActiveModel, ReadGrant, RouterView, ViewStatus};
 
 /// Opaque handle from the server's credential store. Never serialized to clients.
@@ -183,6 +185,23 @@ pub struct RouterSnapshot {
     pub refresh_at: Option<u64>,
 }
 
+impl RouterSnapshot {
+    fn age(&mut self, now: u64, ttl: u64) {
+        self.catalog.expire(now, ttl);
+        self.quota.expire(now, ttl);
+        self.usage.expire(now, ttl);
+        // Cockpit marks a pool stale if any contributing measurement is stale;
+        // updatedAt is the most recent row and cannot override an upstream stale flag.
+        self.quota.stale |= self
+            .quota
+            .data
+            .as_ref()
+            .and_then(|q| q.updated_at)
+            .and_then(|time| now.checked_sub(time))
+            .is_none_or(|age| age > 900);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Execution {
@@ -312,19 +331,8 @@ impl<T: Transport> Router<T> {
 
     pub fn snapshot(&self, now: u64) -> RouterSnapshot {
         let mut view = self.cache.clone();
-        view.catalog.expire(now, self.ttl);
-        view.quota.expire(now, self.ttl);
-        view.usage.expire(now, self.ttl);
-        // Cockpit marks a pool stale if any contributing measurement is stale;
-        // updatedAt is the most recent row and cannot override an upstream stale flag.
-        view.quota.stale |= self.source_stale
-            || view
-                .quota
-                .data
-                .as_ref()
-                .and_then(|q| q.updated_at)
-                .and_then(|time| now.checked_sub(time))
-                .is_none_or(|age| age > 900);
+        view.quota.stale |= self.source_stale;
+        view.age(now, self.ttl);
         view
     }
 

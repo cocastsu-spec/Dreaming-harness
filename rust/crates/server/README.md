@@ -86,3 +86,10 @@ server samples only that Mission's local SLP status on opt-in, re-enable and
 committed lifecycle changes. The cursor identifies the Mission revision, not
 an agent event stream. Disable pauses collection; revoking consent hides the
 recorded status. This grants neither a message route nor a native launch.
+
+The standalone host has no Cockpit grant. An embedding host can bind a
+read-only `RouterFeed` to the owner and exact project. Keep the writer on a
+separate blocking worker, call `install_router` with the reader, and drop
+the writer on revocation. A workspace read never refreshes upstream. Use
+Refresh to observe updates or revocation: this ephemeral view can change
+without a new Mission or workspace revision. Restart requires a new grant.

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 mod preflight;
+mod router;
 pub use preflight::{DiagnosticBinding, DiagnosticCheckout};
 
 const OWNER: &str = "local-owner";
@@ -47,6 +48,7 @@ pub struct Service {
     store: Store,
     clients: dreaming_providers::NativeClients,
     probe: Option<DiagnosticBinding>,
+    router: Option<dreaming_cockpit::RouterReader>,
     id: String,
     path: String,
 }
@@ -115,6 +117,7 @@ impl Service {
             path,
             clients: dreaming_providers::NativeClients::default(),
             probe: None,
+            router: None,
         };
         service.revisions.send_replace(service.view()?.revision);
         Ok(service)
@@ -240,9 +243,7 @@ impl Service {
             .map(str::to_string)
             .collect(),
             notice: Some(self.clients.planning_notice()),
-            router: Some(serde_json::to_value(
-                dreaming_cockpit::RouterView::unconfigured(),
-            )?),
+            router: Some(serde_json::to_value(self.router_view())?),
             supervisor: Some(snapshot.state.advisor.workspace(
                 OWNER,
                 &self.id,
