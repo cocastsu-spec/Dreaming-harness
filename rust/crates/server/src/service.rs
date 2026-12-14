@@ -155,6 +155,11 @@ impl Service {
                 }
             })
             .collect();
+        let supervisor =
+            snapshot
+                .state
+                .advisor
+                .projection(OWNER, &self.id, &snapshot.state.profiles);
         let missions = snapshot
             .state
             .missions
@@ -184,12 +189,7 @@ impl Service {
                     })
                     .collect::<Result<_, Error>>()?;
                 Ok(MissionRow {
-                    supervisor: Some(snapshot.state.advisor.workspace(
-                        OWNER,
-                        &self.id,
-                        &snapshot.state.profiles,
-                        Some(mission),
-                    )?),
+                    supervisor: Some(supervisor(Some(mission))?),
                     id: mission.id().to_owned(),
                     objective: mission.objective().to_owned(),
                     lead: mission.lead().to_owned(),
@@ -244,12 +244,7 @@ impl Service {
             .collect(),
             notice: Some(self.clients.planning_notice()),
             router: Some(serde_json::to_value(self.router_view())?),
-            supervisor: Some(snapshot.state.advisor.workspace(
-                OWNER,
-                &self.id,
-                &snapshot.state.profiles,
-                None,
-            )?),
+            supervisor: Some(supervisor(None)?),
         })
     }
 
