@@ -107,8 +107,20 @@ fn choose(row: Option<&Element>) {
     }
 }
 
+// Normalize only the visible comparison text, never the ID or saved objective.
+// Use the WebView's Unicode tables instead of embedding another set in WASM.
+fn search_key(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    js_sys::JsString::from(text)
+        .normalize("NFC")
+        .to_lower_case()
+        .into()
+}
+
 pub(super) fn filter(query: &str) {
-    let query = query.trim().to_lowercase();
+    let query = search_key(query.trim());
     let mut row = element("matches").and_then(|e| e.first_element_child());
     let mut first = None;
     // The menu and its options are always rendered together from this exact
@@ -118,8 +130,8 @@ pub(super) fn filter(query: &str) {
         for mission in &w.missions {
             let Some(el) = row else { break };
             let show = query.is_empty()
-                || mission.objective.to_lowercase().contains(&query)
-                || mission.status.to_lowercase().contains(&query);
+                || search_key(&mission.objective).contains(&query)
+                || search_key(&mission.status).contains(&query);
             if show {
                 if el.has_attribute("hidden") {
                     let _ = el.remove_attribute("hidden");

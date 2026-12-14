@@ -2,6 +2,7 @@
 import json
 import tempfile
 from pathlib import Path
+from unicodedata import normalize
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -48,8 +49,11 @@ def exercise(p, out):
     expect(rail).not_to_be_visible()
     p.keyboard.press("Space")
     expect(rail).to_be_visible()
+    titles = ["Kiểm thử cửa sổ Tauri", "Kiểm thử cửa số Tauri", normalize("NFD", "Kiểm thử bàn phím")]
     for i in range(15):
         objective = f"Review {i:02} · Dự án β <safe> local release readiness"
+        if i < len(titles):
+            objective += " · " + titles[i]
         if i:
             p.keyboard.press("Alt+n")
         target.fill(objective)
@@ -59,6 +63,21 @@ def exercise(p, out):
         if i % 2 == 0:
             p.locator('[data-action="stop"]').click()
             expect(p.locator("main .status").first).to_have_text("stopped")
+    # Only the search key is canonicalized: distinguish tone marks and keep
+    # both the exact title and original mission ID across keyboard selection.
+    for title in titles:
+        original = rows.filter(has_text=title)
+        expect(original).to_have_count(1)
+        mission_id = original.get_attribute("data-id")
+        assert mission_id
+        for form in ("NFC", "NFD"):
+            p.keyboard.press("Control+k")
+            search.fill(normalize(form, title.upper()))
+            expect(matches.locator("button:visible")).to_have_count(1)
+            expect(active).to_have_attribute("data-id", mission_id)
+            p.keyboard.press("Enter")
+            expect(selected).to_have_attribute("data-id", mission_id)
+            assert title in p.locator("main .objective").text_content()
     assert rail.evaluate("e => e.scrollHeight > e.clientHeight")
     p.keyboard.press("Control+k")
     expect(active).to_have_text(rows.first.text_content())
@@ -67,6 +86,7 @@ def exercise(p, out):
     visible_within(active, matches)
     search.fill(" STOPPED ")
     expect(matches.locator("button:visible")).to_have_count(8)
+    visible_within(active, matches)
     search.fill("NO RESULT")
     expect(active).to_have_count(0)
     p.keyboard.press("Enter")
@@ -124,7 +144,7 @@ if __name__ == "__main__":
                           server=digest(args.server), css=digest(args.dist / "app.css"),
                           wasm=digest(args.dist / "dreaming_web_bg.wasm"), missions=15,
                           checks=["empty search and return focus", "keyboard fold", "long rail",
-                                  "status and Unicode search", "no match", "last to first",
+                                  "status and Unicode search", "NFC/NFD exact ID and tone marks", "no match", "last to first",
                                   "one-line Esc", "narrow drawer reveals previous selection"])
             (args.out / "cases.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         finally:
