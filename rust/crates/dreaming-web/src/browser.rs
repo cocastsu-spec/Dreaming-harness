@@ -2,6 +2,7 @@ mod drawer;
 mod editor_dom;
 mod events;
 mod palette;
+mod picker;
 mod switch;
 use super::*;
 use std::cell::{Cell, RefCell};
@@ -45,6 +46,7 @@ fn input_text(id: &str) -> Option<HtmlTextAreaElement> {
     element(id).and_then(|e| e.dyn_into::<HtmlTextAreaElement>().ok())
 }
 fn draw() {
+    picker::clear();
     if !SESSION.with_borrow(|s| s.paired) {
         STOPS.replace(PendingStops::default());
     }
@@ -220,6 +222,9 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
 fn update_start_info() {
     // Never replace the composer or its pending input on a profile change.
     SESSION.with_borrow(|s| {
+        if s.start_stale {
+            picker::invalidate();
+        }
         // A revision hint may be a revocation. Remove the old sample nodes
         // immediately, using the same rule as full and scoped rerenders. Do
         // not rebuild the editor, overwrite drafts or interrupt scoped Stop.
@@ -679,7 +684,9 @@ pub fn mount() -> Result<(), JsValue> {
         if let Ok(Some(button)) = target.closest("button[data-action]") {
             if let Some(name) = button.get_attribute("data-action") {
                 ev.prevent_default();
-                if name == "remove-entry" {
+                if name == "worktree.create" {
+                    picker::create();
+                } else if name == "remove-entry" {
                     editor_dom::remove(&button);
                 } else {
                     action(&name, button.get_attribute("data-id"));
@@ -702,6 +709,9 @@ pub fn mount() -> Result<(), JsValue> {
         }
     })?;
     on("change", |ev| {
+        if let Some(target) = ev.target().and_then(|el| el.dyn_into::<Element>().ok()) {
+            picker::change(&target);
+        }
         if let Some(el) = ev
             .target()
             .and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
