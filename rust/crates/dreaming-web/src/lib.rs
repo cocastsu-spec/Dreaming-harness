@@ -42,6 +42,45 @@ pub struct Session {
     pub pending_revision: Option<u64>,
 }
 
+// Request IDs differ on repeated clicks. Deduplicate only the exact Mission
+// fence during its own request, never the whole workspace or a future Stop.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(PartialEq, Eq)]
+struct StopTarget {
+    project: String,
+    mission: String,
+    generation: u64,
+    revision: u64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+struct PendingStops(std::collections::BTreeMap<u32, StopTarget>);
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl PendingStops {
+    fn reserve(&mut self, s: &Session, sequence: u32) -> bool {
+        let (Some(workspace), Some(mission)) = (&s.data, s.mission()) else {
+            return false;
+        };
+        let target = StopTarget {
+            project: workspace.project_id.clone(),
+            mission: mission.id.clone(),
+            generation: mission.generation,
+            revision: mission.revision,
+        };
+        if self.0.values().any(|pending| pending == &target) {
+            return false;
+        }
+        self.0.insert(sequence, target);
+        true
+    }
+
+    fn release(&mut self, sequence: u32) {
+        self.0.remove(&sequence);
+    }
+}
+
 // This version knows how to explain only the server's local planning mode.
 // New execution modes require an explicit contract; unknown != eligible.
 fn eligible(profile: &ProfileRow) -> bool {
@@ -386,6 +425,51 @@ mod tests {
         });
         assert!(s.receive(w));
         s
+    }
+
+    #[test]
+    fn stop_reservation_tracks_each_exact_mission_fence_not_the_workspace_revision() {
+        let mut s = state();
+        let mut pending = PendingStops::default();
+        assert!(pending.reserve(&s, 11));
+        s.data.as_mut().unwrap().revision += 1;
+        s.start_stale = true;
+        assert!(!pending.reserve(&s, 12));
+        let mut changed = s.data.clone().unwrap();
+        changed.missions[0].generation += 1;
+        s.data = Some(changed);
+        assert!(pending.reserve(&s, 12));
+        s.data.as_mut().unwrap().missions[0].generation -= 1;
+        s.data.as_mut().unwrap().missions[0].revision += 1;
+        assert!(pending.reserve(&s, 13));
+        s.data.as_mut().unwrap().missions[0].revision -= 1;
+        s.data.as_mut().unwrap().project_id.push_str("-other");
+        assert!(pending.reserve(&s, 14));
+        assert!(!pending.reserve(&state(), 15));
+        pending.release(11);
+        assert!(pending.reserve(&state(), 15));
+        assert!(!pending.reserve(&s, 16));
+    }
+
+    #[test]
+    fn concurrent_stops_release_only_their_own_target_and_allow_retries() {
+        let mut s = state();
+        let mut pending = PendingStops::default();
+        let other = MissionRow {
+            id: "other".into(),
+            ..s.mission().unwrap().clone()
+        };
+        s.data.as_mut().unwrap().missions.push(other);
+        assert!(pending.reserve(&s, 1));
+        s.selected = Some("other".into());
+        assert!(pending.reserve(&s, 2));
+        assert!(!pending.reserve(&state(), 3));
+        pending.release(2);
+        assert!(pending.reserve(&s, 3));
+        pending.release(1);
+        assert!(!pending.reserve(&s, 4));
+        assert!(pending.reserve(&state(), 4));
+        assert!(!pending.reserve(&Session::default(), 5));
     }
 
     #[test]

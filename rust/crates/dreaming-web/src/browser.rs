@@ -15,6 +15,7 @@ thread_local! {
     static SESSION: RefCell<Session> = RefCell::new(Session::default());
     static SEQUENCE: Cell<u32> = const { Cell::new(0) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
+    static STOPS: RefCell<PendingStops> = RefCell::new(PendingStops::default());
 }
 
 fn document() -> web_sys::Document {
@@ -37,6 +38,9 @@ fn input_text(id: &str) -> Option<HtmlTextAreaElement> {
     element(id).and_then(|e| e.dyn_into::<HtmlTextAreaElement>().ok())
 }
 fn draw() {
+    if !SESSION.with_borrow(|s| s.paired) {
+        STOPS.replace(PendingStops::default());
+    }
     let scroll = element("feed").map(|e| e.scroll_top()).unwrap_or_default();
     let draft = input_text("objective").map(|e| {
         let focused = document()
@@ -196,14 +200,26 @@ fn submit(action: String, body: Option<String>) {
     let check_target = (action == "profile.preflight")
         .then(|| SESSION.with_borrow(|s| s.profile.clone()))
         .flatten();
-    BUSY.set(true);
     let sequence = SEQUENCE.get().wrapping_add(1);
+    // Check before advancing SEQUENCE: a duplicate must not take ownership
+    // of the first Stop's pending indicator or its authenticated response.
+    if action == "stop"
+        && !SESSION.with_borrow(|s| STOPS.with_borrow_mut(|p| p.reserve(s, sequence)))
+    {
+        return;
+    }
+    BUSY.set(true);
     SEQUENCE.set(sequence);
     if let Some(el) = element("busy") {
         el.set_text_content(Some("Waiting for the server…"));
     }
     spawn_local(async move {
         let reply = readback(&action, body).await;
+        // Release even on transport errors and superseded responses. Only
+        // the latest sequence can still affect the displayed workspace.
+        if action == "stop" {
+            STOPS.with_borrow_mut(|p| p.release(sequence));
+        }
         if SEQUENCE.get() != sequence {
             return;
         }
