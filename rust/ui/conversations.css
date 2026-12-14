@@ -1,147 +1,343 @@
-.objective {
-  margin: 12px 0;
-  white-space: pre-wrap;
-  font-size: 15px;
+/* Match T3's DraftHeroProjectHeading, ComposerSurface and TimelineUserMessageRow:
+   one centered conversation lane, one primary action and an 80% user bubble. */
+#conversation {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
-.empty {
+.feed[data-draft="true"] {
+  display: flex;
+  flex-direction: column;
+}
+.feed[data-draft="true"] .column {
+  container-type: inline-size;
+  padding-block: 24px;
+}
+.draft-head {
+  margin-bottom: 22px;
+  font-size: 30px;
+  line-height: 1.2;
+  font-weight: 400;
   text-align: center;
-  padding: 10vh 0 20px;
+  text-wrap: balance;
 }
-.empty p {
-  margin-top: 6px;
-  color: var(--muted);
+.draft-head bdi {
+  color: var(--accent);
+  font-weight: 550;
 }
-.empty .mark {
-  width: 44px;
-  height: 44px;
-  margin-bottom: 10px;
-  border-radius: 10px;
-}
-.tasks {
-  padding: 0;
-  list-style: none;
-}
-.tasks li {
-  padding: 14px 0;
-  border-bottom: 1px solid var(--line);
-  display: grid;
-  gap: 5px;
+.column .dock {
+  width: 100%;
 }
 .composer {
   grid-template-columns: minmax(0, 1fr);
-  padding: 10px;
-  border-radius: 16px;
   border: 1px solid var(--line);
+  border-radius: 16px;
   background: var(--card);
-  box-shadow: var(--shadow);
+  padding: 10px;
+  box-shadow:
+    var(--shadow),
+    0 10px 30px -18px rgb(0 0 0 / 20%);
 }
 .composer:focus-within {
-  border-color: var(--muted);
+  border-color: var(--focus);
 }
 .composer textarea {
   display: block;
+  field-sizing: content;
+  min-height: 78px;
+  max-height: max(78px, 28dvh);
+  padding: 5px 6px;
+  background: transparent;
   border: 0;
-  padding: 6px;
   resize: none;
   outline: 0;
+  font-size: 15px;
+  line-height: 1.5;
+}
+.lead-choice {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding-inline-start: 6px;
+  color: var(--muted);
+}
+.composer select {
+  min-width: 0;
+  max-width: 100%;
+  padding-inline: 5px;
+  color: var(--text);
+}
+.composer kbd {
+  margin-inline-start: auto;
+  white-space: nowrap;
 }
 .composer .primary {
   flex: none;
-  border-radius: 20px;
+  border-radius: 999px;
 }
-@media (max-width: 720px) {
-  .composer {
-    padding: 6px;
+.composer .primary .icon {
+  stroke-width: 2.2;
+}
+@container (width < 560px) {
+  .draft-head {
+    font-size: 24px;
   }
-  .composer select {
-    max-width: calc(100% - 130px);
+  .composer kbd {
+    display: none;
   }
 }
-.identities {
+@container (width < 440px) {
+  .composer .primary span {
+    display: none;
+  }
+  .composer button.primary {
+    width: 36px;
+    min-height: 36px;
+    padding: 0;
+  }
+  .composer textarea {
+    font-size: 16px;
+  }
+}
+#start-info {
+  display: grid;
+  gap: 4px;
+  margin: 12px 6px 0;
+  font-size: 12px;
+}
+.requested {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  column-gap: 10px;
+}
+#start-info .warning {
+  padding: 0;
+}
+.runtime-note summary {
+  width: fit-content;
+  padding: 4px 6px;
+  border-radius: 5px;
   color: var(--muted);
   font-size: 12px;
-  margin: 8px 0;
 }
-
-.review-log {
-  margin: 10px 0;
-}
-.review-log > summary {
-  font-size: 13px;
-  font-weight: 600;
-}
-.review-log article {
-  padding-left: 14px;
-  border-left: 2px solid var(--line);
-}
-.finding {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-#start-info {
-  margin: 7px 8px 0;
-  font-size: 12px;
-  line-height: 1.4;
-}
-.lead-pin p {
+.runtime-note summary:hover {
   color: var(--text);
-  margin-block: 5px;
+  background: var(--hover);
 }
-
-.mission-watch {
-  margin-top: 12px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-.mission-watch button {
-  border: 1px solid var(--line);
-  margin-top: 8px;
-}
-.mission-watch .observation {
+#notices .notice {
+  padding: 8px 12px;
   border-left: 2px solid var(--line);
-  padding-left: 10px;
+}
+#notices .warning {
+  margin-block: 6px;
+  padding: 8px 12px;
+  border-left: 2px solid currentColor;
   font-size: 13px;
 }
-.scope-tabs {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 2px;
-  padding: 3px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  margin: 12px 0;
-}
-.scope-tabs button {
-  font-size: 12px;
-  padding: 4px;
-}
-.scope-title {
-  margin-bottom: 8px;
-  font-weight: 600;
-}
-
 .preflight {
-  margin-top: 5px;
+  margin-top: 6px;
+}
+.preflight .title {
+  flex-wrap: wrap;
 }
 .preflight button {
   border: 1px solid var(--line);
   background: var(--card);
-  flex-shrink: 0;
 }
 .check-log {
-  font-size: 12px;
-  line-height: 1.5;
   margin-block: 6px;
+  font-size: 12px;
   overflow-wrap: anywhere;
 }
 .preflight .check-log {
-  max-height: 22dvh;
+  max-height: 24dvh;
   overflow: auto;
+  padding: 4px;
 }
 .check-log summary {
   color: var(--text);
 }
 .check-log p {
   margin-top: 4px;
+}
+.feed .mission-thread {
+  margin-top: 24px;
+}
+.objective {
+  width: fit-content;
+  max-width: 80%;
+  margin: 0 0 26px auto;
+  border-radius: 16px;
+  padding: 10px 16px;
+  white-space: pre-wrap;
+  background: var(--hover);
+  color: var(--text);
+  line-height: 1.6;
+}
+.run-heading,
+.run-heading h2,
+.plan-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.run-heading {
+  justify-content: flex-start;
+  gap: 12px;
+}
+.run-heading .icon {
+  color: var(--accent);
+}
+.mission-thread > .meta {
+  margin: 4px 0 10px;
+}
+.identities,
+.review-log,
+.advisor .observation {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.identities {
+  color: var(--muted);
+}
+:is(.mission-thread, .advisor) summary {
+  padding-block: 4px;
+  border-radius: 4px;
+}
+:is(.mission-thread, .advisor) summary:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+:is(.mission-thread, .advisor) .identities[open] {
+  margin-bottom: 8px;
+}
+.identities p,
+.review-log .finding {
+  color: var(--text);
+  margin-block: 4px;
+}
+.plan-note,
+.tasks {
+  margin: 20px 0 0;
+}
+.plan-note {
+  align-items: flex-start;
+  color: var(--muted);
+  font-size: 13px;
+}
+.plan-note .icon {
+  margin-top: 2px;
+}
+.tasks {
+  padding: 0;
+  list-style: none;
+}
+.tasks li,
+.review-log .review {
+  display: grid;
+  gap: 4px;
+  padding: 8px 0 8px 14px;
+  border: 0;
+  border-left: 2px solid var(--line);
+}
+.tasks li + li {
+  margin-top: 6px;
+}
+.tasks .title,
+.review .title {
+  align-items: baseline;
+  flex-wrap: wrap;
+}
+.review-log > summary {
+  font-size: 13px;
+  font-weight: 550;
+}
+.finding {
+  white-space: pre-wrap;
+}
+.run-controls {
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.run-controls .stop {
+  border-radius: 999px;
+}
+.run-controls .stop .icon {
+  fill: currentColor;
+  width: 14px;
+}
+.detail .mission-thread .objective {
+  margin: 0 0 12px;
+  padding: 0;
+  max-width: 100%;
+  font-weight: 500;
+  background: transparent;
+}
+.detail :is(.mission-thread, .advisor) :is(h2, details, form) {
+  margin: 0;
+}
+.advisor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.scope-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px;
+  padding: 3px;
+  background: var(--hover);
+  border-radius: 10px;
+}
+.scope-tabs button {
+  font-size: 12px;
+  padding: 4px;
+}
+.scope-tabs button[aria-pressed="true"] {
+  background: var(--card);
+  box-shadow: var(--shadow);
+}
+.scope-title,
+.supervisor-pin > .title p {
+  font-weight: 550;
+}
+.local-limit {
+  padding-inline-start: 10px;
+  border-left: 2px solid var(--line);
+}
+.advisor form {
+  grid-template-columns: minmax(0, 1fr);
+}
+.advisor .supervisor-pin {
+  padding: 0;
+  border: none;
+}
+.advisor-state[data-enabled="true"] {
+  color: var(--positive);
+}
+.advisor .supervisor-pin button,
+.mission-watch button {
+  border: 1px solid var(--line);
+}
+.mission-watch {
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.mission-watch h3 {
+  margin: 0 0 6px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+.mission-watch button {
+  margin-block: 8px;
+}
+.mission-watch button[data-id="revoke"] {
+  color: var(--danger);
+}
+.mission-watch .observation {
+  border-left: 2px solid var(--line);
+  padding-left: 10px;
 }
