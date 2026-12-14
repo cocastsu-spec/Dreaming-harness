@@ -86,14 +86,14 @@ fn draw() {
 
 // Limit only the browser's wait, not the server operation. Hold this guard
 // until the response body settles. Drop disarms early completions, including
-// superseded Stops, without cancelling any other request.
-struct StopDeadline {
+// superseded Starts and Stops, without cancelling any other request.
+struct MissionDeadline {
     signal: AbortSignal,
     timer: i32,
     _abort: Closure<dyn FnMut()>,
 }
 
-impl StopDeadline {
+impl MissionDeadline {
     fn arm() -> Result<Self, JsValue> {
         let controller = AbortController::new()?;
         let signal = controller.signal();
@@ -112,7 +112,7 @@ impl StopDeadline {
     }
 }
 
-impl Drop for StopDeadline {
+impl Drop for MissionDeadline {
     fn drop(&mut self) {
         if let Some(window) = web_sys::window() {
             window.clear_timeout_with_handle(self.timer);
@@ -127,7 +127,7 @@ async fn fetch(path: &str, body: Option<String>) -> Result<Response, JsValue> {
 async fn send(
     path: &str,
     body: Option<String>,
-    deadline: Option<&StopDeadline>,
+    deadline: Option<&MissionDeadline>,
 ) -> Result<Response, JsValue> {
     let init = RequestInit::new();
     if let Some(deadline) = deadline {
@@ -163,8 +163,8 @@ enum Failure {
 }
 
 async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failure> {
-    let deadline = (action == "stop")
-        .then(StopDeadline::arm)
+    let deadline = matches!(action, "start" | "stop")
+        .then(MissionDeadline::arm)
         .transpose()
         .map_err(|_| Failure::Unconfirmed)?;
     let response = match action {
@@ -186,7 +186,7 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
         409 => Err(Failure::OutOfDate),
         422 => Err(Failure::Rejected),
         200 => {
-            // Even a 200 header does not confirm Stop without its readback.
+            // A 200 header alone cannot confirm Start or Stop.
             let unreadable = |_| {
                 if deadline.is_some() {
                     Failure::Unconfirmed
@@ -327,8 +327,15 @@ fn submit(action: String, body: Option<String>) {
                 }
                 Err(Failure::Denied(status)) => s.deny_access(&action,status),
                 Err(Failure::Rejected) => s.notice=Some("This action is unavailable. Check profile settings and the connected runtime.".into()),
+                Err(Failure::OutOfDate) if action=="start" => s.notice=Some("The workspace changed. Refresh the workspace before starting a mission.".into()),
                 Err(Failure::OutOfDate) => s.notice=Some("The workspace changed. Refresh before trying again.".into()),
                 Err(Failure::Invalid) => s.notice=Some("The server returned an unsupported response.".into()),
+                Err(Failure::Unconfirmed) if action=="start" => {
+                    // Keep an open composer, even if the owner cleared its text
+                    // while waiting. Never bind a guessed Mission to this draft.
+                    if input_text("objective").is_some() { s.drafting=true; }
+                    s.notice=Some("No confirmation for Start. Refresh the workspace and check the mission list before starting again.".into());
+                }
                 Err(Failure::Unconfirmed) if action=="stop" => s.notice=Some("No confirmation for Stop. Showing the last known state. Refresh to check whether Stop took effect before retrying.".into()),
                 Err(Failure::Unconfirmed) => s.notice=Some("No confirmation from the server. Refresh to check the current state before trying again.".into()),
             }
@@ -414,6 +421,14 @@ fn overlays_main() -> bool {
 
 fn action(name: &str, id: Option<String>) {
     mark("dreaming:handler");
+    // A disabled Start must also be inert on Ctrl/Command+Enter. Do not
+    // replace a pending indicator or a specific readback warning with a
+    // generic stale-workspace message. A plain SSE hint still gets guidance.
+    if name == "start"
+        && (BUSY.get() || SESSION.with_borrow(|s| s.start_stale && s.notice.is_some()))
+    {
+        return;
+    }
     let binding = SESSION.with_borrow(Session::private_binding);
     let panel_only = SESSION.with_borrow(|s| {
         !s.menu
