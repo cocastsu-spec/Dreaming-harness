@@ -46,8 +46,50 @@ impl Scope {
     }
 }
 
+/// Advisory preflight, never an authority signal. The window is allowed
+/// to block a change but cannot choose either the folder or executable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Preflight {
+    Clear,
+    Draft,
+}
+
+impl Preflight {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            r#""eligible""# => Some(Self::Clear),
+            r#""draft""# => Some(Self::Draft),
+            _ => None,
+        }
+    }
+}
+
+/// Only one native preflight at a time. Callback and timeout consume the same
+/// slot on the UI thread. Once either wins, the loser cannot reopen a dialog
+/// or cancel a later choice. The owner can consider the prompt indefinitely.
+struct Dialog;
+static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        WAITING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub struct Pending<T>(std::sync::Mutex<Option<(T, Dialog)>>);
+
+impl<T> Pending<T> {
+    pub fn begin(value: T) -> Option<Arc<Self>> {
+        (!WAITING.swap(true, std::sync::atomic::Ordering::AcqRel))
+            .then(|| Arc::new(Self(std::sync::Mutex::new(Some((value, Dialog))))))
+    }
+
+    pub fn take(&self) -> Option<(T, impl Drop)> {
+        self.0.lock().ok()?.take()
+    }
+}
+
 impl Change {
-    pub fn prompt(&self) -> String {
+    pub fn prompt(&self, state: Preflight) -> String {
         let project = self.scope.project.display();
         let provider = label(self.provider);
         let text = if let Some(image) = &self.image {
@@ -55,7 +97,11 @@ impl Change {
         } else {
             format!("Disable {provider} in this project, including any environment setting? Choose an executable to use it here again.")
         };
-        format!("{text}\n\nProject: {project}\n\nReload this workspace? Unsaved drafts and permissions for local status and edits will be cleared. Saved work is kept.")
+        let warning = match state {
+            Preflight::Clear => "Reload this workspace? Saved work is kept.",
+            Preflight::Draft => "You have unsent chat text. Dreaming will hold it for review in this window only if it can verify the same workspace and conversation. If reconnection or verification fails, that text is lost. Cancel to copy it first. Nothing will be sent automatically.",
+        };
+        format!("{text}\n\nProject: {project}\n\n{warning}\n\nLocal status and editing permissions will be cleared.")
     }
 }
 
@@ -168,6 +214,10 @@ impl Desktop {
                 return Err(invalid());
             }
         }
+        let original = same_file::Handle::from_path(&p.path)?;
+        if !owner.can_rebind() {
+            return Err(invalid());
+        }
         let path = file(&self.root, &p.path, provider);
         check_optional(&path, false)?;
         let data = serde_json::to_vec(&(&p.path, provider, image)).map_err(|_| invalid())?;
@@ -180,6 +230,7 @@ impl Desktop {
         next.persist(path)?;
         // Nothing from the previous instance (in particular, an edit grant)
         // may cross the next native page load.
+        p.reconnect = Some(original);
         p.host = None;
         Ok(())
     }
@@ -238,7 +289,7 @@ mod tests {
             .unwrap()
             .prepare(Provider::Codex, Some(program.clone()))
             .unwrap();
-        assert!(choose.prompt().contains("công cụ β.exe"));
+        assert!(choose.prompt(Preflight::Clear).contains("công cụ β.exe"));
         assert!(app.change_provider(choose));
         page(&app).await;
         let value = chat(&app).await;
@@ -264,7 +315,7 @@ mod tests {
             .unwrap()
             .prepare(Provider::Codex, None)
             .unwrap();
-        assert!(disable.prompt().contains("Disable Codex"));
+        assert!(disable.prompt(Preflight::Draft).contains("Disable Codex"));
         assert!(app.change_provider(disable));
         drop(app);
         let app = Controller::new(root.clone());
@@ -327,5 +378,85 @@ mod tests {
         let app = Controller::new(root);
         page(&app).await;
         assert_eq!(chat(&app).await["providers"][1]["available"], false);
+    }
+    #[test]
+    fn preflight_recognizes_only_the_two_fixed_advisory_states() {
+        assert!(Preflight::parse(r#""draft""#) == Some(Preflight::Draft));
+        assert!(Preflight::parse(r#""eligible""#) == Some(Preflight::Clear));
+        for raw in [
+            "null",
+            "draft",
+            "true",
+            "{}",
+            r#""blocked""#,
+            r#""draft:other""#,
+        ] {
+            assert!(Preflight::parse(raw).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_reconnect_is_get_only_and_does_not_restore_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Desktop");
+        let project = tmp.path().join("source");
+        fs::create_dir(&project).unwrap();
+        let app = Controller::new(root);
+        page(&app).await;
+        assert!(app.select(Some(project.clone())));
+        let target = app.edit_target().unwrap();
+        assert!(app.allow_edits(&target, true));
+        assert!(app.allow_status(app.status_target().unwrap(), true));
+        let before = chat(&app).await;
+        let change = app
+            .provider_scope()
+            .unwrap()
+            .prepare(Provider::Codex, None)
+            .unwrap();
+        assert!(change.prompt(Preflight::Draft).contains("unsent chat"));
+        assert!(!change.prompt(Preflight::Clear).contains("unsent chat"));
+        assert!(app.change_provider(change));
+        let read = || {
+            Request::get("dreaming://localhost/api/v1/workspace")
+                .header("x-dreaming-view", "workspace")
+                .body(vec![])
+                .unwrap()
+        };
+        assert_eq!(app.dispatch(WINDOW, read()).await.status(), 200);
+        let after = chat(&app).await;
+        assert_eq!(after["projectId"], before["projectId"]);
+        assert_eq!(after["threads"], before["threads"]);
+        assert_eq!(after["workspaceWriteAvailable"], false);
+        assert!(after["workspaceStatusScope"].is_null());
+        let next = app
+            .provider_scope()
+            .unwrap()
+            .prepare(Provider::Claude, None)
+            .unwrap();
+        assert!(app.change_provider(next));
+        let moved = tmp.path().join("held");
+        fs::rename(&project, &moved).unwrap();
+        fs::create_dir(&project).unwrap();
+        assert_ne!(app.dispatch(WINDOW, read()).await.status(), 200);
+        assert!(app.provider_scope().is_none());
+        assert!(app.select(Some(moved)));
+        assert_ne!(chat(&app).await["projectId"], before["projectId"]);
+    }
+    #[test]
+    fn timeout_or_dialog_can_consume_the_same_preflight_only_once() {
+        let first = Pending::begin("unchanged").unwrap();
+        let duplicate = first.clone();
+        assert!(Pending::begin("second").is_none());
+        let (_, guard) = first.take().unwrap();
+        assert!(duplicate.take().is_none() && Pending::begin("second").is_none());
+        drop(guard);
+        let next = Pending::begin("new consent").unwrap();
+        assert!(duplicate.take().is_none(), "late callback after timeout");
+        let (choice, owner) = next.take().unwrap();
+        assert_eq!(choice, "new consent");
+        assert!(next.take().is_none(), "timeout cannot change a live dialog");
+        assert!(Pending::begin("further").is_none());
+        drop(owner);
+        assert!(Pending::begin("further").is_some());
     }
 }

@@ -7,9 +7,11 @@ Dreaming là ứng dụng lập trình viết bằng Rust với giao diện Rust
 ### Bắt đầu trong ứng dụng Windows
 
 1. Mở **Dreaming.exe**, bấm **Ctrl+O** và chọn thư mục dự án tin cậy. Dịch vụ chạy ngay trong ứng dụng. Bỏ qua phần ghép nối trình duyệt bên dưới.
-2. **Chưa có tài khoản AI?** Với một dự án Git thông thường, chọn **Project → Allow local status…**, xác nhận thư mục, mở **New chat** và bấm **Check Git changes**. Thao tác này chỉ cho phép đọc trạng thái Git, không cấp quyền sửa. [Giới hạn và cách thu hồi](desktop/README.md#check-local-changes-without-granting-project-edits).
+2. **Chưa có tài khoản AI?** Với một dự án Git thông thường, chọn **Project → Allow local status…**, xác nhận thư mục, mở **New chat** và bấm **Check Git changes**. Thao tác này chỉ cho phép đọc trạng thái Git, không cấp quyền sửa. Bấm lại ngay tại đó để so sánh trạng thái với lần kiểm trước. Tệp có thể đổi nội dung mà trạng thái vẫn là **Modified**. [Giới hạn và cách thu hồi](desktop/README.md#check-local-changes-without-granting-project-edits).
 3. **Muốn trò chuyện?** Đăng nhập riêng trong CLI. Vào **Providers**, chọn tệp thực thi tin cậy nằm ngoài dự án. Trong **New chat**, kiểm tra đúng người nhận trước khi gửi. **Local models** lấy danh sách từ Codex CLI, không đảm bảo tài khoản có quyền dùng hay còn hạn mức.
 4. **Muốn Codex sửa tệp?** Đọc [phạm vi quyền](docs/core/a3-direct.md#read-edit-and-decide) trước. Chỉ ứng dụng desktop mới cho phép cấp quyền này. Khi đã được cấp quyền sửa, Codex có thể chạy lệnh, sửa hoặc xóa tệp mà không hỏi lại từng lệnh. Nên dùng dự án thử, đối chiếu thay đổi Git thật và kết quả kiểm thử với bản vá do CLI báo.
+
+**Đổi CLI khi đang viết:** nếu có nội dung quan trọng, hãy hủy và sao chép trước. Khi kết nối lại đúng dự án và hội thoại, mở **Unsent draft · Review before using** rồi chọn **Insert into empty composer** để lấy lại nội dung. Hãy kiểm tra lại người nhận, model và quyền trước khi gửi. Bản nháp chỉ được giữ trong cửa sổ này; nếu xác minh thất bại hoặc bạn đóng ứng dụng, nội dung có thể mất.
 
 Việc chạy trên Windows/WebView2 và lập trình bằng mô hình thật vẫn cần kiểm chứng riêng. Biên dịch được ứng dụng, kết nối được CLI hay nhận phản hồi xong chưa có nghĩa là mã đã qua kiểm thử.
 

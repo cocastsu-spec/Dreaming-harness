@@ -268,6 +268,36 @@ fn codex() {
         send(
             json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":TURN,"item":item}}),
         );
+    } else if prompt == "observations" {
+        // No request or callable tools, only provider-reported observations.
+        for (index, kind) in [
+            "mcpToolCall",
+            "dynamicToolCall",
+            "webSearch",
+            "collabAgentToolCall",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for method in ["item/started", "item/completed"] {
+                let mut item = json!({"id":format!("PRIVATE-ID-{index}"),"type":kind,
+                    "arguments":{"key":"PRIVATE-ARG"},"result":"PRIVATE-RESULT",
+                    "query":"PRIVATE-QUERY","senderThreadId":"PRIVATE-SESSION",
+                    "receiverThreadIds":["PRIVATE-OTHER"],"prompt":"PRIVATE-PROMPT"});
+                if kind != "webSearch" {
+                    item["status"] = json!(if method == "item/started" {
+                        "inProgress"
+                    } else if kind == "collabAgentToolCall" {
+                        "interrupted"
+                    } else {
+                        "failed"
+                    });
+                }
+                send(
+                    json!({"method":method,"params":{"threadId":THREAD,"turnId":TURN,"item":item}}),
+                );
+            }
+        }
     } else if !isolated {
         let mut item = json!({"id":"tool","type":"commandExecution","command":"test",
             "status":"inProgress","environment":{"key":"PRIVATE-ENV"},"processId":"PRIVATE-PID",
@@ -395,6 +425,7 @@ async fn main() {
         (Provider::Codex, "bad-ack", None),
         (Provider::Codex, "duplicate-ack", None),
         (Provider::Codex, "foreign-ack", None),
+        (Provider::Codex, "observations", None),
         (Provider::Codex, "isolated", None),
         (Provider::Codex, "disconnect", None),
         (Provider::Codex, "interrupt", None),
@@ -528,6 +559,40 @@ async fn main() {
             }
             ("allow" | "deny" | "file-accept" | "file-decline", _) => {
                 assert_eq!(start_models, ["fixture"])
+            }
+            ("observations", _) => {
+                assert_eq!(start_models, ["fixture"]);
+                let mut rows = vec![];
+                for event in &events {
+                    assert!(!matches!(event, NativeEvent::Approval { .. }));
+                    if let NativeEvent::Tool(text) = event {
+                        assert!(!text.contains("PRIVATE-"));
+                        let (_, row) = text.split_once(' ').unwrap();
+                        let v: Value = serde_json::from_str(row).unwrap();
+                        assert_eq!(v.as_object().unwrap().len(), 2);
+                        rows.push(v);
+                    }
+                }
+                assert_eq!(rows.len(), 8);
+                for (i, kind) in [
+                    "mcpToolCall",
+                    "dynamicToolCall",
+                    "webSearch",
+                    "collabAgentToolCall",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let expected = if kind == "webSearch" {
+                        ("unknown", "unknown")
+                    } else if kind == "collabAgentToolCall" {
+                        ("inProgress", "interrupted")
+                    } else {
+                        ("inProgress", "failed")
+                    };
+                    assert_eq!(rows[2 * i], json!({"type":kind,"status":expected.0}));
+                    assert_eq!(rows[2 * i + 1], json!({"type":kind,"status":expected.1}));
+                }
             }
             ("default", None) => assert_eq!(start_models, ["fixture-default"]),
             ("default", Some(_)) => assert_eq!(start_models, ["fixture-resumed"]),

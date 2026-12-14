@@ -3,6 +3,8 @@ mod access;
 mod approval;
 pub(crate) mod changes;
 mod diff;
+pub(crate) mod held;
+pub(crate) mod insert;
 mod local;
 mod outcomes;
 mod prefix;
@@ -128,6 +130,7 @@ pub struct Chat {
     pub model: String,
     pub effort: String,
     pub route: Option<String>,
+    pub(crate) held: held::Held,
     pub drafts: BTreeMap<Option<String>, String>,
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) draft_positions: BTreeMap<Option<String>, (u32, u32, String)>,
@@ -160,6 +163,7 @@ impl Chat {
     }
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn replace_snapshot(&mut self, snapshot: Snapshot) -> Option<Snapshot> {
+        self.check_held(&snapshot);
         self.expire_profile_draft(&snapshot);
         // The first displayed provider becomes a choice, not a live fallback.
         // If its executable disappears never route this draft, model, effort
@@ -512,12 +516,17 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
             }
         }
         @if chat.snapshot.as_ref().is_some_and(|s|s.local) {
+            (chat.held_view(w))
             div #git-check { (changes::button(chat,w)) }
         }
         @if chat.selected.is_none() || thread.is_some_and(|t|t.status=="completed") {
             form.composer.chat-composer data-action="chat.send" {
                 textarea #message rows="3" required maxlength="65536" aria-label="Chat message"
                     placeholder="Ask a question or describe a change…" { "\n" (chat.drafts.get(&chat.selected).map_or("",String::as_str)) }
+                div.file-feedback {
+                    small #chat-file-note role="status" {}
+                    button #chat-file-undo type="button" data-action="chat.undo-insert" hidden { "Undo" }
+                }
                 (access::access(chat,w))
                 div.chat-options {
                     @if thread.is_none() {
@@ -558,6 +567,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                             (local::fields(chat,w))
                         }
                     }
+                    (insert::control(chat, w))
                     kbd aria-hidden="true" { "Ctrl + Enter" }
                     button.primary aria-label="Send message" title="Send message (Ctrl or ⌘ + Enter)" disabled[!chat.can_send(w) || !route_valid(chat,w)] {
                         (icon("M12 20V4 M5 11l7-7 7 7"))
@@ -581,7 +591,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
             } @else if chat.error.is_none() {
                 small role="status" { "Checking providers…" }
             }
-        } @else if let Some(draft)=chat.drafts.get(&chat.selected).filter(|v| thread.is_some() && !v.is_empty()) {
+        } @else if let Some(draft)=chat.unsent_text(w) {
             section.composer.chat-composer aria-label="Unsent draft" {
                 small #chat-draft-note {
                     @if thread.is_some_and(Thread::active) { "Unsent draft · Not queued" }

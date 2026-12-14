@@ -468,19 +468,35 @@
 .chat-options input { width: 9rem; font-size: 13px; padding: 5px 7px; background: var(--subtle); border: 0; }
 .chat-options .primary { border-radius: 50%; width: 34px; height: 34px; padding: 0; margin-left: auto; }
 .chat-options kbd + .primary { margin-left: 3px; }
+.file-insert {
+  position: relative; display: inline-flex; align-items: center; min-height: 30px;
+  gap: 4px; padding-inline: 6px; font-size: 13px; color: var(--focus); border-radius: 6px;
+}
+.file-insert svg { width: 15px; height: 15px; }
+.file-insert:hover { background: var(--subtle); }
+.file-insert:focus-within { outline: 2px solid var(--focus); }
+.file-insert:has(:disabled) { opacity: .6; }
+.chat-options .file-insert input {
+  position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; opacity: 0; cursor: pointer;
+}
+.file-feedback { display: flex; align-items: baseline; gap: 6px; padding-inline: 6px; }
+.file-feedback:has(#chat-file-note:empty) { display: none; }
+.file-feedback small { flex: 1; }
+#chat-file-undo { color: var(--focus); font-size: 13px; min-height: 26px; }
 .chat-state { padding: 8px 0; color: var(--muted); font-size: 13px; }
 .chat-state strong { color: var(--text); }
 #command-report { display: flex; align-items: center; gap: 4px 10px; flex: 1 0 100%; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
 #command-report .failure { color: var(--danger); font-weight: 550; }
 #chat-failure, #chat-patch, #chat-review { color: var(--focus); padding: 2px 6px; min-height: 26px; font-size: inherit; }
-/* Only the editor and its submit row fold. Keep the access statement,
+/* Only the editor, held text and submit row fold. Keep the access statement,
    grant controls, reports and all live state visible. */
 #chat-controls:has(#chat-review[aria-expanded=false]) > form.chat-composer {
   padding: 3px 0;
   background: transparent;
   border-color: transparent;
 }
-#chat-controls:has(#chat-review[aria-expanded=false]) > form.chat-composer > :is(#message, .chat-options) {
+#chat-controls:has(#chat-review[aria-expanded=false]) > #held-draft,
+#chat-controls:has(#chat-review[aria-expanded=false]) > form.chat-composer > :is(#message, .chat-options, .file-feedback) {
   display: none;
 }
 .chat-state .status { text-transform: capitalize; }

@@ -116,6 +116,9 @@ struct Project {
     // A failed in-process host drops its store and credential before the
     // next authorized read reopens this exact project, never a different one.
     host: Option<Arc<Embedded>>,
+    // An automatic in-place reconnect after a provider choice must bind to
+    // the actual directory the user approved, not merely its old pathname.
+    reconnect: Option<same_file::Handle>,
 }
 
 pub(crate) mod provider;
@@ -203,6 +206,13 @@ impl Desktop {
         {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
+        if !remember {
+            if let Some(original) = active.as_ref().and_then(|p| p.reconnect.as_ref()) {
+                if same_file::Handle::from_path(&path)? != *original {
+                    return Err(invalid());
+                }
+            }
+        }
         let stores = self.root.join("Stores");
         directory(&stores)?;
         let name = path.to_str().ok_or_else(invalid)?;
@@ -242,6 +252,7 @@ impl Desktop {
         *active = Some(Project {
             path,
             host: Some(Arc::new(host)),
+            reconnect: None,
         });
         Ok(())
     }

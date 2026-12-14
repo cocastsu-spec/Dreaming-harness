@@ -24,6 +24,7 @@ pub(super) fn sync() {
 // Collapse hints during a command or snapshot into one trailing read.
 // Never replay a command or clear its error.
 pub(super) fn invalidated() {
+    insert::clear();
     if SESSION.with_borrow(|s| s.desktop) {
         profile_check::invalidate_draft();
         changes::clear();
@@ -62,6 +63,29 @@ pub(super) fn action(name: &str, id: Option<String>) {
         return;
     }
     match name {
+        "chat.insert-held" | "chat.drop-held" => {
+            if patch::reviewing() || !element("held-draft").is_some_and(|d| d.has_attribute("open"))
+            {
+                return;
+            }
+            let insert = name == "chat.insert-held";
+            if insert && !input_text("message").is_some_and(|e| e.value().is_empty()) {
+                return;
+            }
+            if SESSION.with_borrow_mut(|s| {
+                s.desktop
+                    && !s.start_stale
+                    && s.data
+                        .as_ref()
+                        .is_some_and(|w| s.chat.recover_held(w, insert))
+            }) {
+                render_controls();
+                focus("message");
+            }
+        }
+        "chat.undo-insert" => {
+            insert::undo();
+        }
         "chat.discover" => discover(),
         "chat.latest" => tail::jump(),
         "chat.changes" => changes::check(),
@@ -71,7 +95,10 @@ pub(super) fn action(name: &str, id: Option<String>) {
                 action("chat.open", thread);
             }
         }
-        "chat.review" => patch::review(id.as_deref()),
+        "chat.review" => {
+            insert::clear();
+            patch::review(id.as_deref());
+        }
         "chat.patch" => patch::toggle(patch::Destination::Patch, id.as_deref()),
         "chat.failure" => patch::toggle(patch::Destination::Failure, id.as_deref()),
         "chat.reuse" => {
@@ -89,6 +116,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
             focus("chat-model");
         }
         "chat.new" | "chat.open" | "chat.recover" => {
+            insert::clear();
             let reuse = name == "chat.open" && SESSION.with_borrow(switch::retain_chat_shell);
             remember_selection();
             if name == "chat.recover" && !SESSION.with_borrow_mut(|s| s.chat.copy_to_new()) {
@@ -163,6 +191,9 @@ fn bottom() {
 }
 
 pub(super) fn input(target: &Element) {
+    if matches!(target.id().as_str(), "message" | "chat-model") {
+        insert::clear();
+    }
     if target.id() == "message" {
         let Some(e) = target.dyn_ref::<HtmlTextAreaElement>() else {
             return;
@@ -170,6 +201,13 @@ pub(super) fn input(target: &Element) {
         SESSION.with_borrow_mut(|s| {
             s.chat.draft_positions.remove(&s.chat.selected);
             s.chat.drafts.insert(s.chat.selected.clone(), e.value());
+            if let Some(button) = element("insert-held") {
+                if !s.chat.pending && s.chat.error.is_none() && e.value().is_empty() {
+                    let _ = button.remove_attribute("disabled");
+                } else {
+                    let _ = button.set_attribute("disabled", "");
+                }
+            }
         });
     } else if target.id() == "chat-model" {
         if let Some(e) = target.dyn_ref::<HtmlInputElement>() {
@@ -181,6 +219,9 @@ pub(super) fn change(target: &Element) {
     let Some(el) = target.dyn_ref::<HtmlSelectElement>() else {
         return;
     };
+    if el.id().starts_with("chat-") {
+        insert::clear();
+    }
     match el.id().as_str() {
         "chat-mode" | "chat-profile" => {
             SESSION.with_borrow_mut(|s| {
@@ -271,6 +312,7 @@ fn render_recent() {
 }
 
 pub(super) fn render_controls() {
+    insert::clear();
     render_recent();
     if let Some(node) = element("chat-controls") {
         let active = document()
@@ -337,7 +379,10 @@ fn error(message: Option<&str>) {
     }
 }
 
-async fn exchange(path: &str, body: Option<String>) -> Result<chat::Snapshot, (u16, String)> {
+pub(super) async fn exchange(
+    path: &str,
+    body: Option<String>,
+) -> Result<chat::Snapshot, (u16, String)> {
     let unconfirmed = || {
         (
             0,
@@ -374,6 +419,9 @@ async fn exchange(path: &str, body: Option<String>) -> Result<chat::Snapshot, (u
 }
 
 pub(super) fn request(action: &str) {
+    if rebind::preparing() {
+        return;
+    }
     // A draft set aside for review is not a sendable form.
     if action == "chat.send" && patch::reviewing() {
         return;
@@ -432,6 +480,7 @@ pub(super) fn request(action: &str) {
         _ => "/api/v1/chat",
     };
     if !refresh {
+        insert::clear();
         palette::decisions_changed();
         tail::clear();
     }

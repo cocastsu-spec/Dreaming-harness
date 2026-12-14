@@ -4,10 +4,12 @@ mod diff_find;
 mod drawer;
 mod editor_dom;
 mod events;
+mod insert;
 mod palette;
 mod patch;
 mod picker;
 mod profile_check;
+mod rebind;
 mod recovery;
 mod relay_dom;
 mod skills;
@@ -54,6 +56,7 @@ fn input_text(id: &str) -> Option<HtmlTextAreaElement> {
     element(id).and_then(|e| e.dyn_into::<HtmlTextAreaElement>().ok())
 }
 fn draw() {
+    insert::clear();
     picker::clear();
     if !SESSION.with_borrow(|s| s.paired) {
         PAIRING.set(PAIRING.get().wrapping_add(1));
@@ -269,6 +272,7 @@ fn update_start_info() {
         if s.start_stale {
             picker::invalidate();
             profile_check::invalidate();
+            insert::clear();
             skills::invalidate();
             changes::clear();
         }
@@ -318,7 +322,7 @@ fn composer_warning() -> bool {
 
 fn submit(action: String, body: Option<String>) {
     // A Stop can supersede pending readback. Late responses must not resurrect state.
-    if BUSY.get() && action != "stop" {
+    if rebind::preparing() || (BUSY.get() && action != "stop") {
         return;
     }
     let check_target = (action == "profile.preflight")
@@ -768,6 +772,7 @@ pub fn mount() -> Result<(), JsValue> {
     let origin = web_sys::window().unwrap_throw().location().origin()?;
     SESSION.with_borrow_mut(|s| s.desktop = origin == "https://dreaming.localhost");
     if SESSION.with_borrow(|s| s.desktop) {
+        rebind::listen()?;
         // A native menu grant is outside the renderer. Becoming active
         // re-reads it; we never carry or mint the grant here.
         let resume = Closure::wrap(Box::new(|| {
@@ -842,6 +847,12 @@ pub fn mount() -> Result<(), JsValue> {
         let Some(target) = ev.target().and_then(|e| e.dyn_into::<Element>().ok()) else {
             return;
         };
+        if target.id() == "chat-file" {
+            if !ev.is_trusted() || !insert::choose() {
+                ev.prevent_default();
+            }
+            return;
+        }
         if target.id() == "workspace" && (SESSION.with_borrow(|s| s.nav) || drawer::covering()) {
             action("dismiss", None);
             return;
@@ -877,6 +888,12 @@ pub fn mount() -> Result<(), JsValue> {
     })?;
     on("change", |ev| {
         if let Some(target) = ev.target().and_then(|el| el.dyn_into::<Element>().ok()) {
+            if target.id() == "chat-file" {
+                if let Some(el) = target.dyn_ref::<HtmlInputElement>() {
+                    insert::picked(el);
+                }
+                return;
+            }
             picker::change(&target);
             chatting::change(&target);
         }
@@ -887,6 +904,15 @@ pub fn mount() -> Result<(), JsValue> {
         {
             SESSION.with_borrow_mut(|s| s.profile = Some(el.value()));
             update_start_info();
+        }
+    })?;
+    on("cancel", |ev| {
+        if ev
+            .target()
+            .and_then(|e| e.dyn_into::<Element>().ok())
+            .is_some_and(|e| e.id() == "chat-file")
+        {
+            insert::clear();
         }
     })?;
     on("input", |ev| {
@@ -956,6 +982,18 @@ pub fn mount() -> Result<(), JsValue> {
             return;
         }
         let name = match key.key().as_str() {
+            "z" | "Z"
+                if (key.meta_key() || key.ctrl_key())
+                    && !key.shift_key()
+                    && !key.alt_key()
+                    && document()
+                        .active_element()
+                        .is_some_and(|e| e.id() == "message")
+                    && insert::undo() =>
+            {
+                ev.prevent_default();
+                return;
+            }
             "k" | "K" if key.meta_key() || key.ctrl_key() => "palette",
             "a" | "A"
                 if key.alt_key()

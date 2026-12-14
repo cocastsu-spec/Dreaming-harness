@@ -1,4 +1,7 @@
-use crate::controller::Controller;
+use crate::{
+    controller::Controller,
+    local::provider::{Pending, Preflight},
+};
 use dreaming_providers::Provider;
 use dreaming_server::embedded::{ORIGIN, WINDOW};
 use std::{path::PathBuf, sync::Arc};
@@ -262,6 +265,10 @@ fn provider_menu(
     enable: bool,
 ) {
     let Ok(hwnd) = window.hwnd() else { return };
+    if window.label() != WINDOW {
+        return;
+    }
+    let original = hwnd.0 as usize;
     let Some(scope) = controller.provider_scope() else {
         // SAFETY: the native window is live and both strings are static.
         unsafe {
@@ -296,14 +303,78 @@ fn provider_menu(
                 unsafe{MessageBoxW(Some(hwnd),w!("Choose an installed .exe on a local drive, outside this project and Dreaming data. Shortcuts, scripts and links are not supported."),w!("Dreaming"),MB_ICONERROR|MB_OK);}
                 return;
             };
-            let message=HSTRING::from(change.prompt());
-            // SAFETY: message is live during this synchronous native prompt.
-            if unsafe{MessageBoxW(Some(hwnd),&message,w!("Change project provider?"),MB_ICONWARNING|MB_OKCANCEL|MB_DEFBUTTON2)}!=IDOK{return;}
-            if !controller.change_provider(change) {
-                // SAFETY: the native window is live and both strings are static.
-                unsafe{MessageBoxW(Some(hwnd),w!("Provider unchanged. Finish pending actions or stop active native work, verify the current project and choose the executable again."),w!("Dreaming"),MB_ICONERROR|MB_OK);}
-            } else if view.reload().is_err(){
-                let _=view.close();
+            if hwnd.0 as usize != original { return; }
+            // Only an enum crosses the callback. The host never accepts
+            // a prompt, path, command or provider choice from the renderer.
+            let Some(pending) = Pending::begin(change) else {return;};
+            let preflight_choice = pending.clone();
+            let preflight = r#"(() => {
+               window.dispatchEvent(new Event('dreaming:provider-preflight'));
+               const state = document.getElementById('app')?.getAttribute('data-provider-change');
+               return state === 'eligible' ? 'eligible' : state === 'draft' ? 'draft' : 'blocked';
+            })()"#;
+            let callback = app.clone();
+            let result = view.eval_with_callback(preflight, move |raw| {
+                let choice = preflight_choice.clone();
+                let app = callback.clone();
+                let controller = controller.clone();
+                let state = Preflight::parse(&raw);
+                let _ = callback.run_on_main_thread(move || {
+                    let Some((change, _hold)) = choice.take() else {return;};
+                    let Some(view) = app.get_webview_window(WINDOW) else {return;};
+                    let Ok(hwnd) = view.hwnd() else {return;};
+                    if hwnd.0 as usize != original {return;}
+                    let cancel = || {
+                        let _ = view.eval("window.dispatchEvent(new Event('dreaming:provider-cancel'))");
+                    };
+                    let Some(state) = state else {
+                        cancel();
+                        // SAFETY: matching live HWND, static UTF-16 message.
+                        unsafe { MessageBoxW(Some(hwnd), w!("Provider unchanged. Finish pending work, close editors and review unsent text before retrying."),w!("Dreaming"),MB_ICONWARNING|MB_OK); }
+                        return;
+                    };
+                    let message=HSTRING::from(change.prompt(state));
+                    // SAFETY: message is live during this synchronous native prompt.
+                    if unsafe{MessageBoxW(Some(hwnd),&message,w!("Change project provider?"),MB_ICONWARNING|MB_OKCANCEL|MB_DEFBUTTON2)}!=IDOK{
+                        cancel();
+                        return;
+                    }
+                    if app.get_webview_window(WINDOW).and_then(|w|w.hwnd().ok()) != Some(hwnd) {
+                        return;
+                    }
+                    if !controller.change_provider(change) {
+                        cancel();
+                        // SAFETY: the native window is live and both strings are static.
+                        unsafe{MessageBoxW(Some(hwnd),w!("Provider unchanged. Finish pending actions or stop active native work, verify the current project and choose the executable again."),w!("Dreaming"),MB_ICONERROR|MB_OK);}
+                    } else if state == Preflight::Draft && view.eval(
+                        "window.dispatchEvent(new Event('dreaming:provider-committed'))"
+                    ).is_ok() {
+                        // No full navigation. Only a fresh, matching host read
+                        // can make held text available to the owner.
+                    } else if view.reload().is_err() {
+                        let _=view.close();
+                    }
+                });
+            });
+            // Some WebView2 failures deliver no callback. Bound only that
+            // wait. The deadline cannot win after the owner dialog opened.
+            let release = move || {
+                let Some((_change, _hold)) = pending.take() else { return; };
+                let Some(view) = app.get_webview_window(WINDOW) else { return; };
+                let Ok(hwnd) = view.hwnd() else { return; };
+                if hwnd.0 as usize != original {return;}
+                let _ = view.eval("window.dispatchEvent(new Event('dreaming:provider-cancel'))");
+                // SAFETY: static UTF-16 labels, rechecked native parent.
+                unsafe{MessageBoxW(Some(hwnd),w!("Could not check unsent text. Provider unchanged."),w!("Dreaming"),MB_ICONWARNING|MB_OK);}
+            };
+            if result.is_err() {
+                release();
+            } else {
+                let dispatch = view.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    let _ = dispatch.run_on_main_thread(release);
+                });
             }
         });
     });

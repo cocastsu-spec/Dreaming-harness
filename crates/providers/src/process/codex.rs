@@ -612,9 +612,7 @@ pub(super) async fn run(
                             emit(NativeEvent::Tool(activity::files(&t.cwd, method, item)))?;
                             continue;
                         }
-                        emit(NativeEvent::Tool(
-                            format!("{method} {item}").chars().take(16_384).collect(),
-                        ))?;
+                        emit(NativeEvent::Tool(activity::external(method, kind, item)))?;
                     }
                     _ => {}
                 }

@@ -211,6 +211,7 @@ impl Session {
             .as_ref()
             .is_some_and(|old| old.revision != snapshot.revision)
         {
+            self.chat.held = Default::default();
             self.chat.invalidate_local();
         }
         // Start an empty desktop in the direct coding composer. A refresh

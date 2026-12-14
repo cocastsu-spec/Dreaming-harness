@@ -32,6 +32,26 @@ fn observation(kind: &str, item: &Value) -> Value {
     visible
 }
 
+// Unconfigured external capabilities may still appear in provider history.
+// Never persist arguments, results, queries, peer prompts or native IDs.
+// Use only the v2 enum for the given kind. Web search has no status field.
+pub(super) fn external(method: &str, kind: &str, item: &Value) -> String {
+    let reported = item["status"].as_str().unwrap_or_default();
+    let (kind, status) = match kind {
+        "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" => {
+            let status = match reported {
+                "inProgress" | "completed" | "failed" => reported,
+                "interrupted" if kind == "collabAgentToolCall" => reported,
+                _ => "unknown",
+            };
+            (kind, status)
+        }
+        "webSearch" => ("webSearch", "unknown"),
+        _ => ("unknown", "unknown"),
+    };
+    format!("{method} {}", json!({"type":kind,"status":status}))
+}
+
 // Keep proposal details in the separate consent channel. These display
 // rows must never supply the changes used to authorize a file operation.
 fn change(project: &Path, source: &Value, room: &mut usize) -> Option<Value> {
@@ -105,6 +125,27 @@ pub(super) fn command(project: &Path, method: &str, item: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_status_is_never_inferred_from_completion_or_unrecognized_values() {
+        for (kind, state) in [
+            ("webSearch", json!("completed")),
+            ("mcpToolCall", json!("interrupted")),
+            ("dynamicToolCall", json!({"nested":"PRIVATE"})),
+            ("collabAgentToolCall", json!("PRIVATE")),
+            ("PRIVATE", json!("completed")),
+        ] {
+            let raw = external(
+                "item/completed",
+                kind,
+                &json!({"status":state,"query":"PRIVATE"}),
+            );
+            let row: Value =
+                serde_json::from_str(raw.strip_prefix("item/completed ").unwrap()).unwrap();
+            assert!(!raw.contains("PRIVATE"));
+            assert_eq!(row["status"], "unknown");
+        }
+    }
 
     #[test]
     fn no_native_fields_or_wrongly_typed_values_in_read_only_activity() {
