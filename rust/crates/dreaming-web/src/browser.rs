@@ -146,6 +146,13 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
 fn update_start_info() {
     // Never replace the composer or its pending input on a profile change.
     SESSION.with_borrow(|s| {
+        // Never grant from an out-of-date panel. Revocation is still handled
+        // by the service's generation and workspace revision checks.
+        if s.start_stale {
+            if let Some(grant) = element("allow-status") {
+                let _ = grant.set_attribute("disabled", "");
+            }
+        }
         if let Some(info) = element("start-info") {
             info.set_inner_html(&view::start_info(s).into_string());
         }
@@ -365,14 +372,22 @@ fn action(name: &str, id: Option<String>) {
                 return submit(name.into(), Some(json!({"token":token.trim()}).to_string()));
             }
         }
-        "profile.preflight" | "start" | "stop" | "supervisor.attach" | "supervisor.ask"
-        | "supervisor.disable" | "supervisor.enable" => {
+        "profile.preflight"
+        | "start"
+        | "stop"
+        | "supervisor.attach"
+        | "supervisor.ask"
+        | "supervisor.disable"
+        | "supervisor.enable"
+        | observation::ACTION => {
             let input = if name == "start" {
                 "objective"
             } else {
                 "question"
             };
-            let text = if name == "profile.preflight" {
+            let text = if name == observation::ACTION {
+                id
+            } else if name == "profile.preflight" {
                 None
             } else if name == "supervisor.attach" {
                 element("adviser")

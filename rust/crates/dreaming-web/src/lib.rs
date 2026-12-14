@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 #[cfg(target_arch = "wasm32")]
 mod browser;
 pub mod editor;
+mod observation;
 mod preflight;
 mod view;
 
@@ -304,7 +305,7 @@ impl Session {
                 command.generation = Some(0);
                 command.payload = json!({"threadId":thread,"profileId":profile.id});
             }
-            "supervisor.ask" | "supervisor.enable" | "supervisor.disable" => {
+            "supervisor.ask" | "supervisor.enable" | "supervisor.disable" | observation::ACTION => {
                 let pane = self.advisor_panel().ok_or("No supervisor is attached.")?;
                 if pane["attached"] == false {
                     return Err("No supervisor is attached.");
@@ -320,6 +321,9 @@ impl Session {
                 if action == "supervisor.enable" && pane["pendingCancellation"].as_u64() != Some(0)
                 {
                     return Err("Waiting for the previous generation to stop.");
+                }
+                if action == observation::ACTION {
+                    command.payload["observe"] = json!(observation::consent(self, pane, text)?);
                 }
                 if action == "supervisor.ask" {
                     self.private_binding()
@@ -382,6 +386,54 @@ mod tests {
         });
         assert!(s.receive(w));
         s
+    }
+
+    #[test]
+    fn status_consent_uses_its_own_scope_and_never_fabricates_sources() {
+        let mut s = state();
+        s.panel = Panel::Supervisor;
+        s.inspect = true;
+        let id = s.selected.clone().unwrap();
+        let w = s.data.as_mut().unwrap();
+        w.capabilities.push(observation::ACTION.into());
+        let mut panel = json!({"missionId":id, "threadId":"opaque", "localOnly":true, "attached":true,
+            "enabled":true,"pendingCancellation":0,"generation":13,"profileAvailable":true,
+            "canObserveMission":true,"observingMission":false});
+        w.missions[0].supervisor = Some(panel.clone());
+        let request = |s: &Session, text: &str| s.command("r".into(), observation::ACTION, text);
+        assert!(request(&s, "allow").is_err());
+        s.supervisor_mission = Some(id.clone());
+        let cmd = request(&s, "allow").unwrap();
+        assert_eq!(
+            (cmd.mission_id, cmd.generation, cmd.expected_revision),
+            (Some(id.clone()), Some(13), Some(12))
+        );
+        assert_eq!(cmd.payload, json!({"threadId":"opaque","observe":true}));
+        assert!(request(&s, "revoke").is_err());
+        s.start_stale = true;
+        assert!(request(&s, "allow").is_err());
+        s.start_stale = false;
+        panel["observingMission"] = json!(true);
+        panel["enabled"] = json!(false);
+        let event = json!({"target":{"threadId":"opaque","missionId":id,"agentId":"slp.local"},
+            "cursor":7,"atMs":1760000000000u64,"sourceId":"safe & visible","kind":"missionStatus","status":"planning"});
+        let mut unrelated = event.clone();
+        unrelated["target"]["missionId"] = json!("someone-else");
+        unrelated["sourceId"] = json!("do not show");
+        panel["observations"] = json!([event, unrelated]);
+        s.data.as_mut().unwrap().missions[0].supervisor = Some(panel.clone());
+        assert!(request(&s, "allow").is_err());
+        assert_eq!(
+            request(&s, "revoke").unwrap().payload,
+            json!({"threadId":"opaque","observe":false})
+        );
+        let html = s.render();
+        assert!(html.contains("Paused") && html.contains("safe &amp; visible"));
+        assert!(!html.contains("do not show"));
+        panel["observingMission"] = json!(false);
+        s.data.as_mut().unwrap().missions[0].supervisor = Some(panel);
+        assert!(!s.render().contains("safe &amp; visible"));
+        assert!(request(&s, "allow").is_err());
     }
 
     #[test]

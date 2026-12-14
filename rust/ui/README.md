@@ -48,8 +48,14 @@ A successful recheck still cannot start a model in this planning-only host.
 The Supervisor panel starts on **Primary chat**. With a Mission selected,
 choose **Current mission** to attach or toggle its separate local Supervisor.
 Navigation resets the selector to Primary chat. Stopped Missions retain their
-advisory metadata. These controls do not enable messages or live observation.
-Editing or archiving a pinned profile can disable its attachment.
+advisory metadata. When available, **Allow status updates** opts only the
+selected Mission into recording its current local status and later changes.
+Expand a status to see the source, revision and observation time. Turning off
+pauses recording. Turning on takes one current snapshot if the revision
+advanced, not a replay of missed steps. **Revoke status access** clears the
+recorded samples even when paused. No files, transcripts, messages or live
+agent monitoring are enabled. Editing or archiving a pinned profile can
+disable its attachment and clear status access.
 
 The paired browser listens for revision hints at the same origin. A newer
 revision shows **Workspace changed** and pauses Start. Stop still targets
@@ -97,7 +103,7 @@ python3 rust/ui/tests/browser.py \
   --server rust/target/release/dreaming-server --dist rust/ui/dist \
   --chromium "$CHROMIUM" --revision "$(git rev-parse HEAD)" \
   --profile release --out rust/ui/artifacts/local-planning \
-  --advisor --incremental --profiles --keyboard --eligibility --mission-advisor --events --preflight
+  --advisor --incremental --profiles --keyboard --eligibility --mission-advisor --events --preflight --observe-mission
 ```
 
 The eligibility and profile tests require a server with the same projection. Missing or unknown eligibility blocks Start. Existing missions keep their saved Lead revision; editing or archiving a profile never supplies a replacement pin. The passing cases cover pairing, panel and keyboard navigation, start,

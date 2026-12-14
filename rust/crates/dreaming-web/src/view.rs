@@ -204,7 +204,7 @@ fn supervisor(s: &Session) -> Html {
             details.identities { summary { "Mission identifier" } code { (m.id) } }
         }
         @if let Some(p) = s.advisor_panel() {
-            @if p["localOnly"]==true { p.meta { "Local attachment only. No live observation, messages or model execution." } }
+            @if p["localOnly"]==true { p.meta { "Local attachment only. No live observation of agents. No messages or model execution." } }
             @if p["attached"] == false {
                 p.meta { "Source chat · " (label(&p["threadId"])) }
                 p { @if in_mission { "No Supervisor attached to this mission." } @else { "No Supervisor attached to the primary chat." } }
@@ -238,6 +238,7 @@ fn supervisor(s: &Session) -> Html {
                 }
                 }
             }
+            (observation::section(s,p))
             @if p["localOnly"]!=true {
             details {
                 summary { "Activity" }

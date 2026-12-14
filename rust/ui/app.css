@@ -673,6 +673,20 @@ dialog input {
   margin-block: 5px;
 }
 
+.mission-watch {
+  margin-top: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.mission-watch button {
+  border: 1px solid var(--line);
+  margin-top: 8px;
+}
+.mission-watch .observation {
+  border-left: 2px solid var(--line);
+  padding-left: 10px;
+  font-size: 13px;
+}
 .scope-tabs {
   display: grid;
   grid-template-columns: 1fr 1fr;
