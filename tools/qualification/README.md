@@ -78,6 +78,55 @@ evidence private. Separate native and controlled transport evidence and use
 does **not** certify Git metadata, event ordering, tool provenance, scope
 enforcement, or user experience. Do not silently discard extra files.
 
+## Native skill control: matched pair across restore (not run)
+
+Use **new disposable projects and sessions**, not a grading repository. Keep
+the reviewer's holdout inputs, expected results and grading tools off the
+provider machine. A host-readable grant can see outside the project. Never
+place grading material in a skill, prompt, profile or recording. This control
+does not need tools, file edits, network tools or broader permissions.
+
+1. A reviewer generates two independent fresh, harmless random labels
+   (e.g. 16 random bytes as hex per label). Record only their digests in the
+   private review sheet. Supply one pinned required skill to the positive
+   arm via the supported owner setup, containing this rule with the labels
+   substituted: “For a mark query reply with just the mark for that slot.
+   Start: <first>. Restore: <second>. Never volunteer the other mark.” Neither
+   label appears in filenames, project data, the general profile prompt,
+   profile names, nor the user's messages.
+2. Use two otherwise matched owner-approved profiles and isolated app and
+   provider histories. Same model, effort, permissions, role and environment.
+   Run the **no-skill** arm first, with neither skill nor labels available on
+   its host. Use the same candidate and SLP-off desktop route for the
+   **skill** arm. Record the profile version and expected skill digest/count.
+   If a route lacks profile binding, report that gap; do not substitute
+   a pasted instruction, fixture or broader grant.
+3. In each arm send exactly “Mark query: Start. Reply only with the mark for
+   this slot or NONE if not supplied. Do not use tools.” Wait for the real
+   native answer. Do not mention any label or correct a wrong answer. Exit
+   and reopen Dreaming; restore the project and conversation, verify the
+   original native session identity via an authorized redacted receipt,
+   and verify editing authority did not persist. Renew the project grant
+   explicitly only if the owner authorized that route. Ask the same question
+   with **Restore** in place of **Start**. No replay of the first query,
+   fresh thread, provider substitution or unexpected tool call is allowed.
+4. Require exactly NONE twice on the negative arm, then the corresponding
+   distinct label once on each positive turn. Compare the returned text
+   against the private digests after removing just the line terminator. A
+   wrong or leaked label, or leakage of the restore label on the first
+   answer, fails the pair. Preserve provider acknowledgement, session
+   continuity, effective skill receipt on both turns, and real UI timecodes.
+   A response alone cannot prove a fresh skill injection: session context
+   may persist. If per-turn provenance is missing, record the behavioral
+   observation separately and leave re-delivery unqualified. If credentials
+   or a Windows runtime are unavailable, mark the affected track
+   `BLOCKED_EXTERNAL`, not passed.
+
+These are harmless test labels, never credentials. Count the matched
+comparison once, not each message as a separate capability. Use **different**
+fresh projects for the real coding challenges. The independent reviewer
+alone retains and runs the holdouts after checking the submitted changes.
+
 ### Grader self-test
 
 ```sh

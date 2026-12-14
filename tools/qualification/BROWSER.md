@@ -48,3 +48,10 @@ Optional short playback copy, without overlays or retiming:
 ```sh
 ffmpeg -i journey.webm -an -c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststart journey.mp4
 ```
+
+To test **profile creation and desktop authority separation**, run
+`ui/tests/preview_permissions.py` with the same fixture and arguments but a
+different fresh `--out` folder. This records profile authoring, not provider use.
+The last case is an API assertion, indexed in JSON rather than a visual
+transition: the paired browser requests a desktop editing turn, which must
+be denied by the host before any thread exists. Never use a live CLI here.

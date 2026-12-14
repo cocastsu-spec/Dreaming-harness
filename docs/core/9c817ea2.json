@@ -1,0 +1,579 @@
+{
+  "schema": 1,
+  "candidate": "9c817ea2cb2d6344f848a41af031de61da423963",
+  "tree": "1fb165ec06045e599aa486cfddd6547e34f52a6e",
+  "requirementVersion": "CORE_A / 2026-12-14",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "gates": [
+    {
+      "id": "A-FUNCTIONAL",
+      "verdict": "NOT_MET",
+      "reason": "Direct native edits, real command execution, multi-project continuation and broader T3 behavior parity not established."
+    },
+    {
+      "id": "CODEX-LIVE",
+      "verdict": "BLOCKED_EXTERNAL",
+      "reason": "No authorized native provider session available for this run."
+    },
+    {
+      "id": "CLAUDE-LIVE",
+      "verdict": "BLOCKED_EXTERNAL",
+      "reason": "No authorized native provider session available for this run."
+    },
+    {
+      "id": "WINDOWS",
+      "verdict": "BLOCKED_EXTERNAL",
+      "reason": "No Windows runner. WebView2, OS restart, private startup and a real desktop editing grant remain unqualified."
+    },
+    {
+      "id": "SLP-B",
+      "verdict": "NOT_RUN",
+      "reason": "Not part of this direct-chat increment. No native collaboration claim."
+    },
+    {
+      "id": "P20",
+      "verdict": "TARGET_NOT_MET",
+      "reason": "Paired Chromium proxy exceeded 20 ms; physical paint and native timing remain unmeasured."
+    }
+  ],
+  "pairedBrowser": {
+    "packet": {
+      "file": "Dreaming-9c817ea2-browser.zip",
+      "sha256": "803c784cce810d34a462dd37a02cc5753bb5578b31b7dfd5c94ee8af2e382ae8"
+    },
+    "harness": "b80a1cba875b64715876a4531a53ac59a1e776b3",
+    "replay": "tools/qualification/BROWSER.md",
+    "runs": [
+      {
+        "directory": "chat",
+        "script": "ui/tests/core_journey.py",
+        "report": {
+          "file": "cases.json",
+          "sha256": "8ca99077e9a53de3738c985290c3086c2c7274cfca4a1abd0fd70f1819654e61"
+        },
+        "playback": {
+          "file": "Dreaming-9c817ea2-browser-chat.mp4",
+          "sha256": "32afac3999f0a57caef602402fa02d789ccd09cabb198e9239ba3e6bdac89560"
+        },
+        "requirement": "CORE_A 6.7.5, 6.7.7 (paired browser subset), 10–11",
+        "video": {
+          "file": "journey.webm",
+          "sha256": "298726029867cfabd772a9c0efc8df933062b7b09b40e58de377fc8f282e55b2",
+          "viewport": {
+            "width": 1370,
+            "height": 900
+          },
+          "timebase": "approx. monotonic seconds after new_page, not latency"
+        },
+        "cases": [
+          {
+            "id": "chat-approve",
+            "steps": "Send directly and approve one pending command",
+            "oracle": "No early answer; approved fixture received accept, then only the matching turn rendered",
+            "expected": "No early answer; approved fixture received accept, then only the matching turn rendered",
+            "actual": {
+              "states": [
+                "completed"
+              ],
+              "answers": [
+                "OK 字"
+              ],
+              "pending": 0,
+              "conversations": 1,
+              "composer": 1,
+              "pairing": 0
+            },
+            "verdict": "PASS",
+            "startSeconds": 0,
+            "endSeconds": 3.31,
+            "surface": "chromium-ui"
+          },
+          {
+            "id": "chat-decline",
+            "steps": "Continue, decline the second command",
+            "oracle": "Fixture received decline, no stale approval; still two distinct answers",
+            "expected": "Fixture received decline, no stale approval; still two distinct answers",
+            "actual": {
+              "states": [
+                "completed"
+              ],
+              "answers": [
+                "OK 字",
+                "OK 字"
+              ],
+              "pending": 0,
+              "conversations": 1,
+              "composer": 1,
+              "pairing": 0
+            },
+            "verdict": "PASS",
+            "startSeconds": 3.31,
+            "endSeconds": 6.12,
+            "surface": "chromium-ui"
+          },
+          {
+            "id": "chat-continue",
+            "steps": "Switch providers and continue the Claude fixture",
+            "oracle": "No Codex draft carried over; two answers, one Claude thread beside Codex",
+            "expected": "No Codex draft carried over; two answers, one Claude thread beside Codex",
+            "actual": {
+              "states": [
+                "completed"
+              ],
+              "answers": [
+                "OK 字",
+                "OK 字"
+              ],
+              "pending": 0,
+              "conversations": 2,
+              "composer": 1,
+              "pairing": 0
+            },
+            "verdict": "PASS",
+            "startSeconds": 6.12,
+            "endSeconds": 9.06,
+            "surface": "chromium-ui"
+          },
+          {
+            "id": "chat-interrupt",
+            "steps": "Return to saved draft; stop an active Codex turn",
+            "oracle": "Correct draft; stop acknowledged in UI and host, composer unavailable",
+            "expected": "Correct draft; stop acknowledged in UI and host, composer unavailable",
+            "actual": {
+              "states": [
+                "interrupted"
+              ],
+              "answers": [
+                "OK 字",
+                "OK 字"
+              ],
+              "pending": 0,
+              "conversations": 2,
+              "composer": 0,
+              "pairing": 0
+            },
+            "verdict": "PASS",
+            "startSeconds": 9.06,
+            "endSeconds": 12.29,
+            "surface": "chromium-ui"
+          },
+          {
+            "id": "chat-loss",
+            "steps": "Disconnect the stdio fixture during send",
+            "oracle": "Failure surfaced, no fabricated answer, no continuation",
+            "expected": "Failure surfaced, no fabricated answer, no continuation",
+            "actual": {
+              "states": [
+                "failed"
+              ],
+              "answers": [],
+              "pending": 0,
+              "conversations": 3,
+              "composer": 0,
+              "pairing": 0
+            },
+            "verdict": "PASS",
+            "startSeconds": 12.29,
+            "endSeconds": 13.99,
+            "surface": "chromium-ui"
+          },
+          {
+            "id": "chat-reopen",
+            "steps": "Reload and revisit an unaffected thread",
+            "oracle": "Three separate states persisted, two original Claude answers, no replay",
+            "expected": "Three separate states persisted, two original Claude answers, no replay",
+            "actual": {
+              "states": [
+                "completed"
+              ],
+              "answers": [
+                "OK 字",
+                "OK 字"
+              ],
+              "pending": 0,
+              "conversations": 3,
+              "composer": 1,
+              "pairing": 0
+            },
+            "verdict": "PASS",
+            "startSeconds": 13.99,
+            "endSeconds": 15.27,
+            "surface": "chromium-ui"
+          },
+          {
+            "id": "chat-revoked",
+            "steps": "Revoke pairing in the browser, then refresh",
+            "oracle": "Private chat disappeared and unpaired read returned HTTP 401",
+            "expected": "Private chat disappeared and unpaired read returned HTTP 401",
+            "actual": {
+              "states": [],
+              "answers": [],
+              "pending": 0,
+              "conversations": 0,
+              "composer": 0,
+              "pairing": 1
+            },
+            "verdict": "PASS",
+            "startSeconds": 15.27,
+            "endSeconds": 16.34,
+            "surface": "chromium-ui"
+          }
+        ]
+      },
+      {
+        "directory": "auth",
+        "script": "ui/tests/preview_permissions.py",
+        "report": {
+          "file": "cases.json",
+          "sha256": "c94defa202ac1b0d096e3363b1f752cef4009d936977078afe009b5c911945fc"
+        },
+        "playback": {
+          "file": "Dreaming-9c817ea2-browser-auth.mp4",
+          "sha256": "2faefee9395182d98f2eb8fa53994e6606b4290d39671d1ea0d2c08f0ec8b9d7"
+        },
+        "requirement": "CORE_A 6.7.3, 6.7.7 (paired browser subset), 10–11",
+        "video": {
+          "file": "journey.webm",
+          "sha256": "b15aa8bcb1fcfeda1d77a1ba22ffd5443de2447561ed75274dc819afadfe38b3",
+          "viewport": {
+            "width": 1370,
+            "height": 900
+          },
+          "timebase": "approx. monotonic seconds after new_page, not latency"
+        },
+        "cases": [
+          {
+            "id": "preset-apply",
+            "steps": "Apply the workspace Engineer preset",
+            "oracle": "Three specific grants; original instructions, model and effort preserved",
+            "expected": "Three specific grants; original instructions, model and effort preserved",
+            "actual": {
+              "states": [],
+              "answers": [],
+              "pending": 0,
+              "conversations": 0,
+              "composer": 0,
+              "pairing": 0,
+              "grants": [
+                [
+                  "read",
+                  "host-readable"
+                ],
+                [
+                  "write",
+                  "project"
+                ],
+                [
+                  "shell",
+                  "sandbox"
+                ]
+              ]
+            },
+            "verdict": "PASS",
+            "startSeconds": 0,
+            "endSeconds": 3.66,
+            "surface": "chromium-ui"
+          },
+          {
+            "id": "preset-guard",
+            "steps": "Try to replace existing grants with the preset",
+            "oracle": "Existing table unchanged; visible warning",
+            "expected": "Existing table unchanged; visible warning",
+            "actual": {
+              "states": [],
+              "answers": [],
+              "pending": 0,
+              "conversations": 0,
+              "composer": 0,
+              "pairing": 0,
+              "grants": [
+                [
+                  "read",
+                  "host-readable"
+                ],
+                [
+                  "write",
+                  "project"
+                ],
+                [
+                  "shell",
+                  "sandbox"
+                ]
+              ],
+              "notice": "Keep your current permissions, or remove them and turn off Supervisor by default before applying this preset."
+            },
+            "verdict": "PASS",
+            "startSeconds": 3.66,
+            "endSeconds": 4.73,
+            "surface": "chromium-ui"
+          },
+          {
+            "id": "preset-reopen",
+            "steps": "Reopen version 1 of the saved profile",
+            "oracle": "Instructions, model, effort and role still match; all three grants persisted",
+            "expected": "Instructions, model, effort and role still match; all three grants persisted",
+            "actual": {
+              "states": [],
+              "answers": [],
+              "pending": 0,
+              "conversations": 0,
+              "composer": 0,
+              "pairing": 0,
+              "grants": [
+                [
+                  "read",
+                  "host-readable"
+                ],
+                [
+                  "write",
+                  "project"
+                ],
+                [
+                  "shell",
+                  "sandbox"
+                ]
+              ]
+            },
+            "verdict": "PASS",
+            "startSeconds": 4.73,
+            "endSeconds": 6.95,
+            "surface": "chromium-ui"
+          },
+          {
+            "id": "preset-no-send",
+            "steps": "Open direct chat in the paired preview",
+            "oracle": "No provider send, no thread, no workspace edit option",
+            "expected": "No provider send, no thread, no workspace edit option",
+            "actual": {
+              "states": [],
+              "answers": [],
+              "pending": 0,
+              "conversations": 0,
+              "composer": 1,
+              "pairing": 0,
+              "browserSends": 0,
+              "writeAvailable": false
+            },
+            "verdict": "PASS",
+            "startSeconds": 6.95,
+            "endSeconds": 7.89,
+            "surface": "chromium-ui"
+          },
+          {
+            "id": "preview-write-denied",
+            "steps": "API only: request a workspace turn from paired browser session",
+            "oracle": "Missing desktop authority rejected before a turn; UI unchanged",
+            "expected": "Missing desktop authority rejected before a turn; UI unchanged",
+            "actual": {
+              "states": [],
+              "answers": [],
+              "pending": 0,
+              "conversations": 0,
+              "composer": 1,
+              "pairing": 0,
+              "status": 422,
+              "hostThreads": 0
+            },
+            "verdict": "PASS",
+            "startSeconds": 7.89,
+            "endSeconds": 7.92,
+            "surface": "paired-api"
+          }
+        ]
+      }
+    ],
+    "profile": "release",
+    "server": "2412782328b46834fef156f44f9764802a22731f1d9a43c4b5c823e1448909cd",
+    "fixture": "15d67bee4c11806d37ec4bb45b885cd648f45cce9cbc7d8a447c4152b97a5bf5",
+    "assets": {
+      "index.html": "7c5e2529e5b778d7e7d845b264f7232379909898684da508d8d07e4c0d6b8d1e",
+      "app.css": "5253e666a96aaaec57fc2789aa80b5da19621b919ec5ec18ac7a5618f52b0f8d",
+      "boot.js": "164b829decde75610504bb42dea70e84087952ab1addbf64e0e5ec5e18ba40e8",
+      "dreaming_web.js": "7818107302df7f770fd0d4328927360bab9989c737218d48e395f22b432d2954",
+      "dreaming_web_bg.wasm": "0293629f89d88e484b1a516660b7f16d3e2492f4b98105e379578aae22f5ebc4"
+    },
+    "browser": "156.0.8078.79",
+    "setup": "Temporary Unicode Git project, paired browser, no Mission",
+    "mode": "Rust + WASM + stdio fixture; no model, no Windows, no tool execution",
+    "scripts": {
+      "ui/tests/browser.py": "4062d54430cb995fa63998712d50f64d7c858789e3f10d24cd45d6b0de5009a4",
+      "ui/tests/core_journey.py": "4ad0f84815070b754a6283671e56d32d7e08cff1fe8e98e1571108dd15bb05b2",
+      "ui/tests/preview_permissions.py": "882f10f7720138306e6b1623b8d9ff69e867ddf27a1f2abf5c23bfc917e91a2f"
+    }
+  },
+  "linuxHost": {
+    "profile": "Cargo test (debug info off), static assets built at e8c8b1d8a82e4b36efd9c76f57659ca14c2c7dc4",
+    "mode": "Linux Rust controller + embedded service and temporary local store. No WebView, no Windows, no provider.",
+    "requirement": "CORE_A / desktop-local authorization and recovery",
+    "setup": "Fresh temporary Desktop and project directories per test; no real project or outside account.",
+    "replay": "cargo test --locked --manifest-path desktop/Cargo.toml",
+    "binary": "a59062a477adf3290042f197c82e60742a0681dc8dff8d005a36e72934ed6518",
+    "report": {
+      "file": "a1-notify-review.log",
+      "sha256": "ac628f11667555eec796f6afe3c9232800936d5b3980094584a34a7f94a8f365"
+    },
+    "cases": [
+      {
+        "id": "desktop-reopen",
+        "test": "controller::tests::first_launch_and_native_project_switch_restore_exact_stopped_workspace",
+        "steps": "Select a Unicode project, start and stop local planning, switch away and back, try a second owner, then reopen.",
+        "oracle": "Compare complete workspace snapshot, revision and project directory entries; check second owner response.",
+        "expected": "One owner; exact stopped workspace restored outside the project.",
+        "actual": "Second owner 503 until release, then 200. Same stopped revision 2, zero project files.",
+        "verdict": "PASS"
+      },
+      {
+        "id": "desktop-missing",
+        "test": "controller::tests::missing_project_retries_only_a_trusted_navigation_and_preserves_pointer",
+        "steps": "Move saved project, restore and retry; also check wrong window and invalid pointer.",
+        "oracle": "Read saved pointer bytes and navigation statuses before and after each transition.",
+        "expected": "Unavailable project does not silently fall back or overwrite the pointer.",
+        "actual": "503 while missing, 200 on trusted restore, invalid pointer preserved and rejected.",
+        "verdict": "PASS"
+      },
+      {
+        "id": "desktop-links",
+        "test": "controller::tests::refuses_links_for_private_files_and_the_project",
+        "steps": "Use temporary links in place of owner lock and project.",
+        "oracle": "Inspect lock acquisition, selection result and target directory.",
+        "expected": "Refuse both links without creating files at target.",
+        "actual": "Both refused, target empty.",
+        "verdict": "PASS"
+      },
+      {
+        "id": "desktop-edit-authority",
+        "test": "controller::tests::only_a_native_grant_for_the_current_project_survives_until_switch_or_restart",
+        "steps": "Allow project A, switch to B, try stale grant, reselect A, grant and restart owner.",
+        "oracle": "Read workspaceWriteAvailable on private chat at each transition.",
+        "expected": "Only current project with explicit host grant may edit.",
+        "actual": "Initially false, true on grant, false on B, return and restart. Stale grant rejected.",
+        "verdict": "PASS"
+      },
+      {
+        "id": "desktop-observer",
+        "test": "controller::tests::private_chat_hints_follow_the_single_live_host_and_never_open_a_listener",
+        "steps": "Subscribe during first authorized chat read, change grant, repeat read, revoke and switch.",
+        "oracle": "Count callbacks, check changed and closed signals, verify first read sees grant.",
+        "expected": "Only one observer per live host and none for invalid requests.",
+        "actual": "Two invalid 403s; first read sees grant, no duplicate callback, revoke signaled, old receiver closed on switch.",
+        "verdict": "PASS"
+      },
+      {
+        "id": "desktop-skills",
+        "test": "local::tests::desktop_store_component_is_windows_safe_and_reopens_with_pinned_skills",
+        "steps": "Open store; add digest-named skill, reopen, then add an unrelated file.",
+        "oracle": "Check component, DB existence, skill bytes and service availability.",
+        "expected": "Hex-only store opens with pinned skills, fails closed on unexpected file.",
+        "actual": "Database under unprefixed digest, skill preserved; no service with extra file.",
+        "verdict": "PASS"
+      },
+      {
+        "id": "desktop-legacy",
+        "test": "local::tests::preserves_legacy_store_but_refuses_ambiguous_roots_or_linked_skills",
+        "steps": "Rename store to legacy form, reopen, add a second root, then try linked skills.",
+        "oracle": "Check store selection and absence of spontaneous migration.",
+        "expected": "Single legacy store usable; ambiguous or linked storage refused.",
+        "actual": "Legacy reused in place; dual roots and linked skills each refused.",
+        "verdict": "PASS"
+      },
+      {
+        "id": "desktop-reconnect",
+        "test": "local::tests::service_loss_drops_the_real_store_and_only_a_read_can_reconnect",
+        "steps": "Retire active store after one mission; submit a second command before two concurrent reads.",
+        "oracle": "Check weak owner drop, POST status, read snapshots and revision.",
+        "expected": "Only reads reconnect; no replay of second command.",
+        "actual": "Old owner gone; POST 503. Both reads recover revision 1, exactly one mission.",
+        "verdict": "PASS"
+      }
+    ]
+  },
+  "performance": {
+    "workload": "P20-C1-v1",
+    "report": {
+      "file": "p20.json",
+      "sha256": "f3e5510ea50d990499778938094522cbae90577a2089225d389c6f0fbd1e7743"
+    },
+    "replay": "docs/core/a5-p20.md",
+    "requirement": "CORE_A §9",
+    "oracle": "Maximum frame-task proxy <= 20 ms on frozen workload. Separate 100 ms cold browser target. Not physical paint or desktop startup.",
+    "cpuModel": "AMD EPYC 9V74 80-Core Processor",
+    "cpus": 9,
+    "ramBytes": 10451402752,
+    "refreshHz": 59.88023952095813,
+    "scope": "Chromium paired, two stdio fixture children, monotonic ms, no model",
+    "scriptSha256": "fb07ac983160aa61e6d68c0b26796babc5baf92f541a3ec9fd184fc8bbafd763",
+    "providerSha256": "6acd5ccdba5dd7df7faf32de81767bafaf8688f176c0a9f411f4217c5edc0558",
+    "summary": {
+      "switchDom": {
+        "count": 8,
+        "maxMs": 19.899999999906868,
+        "budgetMs": 20,
+        "exceeded": 0,
+        "p50Ms": 14.399999999906868,
+        "p95Ms": 19.899999999906868,
+        "p99Ms": 19.899999999906868
+      },
+      "switchFrameTask": {
+        "count": 8,
+        "maxMs": 25.5999999998603,
+        "budgetMs": 20,
+        "exceeded": 4,
+        "p50Ms": 19.699999999953434,
+        "p95Ms": 25.5999999998603,
+        "p99Ms": 25.5999999998603
+      },
+      "toolFrameTask": {
+        "count": 1,
+        "maxMs": 29.600000000093132,
+        "budgetMs": 20,
+        "exceeded": 1,
+        "p50Ms": 29.600000000093132,
+        "p95Ms": 29.600000000093132,
+        "p99Ms": 29.600000000093132
+      },
+      "pendingFrameTask": {
+        "count": 1,
+        "maxMs": 5.5,
+        "budgetMs": 20,
+        "exceeded": 0,
+        "p50Ms": 5.5,
+        "p95Ms": 5.5,
+        "p99Ms": 5.5
+      },
+      "stdioDomUpper": {
+        "count": 20,
+        "maxMs": 23.183011000277475,
+        "budgetMs": 20,
+        "exceeded": 1,
+        "p50Ms": 5.575755000114441,
+        "p95Ms": 14.617616000119597,
+        "p99Ms": 23.183011000277475
+      },
+      "stdioFrameTaskLower": {
+        "count": 20,
+        "maxMs": 23.559474000008777,
+        "budgetMs": 20,
+        "exceeded": 1,
+        "p50Ms": 7.631004000082612,
+        "p95Ms": 14.394078999990597,
+        "p99Ms": 23.559474000008777
+      },
+      "stdioFrameTaskUpper": {
+        "count": 20,
+        "maxMs": 25.083011000184342,
+        "budgetMs": 20,
+        "exceeded": 1,
+        "p50Ms": 9.154541000258178,
+        "p95Ms": 15.917616000166163,
+        "p99Ms": 25.083011000184342
+      }
+    },
+    "coldMs": {
+      "service": 7.6638490001205355,
+      "prompt": 634.0741040001158,
+      "pairedWorkspace": 741.3607189999893,
+      "over100ms": true
+    },
+    "proxyResult": "TARGET_NOT_MET"
+  }
+}

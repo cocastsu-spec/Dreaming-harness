@@ -168,6 +168,19 @@ async fn send(
         // Non-secret request marker, never an access credential. The native
         // adapter owns the actual session outside the renderer.
         request.headers().set("x-dreaming-view", "workspace")?;
+    } else if body.is_none() && path == "/api/v1/chat" {
+        // Opt into prefix reuse only for authenticated browser chat reads.
+        // Desktop and command receipts continue to request full projections.
+        SESSION.with_borrow(|s| {
+            let key = s
+                .chat
+                .snapshot
+                .as_ref()
+                .and_then(chat::Snapshot::prefix_key);
+            request
+                .headers()
+                .set("x-dreaming-chat-prefix", key.unwrap_or("v1"))
+        })?;
     }
     if body.is_some() {
         request.headers().set("Content-Type", "application/json")?;

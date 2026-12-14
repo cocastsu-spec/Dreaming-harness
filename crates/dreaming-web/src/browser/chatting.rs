@@ -378,6 +378,16 @@ pub(super) fn request(action: &str) {
                     return;
                 }
             };
+            if !snapshot.restore_prefix(c.snapshot.as_ref()) {
+                if let Some(prior) = c.snapshot.as_mut() {
+                    prior.forget_prefix();
+                }
+                c.error = Some(
+                    "Incomplete chat history. Refresh chats to reload the full conversation."
+                        .into(),
+                );
+                return;
+            }
             snapshot.local = s.desktop;
             snapshot.workspace_write_available &= s.desktop;
             controls |= c.snapshot.as_ref().is_some_and(|old| {

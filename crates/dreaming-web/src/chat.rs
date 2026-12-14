@@ -1,5 +1,6 @@
 //! Owner-only projections. A chat can resume only its own completed provider session.
 mod access;
+mod prefix;
 use super::*;
 use crate::view::icon;
 pub(crate) use access::Choice;
@@ -10,6 +11,7 @@ use std::collections::BTreeMap;
 #[derive(Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    message_prefix: Option<prefix::Prefix>,
     // Set only from the renderer origin after an authenticated readback.
     // A JSON field cannot turn an ordinary browser into a local WebView.
     #[serde(skip)]
@@ -55,7 +57,7 @@ pub struct Thread {
     pub approval: Option<Approval>,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 pub struct Message {
     pub role: String,
     pub text: String,

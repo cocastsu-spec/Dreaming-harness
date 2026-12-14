@@ -156,7 +156,7 @@ def journey(page, origin, case):
          "Private chat disappeared and unpaired read returned HTTP 401", None, 0)
 
 
-def record(args, browser, origin, token, root, report):
+def record(args, browser, origin, token, root, report, run):
     auth = browser.new_page()
     connect(auth, origin, token)
     # Pass only the scoped cookie in memory; never serialize storage state.
@@ -172,7 +172,7 @@ def record(args, browser, origin, token, root, report):
     zero = time.monotonic()
     rows = report["cases"]
 
-    def case(name, action, oracle):
+    def case(name, action, oracle, **observations):
         start = rows[-1]["endSeconds"] if rows else 0
         require(not errors, "Renderer exception")
         actual = dict(states=page.locator(".chat-state .status").all_text_contents(),
@@ -180,13 +180,13 @@ def record(args, browser, origin, token, root, report):
                       pending=page.locator(".approval").count(),
                       conversations=page.locator("#chat-list .row").count(),
                       composer=page.locator("#message").count(),
-                      pairing=page.locator("#token").count())
+                      pairing=page.locator("#token").count(), **observations)
         rows.append(dict(id=name, steps=action, oracle=oracle, expected=oracle,
                          actual=actual, verdict="PASS",
                          startSeconds=start, endSeconds=round(time.monotonic() - zero, 2)))
 
     try:
-        journey(page, origin, case)
+        run(page, origin, case)
     finally:
         context.close()
         raw = args.out / "journey.webm"
@@ -196,14 +196,14 @@ def record(args, browser, origin, token, root, report):
         report["pageErrors"] = errors
 
 
-def main():
+def main(run=journey, scope="6.7.5, 6.7.7"):
     args = options()
     require(re.fullmatch("[0-9a-f]{40}", args.revision), "Use a full revision")
     fixture = Path(os.environ["DREAMING_PROCESS_FIXTURE"]).resolve(strict=True)
     require(fixture.stem.replace("-", "_").startswith("process_loopback_"),
             "Use cargo's process_loopback test binary")
     report = dict(candidate=args.revision, profile=args.profile, platform=platform.platform(),
-                  requirement="CORE_A 6.7.5, 6.7.7 (paired browser subset), 10–11",
+                  requirement=f"CORE_A {scope} (paired browser subset), 10–11",
                   setup="Temporary Unicode Git project, paired browser, no Mission",
                   mode="Rust + WASM + stdio fixture; no model, no Windows, no tool execution",
                   server=digest(args.server), fixture=digest(fixture),
@@ -223,7 +223,7 @@ def main():
         report["browser"] = browser.version
         try:
             with service(args, root, process_fixture=fixture) as (origin, token):
-                record(args, browser, origin, token, root, report)
+                record(args, browser, origin, token, root, report, run)
             report["complete"] = True
         finally:
             browser.close()

@@ -586,3 +586,6 @@ async fn local_planning_marker_survives_restart_without_a_false_stop_obligation(
 
 #[path = "loopback/options.rs"]
 mod options;
+
+#[path = "loopback/chat_prefix.rs"]
+mod chat_prefix;

@@ -1,5 +1,6 @@
 //! Authenticated, project-local chat. Persist a single-use intent before
 //! launching a process. Only translate operator decisions against live turns.
+mod prefix;
 pub(crate) mod profile;
 mod relay;
 use crate::{service::Service, Host};
@@ -37,6 +38,7 @@ pub(crate) struct Chat {
     // Coalescing, host-local invalidations only. A hint is not a transcript,
     // a grant, or proof a streaming delta has been persisted.
     changes: tokio::sync::watch::Sender<()>,
+    prefix_scope: String,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -138,6 +140,7 @@ impl Chat {
             peer: dreaming_providers::process::peer::Peer::from_env(&service.path, &service.data),
             state: Arc::new(Mutex::new(history)),
             changes: tokio::sync::watch::channel(()).0,
+            prefix_scope: crate::key()?,
         })
     }
 
@@ -175,6 +178,12 @@ impl Chat {
     }
 
     fn snapshot(&self, h: &History) -> Value {
+        self.snapshot_with_prefix(h, None)
+    }
+
+    fn snapshot_with_prefix(&self, h: &History, prior: Option<&str>) -> Value {
+        let prefix = prior
+            .and_then(|key| prefix::Prefix::for_view(&self.prefix_scope, &self.project, h, key));
         let edits_allowed = self.edits_allowed(h);
         let providers=[Provider::Codex,Provider::Claude].map(|provider|{
             let available=self.runtime.available(provider);
@@ -190,15 +199,21 @@ impl Chat {
         let threads = h
             .threads
             .iter()
-            .map(|t| {
+            .enumerate()
+            .map(|(i, t)| {
+                let start = prefix.as_ref().map_or(0, |p| p.skip(i));
                 json!({"id":t.id,"provider":t.provider,"title":t.title,
-            "mode":t.mode,"profile":t.profile,"turnId":t.turn_id,"status":t.status,"messages":t.messages,"approval":t.approval,
+            "mode":t.mode,"profile":t.profile,"turnId":t.turn_id,"status":t.status,"messages":&t.messages[start..],"approval":t.approval,
             "model":t.model,"effort":t.effort,"cockpitPin":t.cockpit_pin,"stopping":t.stopping,"supervisorFor":t.supervisor_for})
             })
             .collect::<Vec<_>>();
-        json!({"projectId":self.project,"workspaceWriteAvailable":edits_allowed,"providers":providers,"threads":threads,
+        let mut view = json!({"projectId":self.project,"workspaceWriteAvailable":edits_allowed,"providers":providers,"threads":threads,
             "externalAvailable":self.peer.as_ref().is_some_and(|peer|peer.available()),
-            "supervisors":h.relay.snapshot(h), "inbox":h.relay.inbox()})
+            "supervisors":h.relay.snapshot(h), "inbox":h.relay.inbox()});
+        if let Some(prefix) = prefix {
+            view["messagePrefix"] = json!(prefix);
+        }
+        view
     }
 }
 
@@ -231,8 +246,13 @@ async fn run(
         _ => crate::problem(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
-async fn read(State(host): State<Host>) -> Response {
-    run(host, |h, data| Ok(h.native.snapshot(data))).await
+async fn read(State(host): State<Host>, headers: axum::http::HeaderMap) -> Response {
+    // Only authenticated reads opt in; commands retain their complete receipts.
+    let prior = prefix::request(&headers);
+    run(host, move |h, data| {
+        Ok(h.native.snapshot_with_prefix(data, prior.as_deref()))
+    })
+    .await
 }
 
 #[derive(Serialize, Deserialize)]
