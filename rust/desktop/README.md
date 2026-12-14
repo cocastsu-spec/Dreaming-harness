@@ -19,7 +19,7 @@ rustup target add wasm32-unknown-unknown
 cargo install --locked --version 0.2.130 wasm-bindgen-cli
 cargo build --locked --release --manifest-path rust/Cargo.toml -p dreaming-server
 cargo build --locked --release --manifest-path rust/Cargo.toml -p dreaming-web --target wasm32-unknown-unknown
-wasm-bindgen rust/target/wasm32-unknown-unknown/release/dreaming_web.wasm --target web --no-typescript --out-dir rust/ui/dist
+wasm-bindgen rust/target/wasm32-unknown-unknown/release/dreaming_web.wasm --target web --no-typescript --remove-name-section --out-dir rust/ui/dist
 Copy-Item rust/ui/index.html,rust/ui/boot.js -Destination rust/ui/dist/
 $Styles = 'app','navigation','conversations','settings' | ForEach-Object {
   Get-Content -LiteralPath "rust/ui/$_.css" -Raw -Encoding UTF8 -ErrorAction Stop
