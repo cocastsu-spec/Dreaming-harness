@@ -82,6 +82,7 @@ def exercise(page, root):
     assert created and created != known and len(result["worktrees"]) == 2
     assert str(root) not in json.dumps(result, ensure_ascii=False)
     expect(tree).to_have_value(created)
+    expect(tree).to_be_focused()
     expect(editor.locator("#profile-prompt")).to_have_value("Keep this draft β")
     editor.locator('button[type="submit"]').click()
     row = page.locator("aside article").filter(has_text="Tree selection")
