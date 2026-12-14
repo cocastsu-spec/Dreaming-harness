@@ -218,6 +218,29 @@ isolated marker-only transport. `ui/tests/read_only_activity.py` and
 runbook, including approval, decline and reload. Neither executes the
 displayed command or applies the patch.
 
+## Cockpit session storage
+
+A routed Codex conversation needs an active matching grant at send time.
+Dreaming keeps its CLI state **beside** the private store, never in the
+project, the store itself or the ordinary CLI login. Treat the sibling as
+private session data. A successful restart does not renew a grant.
+
+The parent must be a trusted, private local directory. The layout is
+`.dreaming-cockpit-<scope>/<instance>`. Scope is lowercase SHA-256 hex
+of the following bytes in order: `dreaming/cockpit/v1`, NUL, canonical
+store path in UTF-8, NUL, canonical project path in UTF-8. Instance is
+the approved Cockpit instance digest without its `sha256:` prefix.
+Neither digest is a credential. Do not create these directories by hand.
+A continuation requires an existing managed slot, not an empty replacement.
+The CLI must report that same home before starting or resuming a thread.
+The checks do not protect against an attacker controlling the local account.
+
+An older build could leave `cockpit-codex` **inside** the store, preventing
+it from reopening. This forward change does not move, delete or adopt that
+state. If affected, stop the host and preserve the entire private store
+before a separate recovery. Do not publish the store, copy CLI login files
+into it or assume that a new session will resume a legacy conversation.
+
 ## Local model discovery
 
 Request a fresh local list explicitly from a paired owner view. POST the

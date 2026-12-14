@@ -3,6 +3,7 @@ pub(super) mod catalog;
 mod command;
 mod diagnostic;
 mod proposals;
+mod routed_home;
 pub(super) mod usage;
 mod workspace;
 use super::*;
@@ -34,15 +35,15 @@ pub(super) fn configure(
     cmd: &mut Command,
     turn: &NativeTurn,
     route: Option<&CodexRoute>,
+    binary: &Path,
 ) -> Result<()> {
     configure_base(cmd);
     if turn.writable {
         workspace::configure(cmd, &turn.cwd)?;
     }
     if let Some(route) = route {
-        std::fs::create_dir_all(&route.home)
-            .map_err(|_| "Cockpit runtime directory unavailable.")?;
-        cmd.env("CODEX_HOME", &route.home).env(KEY, &route.bearer);
+        let home = routed_home::prepare(route, turn, binary)?;
+        cmd.env("CODEX_HOME", home).env(KEY, &route.bearer);
         let config = format!(
             r#"model_providers.{ROUTE}={{ name="Cockpit Tools",base_url={},wire_api="responses",env_key="{KEY}",requires_openai_auth=false,request_max_retries=0,stream_max_retries=0 }}"#,
             json!(route.base_url)
@@ -126,6 +127,9 @@ async fn prepare(
     .await?;
     if t.writable {
         workspace::verify_home(&t.cwd, &init)?;
+    }
+    if let Some(route) = route {
+        routed_home::verify(route, &t.cwd, &init)?;
     }
     if t.no_tools && !environments_supported(init["userAgent"].as_str().unwrap_or("")) {
         return Err("Codex 0.177 or newer with disabled environments is required.".into());

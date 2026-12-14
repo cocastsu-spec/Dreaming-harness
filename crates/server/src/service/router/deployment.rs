@@ -172,10 +172,8 @@ impl Service {
                 base_url: format!("{}/v1", deployment.secret.origin),
                 bearer: deployment.secret.token.clone(),
                 // The wire digest includes a colon, which is reserved on Windows.
-                home: self
-                    .data
-                    .join("cockpit-codex")
-                    .join(pin_directory(instance).ok_or(Error::Conflict)?),
+                data_root: self.data.clone(),
+                instance_hex: pin_directory(instance).ok_or(Error::Conflict)?.to_owned(),
             },
         ))
     }

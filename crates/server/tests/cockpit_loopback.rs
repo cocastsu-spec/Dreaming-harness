@@ -15,6 +15,10 @@ use std::{
 };
 use tower::ServiceExt;
 
+#[cfg(feature = "desktop")]
+#[path = "cockpit_loopback/restart.rs"]
+mod restart;
+
 const TOKEN: &str = "synthetic-grant-marker";
 const MODEL: &str = "test%3Aλ";
 const KEY: &str = "DREAMING_COCKPIT_KEY_TEST";
@@ -28,7 +32,11 @@ fn now() -> u64 {
 }
 
 fn upstream(listener: TcpListener) {
-    for model in [MODEL, "replacement"] {
+    serve(listener, [MODEL, "replacement"]);
+}
+
+fn serve(listener: TcpListener, models: [&str; 2]) {
+    for model in models {
         for (path, body) in [
             (
                 "/v1/cockpit/connection",
@@ -95,7 +103,13 @@ fn child() {
         .next()
         .unwrap();
     assert!(base.starts_with("http://127.0.0.1:") && base.ends_with("/v1"));
-    respond("initialize", json!({"userAgent":"dreaming/0.177.4"}));
+    let home = Path::new(&env::var_os("CODEX_HOME").unwrap())
+        .canonicalize()
+        .unwrap();
+    respond(
+        "initialize",
+        json!({"userAgent":"dreaming/0.177.4","codexHome":home}),
+    );
     frame("initialized");
     respond("account/read", json!({"requiresOpenaiAuth":false}));
     respond(
@@ -104,12 +118,46 @@ fn child() {
         "model_providers":{(ROUTE):{"base_url":base,"env_key":"DREAMING_ROUTED_API_KEY","wire_api":"responses","requires_openai_auth":false}},
         "shell_environment_policy":{"inherit":"none","exclude":["DREAMING_ROUTED_API_KEY"]}}}),
     );
-    let thread = frame("thread/start");
+    let owner = Path::new("owner-loopback").is_file();
+    let resumed = owner && Path::new("turn-started").is_file();
+    let method = if resumed {
+        "thread/resume"
+    } else {
+        "thread/start"
+    };
+    let thread = frame(method);
     assert_eq!(thread["model"], MODEL);
     assert_eq!(thread["modelProvider"], ROUTE);
-    assert_eq!(thread["allowProviderModelFallback"], false);
+    if resumed {
+        assert_eq!(thread["threadId"], "test-session");
+    } else {
+        assert_eq!(thread["allowProviderModelFallback"], false);
+    }
+    if owner {
+        let cwd = env::current_dir().unwrap().canonicalize().unwrap();
+        let root = cwd.parent().unwrap();
+        assert!(root
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("dreaming-owner-"));
+        assert!(home.starts_with(root) && !home.starts_with(&cwd));
+        assert!(!home.starts_with(root.join("direct-login")) && !home.join("direct-only").exists());
+        let marker = home.join("synthetic-session");
+        if resumed {
+            assert!(!home.starts_with(root.join("store")));
+            assert_eq!(fs::read(marker).unwrap(), b"test-session");
+            fs::write("resumed", b"ok").unwrap();
+        } else {
+            fs::File::create_new(marker)
+                .unwrap()
+                .write_all(b"test-session")
+                .unwrap();
+        }
+    }
     send(
-        json!({"id":"thread/start","result":{"thread":{"id":"test-session"},"model":MODEL,"modelProvider":ROUTE,
+        json!({"id":method,"result":{"thread":{"id":"test-session","turns":[{"status":"completed"}]},"model":MODEL,"modelProvider":ROUTE,
         "cwd":env::current_dir().unwrap(),"approvalPolicy":"untrusted","approvalsReviewer":"user","sandbox":{"type":"readOnly","networkAccess":false}}}),
     );
     let turn = frame("turn/start");
@@ -177,12 +225,31 @@ impl Client {
     }
 }
 
+// Both owner and paired paths must use a private data parent even on
+// hosts with a cooperative group umask. Never lower the runtime guard.
+fn private_owner() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("dreaming-owner-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().unwrap()
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     if env::args().nth(1).as_deref() == Some("app-server") {
         return child();
     }
-    let tmp = tempfile::tempdir().unwrap();
+    #[cfg(feature = "desktop")]
+    if env::args().nth(1).as_deref() == Some("--private-owner") {
+        return restart::owner().await;
+    }
+    #[cfg(feature = "desktop")]
+    restart::verify();
+    let tmp = private_owner();
     let path = tmp.path();
     fs::create_dir(path.join("project")).unwrap();
     for name in [

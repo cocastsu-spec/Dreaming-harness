@@ -34,7 +34,8 @@ use tokio::{
 pub struct CodexRoute {
     pub base_url: String,
     pub bearer: String,
-    pub home: PathBuf,
+    pub data_root: PathBuf,
+    pub instance_hex: String,
 }
 
 pub struct NativeTurn {
@@ -220,7 +221,9 @@ impl NativeRuntime {
             .map_err(|_| "Working directory unavailable.")?;
         // Service::open already pins canonical project paths. Never follow
         // a later symlink/junction replacement to a different writable root.
-        if turn.writable && (canonical != turn.cwd || canonical.parent().is_none()) {
+        if (turn.writable || route.is_some())
+            && (canonical != turn.cwd || canonical.parent().is_none())
+        {
             return Err("The Codex project path changed or is a filesystem root.".into());
         }
         turn.cwd = canonical;
@@ -236,7 +239,7 @@ impl NativeRuntime {
             }
         }
         match turn.provider {
-            Provider::Codex => codex::configure(&mut command, &turn, route)?,
+            Provider::Codex => codex::configure(&mut command, &turn, route, binary)?,
             Provider::Claude => claude::configure(&mut command, &turn)?,
         }
         // Claude reads private instructions from the isolated working directory.
