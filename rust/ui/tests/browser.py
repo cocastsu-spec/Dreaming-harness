@@ -605,10 +605,17 @@ def live_change(args, state, objective):
 
 def refresh_readback(page):
     """Wait for the product's completed GET mark, not a spinner disappearing."""
-    previous = page.evaluate("performance.getEntriesByName('dreaming:readback-dom').length")
-    with page.expect_response(lambda r: urlparse(r.url).path == "/api/v1/workspace") as reply:
-        page.get_by_role("button", name="Refresh workspace", exact=True).click()
-    page.wait_for_function("n => performance.getEntriesByName('dreaming:readback-dom').length > n", arg=previous)
+    previous = page.evaluate_handle("performance.getEntriesByName('dreaming:readback-dom').at(-1)")
+    try:
+        with page.expect_response(lambda r: urlparse(r.url).path == "/api/v1/workspace") as reply:
+            page.get_by_role("button", name="Refresh workspace", exact=True).click()
+        page.wait_for_function("""previous => {
+            const latest = performance.getEntriesByName('dreaming:readback-dom').at(-1);
+            return !!latest && latest !== previous;
+        }""", arg=previous)
+    finally:
+        previous.dispose()
+    assert page.evaluate("performance.getEntriesByName('dreaming:readback-dom').length") == 1
     assert reply.value.request.method == "GET"
     return reply.value.status
 
