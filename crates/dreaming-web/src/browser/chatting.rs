@@ -136,7 +136,7 @@ async fn exchange(path: &str, body: Option<String>) -> Result<chat::Snapshot, (u
                 .into(),
         )
     };
-    let deadline = MissionDeadline::arm().map_err(|_| unconfirmed())?;
+    let deadline = ReadbackDeadline::arm().map_err(|_| unconfirmed())?;
     let r = send(path, body, Some(&deadline))
         .await
         .map_err(|_| unconfirmed())?;
