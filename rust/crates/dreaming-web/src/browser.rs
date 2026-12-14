@@ -197,6 +197,14 @@ fn submit(action: String, body: Option<String>) {
         }
         BUSY.set(false);
         let refreshed = action == "refresh" && reply.is_ok();
+        // Preserve open receipts, focus and the inspector only after the
+        // authenticated GET returned the entire unchanged view. Still run
+        // receive(), reconnect the event channel and mark the real readback.
+        let keep_view = refreshed
+            && reply
+                .as_ref()
+                .is_ok_and(|snapshot| SESSION.with_borrow(|s| s.unchanged_refresh(snapshot)))
+            && element("workspace").is_some();
         // An earlier SSE hint may already have disabled and removed the
         // trigger. Never steal focus back from a draft or a different Lead.
         let restore_check = check_target.is_some()
@@ -241,7 +249,11 @@ fn submit(action: String, body: Option<String>) {
             }
         });
         let problem = SESSION.with_borrow(|s| s.notice.clone().filter(|_| s.paired));
-        if let Some(message) = problem
+        if keep_view {
+            if let Some(busy) = element("busy") {
+                busy.set_text_content(None);
+            }
+        } else if let Some(message) = problem
             .filter(|_| action.starts_with("profile.") && element("profile-editor").is_some())
         {
             editor_dom::report(&message);

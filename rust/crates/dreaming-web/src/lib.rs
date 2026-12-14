@@ -132,6 +132,18 @@ impl Session {
         true
     }
 
+    // Only compare complete, successfully fetched workspace projections. A
+    // matching revision alone says nothing about capabilities or runtime data.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn unchanged_refresh(&self, snapshot: &Workspace) -> bool {
+        self.ready
+            && self.paired
+            && self.notice.is_none()
+            && !self.start_stale
+            && self.pending_revision.is_none()
+            && self.data.as_ref() == Some(snapshot)
+    }
+
     pub fn receive(&mut self, snapshot: Workspace) -> bool {
         if self.data.as_ref().is_some_and(|old| {
             old.project_id != snapshot.project_id || old.revision > snapshot.revision
@@ -393,6 +405,44 @@ mod tests {
         assert_eq!((c.generation, c.expected_revision), (Some(4), Some(8)));
         s.data.as_mut().unwrap().capabilities.clear();
         assert!(s.command("r".into(), "stop", "").is_err());
+    }
+
+    #[test]
+    fn refresh_can_reuse_only_the_entire_current_authorized_view() {
+        let mut s = state();
+        let original = s.data.clone().unwrap();
+        assert!(s.unchanged_refresh(&original));
+
+        let mut changed = original.clone();
+        changed.capabilities.clear();
+        assert!(!s.unchanged_refresh(&changed));
+        let mut changed = original.clone();
+        changed.missions[0].status = "stopped".into();
+        assert!(!s.unchanged_refresh(&changed));
+        let mut changed = original.clone();
+        changed.supervisor = Some(json!({"enabled": false}));
+        assert!(!s.unchanged_refresh(&changed));
+        // Router observations can expire without any SQLite revision change.
+        let mut changed = original.clone();
+        changed.router = Some(json!({"source":"cockpit-tools","status":"stale"}));
+        assert!(!s.unchanged_refresh(&changed));
+        let mut changed = original.clone();
+        changed.notice = Some("Runtime offline".into());
+        assert!(!s.unchanged_refresh(&changed));
+        let mut changed = original.clone();
+        changed.profiles[0].eligibility = None;
+        assert!(!s.unchanged_refresh(&changed));
+
+        s.notice = Some("Access denied.".into());
+        assert!(!s.unchanged_refresh(&original));
+        s.notice = None;
+        s.start_stale = true;
+        assert!(!s.unchanged_refresh(&original));
+        s.start_stale = false;
+        assert!(s.hint("p%3A1", "13", "13"));
+        assert!(!s.unchanged_refresh(&original));
+        s.deny_access("refresh", 403);
+        assert!(!s.unchanged_refresh(&original));
     }
 
     #[test]
