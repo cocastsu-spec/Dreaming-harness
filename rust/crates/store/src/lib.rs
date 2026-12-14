@@ -32,8 +32,25 @@ const SCHEMA: &str = include_str!("schema.sql");
 const DB: &str = "dreaming.sqlite3";
 
 pub struct Store {
+    // Fields drop in declaration order. Close SQLite before releasing ownership.
     db: Connection,
-    _owner: File,
+    _owner: OwnerLease,
+}
+
+struct OwnerLease {
+    file: File,
+    pid: u32,
+}
+
+impl Drop for OwnerLease {
+    fn drop(&mut self) {
+        // A concurrent fork can retain a descriptor until exec, even with
+        // CLOEXEC. Release our own lock explicitly after the connection closes.
+        // Never unlock on behalf of a parent from an inherited handle.
+        if self.pid == std::process::id() {
+            let _ = self.file.unlock();
+        }
+    }
 }
 pub struct Snapshot<T> {
     pub revision: u64,
@@ -112,6 +129,12 @@ impl Store {
             .truncate(false)
             .open(lease)?;
         lock.try_lock().map_err(|_| Error::Conflict)?;
+        // Arm only after try_lock succeeds. On any opening error the later
+        // connection and transaction drop before this guard.
+        let lease = OwnerLease {
+            file: lock,
+            pid: std::process::id(),
+        };
         let mut db = Connection::open(file)?;
         db.execute_batch(
             "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;",
@@ -150,7 +173,7 @@ impl Store {
             [],
         )?;
         tx.commit()?;
-        Ok(Self { db, _owner: lock })
+        Ok(Self { db, _owner: lease })
     }
 
     pub fn read<T: DeserializeOwned + Default>(&self) -> Result<Snapshot<T>> {
@@ -347,5 +370,34 @@ impl Mutation<'_> {
             params![stream, generation],
             |r| r.get(0),
         )?)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod owner_tests {
+    use super::*;
+
+    #[test]
+    fn close_releases_owner_even_while_an_inherited_descriptor_is_still_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Store::open(dir.path(), "project", "owner");
+        let first = open().unwrap();
+        // As during fork before exec, this descriptor refers to the same
+        // open file description but is not itself an owner of the database.
+        let inherited = first._owner.file.try_clone().unwrap();
+        assert!(matches!(open(), Err(Error::Conflict)));
+        // A denied opener must not disarm the live owner.
+        assert!(matches!(open(), Err(Error::Conflict)));
+        drop(first);
+        let second = open().unwrap();
+        drop(inherited);
+        assert!(matches!(open(), Err(Error::Conflict)));
+        drop(second);
+        assert!(matches!(
+            Store::open(dir.path(), "project", "wrong-owner"),
+            Err(Error::Invalid)
+        ));
+        let recovered = open().unwrap();
+        assert_eq!(recovered.read::<()>().unwrap().revision, 0);
     }
 }
