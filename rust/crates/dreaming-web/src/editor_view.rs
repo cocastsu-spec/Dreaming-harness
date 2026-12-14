@@ -2,17 +2,26 @@
 use crate::choices::{Choices, Item};
 use maud::{html, Html};
 
-fn picker(id: &str, label: &str, items: &[Item], note: Option<&str>) -> Html {
-    let locked = !items.iter().any(|item| !item.disabled && !item.selected);
+pub(crate) fn options(items: &[Item]) -> Html {
+    html! {
+        @for item in items {
+            option value=(item.id) selected[item.selected] disabled[item.disabled] {
+                (item.label)
+            }
+        }
+    }
+}
+
+pub(crate) fn locked(items: &[Item]) -> bool {
+    !items.iter().any(|item| !item.disabled && !item.selected)
+}
+
+fn picker(id: &str, label: &str, items: &[Item], note: &str) -> Html {
     html! {
         label for=(id) {
             (label)
-            select id=(id) required[id=="model"] disabled[locked] aria-describedby=[note] {
-                @for item in items {
-                    option value=(item.id) selected[item.selected] disabled[item.disabled] {
-                        (item.label)
-                    }
-                }
+            select id=(id) required[id=="model"] disabled[locked(items)] aria-describedby=(note) {
+                (options(items))
             }
         }
     }
@@ -37,13 +46,11 @@ pub(crate) fn fixed_fields(c: &Choices) -> Html {
 pub(crate) fn model_fields(c: &Choices) -> Html {
     html! {
         div.profile-grid.model-options {
-            @let note = (!c.model_note.is_empty()).then_some("model-note");
+            @let note = "model-note";
             (picker("model", "Cockpit model", &c.model, note))
             (picker("reasoning", "Reasoning", &c.reasoning, note))
         }
-        @if !c.model_note.is_empty() {
-            p.meta #model-note role="status" { (c.model_note) }
-        }
+        p.meta #model-note role="status" hidden[c.model_note.is_empty()] { (c.model_note) }
     }
 }
 
@@ -70,10 +77,8 @@ pub(crate) fn launch_fields(c: &Choices) -> Html {
                 p.meta #runtime-note { (c.runtime_note) }
             }
             div #model-options { (model_fields(c)) }
-            (picker("worktree", "Worktree", &c.worktree, (!c.worktree_note.is_empty()).then_some("worktree-note")))
-            @if !c.worktree_note.is_empty() {
-                p.meta #worktree-note role="status" { (c.worktree_note) }
-            }
+            (picker("worktree", "Worktree", &c.worktree, "worktree-note"))
+            p.meta #worktree-note role="status" hidden[c.worktree_note.is_empty()] { (c.worktree_note) }
             @if c.can_create || c.create_pending {
                 details #new-worktree open[c.create_pending] {
                     summary { "New worktree…" }
