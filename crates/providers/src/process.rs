@@ -7,6 +7,7 @@ mod codex;
 pub use codex::{catalog::LocalCatalog, usage::TokenUsage};
 pub mod peer;
 mod scratch;
+pub use scratch::with_inspection_directory;
 mod tree;
 use crate::{
     readiness::{executable, ExecutableStamp},

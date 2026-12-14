@@ -544,8 +544,12 @@ pub(super) async fn run(
                             emit(NativeEvent::Tool(activity::command(&t.cwd, method, item)))?;
                             continue;
                         }
-                        if kind == "fileChange" && method == "item/started" {
-                            changes.insert(item_id, item["changes"].clone());
+                        if kind == "fileChange" {
+                            if method == "item/started" {
+                                changes.insert(item_id, item["changes"].clone());
+                            }
+                            emit(NativeEvent::Tool(activity::files(&t.cwd, method, item)))?;
+                            continue;
                         }
                         emit(NativeEvent::Tool(
                             format!("{method} {item}").chars().take(16_384).collect(),

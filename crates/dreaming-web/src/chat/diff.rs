@@ -8,6 +8,28 @@ const MAX_FILES: usize = 64;
 const MAX_LINES: usize = 2_048;
 
 impl Thread {
+    /// Compare only a complete, bounded, current-turn text patch. Never feed
+    /// provider paths to the host or infer file identity from partial output.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(super) fn reported_names(&self) -> Option<Vec<&str>> {
+        let index = self.latest_patch()?;
+        if self.cockpit_pin.is_some()
+            || self.messages[index + 1..].iter().any(|m| m.role == "user")
+            || !self.messages[..index]
+                .iter()
+                .rev()
+                .take(2048)
+                .any(|m| m.role == "user")
+        {
+            return None;
+        }
+        let body = self.messages[index].text.strip_prefix("Diff\n")?;
+        if body.len() > MAX_BYTES || body.lines().take(MAX_LINES + 1).count() > MAX_LINES {
+            return None;
+        }
+        Some(files(body)?.into_iter().map(|file| file.path).collect())
+    }
+
     /// Only ordinary settled conversations. In the supported protocol a
     /// final patch is a terminal tool message. Look back only through recent
     /// receipts, without reading whole output strings or running during Stop.

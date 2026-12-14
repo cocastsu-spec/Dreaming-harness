@@ -252,7 +252,17 @@ impl Commands {
 // follow aliases, or invent project-relative breadcrumbs for ambiguous input.
 // This is display only; it never participates in authorization.
 pub(super) fn directory<'a>(project: &Path, cwd: &'a Value) -> Option<&'a str> {
-    let raw = cwd.as_str().filter(|s| valid(s))?;
+    display_path(project, cwd, false)
+}
+
+// A reported add, move or deletion can name a file that does not exist.
+// Treat the name as a label only, and reject aliases on either side.
+pub(super) fn file<'a>(project: &Path, path: &'a Value) -> Option<&'a str> {
+    display_path(project, path, true)
+}
+
+fn display_path<'a>(project: &Path, value: &'a Value, file: bool) -> Option<&'a str> {
+    let raw = value.as_str().filter(|s| valid(s))?;
     let path = Path::new(raw);
     let tail = path.strip_prefix(project).ok();
     // The Windows CLI may return legacy C:\ paths for canonical \\?\C:\ roots.
@@ -264,19 +274,42 @@ pub(super) fn directory<'a>(project: &Path, cwd: &'a Value) -> Option<&'a str> {
         }
         path.strip_prefix(legacy).ok()
     });
-    let tail = tail?;
+    let tail = tail.or_else(|| (file && path.is_relative()).then_some(path))?;
     if tail.components().count() > 24 || project.canonicalize().ok()? != project {
         return None;
     }
     let mut probe = project.to_owned();
-    for part in tail.components() {
+    let mut parts = tail.components().peekable();
+    let mut missing = false;
+    while let Some(part) = parts.next() {
         let std::path::Component::Normal(name) = part else {
             return None;
         };
+        if file {
+            let name = name.to_str()?;
+            if name.contains([':', '\\']) || name.ends_with(['.', ' ']) || name.chars().any(|c|
+                matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')) {
+                return None;
+            }
+        }
+        if missing {
+            continue;
+        }
         probe.push(name);
         // Check each component before descending; do not follow links.
-        let info = probe.symlink_metadata().ok()?;
-        if !info.is_dir() {
+        let info = match probe.symlink_metadata() {
+            Ok(info) => info,
+            Err(e) if file && e.kind() == std::io::ErrorKind::NotFound => {
+                missing = true;
+                continue;
+            }
+            Err(_) => return None,
+        };
+        if file && parts.peek().is_none() {
+            if !info.is_file() {
+                return None;
+            }
+        } else if !info.is_dir() {
             return None;
         }
         #[cfg(windows)]
@@ -288,7 +321,7 @@ pub(super) fn directory<'a>(project: &Path, cwd: &'a Value) -> Option<&'a str> {
         }
     }
     if tail.as_os_str().is_empty() {
-        Some(".")
+        (!file).then_some(".")
     } else {
         tail.to_str()
     }

@@ -24,6 +24,9 @@ pub(super) fn sync() {
 // Collapse hints during a command or snapshot into one trailing read.
 // Never replay a command or clear its error.
 pub(super) fn invalidated() {
+    if SESSION.with_borrow(|s| s.desktop) {
+        changes::clear();
+    }
     if !SESSION.with_borrow(|s| s.paired && s.chat.error.is_none()) {
         return;
     }
@@ -59,6 +62,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
     }
     match name {
         "chat.discover" => discover(),
+        "chat.changes" => changes::check(),
         "chat.reopen" => {
             let thread = SESSION.with_borrow(|s| s.reopen_id(id.as_deref()));
             if thread.is_some() {
@@ -407,6 +411,9 @@ pub(super) fn request(action: &str) {
     }) else {
         return;
     };
+    if SESSION.with_borrow(|s| s.desktop) {
+        changes::clear();
+    }
     let path = match action {
         "relay.configure" | "relay.disable" => "/api/v1/supervisor/configure",
         "relay.ask" => "/api/v1/supervisor/send",
@@ -518,6 +525,12 @@ pub(super) fn request(action: &str) {
             }
             snapshot.local = s.desktop;
             snapshot.workspace_write_available &= s.desktop;
+            if !s.desktop {
+                snapshot.workspace_status_supported = None;
+            }
+            if snapshot.workspace_status_supported != Some(true) {
+                snapshot.workspace_status_scope = None;
+            }
             controls |= c.snapshot.as_ref().is_some_and(|old| {
                 old.workspace_write_available != snapshot.workspace_write_available
             });
@@ -661,6 +674,9 @@ pub(super) fn request(action: &str) {
                 invalidated();
             }
             schedule();
+        }
+        if SESSION.with_borrow(|s| s.desktop) && !dirty {
+            changes::sync();
         }
         mark("dreaming:chat-readback");
     });

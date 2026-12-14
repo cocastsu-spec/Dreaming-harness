@@ -555,3 +555,21 @@
 @container (width < 400px) {
   #chat-recent .reopen small { display: none; }
 }
+
+/* Desktop-only, non-interactive Git paths. A long list never hides the draft. */
+#git-check:not(:empty) { color: var(--muted); font-size: 13px; margin-block: 2px 6px; }
+#chat-git { color: var(--focus); min-height: 26px; padding: 3px 6px; font-size: inherit; }
+#chat-git[aria-disabled=true] { color: var(--muted); cursor: progress; }
+#git-result:not(:empty) { padding: 6px; }
+.git-report summary { cursor: pointer; color: var(--text); font-variant-numeric: tabular-nums; }
+.git-report small { display: block; margin-top: 4px; }
+.git-files { max-height: min(23dvh, 14rem); overflow: auto; margin-top: 5px; }
+.git-files table { table-layout: fixed; width: 100%; border-collapse: collapse; }
+.git-files th, .git-files td { padding: 4px 3px; text-align: left; overflow-wrap: anywhere; }
+.git-files thead th:not(:first-child) { width: min(29%, 7.5rem); }
+.git-files tbody th { font-weight: 400; color: var(--text); }
+.git-files tr { border-bottom: 1px solid var(--line); }
+.git-files bdi { white-space: pre-wrap; font-family: ui-monospace, Consolas, monospace; }
+.git-help { margin-inline: 4px; }
+.git-help summary { cursor: pointer; padding-block: 4px; }
+.git-help p { margin: 0 0 6px; line-height: 1.5; overflow-wrap: anywhere; }

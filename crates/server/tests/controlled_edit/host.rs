@@ -95,11 +95,28 @@ fn clean(project: &Path) {
     }
 }
 
-fn inspect(project: &Path) -> Value {
-    let status = git(project, &["status", "--porcelain", "--untracked-files=all"]);
-    assert_eq!(status, " M pricing.py\n M suite.json\n?? tie.json\n");
+fn inspect(project: &Path, outside: bool) -> Value {
+    let status = git(
+        project,
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
+    );
+    let staged = git(project, &["diff", "--cached", "--name-only", "-z"]);
+    if outside {
+        assert_eq!(
+            status,
+            format!("AM {NOTE}\0 M pricing.py\0 M suite.json\0?? {PRIVATE}\0?? tie.json\0")
+        );
+        assert_eq!(staged, format!("{NOTE}\0"));
+        assert_eq!(fs::read(project.join(NOTE)).unwrap(), b"QA only, edited\n");
+        assert_eq!(
+            fs::read(project.join(PRIVATE)).unwrap(),
+            b"private-qa-only\n"
+        );
+    } else {
+        assert_eq!(status, " M pricing.py\0 M suite.json\0?? tie.json\0");
+        assert_eq!(staged, "");
+    }
     assert_eq!(git(project, &["diff", "--check"]), "");
-    assert_eq!(git(project, &["diff", "--cached", "--name-only"]), "");
     let read = |name: &str| fs::read_to_string(project.join(name)).unwrap();
     assert_eq!(read("check.py"), TEST);
     for (file, text) in &INPUTS[3..] {
@@ -202,6 +219,64 @@ fn receipts(thread: &Value) {
     assert!(!thread.to_string().contains("simulated-session"));
 }
 
+// The provider described three paths. Make a distinct, purely reviewer-owned
+// edit *after* its turn. The scanner must measure the folder, not replay that
+// report, and neither view can establish authorship.
+const NOTE: &str = "Notes draft <tag>.md";
+const PRIVATE: &str = "redaction.secret";
+
+async fn observe(app: &Embedded, project: &Path, thread: &Value, query: &Value, outside: bool) {
+    let index = project.join(".git/index");
+    let start = fs::read(&index).unwrap();
+    let reply = call(app, "chat/changes", Some(query), 200).await;
+    assert_eq!(reply["projectId"], query["projectId"]);
+    assert_eq!(reply["revision"], query["expectedRevision"]);
+    assert_eq!(reply["workspaceStatusScope"], query["expectedStatusScope"]);
+    let result = &reply["changes"];
+    assert_eq!(result["omitted"], usize::from(outside));
+    let rows = result["files"].as_array().unwrap();
+    assert_eq!(rows.len(), 3 + usize::from(outside));
+    for (name, state) in [
+        ("pricing.py", "modified"),
+        ("suite.json", "modified"),
+        ("tie.json", "untracked"),
+    ] {
+        assert!(rows.contains(&json!({"path":name,"index":"unchanged","worktree":state})));
+    }
+    if outside {
+        assert!(rows.contains(&json!({"path":NOTE,"index":"added","worktree":"modified"})));
+    }
+    assert_eq!(fs::read(&index).unwrap(), start);
+    assert_eq!(
+        call(app, "chat", None, 200).await["threads"],
+        json!([thread])
+    );
+    for value in [
+        PRIVATE,
+        "QA only",
+        "private-qa-only",
+        project.to_str().unwrap(),
+    ] {
+        assert!(!reply.to_string().contains(value));
+    }
+    assert!(!thread.to_string().contains(NOTE));
+    assert!(!thread.to_string().contains(PRIVATE));
+}
+
+async fn compare_local(app: &Embedded, project: &Path, thread: &Value) -> Value {
+    let workspace = call(app, "workspace", None, 200).await;
+    let current = call(app, "chat", None, 200).await;
+    let query = json!({"projectId":workspace["projectId"],"expectedRevision":workspace["revision"],
+        "expectedStatusScope":current["workspaceStatusScope"]});
+    observe(app, project, thread, &query, false).await;
+    fs::write(project.join(NOTE), "QA only\n").unwrap();
+    git(project, &["add", "--", NOTE]);
+    fs::write(project.join(NOTE), "QA only, edited\n").unwrap();
+    fs::write(project.join(PRIVATE), "private-qa-only\n").unwrap();
+    observe(app, project, thread, &query, true).await;
+    query
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub(super) async fn run() {
     let tmp = tempfile::Builder::new()
@@ -212,7 +287,11 @@ pub(super) async fn run() {
     let project = root.join("Dreaming demo β");
     let data = root.join("data");
     seed(&root, &project);
-    let open = || Embedded::new(Service::open(&data, &project).unwrap(), [b"asset"; 5]).unwrap();
+    let open = || {
+        Embedded::new(Service::open(&data, &project).unwrap(), [b"asset"; 5])
+            .unwrap()
+            .with_local_status()
+    };
     let app = open();
     assert_eq!(
         call(&app, "chat", None, 200).await["workspaceWriteAvailable"],
@@ -242,11 +321,28 @@ pub(super) async fn run() {
     let thread = settled(&app).await;
     assert_eq!(admitted["selectedThreadId"], thread["id"]);
     receipts(&thread);
-    let hashes = inspect(&project);
+    let hashes = inspect(&project, false);
+    assert!(call(&app, "chat", None, 200)
+        .await
+        .get("workspaceStatusScope")
+        .is_none());
+    assert!(app.set_project_edits(false));
+    assert!(app.set_status_access(true));
+    let observed = compare_local(&app, &project, &thread).await;
+    // Local review must not enable a second provider turn.
+    let mut denied = req.clone();
+    denied["requestId"] = json!("status-only");
+    denied["threadId"] = thread["id"].clone();
+    call(&app, "chat/send", Some(&denied), 422).await;
+    assert_eq!(
+        call(&app, "chat", None, 200).await["workspaceWriteAvailable"],
+        false
+    );
     drop(app);
     let app = open();
     let restored = call(&app, "chat", None, 200).await;
     assert_eq!(restored["workspaceWriteAvailable"], false);
+    call(&app, "chat/changes", Some(&observed), 409).await;
     assert_eq!(restored["threads"], json!([thread]));
     req["requestId"] = json!("no-replay");
     req["threadId"] = thread["id"].clone();
@@ -255,9 +351,10 @@ pub(super) async fn run() {
         call(&app, "chat", None, 200).await["threads"],
         restored["threads"]
     );
-    assert_eq!(inspect(&project), hashes);
+    assert_eq!(inspect(&project, true), hashes);
     drop(app);
     let mut report = json!({"driver":"controlled-edit", "nativeModel":false,
+        "localObservation":{"reported":3,"before":3,"after":4,"omitted":1,"statusOnlySend":422,"staleScope":409,"attribution":"unknown"},
         "beforeGrant":422,"afterRestart":422,"grants":[false,true,false],"exitCodes":[1,0],"edited":hashes});
     if env::args().nth(1).as_deref() == Some("--review-fixture") {
         report["review"] = json!(tmp.keep());

@@ -3,6 +3,8 @@
 pub(crate) mod prefix;
 mod prefix_text;
 pub(crate) mod profile;
+#[cfg(feature = "desktop")]
+pub(crate) mod project_changes;
 mod relay;
 use crate::{service::Service, Host};
 use axum::{
@@ -60,6 +62,14 @@ struct History {
     // receipt, cookie, renderer request, or persisted project snapshot.
     #[serde(skip)]
     edits: Option<Arc<same_file::Handle>>,
+    // None for a preview. A private desktop can support a separate, revocable
+    // status-only grant; neither authority ever implies the other.
+    #[cfg(feature = "desktop")]
+    #[serde(skip)]
+    status_supported: Option<bool>,
+    #[cfg(feature = "desktop")]
+    #[serde(skip)]
+    status_grant: Option<Arc<same_file::Handle>>,
     #[serde(skip)]
     active: HashMap<String, mpsc::Sender<NativeControl>>,
 }
@@ -157,9 +167,13 @@ impl Chat {
     }
 
     fn edits_allowed(&self, h: &History) -> bool {
-        h.edits.as_ref().is_some_and(|granted| {
+        self.same_project(h.edits.as_deref())
+    }
+
+    fn same_project(&self, grant: Option<&same_file::Handle>) -> bool {
+        grant.is_some_and(|granted| {
             self.cwd.canonicalize().as_ref().ok() == Some(&self.cwd)
-                && same_file::Handle::from_path(&self.cwd).as_ref().ok() == Some(granted.as_ref())
+                && same_file::Handle::from_path(&self.cwd).as_ref().ok() == Some(granted)
         })
     }
 
@@ -246,6 +260,13 @@ impl Chat {
         let mut view = json!({"projectId":self.project,"workspaceWriteAvailable":edits_allowed,"providers":providers,"threads":threads,
             "externalAvailable":self.peer.as_ref().is_some_and(|peer|peer.available()),
             "supervisors":h.relay.snapshot(h), "inbox":h.relay.inbox()});
+        #[cfg(feature = "desktop")]
+        if let Some(supported) = h.status_supported {
+            view["workspaceStatusSupported"] = json!(supported);
+            if let Some(scope) = self.status_scope(h) {
+                view["workspaceStatusScope"] = json!(scope);
+            }
+        }
         if let Some(prefix) = prefix {
             view["messagePrefix"] = json!(prefix);
         }

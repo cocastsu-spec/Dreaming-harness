@@ -151,3 +151,15 @@ impl NativeRuntime {
         self.run_scoped(turn, controls, emit, Some(system)).await
     }
 }
+
+/// Run a local host inspector in a fresh private directory isolated from
+/// the project, store, executable and both CLI homes. Never stores a login.
+pub fn with_inspection_directory<T>(
+    project: &Path,
+    data: &Path,
+    executable: &Path,
+    inspect: impl FnOnce(&Path) -> T,
+) -> Option<T> {
+    let isolated = Scratch::peer(project, data, executable).ok()?;
+    Some(inspect(isolated.path()))
+}

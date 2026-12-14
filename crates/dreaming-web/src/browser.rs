@@ -1,3 +1,4 @@
+mod changes;
 mod chatting;
 mod drawer;
 mod editor_dom;
@@ -267,6 +268,7 @@ fn update_start_info() {
             picker::invalidate();
             profile_check::invalidate();
             skills::invalidate();
+            changes::clear();
         }
         // A revision hint may be a revocation. Remove the old sample nodes
         // immediately, using the same rule as full and scoped rerenders. Do

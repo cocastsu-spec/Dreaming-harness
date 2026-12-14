@@ -224,6 +224,11 @@ impl Desktop {
         let runtime = provider::runtime(&self.root, &path);
         let service = Service::open_with_runtime(&data, &path, runtime).map_err(|_| invalid())?;
         let host = Embedded::new(service, ASSETS).map_err(|_| invalid())?;
+        let host = if path.starts_with(&self.root) {
+            host
+        } else {
+            host.with_local_status()
+        };
         if remember {
             // Commit the selection only AFTER opening the matching database.
             // One file replace, never truncate the last good selection in place.
@@ -263,6 +268,29 @@ impl Desktop {
                 .host
                 .as_ref()
                 .is_some_and(|host| host.set_project_edits(enabled))
+    }
+
+    pub fn status_target(&self) -> Option<provider::Scope> {
+        self.provider_scope()
+            .filter(|s| !s.project.starts_with(&self.root) && provider::displayable(&s.project))
+    }
+
+    pub fn allow_status(&self, dialog: provider::Scope, enabled: bool) -> bool {
+        // A confirmation can outlive an entire switch away and back. Match
+        // the exact service, not just the folder spelling or current window.
+        let Ok(state) = self.active.try_read() else {
+            return false;
+        };
+        let Some(selected) = state.as_ref() else {
+            return false;
+        };
+        !dialog.project.starts_with(&self.root)
+            && provider::displayable(&dialog.project)
+            && dialog.root == self.root
+            && dialog.project == selected.path
+            && selected.host.as_ref().is_some_and(|host| {
+                dialog.instance.ptr_eq(&Arc::downgrade(host)) && host.set_status_access(enabled)
+            })
     }
 
     fn retire(&self, failed: &Arc<Embedded>) {

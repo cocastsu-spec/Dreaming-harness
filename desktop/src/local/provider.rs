@@ -19,6 +19,11 @@ pub struct Change {
 }
 
 impl Scope {
+    #[cfg(windows)]
+    pub fn project(&self) -> &Path {
+        &self.project
+    }
+
     pub fn prepare(self, provider: Provider, path: Option<PathBuf>) -> io::Result<Change> {
         if !displayable(&self.project) {
             return Err(invalid());
@@ -50,7 +55,7 @@ impl Change {
         } else {
             format!("Disable {provider} in this project, including any environment setting? Choose an executable to use it here again.")
         };
-        format!("{text}\n\nProject: {project}\n\nReload this workspace? Unsaved drafts and edit permission will be cleared. Saved work is kept.")
+        format!("{text}\n\nProject: {project}\n\nReload this workspace? Unsaved drafts and permissions for local status and edits will be cleared. Saved work is kept.")
     }
 }
 

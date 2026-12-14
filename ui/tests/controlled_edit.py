@@ -139,6 +139,9 @@ def main():
                 witness["exitCodes"] == [1, 0] and witness["grants"] == [False, True, False] and
                 witness["beforeGrant"] == witness["afterRestart"] == 422,
                 "Wrong controlled host or authority")
+        require(witness["localObservation"] == dict(reported=3, before=3, after=4, omitted=1,
+                                                    statusOnlySend=422, staleScope=409, attribution="unknown"),
+                "Local status and reported changes must remain distinct")
         project = root / "Dreaming demo β"
         files = ("pricing.py", "suite.json", "tie.json")
         require(witness["edited"] == {f: "sha256:" + digest(project / f) for f in files},

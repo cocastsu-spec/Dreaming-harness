@@ -93,6 +93,7 @@ fn permits(label: &str, req: &Request<Vec<u8>>) -> bool {
                     | "/api/v1/profile-detail"
                     | "/api/v1/profile-options"
                     | "/api/v1/worktrees"
+                    | "/api/v1/chat/changes"
                     | "/api/v1/chat/send"
                     | "/api/v1/chat/interrupt"
                     | "/api/v1/chat/approval"
@@ -110,6 +111,7 @@ impl Embedded {
         let host = host(service, HOST.into(), ORIGIN.into(), None, |i, _| {
             Ok(Bytes::from_static(assets[i]))
         })?;
+        host.native.configure_status(false);
         Ok(Self {
             service: host.service.clone(),
             grant: host.pairing.clone(),
@@ -125,6 +127,19 @@ impl Embedded {
     /// Require the original directory object to still occupy the chosen path.
     pub fn set_project_edits(&self, enabled: bool) -> bool {
         self.chat.set_edits(enabled.then(|| self.project.clone()))
+    }
+
+    /// Only for a private host attached to a folder explicitly selected by
+    /// its owner. This makes the feature available, not authorized.
+    pub fn with_local_status(self) -> Self {
+        self.chat.configure_status(true);
+        self
+    }
+
+    /// Trusted host-only consent. Never expose via IPC or a browser route.
+    pub fn set_status_access(&self, enabled: bool) -> bool {
+        self.chat
+            .set_status_grant(enabled.then(|| self.project.clone()))
     }
 
     /// A project switch must not strand a live turn in the old host.
@@ -565,5 +580,156 @@ mod tests {
         assert_eq!(replacement["workspaceWriteAvailable"], false);
         assert_eq!(replacement["messagePrefix"]["reused"], false);
         assert!(!app.set_project_edits(true));
+    }
+}
+
+#[cfg(test)]
+mod changes_admission {
+    use super::*;
+
+    fn request(value: &serde_json::Value) -> Request<Vec<u8>> {
+        Request::post("dreaming://localhost/api/v1/chat/changes")
+            .header(MARKER, "workspace")
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(value).unwrap())
+            .unwrap()
+    }
+
+    async fn chat(host: &Embedded) -> serde_json::Value {
+        let req = Request::get("dreaming://localhost/api/v1/chat")
+            .header(MARKER, "workspace")
+            .body(vec![])
+            .unwrap();
+        let reply = host.handle(WINDOW, req).await;
+        assert_eq!(reply.status(), 200);
+        serde_json::from_slice(reply.body()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn working_tree_requires_native_admission_and_live_epoch_without_path_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let app = Embedded::new(
+            Service::open(&tmp.path().join("data"), &project).unwrap(),
+            [b"asset"; 5],
+        )
+        .unwrap();
+        assert_eq!(chat(&app).await["workspaceStatusSupported"], false);
+        assert!(!app.set_status_access(true));
+        let app = app.with_local_status();
+        let v = chat(&app).await;
+        assert_eq!(v["workspaceStatusSupported"], true);
+        assert!(v.get("workspaceStatusScope").is_none());
+        let mut q = json!({"projectId":v["projectId"],"expectedRevision":0,"expectedStatusScope":"unknown"});
+        assert_eq!(app.handle("other", request(&q)).await.status(), 403);
+        let mut wrong = request(&q);
+        wrong.headers_mut().remove(MARKER);
+        assert_eq!(app.handle(WINDOW, wrong).await.status(), 403);
+        let mut wrong = request(&q);
+        wrong.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://other.invalid"),
+        );
+        assert_eq!(app.handle(WINDOW, wrong).await.status(), 403);
+        assert_eq!(app.handle(WINDOW, request(&q)).await.status(), 409);
+        assert!(app.set_project_edits(true));
+        assert!(chat(&app).await.get("workspaceStatusScope").is_none());
+        assert_eq!(app.handle(WINDOW, request(&q)).await.status(), 409);
+        assert!(app.set_project_edits(false));
+        assert!(app.set_status_access(true));
+        let granted = chat(&app).await;
+        assert_eq!(granted["workspaceWriteAvailable"], false);
+        let legacy = json!({"projectId":v["projectId"], "expectedRevision":0,
+            "expectedEditScope":granted["workspaceStatusScope"]});
+        assert_eq!(app.handle(WINDOW, request(&legacy)).await.status(), 422);
+        q["expectedStatusScope"] = granted["workspaceStatusScope"].clone();
+        assert!(q["expectedStatusScope"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:"));
+        for key in ["path", "project", "argv", "ref", "cwd", "run"] {
+            let mut wrong = q.clone();
+            wrong[key] = json!("other");
+            assert_eq!(
+                app.handle(WINDOW, request(&wrong)).await.status(),
+                422,
+                "{key}"
+            );
+        }
+        assert!(app.set_status_access(false));
+        assert!(app.set_status_access(true));
+        assert_eq!(app.handle(WINDOW, request(&q)).await.status(), 409);
+        q["expectedStatusScope"] = chat(&app).await["workspaceStatusScope"].clone();
+        app.grant.lock().unwrap().issued = Instant::now() - SESSION_TTL;
+        assert_eq!(app.handle(WINDOW, request(&q)).await.status(), 409);
+        // Keep the positive path in this same test: the bounded scanner
+        // allows one outstanding inspection for the entire process.
+        #[cfg(target_os = "linux")]
+        inspect_fixture(&app, &project, &mut q).await;
+        assert!(app.set_status_access(false));
+        assert!(chat(&app).await.get("workspaceStatusScope").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn inspect_fixture(app: &Embedded, project: &Path, query: &mut serde_json::Value) {
+        use std::process::Command;
+        let run = |args: &[&str]| {
+            let result = Command::new("/usr/bin/git")
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .current_dir(project)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=owner@example.invalid",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+        };
+        let initial = chat(app).await;
+        query["expectedStatusScope"] = initial["workspaceStatusScope"].clone();
+        assert_eq!(app.handle(WINDOW, request(query)).await.status(), 422);
+        run(&["init", "-b", "main"]);
+        fs::write(project.join("demo.rs"), "before").unwrap();
+        run(&["add", "demo.rs"]);
+        run(&["commit", "-m", "fixture"]);
+        fs::write(project.join("demo.rs"), "private local edit").unwrap();
+        fs::write(project.join("add.rs"), "private staged edit").unwrap();
+        run(&["add", "add.rs"]);
+        fs::write(project.join("mẫu.rs"), "private untracked file").unwrap();
+        fs::write(project.join(".env"), "private omitted content").unwrap();
+        let before = fs::read(project.join(".git/index")).unwrap();
+        let reply = app.handle(WINDOW, request(query)).await;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+        let result: serde_json::Value = serde_json::from_slice(reply.body()).unwrap();
+        for forbidden in [".env", "private", project.to_str().unwrap()] {
+            assert!(!result.to_string().contains(forbidden));
+        }
+        assert_eq!(result["projectId"], query["projectId"]);
+        assert_eq!(result["revision"], query["expectedRevision"]);
+        assert_eq!(result["workspaceStatusScope"], query["expectedStatusScope"]);
+        let changes = &result["changes"];
+        assert_eq!(changes["omitted"], 1);
+        let files = changes["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        for (name, index, tree) in [
+            ("demo.rs", "unchanged", "modified"),
+            ("add.rs", "added", "unchanged"),
+            ("mẫu.rs", "unchanged", "untracked"),
+        ] {
+            assert!(files.contains(&json!({"path":name,"index":index,"worktree":tree})));
+        }
+        assert_eq!(before, fs::read(project.join(".git/index")).unwrap());
+        assert_eq!(initial, chat(app).await);
     }
 }

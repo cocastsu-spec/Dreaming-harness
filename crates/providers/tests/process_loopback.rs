@@ -102,7 +102,28 @@ fn codex() {
         );
         return;
     }
-    if !isolated {
+    if matches!(prompt.as_str(), Some("file-accept" | "file-decline")) {
+        let mut item = json!({"id":"change","type":"fileChange","status":"inProgress",
+            "changes":[{"path":"src/before β.rs","kind":{"type":"update","move_path":"src/after.rs"},
+                "diff":"-old text\n+new text"}],
+            "environment":{"key":"PRIVATE-ENV"},"futureField":"PRIVATE-OTHER"});
+        send(
+            json!({"method":"item/started","params":{"threadId":THREAD,"turnId":TURN,"item":item}}),
+        );
+        send(
+            json!({"id":"decision","method":"item/fileChange/requestApproval","params":{
+            "threadId":THREAD,"turnId":TURN,"itemId":"change","reason":"Controlled file proposal"}}),
+        );
+        let allow = prompt == "file-accept";
+        assert_eq!(
+            receive(),
+            json!({"id":"decision","result":{"decision":if allow {"accept"}else{"decline"}}})
+        );
+        item["status"] = json!(if allow { "completed" } else { "declined" });
+        send(
+            json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":TURN,"item":item}}),
+        );
+    } else if !isolated {
         let mut item = json!({"id":"tool","type":"commandExecution","command":"test",
             "status":"inProgress","environment":{"key":"PRIVATE-ENV"},"processId":"PRIVATE-PID",
             "commandActions":[{"type":"unknown","command":"PRIVATE-ACTION"}],
@@ -203,6 +224,8 @@ async fn main() {
     for (provider, prompt, resume) in [
         (Provider::Codex, "allow", None),
         (Provider::Codex, "deny", Some(THREAD)),
+        (Provider::Codex, "file-accept", None),
+        (Provider::Codex, "file-decline", Some(THREAD)),
         (Provider::Codex, "default", None),
         (Provider::Codex, "default", Some(THREAD)),
         (Provider::Codex, "no-ack", None),
@@ -246,7 +269,7 @@ async fn main() {
                         .unwrap();
                         tx.try_send(NativeControl::Decide {
                             id: id.clone(),
-                            allow: prompt == "allow",
+                            allow: matches!(prompt, "allow" | "file-accept"),
                         })
                         .unwrap();
                     }
@@ -269,7 +292,9 @@ async fn main() {
             })
             .collect();
         match (prompt, resume) {
-            ("allow" | "deny", _) => assert_eq!(start_models, ["fixture"]),
+            ("allow" | "deny" | "file-accept" | "file-decline", _) => {
+                assert_eq!(start_models, ["fixture"])
+            }
             ("default", None) => assert_eq!(start_models, ["fixture-default"]),
             ("default", Some(_)) => assert_eq!(start_models, ["fixture-resumed"]),
             _ => assert!(start_models.is_empty(), "{prompt}"),
@@ -329,6 +354,35 @@ async fn main() {
                 reports.is_empty(),
                 "no stale, malformed or non-direct usage"
             )
+        }
+        if matches!(prompt, "file-accept" | "file-decline") {
+            let mut items = 0;
+            let mut approvals = 0;
+            for event in &events {
+                match event {
+                    NativeEvent::Approval { description, .. } => {
+                        approvals += 1;
+                        assert!(
+                            description.contains("Controlled file proposal")
+                                && description.contains("+new text")
+                                && description.contains("src/after.rs")
+                                && description.contains("threadId")
+                        );
+                    }
+                    NativeEvent::Tool(raw) => {
+                        items += 1;
+                        let (_, payload) = raw.split_once(' ').unwrap();
+                        let item: Value = serde_json::from_str(payload).unwrap();
+                        assert!(!raw.contains("PRIVATE-") && item.get("id").is_none());
+                        let change = &item["changes"][0];
+                        assert_eq!(change["path"], "src/before β.rs");
+                        assert_eq!(change["kind"]["move_path"], "src/after.rs");
+                        assert_eq!(change["diff"], "-old text\n+new text");
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!((items, approvals), (2, 1));
         }
         if matches!(prompt, "allow" | "deny") {
             let mut items = Vec::new();

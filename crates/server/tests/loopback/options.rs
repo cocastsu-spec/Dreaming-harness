@@ -351,3 +351,32 @@ async fn desktop_check_never_grants_launch_or_leaks_pinned_material() {
     fresh["expectedRevision"] = json!(2);
     assert_eq!(check(fresh).await.0, 409);
 }
+
+#[tokio::test]
+async fn paired_preview_has_no_desktop_working_tree_route_or_scope() {
+    let (_root, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let chat = request(&app, "/api/v1/chat", None, &cookie, HOST, ORIGIN).await;
+    assert_eq!(chat.0, 200);
+    for key in [
+        "workspaceEditScope",
+        "workspaceStatusSupported",
+        "workspaceStatusScope",
+    ] {
+        assert!(chat.2.get(key).is_none());
+    }
+    let data = json!({"projectId":chat.2["projectId"],"expectedRevision":0,"expectedStatusScope":"not-an-authority"});
+    assert_eq!(
+        request(
+            &app,
+            "/api/v1/chat/changes",
+            Some(data),
+            &cookie,
+            HOST,
+            ORIGIN
+        )
+        .await
+        .0,
+        405
+    );
+}

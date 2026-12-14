@@ -20,9 +20,10 @@ It does not require a Mission, SLP, or a Supervisor.
   fall back to direct Codex. **Claude** uses its own CLI, not either model
   list.
 
-The CLI must be trusted and signed in separately. Startup configuration can
-use `DREAMING_CODEX_BIN` or `DREAMING_CLAUDE_BIN` with an absolute executable
-outside the project. Follow the [provider policy](../../crates/providers/README.md).
+On Windows, choose a trusted executable under **Providers** for this
+project. Sign in separately. Alternatively, set `DREAMING_CODEX_BIN` or
+`DREAMING_CLAUDE_BIN` to an absolute executable path outside the project
+before launching Dreaming. Follow the [provider policy](../../crates/providers/README.md).
 An executable, a listed model, a working subscription and a successful turn
 are different observations.
 
@@ -46,6 +47,34 @@ a saved editing thread.
 When the provider asks for approval, read the command, working folder and
 request details. **Approve once** and **Decline** record a decision for
 that request, not whether the command actually ran.
+
+## Review results before you commit
+
+**Turn completed** means the provider finished replying. In a direct
+Codex editing chat, check the reported command counts separately. An early
+failure can remain in the record even after a successful rerun.
+**Show last failure** jumps to the reported exit code and output.
+**Latest diff** opens a reported patch. Press **Esc** inside either
+target to go back. Missing counts are not proof of success.
+
+To check the working copy independently on Windows, no provider is needed:
+
+1. Open a trusted Git checkout with **Ctrl+O**.
+   Choose **Project → Allow local status…** and confirm the folder.
+   This grants no editing access.
+   **Allow project edits…** does not grant this separate permission.
+2. In a direct chat or **New chat**, wait until the project is idle and
+   select **Check Git changes**. Read the **Staged** and **Unstaged**
+   columns. A file can appear in both. This check neither stages files
+   nor sends results to an agent.
+3. Compare the snapshot with the reported diff. For example, three matching
+   names among four displayed files do not prove who edited any of them,
+   or that their content matches. The list covers the project, not just
+   this chat. At most 64 paths are shown. An omitted count means some
+   changes are not listed. If status is unavailable, inspect the checkout
+   with a trusted Git client.
+4. Check again after making changes. Revoke inspection with
+   **Project → Disable local status**. Browser preview cannot perform this check.
 
 ## Recover without replay
 

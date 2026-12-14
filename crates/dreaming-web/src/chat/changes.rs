@@ -1,0 +1,344 @@
+//! Explicit, project-wide Git status from the desktop host. No command or path
+//! is accepted by this read. A status row says nothing about authorship.
+use super::*;
+
+// Permission to read local status is independent of provider selection,
+// project-edit permission and the access mode chosen in the composer.
+fn ready<'a>(c: &'a Chat, w: &Workspace) -> Option<&'a Snapshot> {
+    let s = c.snapshot.as_ref()?;
+    (s.local
+        && s.project_id == w.project_id
+        && s.workspace_status_supported.is_some()
+        && c.open
+        && !c.pending
+        && c.error.is_none()
+        && (c.selected.is_none() || c.thread().is_some())
+        && s.threads.iter().all(|t| {
+            !t.stopping && matches!(t.status.as_str(), "completed" | "failed" | "interrupted")
+        })
+        && !w.missions.iter().any(|m| {
+            m.execution.is_some() && !matches!(m.status.as_str(), "stopped" | "completed")
+        }))
+    .then_some(s)
+}
+
+fn scope(s: &Snapshot) -> Option<&str> {
+    let stamp = s.workspace_status_scope.as_deref()?;
+    let digest = stamp.strip_prefix("sha256:")?;
+    (s.workspace_status_supported == Some(true)
+        && digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(stamp)
+}
+
+pub(crate) fn button(c: &Chat, w: &Workspace) -> Html {
+    html! {
+        @if let Some(s) = ready(c,w) {
+            @if scope(s).is_some() {
+                button #chat-git type="button" data-action="chat.changes" aria-controls="git-result" { "Check Git changes" }
+                div #git-result aria-live="polite" {}
+            } @else if s.workspace_status_supported == Some(true) || c.selected.is_none() {
+                details.git-help {
+                    summary { "Local Git changes" }
+                    @if s.workspace_status_supported == Some(false) {
+                        p { "Choose Project → Open project folder… (Ctrl+O) to inspect a local checkout." }
+                    } @else if s.workspace_status_scope.is_some() {
+                        p { "Couldn’t verify local status access. Refresh the project." }
+                    } @else {
+                        p { "Choose Project → Allow local status… to check file names and Git status. This doesn’t grant editing access." }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn query(session: &Session) -> Option<Value> {
+    let w = session.data.as_ref()?;
+    if !session.desktop
+        || !session.paired
+        || session.start_stale
+        || session.pending_revision.is_some()
+    {
+        return None;
+    }
+    let stamp = scope(ready(&session.chat, w)?)?;
+    Some(
+        json!({"projectId":w.project_id,"expectedRevision":w.revision,"expectedStatusScope":stamp}),
+    )
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn state(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "unchanged" => "—",
+        "added" => "Added",
+        "modified" => "Modified",
+        "deleted" => "Deleted",
+        "untracked" => "Untracked",
+        "conflict" => "Conflict",
+        _ => return None,
+    })
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Option<Html> {
+    if reply["projectId"] != query["projectId"]
+        || reply["revision"] != query["expectedRevision"]
+        || reply["workspaceStatusScope"] != query["expectedStatusScope"]
+    {
+        return None;
+    }
+    let data = &reply["changes"];
+    let files = data["files"].as_array().filter(|v| v.len() <= 64)?;
+    let omitted = data["omitted"].as_u64().filter(|n| *n <= 65_536)?;
+    let mut rows = Vec::with_capacity(files.len());
+    let mut names = std::collections::BTreeSet::new();
+    for row in files {
+        let path = row["path"].as_str()?;
+        if path.len() > 240
+            || path.contains(['\\', ':'])
+            || path
+                .split('/')
+                .any(|s| matches!(s, "" | "." | "..") || s.trim() != s)
+            || path.chars().any(char::is_control)
+            || approval::visible(path) != path
+            || !names.insert(path)
+        {
+            return None;
+        }
+        let (index, work) = (row["index"].as_str()?, row["worktree"].as_str()?);
+        match (index, work) {
+            ("conflict", "conflict") | ("unchanged" | "deleted", "untracked") => (),
+            ("unchanged", "unchanged")
+            | ("untracked" | "conflict", _)
+            | (_, "untracked" | "conflict") => return None,
+            _ => (),
+        }
+        rows.push((path, state(index)?, state(work)?));
+    }
+    // Compare path labels only, never content, authorship or completeness.
+    let reported = c.thread().and_then(Thread::reported_names);
+    Some(html! {
+        details.git-report open {
+            summary {
+                "Git snapshot · " (clock) " · "
+                @if rows.is_empty() && omitted == 0 { "No changes listed" }
+                @else { (rows.len()) " shown" }
+                @if omitted > 0 { span.warning { " · " (omitted) " omitted" } }
+            }
+            small { "Whole project, including changes outside this chat." }
+            @if !rows.is_empty() {
+                @if let Some(paths) = reported {
+                    @let matched = paths.iter().filter(|p| names.contains(**p)).count();
+                    small { "Paths in common with the last turn’s reported diff: " (matched) ". Contents not compared." }
+                }
+                div.git-files tabindex="0" role="region" aria-label="Local Git changes" {
+                    table {
+                        thead { tr { th scope="col" { "File" } th scope="col" { "Staged" } th scope="col" { "Unstaged" } } }
+                        tbody {
+                            @for (path,index,work) in rows {
+                                tr { th scope="row" { bdi dir="ltr" { (path) } } td { (index) } td { (work) } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desktop() -> Session {
+        let mut s: Snapshot = serde_json::from_value(json!({
+            "projectId":"p","workspaceWriteAvailable":false,"workspaceStatusSupported":true,
+            "workspaceStatusScope":format!("sha256:{}", "a".repeat(64)),
+            "providers":[],"threads":[{"id":"one","provider":"codex","title":"review",
+                "turnId":"final","mode":"workspace-write","status":"completed","stopping":false,
+                "messages":[{"role":"user","text":"fix"},
+                    {"role":"tool","text":"Diff\ndiff --git a/beta.rs b/beta.rs\n--- a/beta.rs\n+++ b/beta.rs\n@@ -1 +1 @@\n-x\n+y\n"}]}]
+        })).unwrap();
+        s.local = true;
+        Session {
+            paired: true,
+            desktop: true,
+            data: Some(Workspace {
+                project_id: "p".into(),
+                revision: 123,
+                ..Default::default()
+            }),
+            chat: Chat {
+                open: true,
+                selected: Some("one".into()),
+                snapshot: Some(s),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn sample(q: &Value) -> Value {
+        json!({"projectId": "p","revision":123,"workspaceStatusScope":q["expectedStatusScope"],
+        "changes":{"omitted":3,"files":[
+            {"path":"beta.rs","index":"modified","worktree":"deleted"},
+            {"path":"open <img>.rs","index":"unchanged","worktree":"untracked"},
+            {"path":"other.rs","index":"conflict","worktree":"conflict"}
+        ]}})
+    }
+
+    #[test]
+    fn private_grant_scope_never_implies_a_command() {
+        let s = desktop();
+        let q = query(&s).unwrap();
+        assert_eq!(
+            q,
+            json!({"projectId":"p","expectedRevision":123,"expectedStatusScope":format!("sha256:{}", "a".repeat(64))})
+        );
+        let button = button(&s.chat, s.data.as_ref().unwrap()).into_string();
+        assert!(button.contains("Check Git changes") && !button.contains("sha256:"));
+        let cases: &[fn(&mut Session)] = &[
+            |s| s.paired = false,
+            |s| s.desktop = false,
+            |s| s.start_stale = true,
+            |s| s.pending_revision = Some(123),
+            |s| s.chat.pending = true,
+            |s| s.chat.open = false,
+            |s| s.chat.error = Some("unconfirmed".into()),
+            |s| s.data.as_mut().unwrap().project_id = "next".into(),
+            |s| s.chat.snapshot.as_mut().unwrap().workspace_status_supported = None,
+            |s| s.chat.snapshot.as_mut().unwrap().workspace_status_supported = Some(false),
+            |s| s.chat.snapshot.as_mut().unwrap().local = false,
+            |s| s.chat.snapshot.as_mut().unwrap().workspace_status_scope = None,
+            |s| s.chat.snapshot.as_mut().unwrap().workspace_status_scope = Some("untrusted".into()),
+            |s| s.chat.snapshot.as_mut().unwrap().threads[0].status = "approval".into(),
+            |s| s.chat.snapshot.as_mut().unwrap().threads[0].stopping = true,
+        ];
+        for update in cases {
+            let mut s = desktop();
+            update(&mut s);
+            assert!(query(&s).is_none());
+        }
+    }
+
+    #[test]
+    fn checking_git_never_confers_edit_privilege_or_reuses_an_older_grant() {
+        let mut s = desktop();
+        let render = |s: &Session| button(&s.chat, s.data.as_ref().unwrap()).into_string();
+        assert!(render(&s).contains("Check Git changes"));
+        assert!(query(&s).is_some());
+        assert!(s.chat.snapshot.as_ref().unwrap().providers.is_empty());
+        assert!(!s.chat.edits_available());
+        s.chat.choose_mode("workspace-write");
+        assert!(s.chat.choice != Choice::Edit);
+        assert!(query(&s).is_some());
+        let mut old: Snapshot = serde_json::from_value(json!({"projectId":"p","threads":[],"providers":[],
+            "workspaceWriteAvailable":true, "workspaceEditScope":format!("sha256:{}", "b".repeat(64))})).unwrap();
+        old.local = true;
+        s.chat.selected = None;
+        s.chat.snapshot = Some(old);
+        assert!(
+            render(&s).is_empty() && query(&s).is_none(),
+            "old edit grant isn't a status grant"
+        );
+        s.chat.snapshot.as_mut().unwrap().workspace_status_supported = Some(true);
+        assert!(render(&s).contains("Allow local status") && !render(&s).contains("data-action"));
+        assert!(query(&s).is_none());
+        s.chat.snapshot.as_mut().unwrap().workspace_status_supported = Some(false);
+        assert!(
+            render(&s).contains("Open project folder")
+                && !render(&s).contains("Allow local status")
+        );
+        s.chat.snapshot.as_mut().unwrap().local = false;
+        assert!(render(&s).is_empty());
+    }
+
+    #[test]
+    fn host_paths_are_data_with_no_attribution_or_lookup() {
+        let mut s = desktop();
+        let q = query(&s).unwrap();
+        let mut data = sample(&q);
+        let render = |s: &Session, data: &Value| {
+            receipt(&s.chat, &q, data, "10:21:11")
+                .unwrap()
+                .into_string()
+        };
+        let html = render(&s, &data);
+        assert!(
+            html.contains("3 omitted") && html.contains("&lt;img&gt;") && !html.contains("<img")
+        );
+        assert!(
+            !html.contains("sha256:") && !html.contains("href") && !html.contains("data-action")
+        );
+        assert!(
+            html.contains("Modified")
+                && html.contains("Deleted")
+                && html.contains("Untracked")
+                && html.contains("Conflict")
+        );
+        assert!(html.contains("reported diff: 1") && html.contains("Contents not compared"));
+        s.chat.snapshot.as_mut().unwrap().threads[0]
+            .messages
+            .push(Message {
+                role: "user".into(),
+                text: "next".to_string().into(),
+            });
+        assert!(!render(&s, &data).contains("reported diff"));
+        data["changes"]["files"][1]["index"] = json!("deleted");
+        assert!(
+            render(&s, &data).contains("Untracked"),
+            "staged deletion with untracked replacement"
+        );
+        data["changes"]["files"] = json!([]);
+        assert!(!render(&s, &data).contains("No changes"));
+        data["changes"]["omitted"] = json!(0);
+        assert!(render(&s, &data).contains("No changes listed"));
+    }
+
+    #[test]
+    fn reject_ambiguous_or_mismatched_status_instead_of_partial_rows() {
+        let s = desktop();
+        let q = query(&s).unwrap();
+        let invalid = |v: &Value| assert!(receipt(&s.chat, &q, v, "now").is_none());
+        for key in ["projectId", "revision", "workspaceStatusScope"] {
+            let mut data = sample(&q);
+            data[key] = json!("other");
+            invalid(&data);
+        }
+        let mut data = sample(&q);
+        for path in [
+            "../beta.rs",
+            "beta.rs",
+            "/etc/test",
+            "C:\\temp",
+            "a/./b",
+            "a//b",
+            "a\nb",
+            "a\u{202e}b",
+            &"β".repeat(121),
+        ] {
+            data["changes"]["files"][1]["path"] = json!(path);
+            invalid(&data);
+        }
+        for (a, b) in [
+            ("unchanged", "unchanged"),
+            ("untracked", "modified"),
+            ("added", "untracked"),
+            ("conflict", "added"),
+            ("bogus", "modified"),
+        ] {
+            let mut data = sample(&q);
+            data["changes"]["files"][0]["index"] = json!(a);
+            data["changes"]["files"][0]["worktree"] = json!(b);
+            invalid(&data);
+        }
+        let mut data = sample(&q);
+        data["changes"]["omitted"] = json!(65537);
+        invalid(&data);
+    }
+}

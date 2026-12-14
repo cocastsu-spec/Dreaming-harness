@@ -1,0 +1,369 @@
+use super::git::{rows, Git};
+use std::{
+    fs,
+    io::{ErrorKind, Read},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const LIMIT: usize = 8 * 1024 * 1024;
+
+fn plain(path: &Path) -> Option<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if m.file_attributes() & 0x400 != 0 {
+                    return None;
+                }
+            }
+            if m.is_file() || m.is_dir() {
+                Some(Some(m))
+            } else {
+                None
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+        _ => None,
+    }
+}
+
+fn file(path: &Path, cap: usize) -> Option<Option<Vec<u8>>> {
+    let Some(m) = plain(path)? else {
+        return Some(None);
+    };
+    if !m.is_file() || m.len() > cap as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(1 + cap as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() == m.len() as usize).then_some(Some(bytes))
+}
+
+fn dir(path: &Path) -> Option<()> {
+    (plain(path)??.is_dir() && path.canonicalize().ok()?.as_path() == path).then_some(())
+}
+
+// Refuse linked checkouts, alternate object stores and redirecting filesystem
+// entries. The provider may have changed the worktree since the last turn.
+fn objects(path: &Path, depth: usize, budget: &mut usize, deadline: Instant) -> Option<()> {
+    if depth > 2 {
+        return None;
+    }
+    dir(path)?;
+    for item in fs::read_dir(path).ok()? {
+        *budget = budget.checked_sub(1)?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let p = item.ok()?.path();
+        if plain(&p)??.is_dir() {
+            objects(&p, depth + 1, budget, deadline)?;
+        }
+    }
+    Some(())
+}
+
+fn oid(raw: &[u8]) -> Option<Vec<u8>> {
+    let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
+    (raw.len() == 40 && raw.iter().all(u8::is_ascii_hexdigit) && raw.iter().any(|b| *b != b'0'))
+        .then(|| raw.to_vec())
+}
+
+// Support ordinary SHA-1 files/packed-refs only. Never translate damaged
+// references to an unborn branch: that would silently change the comparison.
+fn reference(name: &str) -> Option<()> {
+    (name.len() <= 2048
+        && name.starts_with("refs/")
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.contains(['\\', ':', '~', '^', '?', '*', '[', ' '])
+        && !name.chars().any(char::is_control)
+        && name.split('/').all(|p| {
+            !p.is_empty() && !p.starts_with('.') && !p.ends_with('.') && !p.ends_with(".lock")
+        }))
+    .then_some(())
+}
+
+fn packed(root: &Path, target: Option<&str>) -> Option<Option<Vec<u8>>> {
+    let Some(data) = file(&root.join("packed-refs"), LIMIT)? else {
+        return Some(None);
+    };
+    let text = std::str::from_utf8(&data).ok()?.strip_suffix('\n')?;
+    let mut result = None;
+    let mut previous = None;
+    let mut can_peel = false;
+    for (i, line) in text.split('\n').enumerate() {
+        if i >= 65536 {
+            return None;
+        }
+        if let Some(features) = line.strip_prefix("# pack-refs with: ") {
+            if i != 0
+                || !features
+                    .split_ascii_whitespace()
+                    .all(|t| matches!(t, "peeled" | "fully-peeled" | "sorted"))
+            {
+                return None;
+            }
+            continue;
+        }
+        if let Some(hash) = line.strip_prefix('^') {
+            if !can_peel {
+                return None;
+            }
+            oid(hash.as_bytes())?;
+            can_peel = false;
+            continue;
+        }
+        let (hash, name) = line.split_once(' ')?;
+        let object = oid(hash.as_bytes())?;
+        reference(name)?;
+        // Git's canonical file is sorted; refuse duplicates, ambiguous and
+        // nonstandard files rather than make our own choice of winner.
+        if previous.is_some_and(|p| p >= name) {
+            return None;
+        }
+        previous = Some(name);
+        can_peel = true;
+        if Some(name) == target {
+            result = Some(object);
+        }
+    }
+    Some(result)
+}
+
+fn resolve(root: &Path) -> Option<Option<Vec<u8>>> {
+    let head = file(&root.join("HEAD"), 2048)??;
+    let Some(name) = head.strip_prefix(b"ref: ") else {
+        packed(root, None)?;
+        return Some(Some(oid(&head)?));
+    };
+    let name = std::str::from_utf8(name.strip_suffix(b"\n").unwrap_or(name)).ok()?;
+    reference(name)?;
+    if !name.starts_with("refs/heads/") {
+        return None;
+    }
+    let mut target = root.to_owned();
+    for part in name.split('/') {
+        target.push(part);
+        plain(&target)?;
+    }
+    if plain(&root.join(format!("{name}.lock")))?.is_some() {
+        return None;
+    }
+    let candidate = packed(root, Some(name))?;
+    match file(&target, 128)? {
+        Some(value) => Some(Some(oid(&value)?)),
+        None => Some(candidate),
+    }
+}
+
+#[derive(PartialEq)]
+struct Inputs {
+    head: Option<Vec<u8>>,
+    index: Option<Vec<u8>>,
+    exclude: Option<Vec<u8>>,
+    config: Vec<u8>,
+}
+
+fn snapshot(root: &Path) -> Option<Inputs> {
+    dir(root)?;
+    for path in ["objects", "objects/info", "info", "refs"] {
+        let p = root.join(path);
+        if plain(&p)?.is_some() {
+            dir(&p)?;
+        }
+    }
+    for path in [
+        "commondir",
+        "index.lock",
+        "HEAD.lock",
+        "packed-refs.lock",
+        "shallow",
+        "objects/info/alternates",
+        "objects/info/http-alternates",
+        "info/attributes",
+        "info/sparse-checkout",
+    ] {
+        if plain(&root.join(path))?.is_some() {
+            return None;
+        }
+    }
+    Some(Inputs {
+        head: resolve(root)?,
+        index: file(&root.join("index"), LIMIT)?,
+        exclude: file(&root.join("info/exclude"), 128 * 1024)?,
+        config: file(&root.join("config"), 128 * 1024)??,
+    })
+}
+
+fn paths(git: &Git, data: &[u8], index: bool) -> Option<()> {
+    for line in rows(data)? {
+        if Instant::now() >= git.deadline {
+            return None;
+        }
+        let record = if index {
+            let (&flag, rest) = line.split_first()?;
+            if flag != b'H' && flag != b'M' {
+                return None;
+            }
+            rest.strip_prefix(b" ")?
+        } else {
+            line
+        };
+        if !record.starts_with(b"100644 ") && !record.starts_with(b"100755 ") {
+            return None;
+        }
+        let raw = record.splitn(2, |b| *b == b'\t').nth(1)?;
+        if !index {
+            continue;
+        }
+        let path = std::str::from_utf8(raw).ok()?;
+        let mut current = git.project.to_owned();
+        for part in path.split('/') {
+            if part.is_empty()
+                || matches!(part, "." | ".." | ".git" | ".gitmodules")
+                || part.contains(['\\', ':'])
+            {
+                return None;
+            }
+            current.push(part);
+            if plain(&current)?.is_none() {
+                break;
+            }
+        }
+    }
+    Some(())
+}
+
+// The shared Scratch guard only removes an empty directory. Track the exact
+// files we create, including partially written ones. No recursive deletion,
+// wildcard matching, links, or cleanup of any other child-created object.
+struct Staging {
+    created: Vec<(std::path::PathBuf, bool)>,
+}
+
+impl Staging {
+    fn directory(&mut self, path: std::path::PathBuf) -> Option<()> {
+        dir(path.parent()?)?;
+        fs::create_dir(&path).ok()?;
+        self.created.push((path, true));
+        Some(())
+    }
+
+    fn write(&mut self, path: std::path::PathBuf, data: &[u8]) -> Option<()> {
+        use std::io::Write;
+        dir(path.parent()?)?;
+        let mut out = fs::File::create_new(&path).ok()?;
+        self.created.push((path, false));
+        out.write_all(data).ok()
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        for (path, directory) in self.created.drain(..).rev() {
+            if path.parent().and_then(dir).is_none() {
+                continue;
+            }
+            let Some(Some(item)) = plain(&path) else {
+                continue;
+            };
+            if directory && item.is_dir() {
+                let _ = fs::remove_dir(path);
+            } else if !directory && item.is_file() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+pub(super) fn read(project: &Path, program: &Path, scratch: &Path) -> Option<Vec<u8>> {
+    let git = Git {
+        project,
+        program,
+        scratch,
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    dir(project)?;
+    let root = project.join(".git");
+    let before = snapshot(&root)?;
+    if plain(&project.join(".gitmodules"))?.is_some() {
+        return None;
+    }
+    objects(&root.join("objects"), 0, &mut 65536, git.deadline)?;
+    let mut staged = Staging {
+        created: Vec::new(),
+    };
+    staged.directory(scratch.join("refs"))?;
+    staged.directory(scratch.join("info"))?;
+    staged.write(
+        scratch.join("HEAD"),
+        before
+            .head
+            .as_deref()
+            .unwrap_or(b"ref: refs/heads/unborn\n"),
+    )?;
+    if let Some(index) = &before.index {
+        staged.write(scratch.join("index"), index)?;
+    }
+    if let Some(exclude) = &before.exclude {
+        staged.write(scratch.join("info/exclude"), exclude)?;
+    }
+    staged.write(scratch.join("config"), git.policy()?.as_bytes())?;
+    if before.head.is_some() {
+        paths(
+            &git,
+            &git.read(&["ls-tree", "-rz", "HEAD", "--"], LIMIT)?,
+            false,
+        )?;
+    }
+    paths(
+        &git,
+        &git.read(&["ls-files", "--stage", "-v", "-z", "--"], LIMIT)?,
+        true,
+    )?;
+    let bytes = git.read(
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "--",
+        ],
+        LIMIT,
+    )?;
+    // Detect ref and index changes, not concurrent arbitrary content edits.
+    // This is an observation, not an atomic snapshot of a live worktree.
+    if before != snapshot(&root)? || Instant::now() >= git.deadline {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn cleanup_does_not_follow_replaced_directory() {
+    use std::os::unix::fs::symlink;
+    let p = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let root = p.path().join("info");
+    let mut staged = Staging { created: vec![] };
+    staged.directory(root.clone()).unwrap();
+    staged.write(root.join("exclude"), b"temporary").unwrap();
+    fs::rename(&root, p.path().join("moved")).unwrap();
+    fs::write(other.path().join("exclude"), b"untouched").unwrap();
+    symlink(other.path(), &root).unwrap();
+    drop(staged);
+    assert_eq!(
+        fs::read(other.path().join("exclude")).unwrap(),
+        b"untouched"
+    );
+    assert!(root.is_symlink());
+}

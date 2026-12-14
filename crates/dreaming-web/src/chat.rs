@@ -1,6 +1,7 @@
 //! Owner-only projections. A chat can resume only its own completed provider session.
 mod access;
 mod approval;
+pub(crate) mod changes;
 mod diff;
 mod local;
 mod outcomes;
@@ -26,6 +27,8 @@ pub struct Snapshot {
     pub(crate) local: bool,
     #[serde(default)]
     pub workspace_write_available: bool,
+    pub(crate) workspace_status_supported: Option<bool>,
+    pub(crate) workspace_status_scope: Option<String>,
     pub project_id: String,
     pub selected_thread_id: Option<String>,
     recent_direct_turn: Option<String>,
@@ -490,6 +493,9 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                           button.primary data-action="chat.allow" disabled[chat.pending] { "Approve once" } }
                 }
             }
+        }
+        @if chat.snapshot.as_ref().is_some_and(|s|s.local) {
+            div #git-check { (changes::button(chat,w)) }
         }
         @if chat.selected.is_none() || thread.is_some_and(|t|t.status=="completed") {
             form.composer.chat-composer data-action="chat.send" {

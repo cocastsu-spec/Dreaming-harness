@@ -16,6 +16,14 @@ With Microsoft Edge WebView2 Runtime installed, extract the **entire** trusted b
 
 The grant permits editing, creating and deleting project files and running local commands under the provider's workspace sandbox. It **does not isolate reads to the project**: files accessible to your account may be read and their contents may be sent to the provider. Use a dedicated, trusted workspace. Command network access and requests for higher sandbox privileges are denied. No write grant is supplied to browser preview, Claude, Cockpit, Supervisor or peer exchanges through this flow.
 
+## Check local changes without granting project edits
+
+1. Use **Ctrl+O** to open a trusted folder with its own ordinary Git checkout. Choose **Project → Allow local status…** and confirm the exact folder. This does not enable an agent, sign in to a provider, grant edits or start a scan.
+2. In direct chat, choose **Check Git changes** when the workspace is idle. Compare the staged and unstaged columns with the provider report. Git reads local data, but this view returns only selected relative names, status and the count withheld. It does not prove who made changes. Recheck after changes; it is not a live watcher.
+3. Choose **Project → Disable local status** to revoke only this access. Editing permission is separate. Switching folders, replacing the service or restarting clears both.
+
+The private built-in workspace and paired browsers cannot request this feature. Missing Git, unsupported layouts (including linked worktrees), racing changes or inspection limits can prevent a result. An unavailable result is **not** a clean checkout.
+
 ## Choose a native provider for one project
 
 Use **Providers → Choose Codex executable…** or **Choose Claude Code executable…**. Select a trusted installed CLI on a local drive, not a script, shortcut, file in the current project, or file inside Dreaming data. Inspect both the full program path and target project in the confirmation. This is a native menu only. The browser cannot select an executable and never receives the choice's path. Choosing a CLI does not run it, sign in, grant edit access or prove model availability.

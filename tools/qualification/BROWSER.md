@@ -121,8 +121,17 @@ that switch in a shared working directory.
    actor changes the calculation, registers and creates a tie regression,
    and runs that check again. The host reconciles status, receipts, actual
    source, untracked regression and untouched Git index.
-3. Dropping the host and reopening loses the grant. A fresh continuation
-   is refused; the history survives. Only then does the paired Chromium
+3. With the turn settled, the test host disables project edits, separately
+   allows local Git status and inspects the folder. The read grant does
+   not authorize coding: a continuation is still denied (422).
+   The same three names appear. A separate fixture step then stages a note,
+   edits it again, and adds a file with a sensitive name. The new status
+   must show the note as both added and modified, plus one withheld row.
+   Neither read may change the index or transcript. The report still lists
+   three paths; **the working tree is not evidence of who edited a file**.
+4. Dropping the host and reopening loses the grant. Both a stale status
+   request and a fresh continuation are refused; history and independent
+   changes survive. Only then does the paired Chromium
    review begin. Its video is a readback, not a recording of native actions.
    Keep `cases.json` and the film together. Do not count runner checks as
    extra user workflows or call this an autonomous coding success.

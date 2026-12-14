@@ -196,20 +196,27 @@ the thread and turn boundary of the T3-derived `CodexAdapterV2.ts`
 automatic approval of escalations. Protocol:
 [Codex app-server](https://github.com/openai/codex/blob/ef5c0178b76343c8727a907f4ea56066b95fc2a7/codex-rs/app-server/README.md).
 
-## Read-only command activity
+## Read-only command and file activity
 
 New Codex command observations project the command, recognized status,
 reported duration, exit code and text output. The working directory, when
 verifiable, is project-relative. The provider’s item and process IDs,
 auxiliary actions, environment and unrecognized fields are not part of these
-rows. Command and output **text** can themselves contain sensitive data.
+rows. File activity retains recognized status, project-relative display
+names, change kind, move destination and a bounded patch excerpt. Unknown
+or ambiguous rows are omitted and marked, including paths outside the
+project and symbolic links. A proposed file need not exist. No file is
+opened and these labels never select an action or grant access.
+
+Command, output and patch **text** can themselves contain sensitive data.
 This is not a text scrubber or a rewrite of existing history. A separate
 approval request must still show the scope to be decided before any action.
 
 `cargo test --locked -p dreaming-providers --test process_loopback` runs an
-isolated marker-only transport. `ui/tests/read_only_activity.py` uses that
-same fixture with the paired browser runbook, including approval, decline
-and reload. Neither executes the command displayed in the fixture.
+isolated marker-only transport. `ui/tests/read_only_activity.py` and
+`ui/tests/read_only_files.py` use that fixture with the paired browser
+runbook, including approval, decline and reload. Neither executes the
+displayed command or applies the patch.
 
 ## Local model discovery
 

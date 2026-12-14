@@ -1,0 +1,196 @@
+use super::*;
+#[cfg(target_os = "linux")]
+use std::{fs, process::Command};
+
+#[cfg(target_os = "linux")]
+fn git(root: &Path, args: &[&str]) {
+    let status = Command::new("/usr/bin/git")
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(root)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+#[cfg(target_os = "linux")]
+fn setup() -> (tempfile::TempDir, tempfile::TempDir) {
+    let p = tempfile::tempdir().unwrap();
+    let root = p.path();
+    git(root, &["init", "-q", "--template="]);
+    for f in ["README.md", "price.py", "old"] {
+        fs::write(root.join(f), "initial\n").unwrap();
+    }
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=QA",
+            "commit",
+            "-qm",
+            "seed",
+        ],
+    );
+    (p, tempfile::tempdir().unwrap())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn measured_staged_unstaged_and_untracked_without_writes() {
+    let (p, d) = setup();
+    let root = p.path();
+    assert_eq!(
+        inspect(root, d.path()).unwrap(),
+        json!({"files":[],"omitted":0})
+    );
+    fs::write(root.join("price.py"), "staged\n").unwrap();
+    git(root, &["add", "price.py"]);
+    fs::write(root.join("price.py"), "edited again\n").unwrap();
+    fs::remove_file(root.join("old")).unwrap();
+    fs::write(root.join("new β.json"), "private material").unwrap();
+    fs::write(root.join(".env"), "private material").unwrap();
+    let idx = root.join(".git/index");
+    let before = fs::read(&idx).unwrap();
+    let view = inspect(root, d.path()).unwrap();
+    assert_eq!(
+        view,
+        json!({"files":[
+        {"path":"old","index":"unchanged","worktree":"deleted"},
+        {"path":"price.py","index":"modified","worktree":"modified"},
+        {"path":"new β.json","index":"unchanged","worktree":"untracked"}
+    ],"omitted":1})
+    );
+    assert_eq!(before, fs::read(&idx).unwrap());
+    assert!(!root.join(".git/index.lock").exists());
+}
+
+#[test]
+fn suppress_unsafe_labels_coalesce_replacements_and_bound_the_view() {
+    let mut input =
+        b"D  one\0?? one\0?? bad\nname\0?? .env.production\0?? ../a\0?? /root\0?? a.pem\0".to_vec();
+    for i in 0..64 {
+        input.extend(format!("?? src/{i}.rs\0").as_bytes());
+    }
+    let view = report(&input).unwrap();
+    assert_eq!(view["files"].as_array().unwrap().len(), 64);
+    assert_eq!(
+        view["files"][0],
+        json!({"index":"deleted","worktree":"untracked","path":"one"})
+    );
+    assert_eq!(view["omitted"], 6);
+    for bad in [
+        b"?? name".as_slice(),
+        b"\0",
+        b" M a\0\0 M b\0",
+        b"?? a\0?? a\0",
+        b"R  old\0new\0",
+    ] {
+        assert!(report(bad).is_none());
+    }
+    assert_eq!(
+        report(b"UU demo\0").unwrap()["files"][0]["index"],
+        "conflict"
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn cannot_run_project_callback_or_follow_external_metadata() {
+    use std::os::unix::fs::symlink;
+    let (p, d) = setup();
+    let root = p.path();
+    let config = root.join(".git/config");
+    let original = fs::read_to_string(&config).unwrap();
+    let attrs = root.join(".gitattributes");
+    fs::write(&attrs, "*.py filter=sentinel\n").unwrap();
+    fs::write(root.join("price.py"), "changed\n").unwrap();
+    let flag = root.join("should-not-run");
+    for extra in [
+        "[filter \"sentinel\"]\n clean = touch should-not-run\n",
+        "[core]\n fsmonitor = touch should-not-run\n",
+        "[include]\n path = ../ignored\n",
+        "[extensions]\n partialClone = origin\n",
+    ] {
+        fs::write(&config, format!("{original}\n{extra}")).unwrap();
+        assert!(inspect(root, d.path()).is_err());
+        assert!(!flag.exists());
+    }
+    fs::write(&config, &original).unwrap();
+    let alt = root.join(".git/objects/info/alternates");
+    fs::create_dir_all(alt.parent().unwrap()).unwrap();
+    fs::write(&alt, b"").unwrap();
+    assert!(inspect(root, d.path()).is_err());
+    fs::remove_file(alt).unwrap();
+    fs::remove_file(root.join("price.py")).unwrap();
+    symlink(d.path(), root.join("price.py")).unwrap();
+    assert!(inspect(root, d.path()).is_err());
+    assert!(fs::read_dir(d.path()).unwrap().next().is_none());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn ordinary_unborn_and_ignored_are_not_partial_checks() {
+    let p = tempfile::tempdir().unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let root = p.path();
+    assert!(inspect(root, d.path()).is_err());
+    git(root, &["init", "-q", "--template="]);
+    fs::write(root.join(".gitignore"), "ignore.txt\n").unwrap();
+    fs::write(root.join("ignore.txt"), "skip\n").unwrap();
+    let result = inspect(root, d.path()).unwrap();
+    assert_eq!(result["files"].as_array().unwrap().len(), 1);
+    assert_eq!(result["files"][0]["path"], ".gitignore");
+    assert!(!root.join(".git/index").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn metadata_gone_on_success_and_failure() {
+    let (p, _) = setup();
+    let scratch = tempfile::tempdir().unwrap();
+    let read = || {
+        let result = repository::read(p.path(), Path::new("/usr/bin/git"), scratch.path());
+        assert!(
+            fs::read_dir(scratch.path()).unwrap().next().is_none(),
+            "retained observation metadata"
+        );
+        result
+    };
+    assert!(read().is_some());
+    fs::write(p.path().join(".git/config"), "[include]\npath = nowhere\n").unwrap();
+    assert!(read().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn valid_packed_refs_are_supported_and_damaged_ones_never_report_clean() {
+    let (p, d) = setup();
+    let root = p.path();
+    git(root, &["pack-refs", "--all", "--prune"]);
+    let file = root.join(".git/packed-refs");
+    let ok = fs::read_to_string(&file).unwrap();
+    let entry = ok.lines().find(|line| !line.starts_with('#')).unwrap();
+    let (hash, name) = entry.split_once(' ').unwrap();
+    assert_eq!(
+        inspect(root, d.path()).unwrap(),
+        json!({"files":[],"omitted":0})
+    );
+    for bad in [
+        format!("damaged {name}\n"),
+        format!("{ok}{entry}\n"),
+        format!("{} {name}\n", "0".repeat(40)),
+        format!("{hash} refs/heads/bad..branch\n"),
+        format!("{entry}\n^malformed\n"),
+        format!("{entry}\n{hash} refs/heads/cut-off"),
+    ] {
+        fs::write(&file, bad).unwrap();
+        assert!(
+            inspect(root, d.path()).is_err(),
+            "damaged refs must not be shown as a fresh worktree"
+        );
+    }
+}

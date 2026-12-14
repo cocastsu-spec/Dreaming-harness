@@ -1,6 +1,8 @@
 //! A single-origin browser and desktop host. Local, non-default, no tunnel.
 mod assets;
 #[cfg(feature = "desktop")]
+mod changes;
+#[cfg(feature = "desktop")]
 pub mod embedded;
 mod events;
 mod native;
@@ -306,6 +308,10 @@ fn router(host: Host, browser: bool) -> Router {
             .route("/api/v1/events", get(events::events))
             .merge(service::router::routes())
             .merge(supervisor::routes());
+    }
+    #[cfg(feature = "desktop")]
+    if !browser {
+        app = app.route("/api/v1/chat/changes", post(native::project_changes::read));
     }
     app.merge(native::routes())
         .route("/api/v1/workspace", get(read))

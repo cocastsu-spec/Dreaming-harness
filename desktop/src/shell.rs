@@ -146,6 +146,50 @@ impl Controller {
     }
 }
 
+fn status_menu(window: &tauri::Window, controller: &Controller, enable: bool) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    if window.label() != WINDOW {
+        return;
+    }
+    let Some(target) = controller.status_target() else {
+        // SAFETY: live native window, static UTF-16 labels.
+        unsafe {
+            MessageBoxW(Some(hwnd),w!("Choose a trusted project folder with Ctrl+O first. The private local workspace cannot share Git status."),w!("Dreaming"),MB_ICONERROR|MB_OK);
+        }
+        return;
+    };
+    if enable {
+        let prompt=HSTRING::from(format!("Allow local Git status for this folder?\n\n{}\n\nWhen you check changes, Git reads local files to compare them. Dreaming shows relative names and status in this desktop window. No file contents or changes are sent to an agent by this check.\n\nThis does not grant or revoke project edits. Access ends on project change or restart.",target.project().display()));
+        // SAFETY: both labels live through the synchronous owner dialog.
+        if unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                &prompt,
+                w!("Allow local status?"),
+                MB_ICONWARNING | MB_OKCANCEL | MB_DEFBUTTON2,
+            )
+        } != IDOK
+        {
+            return;
+        }
+    }
+    if window
+        .get_webview_window(WINDOW)
+        .and_then(|view| view.hwnd().ok())
+        != Some(hwnd)
+    {
+        return;
+    }
+    if !controller.allow_status(target, enable) {
+        // SAFETY: reconfirmed native parent, static UTF-16 labels.
+        unsafe {
+            MessageBoxW(Some(hwnd),w!("Status access could not be changed. Check the selected folder and retry when idle."),w!("Dreaming"),MB_ICONERROR|MB_OK);
+        }
+    }
+}
+
 fn install_skill(window: &tauri::Window, controller: &Controller) {
     let Ok(hwnd) = window.hwnd() else { return };
     if window.label() != WINDOW {
@@ -315,6 +359,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 true,
                 None::<&str>,
             )?;
+            let status = MenuItem::with_id(
+                app,
+                "allow-status",
+                "Allow local status…",
+                true,
+                None::<&str>,
+            )?;
+            let off = MenuItem::with_id(
+                app,
+                "disable-status",
+                "Disable local status",
+                true,
+                None::<&str>,
+            )?;
             let install = MenuItem::with_id(
                 app,
                 "install-skill",
@@ -326,7 +384,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 app,
                 "&Project",
                 true,
-                &[&choose, &home, &install, &allow, &disable],
+                &[&choose, &home, &install, &status, &off, &allow, &disable],
             )?;
             let codex = MenuItem::with_id(
                 app,
@@ -372,6 +430,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .title("Dreaming")
             .menu(menu)
             .on_menu_event(move |window, event| {
+                if matches!(event.id().as_ref(), "allow-status" | "disable-status") {
+                    status_menu(window, &controller, event.id().as_ref() == "allow-status");
+                    return;
+                }
                 if event.id().as_ref() == "install-skill" {
                     install_skill(window, &controller);
                     return;

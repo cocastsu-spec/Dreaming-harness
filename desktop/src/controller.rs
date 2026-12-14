@@ -76,6 +76,18 @@ impl Controller {
         })
     }
 
+    pub fn status_target(&self) -> Option<Scope> {
+        self.owner.try_read().ok()?.as_ref()?.status_target()
+    }
+
+    pub fn allow_status(&self, target: Scope, enabled: bool) -> bool {
+        self.owner.try_read().is_ok_and(|owner| {
+            owner
+                .as_ref()
+                .is_some_and(|desktop| desktop.allow_status(target, enabled))
+        })
+    }
+
     pub fn provider_scope(&self) -> Option<Scope> {
         self.owner.try_read().ok()?.as_ref()?.provider_scope()
     }
@@ -249,15 +261,65 @@ mod tests {
         assert_eq!(fs::read_dir(trap).unwrap().count(), 0);
     }
 
-    async fn can_edit(app: &Controller) -> bool {
+    async fn chat_view(app: &Controller) -> Value {
         let req = Request::get("dreaming://localhost/api/v1/chat")
             .header("x-dreaming-view", "workspace")
             .body(vec![])
             .unwrap();
         let res = app.dispatch(WINDOW, req).await;
         assert_eq!(res.status(), 200);
-        let v: Value = serde_json::from_slice(res.body()).unwrap();
-        v["workspaceWriteAvailable"].as_bool().unwrap()
+        serde_json::from_slice(res.body()).unwrap()
+    }
+
+    async fn can_edit(app: &Controller) -> bool {
+        chat_view(app).await["workspaceWriteAvailable"]
+            .as_bool()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn status_is_consent_for_one_open_project_not_for_coding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Desktop");
+        let a = tmp.path().join("Project α");
+        let b = tmp.path().join("Project β");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let app = Controller::new(root.clone());
+        assert_eq!(app.dispatch(WINDOW, page()).await.status(), 200);
+        assert!(app.status_target().is_none());
+        assert_eq!(chat_view(&app).await["workspaceStatusSupported"], false);
+        assert!(!app.allow_status(app.provider_scope().unwrap(), true));
+
+        assert!(app.select(Some(a.clone())));
+        let stale = app.status_target().unwrap();
+        assert!(app.select(Some(b)));
+        assert!(app.select(Some(a)));
+        assert!(!app.allow_status(stale, true));
+        let target = app.edit_target().unwrap();
+        assert!(app.allow_edits(&target, true));
+        let current = chat_view(&app).await;
+        assert_eq!(current["workspaceStatusSupported"], true);
+        assert!(current.get("workspaceStatusScope").is_none());
+
+        assert!(app.allow_edits(&target, false));
+        assert!(app.allow_status(app.status_target().unwrap(), true));
+        let status = chat_view(&app).await;
+        assert!(status["workspaceStatusScope"].is_string());
+        assert_eq!(status["workspaceWriteAvailable"], false);
+        assert!(app.allow_edits(&target, true));
+        assert!(app.allow_status(app.status_target().unwrap(), false));
+        assert!(chat_view(&app).await.get("workspaceStatusScope").is_none());
+        assert!(can_edit(&app).await);
+        assert!(app.allow_status(app.status_target().unwrap(), true));
+        drop(app);
+
+        let app = Controller::new(root);
+        assert_eq!(app.dispatch(WINDOW, page()).await.status(), 200);
+        let restored = chat_view(&app).await;
+        assert_eq!(restored["workspaceStatusSupported"], true);
+        assert!(restored.get("workspaceStatusScope").is_none());
+        assert_eq!(restored["workspaceWriteAvailable"], false);
     }
 
     #[tokio::test]
