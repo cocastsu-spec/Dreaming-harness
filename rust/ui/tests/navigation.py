@@ -54,6 +54,18 @@ def exercise(p, out):
     expect(p.locator("#mission-search")).to_have_accessible_name("Missions")
     p.keyboard.press("Escape")
     expect(quick).to_be_focused()
+    # A menu opened on a desktop can lose its launcher when the WebView
+    # changes width. Escape must leave a keyboard route back to search.
+    wide = p.viewport_size
+    for launcher in (quick, nav.locator(".find")):
+        launcher.click()
+        expect(search).to_be_focused()
+        p.set_viewport_size({"width": 320, "height": 568})
+        expect(launcher).not_to_be_visible()
+        p.keyboard.press("Escape")
+        expect(p.locator("#toggle-nav")).to_be_focused(timeout=1000)
+        p.set_viewport_size(wide)
+        toggle.click()
     p.locator('header [data-action="new"]').click()
     expect(target).to_be_focused()
     toggle.click()
@@ -171,7 +183,8 @@ if __name__ == "__main__":
                           checks=["empty search and return focus", "keyboard fold", "long rail",
                                   "status and Unicode search", "NFC/NFD exact ID and tone marks", "no match", "last to first",
                                   "one-line Esc", "narrow drawer reveals previous selection",
-                                  "collapsed quick actions and return focus", "mobile stopped to new",
+                                  "collapsed quick actions and return focus", "resize search restores keyboard access",
+                                  "mobile stopped to new",
                                   "mobile profile shortcut preserves draft"])
             (args.out / "cases.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         finally:

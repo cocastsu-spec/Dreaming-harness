@@ -553,6 +553,9 @@ dialog input {
     min-width: 44px;
     min-height: 44px;
   }
+  header button:focus-visible {
+    outline-offset: -2px;
+  }
   header [data-action="supervisor"] {
     margin: 0;
     background: none;
