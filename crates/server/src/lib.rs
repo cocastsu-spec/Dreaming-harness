@@ -2,6 +2,7 @@
 mod assets;
 mod events;
 mod native;
+mod orchestration;
 pub mod service;
 mod supervisor;
 
@@ -262,6 +263,7 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
             issued: Instant::now(),
         })),
     };
+    service::worker::attach(&host.service, native::observer(&host))?;
     let app = Router::new()
         .route("/api/v1/pair", post(pair))
         .route("/api/v1/workspace", get(read))
@@ -271,6 +273,7 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
         .route("/api/v1/profile-options", post(service::options::list))
         .route("/api/v1/worktrees", post(service::options::create))
         .merge(native::routes())
+        .merge(supervisor::routes())
         .fallback(asset)
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn_with_state(host.clone(), guard))

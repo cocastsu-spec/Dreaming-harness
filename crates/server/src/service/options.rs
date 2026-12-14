@@ -46,6 +46,9 @@ impl Service {
     }
 
     fn runtime(&self, provider: Provider, label: &str) -> Value {
+        if provider == Provider::Codex && self.runtime.available(provider) {
+            return json!({"id":provider,"label":label,"status":"cli_configured","available":true});
+        }
         let status = match self.clients.readiness(provider) {
             Readiness::NotDetected => "not_detected",
             Readiness::NotApproved => "not_approved",

@@ -12,6 +12,7 @@ use std::path::Path;
 pub(crate) mod options;
 mod preflight;
 mod router;
+pub(crate) mod worker;
 pub use preflight::{DiagnosticBinding, DiagnosticCheckout};
 
 const OWNER: &str = "local-owner";
@@ -25,6 +26,8 @@ struct Project {
     #[serde(default)]
     checks: preflight::Checks,
     missions: Vec<Mission>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    executions: std::collections::BTreeMap<String, worker::Execution>,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +51,8 @@ pub struct Service {
     revisions: tokio::sync::watch::Sender<u64>,
     pub(crate) store: Store,
     clients: dreaming_providers::NativeClients,
+    runtime: dreaming_providers::process::NativeRuntime,
+    scheduler: worker::Scheduler,
     probe: Option<DiagnosticBinding>,
     router: Option<dreaming_cockpit::RouterReader>,
     pub(crate) id: String,
@@ -119,6 +124,8 @@ impl Service {
             id,
             path,
             clients: dreaming_providers::NativeClients::default(),
+            runtime: dreaming_providers::process::NativeRuntime::from_env(),
+            scheduler: worker::Scheduler::default(),
             probe: None,
             router: None,
         };
@@ -138,7 +145,19 @@ impl Service {
             .rows()
             .into_iter()
             .map(|p| {
-                let status = snapshot.state.profiles.eligibility(&p.id, p.version);
+                let mut status = snapshot.state.profiles.eligibility(&p.id, p.version);
+                if status.reason == "native_unbound"
+                    && self.runtime.available(dreaming_providers::Provider::Codex)
+                {
+                    let check = crate::orchestration::eligible(
+                        &snapshot.state.profiles,
+                        &p.id,
+                        p.version,
+                        &self.runtime,
+                    );
+                    status.can_start = check.is_ok();
+                    status.reason = check.err().unwrap_or("native_ready").into();
+                }
                 ProfileRow {
                     preflight: snapshot.state.checks.row(&p.id, p.version),
                     eligibility: Some(Eligibility {
@@ -192,7 +211,7 @@ impl Service {
                     })
                     .collect::<Result<_, Error>>()?;
                 Ok(MissionRow {
-                    execution: None,
+                    execution: self.execution_row(&snapshot.state, mission)?,
                     supervisor: Some(supervisor(Some(mission))?),
                     id: mission.id().to_owned(),
                     objective: mission.objective().to_owned(),
@@ -246,7 +265,13 @@ impl Service {
             .into_iter()
             .map(str::to_string)
             .collect(),
-            notice: Some(self.clients.planning_notice()),
+            notice: Some(
+                if self.runtime.available(dreaming_providers::Provider::Codex) {
+                    "Codex CLI configured. Native missions use explicit tracked file grants. Local planning never launches a provider.".to_owned()
+                } else {
+                    self.clients.planning_notice()
+                },
+            ),
             router: Some(serde_json::to_value(self.router_view())?),
             supervisor: Some(supervisor(None)?),
         })
@@ -278,6 +303,8 @@ impl Service {
         // observation happens before the SQLite write lock; ordinary commands
         // (especially Stop) and the default unbound host never run Git here.
         let inspected = self.inspect_checkout(&cmd)?;
+        let mut interrupt = None;
+        let mut wake = false;
         let committed = self.store.mutate(
             OWNER,
             &cmd.request_id,
@@ -312,6 +339,10 @@ impl Service {
                         mission
                             .apply_as(Principal::Reconciler, mission.revision(), ack)
                             .map_err(decision)?;
+                    } else if snap.state.executions.contains_key(mission.id()) {
+                        // The only in-flight native handoff owns the cancellation
+                        // flag. An abandoned one must stay quarantined.
+                        interrupt = Some(mission.id().to_owned());
                     } else {
                         for item in interrupts {
                             tx.enqueue(
@@ -368,16 +399,44 @@ impl Service {
                     "start" => {
                         let body: Start = serde_json::from_value(cmd.payload.clone())
                             .map_err(|_| Error::Rejected("invalid objective or profile"))?;
-                        let manifest = snap
-                            .state
-                            .profiles
-                            .pin(&body.profile_id, body.profile_version)
-                            .map_err(decision)?;
                         let id = sha256(&serde_json::to_vec(&(&cmd.project_id, &cmd.request_id))?);
                         let lead = format!("lead:{id}");
+                        let profiles = &snap.state.profiles;
+                        let native = profiles
+                            .detail(&body.profile_id, body.profile_version)
+                            .map_err(decision)?
+                            .runtime
+                            != "planning";
                         let mut mission =
-                            Mission::new(id, body.objective, lead, 1).map_err(decision)?;
+                            Mission::new(id, body.objective, lead, if native { 2 } else { 1 })
+                                .map_err(decision)?;
                         tx.begin(mission.id())?;
+                        if native {
+                            crate::orchestration::eligible(
+                                profiles,
+                                &body.profile_id,
+                                body.profile_version,
+                                &self.runtime,
+                            )
+                            .map_err(Error::Rejected)?;
+                            let plan = crate::orchestration::start(
+                                &mut mission,
+                                profiles,
+                                &body.profile_id,
+                                body.profile_version,
+                                Path::new(&self.path),
+                                &self.data,
+                            )
+                            .map_err(Error::Rejected)?;
+                            let execution = worker::Execution::begin(tx, &mission, plan)?;
+                            snap.state.executions.insert(mission.id().into(), execution);
+                            snap.state.missions.push(mission);
+                            wake = true;
+                            return Ok(());
+                        }
+                        let manifest = profiles
+                            .pin(&body.profile_id, body.profile_version)
+                            .map_err(decision)?;
                         let plan = mission
                             .apply_as(Principal::Operator, 0, Action::Start { manifest })
                             .map_err(decision)?;
@@ -415,6 +474,7 @@ impl Service {
                         // Unrelated chats keep their own generation and identity.
                         let state = &mut snap.state;
                         state.checks.retain_current(&state.profiles);
+                        interrupt = self.scheduler.revoked(state);
                         state
                             .advisor
                             .narrow(OWNER, &self.id, &state.profiles, None)?;
@@ -435,6 +495,12 @@ impl Service {
         // Signal from the durable commit receipt, not from the request.
         // Duplicates and rolled-back commands must not wake other clients.
         if let dreaming_store::Replay::New(revision) = committed {
+            if let Some(id) = interrupt {
+                self.scheduler.interrupt(&id);
+            }
+            if wake {
+                self.scheduler.wake();
+            }
             self.revisions.send_replace(revision);
         }
         self.view()

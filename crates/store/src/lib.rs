@@ -315,6 +315,26 @@ impl Store {
         Ok(Replay::New(next))
     }
 
+    /// A scheduler hint only. Stale reads cannot bypass dispatch's claim CAS.
+    /// FIFO across streams prevents a busy mission from starving another.
+    pub fn next_queued(&self, kind: &str) -> Result<Option<(String, String)>> {
+        if kind == PLANNING_PENDING {
+            return Ok(None);
+        }
+        Ok(self
+            .db
+            .query_row(
+                "SELECT e.id,e.stream FROM effects e JOIN streams s ON s.id=e.stream
+             WHERE e.kind=?1 AND e.state='queued' AND e.generation=s.generation
+             AND NOT EXISTS (SELECT 1 FROM effects other WHERE other.stream=e.stream
+                              AND other.state IN ('claimed','uncertain'))
+             ORDER BY e.rowid LIMIT 1",
+                [kind],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     /// Keep the owner lock from inspection through the actual nonblocking
     /// handoff; returning a clonable launch token would reopen the Stop race.
     /// A handoff failure remains claimed for explicit reconciliation.
