@@ -1,3 +1,0 @@
-Dreaming-SLP is an unofficial project derived from the MIT-licensed T3 Code source code.
-Dreaming-SLP is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.
-The upstream copyright and license are in LICENSE-T3-Code.txt.

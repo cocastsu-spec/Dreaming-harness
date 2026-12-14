@@ -1,101 +1,88 @@
-<p align="center">
-  <img src="./.github/readme/dreaming-harness.png" width="100%" alt="Dreaming Harness — vầng trăng lưỡi liềm kéo con thuyền giấy qua biển mây" />
-</p>
+# Dreaming Harness
 
-<p align="center"><strong>Một không gian làm việc cho cả nhóm AI lập trình.</strong><br/>
-<em>Một giấc mơ tưởng như bất khả thi, được giữ lại bằng vài sợi dây thật nhẹ.</em></p>
+[English](README.md) · [Windows](#windows) · [Linux](#linux) · [Kết nối](#connect) · [Ứng dụng desktop tùy chọn](desktop/README.md)
 
-<p align="center">
-  <a href="./README.md">English</a> · <strong>Tiếng Việt</strong>
-</p>
-<p align="center">
-  <a href="#bắt-đầu">Bắt đầu</a> ·
-  <a href="#một-mission-cụ-thể">Cách hoạt động</a> ·
-  <a href="#nền-tảng-mã-nguồn-mở">Tích hợp</a> ·
-  <a href="#đọc-mã-nguồn">Đọc mã nguồn</a>
-</p>
+Dreaming dùng máy chủ Rust và giao diện Rust/WebAssembly để lập kế hoạch cho dự án Git trên máy bạn. Bạn có thể chọn hồ sơ Lead, tạo nhiệm vụ, xem trạng thái và dừng nhiệm vụ. Máy chủ độc lập này **chưa chạy mô hình AI thật**. Chọn mô hình, runtime hay worktree không đồng nghĩa với cấp quyền thực thi.
 
-**Dreaming Harness** giúp bạn chia một tính năng cho nhiều AI lập trình, biết việc nào đang chờ việc nào và kiểm tra đúng commit mà từng AI nộp. Khi cần sửa, bạn có thể gửi nhận xét về đúng AI đã viết đoạn mã đó.
+Đây là dự án không chính thức phát triển từ mã nguồn T3 Code. Dự án không trực thuộc, không được bảo trợ và không do T3 Tools, Inc. bảo trì.
 
-Mình muốn gập máy vào buổi tối, sáng hôm sau mở lại và biết ngay ba điều. *Đã thay đổi những gì? Việc nào còn vướng? Chuyện gì cần mình quyết định?* Giấc mơ là một mình vẫn có thể làm ra phần mềm đầy tham vọng mà không phải dành cả ngày chuyển lời giữa các cửa sổ chat.
+## Lấy mã nguồn
 
-> [!NOTE]
-> **Bản thử nghiệm · D1.** Dreaming là dự án độc lập phát triển từ [T3 Code](https://github.com/pingdotgg/t3code). Đây là bản fork không chính thức. T3 Tools không tham gia phát triển, bảo trợ hay duy trì dự án. Quy trình đầy đủ vẫn đang được thử nghiệm với từng công cụ AI.
-
-## Bắt đầu
-
-Cài Git, Node.js `26.13.1` và pnpm `12.14.0`. Dự án quy định hai phiên bản này trong [package.json](./package.json).
+Cài [Git](https://git-scm.com/downloads/) và [Rust stable qua rustup](https://rustup.rs/). Quá trình biên dịch không cần trình quản lý gói JavaScript. Mở terminal tại thư mục riêng của bạn. Các lệnh bên dưới dùng thư mục đầu ra mặc định của Cargo và biên dịch cả máy chủ lẫn giao diện từ cùng một phiên bản. Nếu có lỗi, dừng tại bước đó.
 
 ```sh
-git clone https://github.com/cocastsu-spec/Dreaming-harness.git
+git clone --depth 1 --branch main https://github.com/cocastsu-spec/Dreaming-harness.git
 cd Dreaming-harness
-pnpm install
-pnpm dev:desktop
 ```
 
-Để chạy giao diện web cùng máy chủ, dùng `pnpm dev` thay cho lệnh cuối. Muốn giao việc cho AI, hãy cấu hình công cụ bạn chọn trên máy chạy server. Nên bắt đầu với một dự án Git dùng để thử nghiệm.
+## Windows
 
-**Hướng dẫn kết nối** · [Codex](./docs/user/providers-codex.md) · [Pi](./docs/user/providers-pi.md) · [ACP](./docs/user/providers-acp.md)
+Mở **Developer PowerShell** với [MSVC C++ Build Tools](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup), Windows SDK và Rust stable bản MSVC. Chạy trên trình duyệt **không cần WSL** và không phải biên dịch Tauri. Đây là hướng dẫn biên dịch từ mã nguồn, chưa phải kết quả kiểm thử trên Windows hay WebView2.
 
-## Một Mission cụ thể
-
-Một **Mission** gồm mục tiêu, các công việc cần làm và tiêu chí để quyết định khi nào có thể nhận kết quả. Giả sử bạn muốn thêm tính năng nhập danh bạ từ tệp CSV với một yêu cầu.
-
-> Giữ lại mọi liên hệ, kể cả khi ô số điện thoại để trống.
-
-```mermaid
-flowchart LR
-    M["Nhập danh bạ"] --> A["Đọc CSV"]
-    M --> B["Làm màn hình xem trước"]
-    A --> C["Kiểm tra hai phần cùng nhau"]
-    B --> C
-    C --> D{"Còn đủ liên hệ?"}
-    D -->|Không| E["Gửi lỗi về tác giả"]
-    E --> A
-    D -->|Có| F["Lead duyệt bản sửa"]
+```powershell
+$ErrorActionPreference = 'Stop'
+rustup target add wasm32-unknown-unknown
+if ($LASTEXITCODE) { throw 'rustup failed' }
+cargo install --locked --version '=0.2.130' wasm-bindgen-cli
+if ($LASTEXITCODE) { throw 'wasm-bindgen-cli install failed' }
+cargo build --locked --release --manifest-path .\Cargo.toml -p dreaming-server
+if ($LASTEXITCODE) { throw 'Server build failed' }
+cargo build --locked --release --manifest-path .\Cargo.toml -p dreaming-web --target wasm32-unknown-unknown
+if ($LASTEXITCODE) { throw 'UI build failed' }
+wasm-bindgen .\target\wasm32-unknown-unknown\release\dreaming_web.wasm --target web --no-typescript --remove-name-section --out-dir .\ui\dist
+if ($LASTEXITCODE) { throw 'WASM binding failed' }
+Copy-Item .\ui\index.html,.\ui\boot.js -Destination .\ui\dist\
+$Styles = 'app','navigation','conversations','settings' | ForEach-Object {
+  Get-Content -LiteralPath ".\ui\$_.css" -Raw -Encoding UTF8
+}
+[IO.File]::WriteAllText((Join-Path (Resolve-Path .\ui\dist).Path 'app.css'), ($Styles -join ''), [Text.UTF8Encoding]::new($false))
 ```
 
-| Vai trò | Công việc |
-| --- | --- |
-| **Lead** | Giao phần đọc CSV và màn hình xem trước cho hai Engineer. Bước tích hợp chờ cả hai phần được duyệt. |
-| **Engineer** | Làm việc trong một Git worktree riêng rồi nộp commit để kiểm tra. |
-| **Reviewer** | Thử đúng commit đã nộp với một dòng CSV thiếu số điện thoại. Một liên hệ biến mất. Reviewer ghi lại cách tái hiện lỗi và yêu cầu sửa. |
-| **Lead** | Chuyển yêu cầu về đúng Engineer ban đầu. Khi Reviewer đã kiểm tra lại, Lead quyết định có nhận commit mới hay không. |
+Chạy máy chủ với một dự án mẫu mới trong chính cửa sổ đó, rồi [kết nối](#connect).
 
-**Bạn có thể chọn tiếp tục luồng AI cũ.** Nếu công cụ AI hỗ trợ mở lại phiên và Dreaming xác minh được phiên đó, Lead có thể yêu cầu AI sửa ngay trong luồng cũ. Lượt chạy này có thể tiêu tốn hạn mức. Nếu chỉ ghi nhận yêu cầu sửa, hệ thống sẽ không gọi AI.
+```powershell
+$Demo = Join-Path $env:LOCALAPPDATA ("Dreaming-demo-" + [guid]::NewGuid())
+$Project = Join-Path $Demo 'Sample project'
+New-Item -ItemType Directory -Path $Project -Force | Out-Null
+git init -q "$Project"
+if ($LASTEXITCODE) { throw 'Git init failed' }
+git -C "$Project" -c user.name="Local test" -c user.email="test@example.invalid" commit -q --allow-empty -m "Start demo"
+if ($LASTEXITCODE) { throw 'Demo commit failed' }
+& .\target\release\dreaming-server.exe (Join-Path $Demo 'Private') "$Project" (Resolve-Path .\ui\dist).Path
+```
 
-## Nền tảng mã nguồn mở
+## Linux
 
-Dreaming bổ sung cách lập kế hoạch Mission, xác định thứ tự công việc, phân công và duyệt từng commit. Những phần còn lại dựa trên nhiều dự án của cộng đồng.
+Cần trình biên dịch và trình liên kết C để dựng SQLite đi kèm. Chạy từ thư mục gốc của kho mã:
 
-| Dự án | Vai trò trong Dreaming |
-| --- | --- |
-| [T3 Code](https://github.com/pingdotgg/t3code) | Cung cấp không gian làm việc, lịch sử hội thoại và hệ thống chạy các AI lập trình. |
-| [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) | Ứng dụng tùy chọn, cài riêng trên Windows. [Cầu nối desktop](./apps/desktop/src/cockpit.ts) hiển thị tài khoản Codex, hạn mức đã lưu và cho phép mở Cockpit để quản lý tài khoản. |
-| [OpenAI Codex](https://github.com/openai/codex) và [Pi](https://pi.dev) | Hai công cụ AI lập trình được kết nối qua [Codex app-server](./packages/effect-codex-app-server) và [bộ kết nối Pi](./packages/provider-pi). |
-| [Agent Client Protocol](https://agentclientprotocol.com/) | Giao thức chung để kết nối [các công cụ AI tương thích khác](./packages/provider-acp). |
-| [Git worktree](https://git-scm.com/docs/git-worktree) | Cho phép nhiều AI sửa cùng một dự án song song trong các thư mục riêng. |
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install --locked --version '=0.2.130' wasm-bindgen-cli
+cargo build --locked --release --manifest-path Cargo.toml -p dreaming-server
+sh ui/build.sh
+```
 
-Tài khoản hiện trong Cockpit **không tự động đăng nhập** vào Workspace. Bạn vẫn cần đăng nhập riêng với công cụ AI. Số liệu hạn mức đã lưu có thể chậm hơn mức sử dụng thực tế.
+Khởi động máy chủ với một dự án mẫu mới:
 
-Ứng dụng desktop dùng [Electron](https://www.electronjs.org/). Giao diện dùng [React](https://react.dev/) và [TanStack Router](https://tanstack.com/router). Máy chủ dùng [Effect](https://effect.website/) và [SQLite](https://sqlite.org/).
+```sh
+demo="$(mktemp -d "$HOME/.dreaming-demo.XXXXXXXX")" &&
+git init -q "$demo/Sample project" &&
+git -C "$demo/Sample project" -c user.name="Local test" -c user.email="test@example.invalid" commit -q --allow-empty -m "Start demo" &&
+./target/release/dreaming-server "$demo/Private" "$demo/Sample project" "$PWD/ui/dist"
+```
 
-## Đọc mã nguồn
+## Connect
 
-| Bắt đầu từ | Nội dung |
-| --- | --- |
-| [Giao diện Workspace](./apps/web/src/components/workspace) | Lập kế hoạch, xem trạng thái công việc và duyệt bản nộp |
-| [Quy tắc Mission](./apps/server/src/slp/domain/missions) | Quan hệ phụ thuộc, bằng chứng và tiêu chí nghiệm thu |
-| [Tích hợp phía máy chủ](./apps/server/src/slp/integrations) | Giao việc cho AI, quyền dùng tài khoản và quản lý worktree |
-| [Kiểu dữ liệu dùng chung](./packages/contracts/src/slp.ts) | Lệnh và dữ liệu trao đổi giữa giao diện với máy chủ |
-| [Kiểm thử quy trình review](./apps/server/src/slp/SlpMissionReview.integration.test.ts) | Ví dụ về cách từ chối bản nộp, yêu cầu sửa và nghiệm thu |
+1. Giữ riêng cửa sổ terminal của máy chủ. Mở địa chỉ `url` vừa in ra trên trình duyệt **cùng máy**. Địa chỉ dùng `127.0.0.1` và cổng tạm thời. Không mở trực tiếp `ui/dist/index.html`.
+2. Trong vòng 10 phút, dán giá trị `token` vào ô **Pairing code** rồi chọn **Connect**. Mã chỉ dùng một lần. Không đưa mã vào URL, ảnh chụp màn hình, nhật ký hay tin nhắn.
+3. Chọn **Local planning**, nhập mục tiêu và bấm **Ctrl+Enter**. Chờ trạng thái **Planning** rồi chọn **Stop mission**. Bấm **Ctrl+K** để tìm lại nhiệm vụ hoặc **Alt+N** để tạo bản nháp mới.
 
-## Dreaming được tạo ra thế nào?
+Dự án mẫu có một commit trống để bạn thử tạo worktree. Tên và email mẫu chỉ áp dụng cho commit đó. **Create worktree** tạo ngay nhánh và thư mục làm việc mới. Hủy chỉnh sửa hồ sơ không hoàn tác thao tác này. Nếu danh mục Cockpit trống thì không có mô hình để chọn.
 
-**Toàn bộ mã viết riêng cho Dreaming đều được vibe code bằng AI.** Mình mô tả ý tưởng, dùng thử và quyết định giữ lại điều gì. Các AI viết mã, đọc lại thay đổi, chạy thử và sửa lỗi. Mã nguồn kế thừa và các thư viện thuộc về những cộng đồng đã xây dựng chúng.
+Bấm **Ctrl+C** để dừng máy chủ. Để giữ lịch sử, chỉ chạy lại **lệnh khởi động cuối cùng** trong cùng cửa sổ terminal và ghép nối bằng mã mới. Với dự án của bạn, hãy truyền lần lượt đường dẫn tuyệt đối đến thư mục dữ liệu riêng, thư mục dự án và thư mục giao diện đã biên dịch. Đặt dữ liệu bên ngoài dự án, tách biệt với dữ liệu của ứng dụng khác. Máy chủ không cung cấp URL công khai.
 
-Nếu gặp lỗi, bạn có thể [mở issue](https://github.com/cocastsu-spec/Dreaming-harness/issues) kèm hệ điều hành, công cụ AI đang dùng, các bước ngắn nhất để tái hiện lỗi và kết quả mong đợi. Hãy bỏ thông tin đăng nhập và dữ liệu riêng tư khỏi nhật ký trước khi đăng.
+## Phát triển và ghi công
 
-## Giấy phép
+[Cargo.toml](Cargo.toml) ở thư mục gốc quản lý máy chủ và giao diện. Chạy `cargo test --locked --manifest-path Cargo.toml` để kiểm thử Rust. Ứng dụng Windows tùy chọn dùng [manifest riêng](desktop/Cargo.toml) và cần WebView2. Xem thêm [kiểm thử trình duyệt](ui/README.md), [máy chủ cục bộ](crates/server/README.md) và [lịch sử chuyển đổi](MIGRATION.md).
 
-[MIT](./LICENSE) · [Ghi công bên thứ ba](./third-party-licenses) · [Quy định thương hiệu của dự án gốc](./TRADEMARK.md)
+Kế thừa mã nguồn T3 Code tại `ec6317f6c4c02d7ec77585dac1cae1b098fcc62a`. Copyright (c) 2026 T3 Tools Inc. Xem [giấy phép MIT](LICENSE) và [chính sách nhãn hiệu](TRADEMARK.md).

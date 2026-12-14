@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Dreaming",
+  "version": "0.1.0",
+  "identifier": "dev.dreaming.slp",
+  "app": {
+    "windows": [],
+    "withGlobalTauri": false,
+    "security": { "capabilities": [] }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "../assets/dreaming-slp/dreaming-slp.ico",
+      "../assets/dreaming-slp/icon-192x192.png"
+    ]
+  }
+}

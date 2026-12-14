@@ -1,101 +1,88 @@
-<p align="center">
-  <img src="./.github/readme/dreaming-harness.png" width="100%" alt="Dreaming Harness — a crescent moon towing a paper boat through a sea of clouds" />
-</p>
+# Dreaming Harness
 
-<p align="center"><strong>One workspace for a team of coding agents.</strong><br/>
-<em>An impossible dream, held together by a few fine threads.</em></p>
+[Tiếng Việt](README.vi.md) · [Windows](#windows) · [Linux](#linux) · [First run](#connect) · [Optional desktop client](desktop/README.md)
 
-<p align="center">
-  <strong>English</strong> · <a href="./README.vi.md">Tiếng Việt</a>
-</p>
-<p align="center">
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#a-mission-in-practice">How it works</a> ·
-  <a href="#built-on-open-source">Integrations</a> ·
-  <a href="#inside-the-repo">Source map</a>
-</p>
+Dreaming runs a local Rust service and a Rust/WebAssembly interface for planning missions in a Git project. Choose a Lead profile, start a mission, inspect its state and stop it. The standalone host **does not run a live model**. Selecting a model, a runtime or a worktree is not permission to execute.
 
-**Dreaming Harness** helps you split a feature across coding agents, see which tasks are waiting on others, and review the exact commit each agent submits. When a change needs another pass, you can send the finding back to the agent that wrote it.
+This is an unofficial project derived from T3 Code. It is not affiliated with, endorsed by or maintained by T3 Tools, Inc.
 
-I wanted to close my laptop at night and come back to three clear answers in the morning. *What changed? What’s stuck? What needs my judgment?* The dream is to build something ambitious on your own without spending the day copying messages between chat windows.
+## Get the source
 
-> [!NOTE]
-> **Experimental · D1.** Dreaming is an independent, unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code). It is not affiliated with, endorsed by, or maintained by T3 Tools. The full workflow is still being tested across providers.
-
-## Quick start
-
-Install Git, Node.js `26.13.1`, and pnpm `12.14.0`. The project pins both versions in [package.json](./package.json).
+Install [Git](https://git-scm.com/downloads/) and stable [Rust with rustup](https://rustup.rs/). The build needs no JavaScript package manager. Start in a private directory. The commands below use Cargo’s default target directory and build both components from the same revision. Stop on any error.
 
 ```sh
-git clone https://github.com/cocastsu-spec/Dreaming-harness.git
+git clone --depth 1 --branch main https://github.com/cocastsu-spec/Dreaming-harness.git
 cd Dreaming-harness
-pnpm install
-pnpm dev:desktop
 ```
 
-For the web client and server, run `pnpm dev` instead. To run an agent, configure a provider on the machine that runs the server. Start with a disposable Git project.
+## Windows
 
-**Provider guides** · [Codex](./docs/user/providers-codex.md) · [Pi](./docs/user/providers-pi.md) · [ACP](./docs/user/providers-acp.md)
+Use **Developer PowerShell** with the [MSVC C++ build tools](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup), the Windows SDK and the stable MSVC Rust toolchain. Browser mode needs **no WSL** and does not build Tauri. These are source build instructions, not evidence of a Windows or WebView2 test.
 
-## A mission in practice
-
-A **Mission** groups a goal, the tasks needed to reach it, and the checks that decide whether the work is ready. Imagine adding a CSV contact importer with one rule.
-
-> Keep every contact, even when the phone number is blank.
-
-```mermaid
-flowchart LR
-    M["Import contacts"] --> A["Parse CSV"]
-    M --> B["Build preview"]
-    A --> C["Check both together"]
-    B --> C
-    C --> D{"All contacts kept?"}
-    D -->|No| E["Return finding to author"]
-    E --> A
-    D -->|Yes| F["Lead accepts revision"]
+```powershell
+$ErrorActionPreference = 'Stop'
+rustup target add wasm32-unknown-unknown
+if ($LASTEXITCODE) { throw 'rustup failed' }
+cargo install --locked --version '=0.2.130' wasm-bindgen-cli
+if ($LASTEXITCODE) { throw 'wasm-bindgen-cli install failed' }
+cargo build --locked --release --manifest-path .\Cargo.toml -p dreaming-server
+if ($LASTEXITCODE) { throw 'Server build failed' }
+cargo build --locked --release --manifest-path .\Cargo.toml -p dreaming-web --target wasm32-unknown-unknown
+if ($LASTEXITCODE) { throw 'UI build failed' }
+wasm-bindgen .\target\wasm32-unknown-unknown\release\dreaming_web.wasm --target web --no-typescript --remove-name-section --out-dir .\ui\dist
+if ($LASTEXITCODE) { throw 'WASM binding failed' }
+Copy-Item .\ui\index.html,.\ui\boot.js -Destination .\ui\dist\
+$Styles = 'app','navigation','conversations','settings' | ForEach-Object {
+  Get-Content -LiteralPath ".\ui\$_.css" -Raw -Encoding UTF8
+}
+[IO.File]::WriteAllText((Join-Path (Resolve-Path .\ui\dist).Path 'app.css'), ($Styles -join ''), [Text.UTF8Encoding]::new($false))
 ```
 
-| Role | What happens |
-| --- | --- |
-| **Lead** | Assigns the parser and preview to separate Engineers. Integration waits for both tasks to be accepted. |
-| **Engineer** | Works in a dedicated Git worktree and submits a commit for review. |
-| **Reviewer** | Checks the submitted commit against a CSV with a blank phone number. One contact disappears. The Reviewer records the failing case and requests a change. |
-| **Lead** | Routes the finding back to the original Engineer. After the Reviewer checks the fix, the Lead decides whether to accept the new commit. |
+Start the server in this terminal with a fresh demo project, then [connect](#connect).
 
-**Continuing a thread is optional.** If the provider can resume the original session and Dreaming can verify it, the Lead can request another AI turn in that thread. That turn may consume quota. Recording a revision alone does not start a turn.
+```powershell
+$Demo = Join-Path $env:LOCALAPPDATA ("Dreaming-demo-" + [guid]::NewGuid())
+$Project = Join-Path $Demo 'Sample project'
+New-Item -ItemType Directory -Path $Project -Force | Out-Null
+git init -q "$Project"
+if ($LASTEXITCODE) { throw 'Git init failed' }
+git -C "$Project" -c user.name="Local test" -c user.email="test@example.invalid" commit -q --allow-empty -m "Start demo"
+if ($LASTEXITCODE) { throw 'Demo commit failed' }
+& .\target\release\dreaming-server.exe (Join-Path $Demo 'Private') "$Project" (Resolve-Path .\ui\dist).Path
+```
 
-## Built on open source
+## Linux
 
-Dreaming adds Mission planning, task dependencies, assignments, and commit-specific review to an existing coding workspace. Here’s where the pieces come from.
+Use a shell with a C compiler and linker for bundled SQLite. Run from the checkout root.
 
-| Project | How it fits |
-| --- | --- |
-| [T3 Code](https://github.com/pingdotgg/t3code) | The upstream workspace, conversation history, and agent runtime. |
-| [Cockpit Tools](https://github.com/jlcodes99/cockpit-tools) | An optional, separately installed Windows app. Dreaming’s [desktop bridge](./apps/desktop/src/cockpit.ts) lists Codex accounts and cached quota windows and can open Cockpit for account management. |
-| [OpenAI Codex](https://github.com/openai/codex) and [Pi](https://pi.dev) | Coding agents connected through the [Codex app-server client](./packages/effect-codex-app-server) and [Pi adapter](./packages/provider-pi). |
-| [Agent Client Protocol](https://agentclientprotocol.com/) | A common interface for [other compatible agents](./packages/provider-acp). |
-| [Git worktrees](https://git-scm.com/docs/git-worktree) | Separate working directories let agents edit the same repository in parallel. |
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install --locked --version '=0.2.130' wasm-bindgen-cli
+cargo build --locked --release --manifest-path Cargo.toml -p dreaming-server
+sh ui/build.sh
+```
 
-Seeing an account in Cockpit does **not** sign the workspace into that account. Sign in separately with your provider. Cached quota figures may lag behind actual usage.
+Start the server with a fresh demo project:
 
-The desktop app uses [Electron](https://www.electronjs.org/), the UI uses [React](https://react.dev/) and [TanStack Router](https://tanstack.com/router), and the server uses [Effect](https://effect.website/) and [SQLite](https://sqlite.org/).
+```sh
+demo="$(mktemp -d "$HOME/.dreaming-demo.XXXXXXXX")" &&
+git init -q "$demo/Sample project" &&
+git -C "$demo/Sample project" -c user.name="Local test" -c user.email="test@example.invalid" commit -q --allow-empty -m "Start demo" &&
+./target/release/dreaming-server "$demo/Private" "$demo/Sample project" "$PWD/ui/dist"
+```
 
-## Inside the repo
+## Connect
 
-| Start here | What to look for |
-| --- | --- |
-| [Workspace UI](./apps/web/src/components/workspace) | Mission planning, task status, and review controls |
-| [Mission rules](./apps/server/src/slp/domain/missions) | Dependencies, evidence, and acceptance criteria |
-| [Server integrations](./apps/server/src/slp/integrations) | Agent dispatch, account access, and worktrees |
-| [Shared contracts](./packages/contracts/src/slp.ts) | Commands and data exchanged by the UI and server |
-| [Review tests](./apps/server/src/slp/SlpMissionReview.integration.test.ts) | Examples of rejected submissions, revisions, and acceptance |
+1. Keep the server terminal private and open the printed `url` on the **same computer**. It points to `127.0.0.1` on a temporary port. Do not open `ui/dist/index.html` directly.
+2. Within ten minutes, paste the printed `token` into **Pairing code** and choose **Connect**. The code works once. Never put it in a URL, screenshot, log or chat.
+3. Choose **Local planning**, enter an objective and press **Ctrl+Enter**. Wait for **Planning**, then choose **Stop mission**. Use **Ctrl+K** to reopen it or **Alt+N** to start a new draft.
 
-## How Dreaming is made
+The demo includes one empty Git commit so you can try worktree creation. The sample identity applies only to that commit. **Create worktree** immediately creates a branch and checkout; canceling profile edits does not undo it. An empty Cockpit catalog does not supply model choices.
 
-**All Dreaming-specific code is vibe-coded with AI.** I describe what I want, try the result, and decide what to keep. AI agents write the code, review changes, run tests, and work through failures. The upstream code and libraries are the work of their respective contributors.
+Stop the server with **Ctrl+C**. To keep history, repeat **only the last launch command** in the same shell and pair again. For your own project, pass an absolute, dedicated data path, the absolute project directory and the trusted UI directory, in that order. Keep data outside the project and separate from any existing application data. The host does not expose a public URL.
 
-Found a bug? [Open an issue](https://github.com/cocastsu-spec/Dreaming-harness/issues) with your OS, provider, the smallest steps that reproduce it, and what you expected. Remove credentials and private project data from logs before posting.
+## Development and attribution
 
-## License
+[Cargo.toml](Cargo.toml) is the service and UI workspace. Run `cargo test --locked --manifest-path Cargo.toml` for its Rust tests. The optional Windows client uses a [separate manifest](desktop/Cargo.toml) and requires WebView2. See [browser checks](ui/README.md), [the local host](crates/server/README.md) and [migration history](MIGRATION.md).
 
-[MIT](./LICENSE) · [Third-party notices](./third-party-licenses) · [Upstream trademark policy](./TRADEMARK.md)
+Based on the T3 Code source at `ec6317f6c4c02d7ec77585dac1cae1b098fcc62a`. Copyright (c) 2026 T3 Tools Inc. See [MIT license](LICENSE) and [trademark policy](TRADEMARK.md).
