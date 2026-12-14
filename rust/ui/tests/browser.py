@@ -101,6 +101,7 @@ def stale_readback(tab):
     tab.locator("#objective").focus()
     tab.keyboard.press("Control+Enter")
     expect(tab.locator("main [role=alert]")).to_contain_text("Refresh the workspace")
+    expect(tab.locator("#notices [role=alert]")).to_contain_text("The workspace changed.")
     assert tab.locator("#objective").evaluate("(el) => el === window.draft && el.selectionStart === 2 && el.selectionEnd === 5")
     tab.locator('header [data-action="refresh"]').click()
     expect(tab.locator(".composer button.primary")).to_be_enabled()
@@ -257,9 +258,20 @@ def profiles(page, args, failures):
         expect(page.locator("main [role=alert]")).to_contain_text("No native runtime is connected")
         expect(page.locator("#lead")).to_have_value("qa-copy")
         expect(page.locator("nav .row")).to_have_count(0)
+        # A rejected shortcut announces only the current eligibility. It cannot
+        # leave a duplicate warning behind after switching to an eligible Lead.
+        page.screenshot(path=args.out / "start-blocked.png")
+        page.locator("#lead").select_option("local-planning")
+        expect(page.locator(".composer button.primary")).to_be_enabled()
+        expect(page.locator("main [role=alert]")).to_have_count(0)
+        page.keyboard.press("Alt+n")
+        expect(page.locator("#objective")).to_be_focused()
+        expect(page.locator("main [role=alert]")).to_have_count(0)
+        page.locator("#lead").select_option("qa-copy")
+        expect(page.locator(".composer button.primary")).to_be_disabled()
+        expect(page.locator("main [role=alert]")).to_have_count(0)
         page.remove_listener("request", count_command)
         assert not sent
-        page.screenshot(path=args.out / "start-blocked.png")
         if args.preflight:
             checked = preflight(page, args, failures)
     copy.get_by_text("Edit", exact=True).click()
@@ -519,6 +531,8 @@ def live_change(args, state, objective):
     expect(tab.locator(".composer button.primary")).to_be_disabled()
     tab.keyboard.press("Control+Enter")
     expect(tab.locator("main [role=alert]")).to_contain_text("Refresh the workspace")
+    expect(tab.locator("#notices [role=alert]")).to_have_count(0)
+    expect(tab.locator("#start-info")).to_contain_text("Refresh the workspace")
     assert draft.evaluate("""(e) => e===window.draft && e===document.activeElement &&
         e.selectionStart===1 && e.selectionEnd===7 && e.selectionDirection==='backward'""")
     expect(tab.locator("nav .row")).to_have_count(0)

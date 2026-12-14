@@ -593,6 +593,13 @@ fn action(name: &str, id: Option<String>) {
         }),
     }
     if name == "start" && composer_warning() {
+        // Eligibility belongs to the selected profile, not the workspace.
+        // Do not resurrect the old alert after a profile change or redraw.
+        SESSION.with_borrow_mut(|s| {
+            if view::inline_start_alert(s) {
+                s.notice = None;
+            }
+        });
         return;
     }
     if binding != SESSION.with_borrow(Session::private_binding) {
