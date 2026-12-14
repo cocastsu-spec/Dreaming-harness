@@ -180,6 +180,8 @@
   padding: 1px 5px;
 }
 .search-bar button {
+  flex: none;
+  white-space: nowrap;
   min-height: 26px;
   padding-inline: 7px;
 }

@@ -15,6 +15,16 @@ def visible_within(row, container):
     assert bounds["y"] <= item["y"] <= bounds["y"] + bounds["height"] - item["height"] + 1
 
 
+def switcher_layout(page):
+    close = page.locator('[aria-label="Close search"]')
+    assert close.evaluate("""el => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return range.getClientRects().length === 1 && el.scrollWidth <= el.clientWidth;
+    }""")
+    assert page.locator("#mission-search").evaluate("el => el.scrollWidth <= el.clientWidth")
+
+
 def exercise(p, out):
     nav = p.locator("nav")
     rows = nav.locator(".row")
@@ -66,6 +76,7 @@ def exercise(p, out):
     p.keyboard.press("ArrowUp")
     expected = rows.last.text_content()
     expect(active).to_have_text(expected)
+    switcher_layout(p)
     p.screenshot(path=out / "switch.png")
     p.keyboard.press("Enter")
     expect(selected).to_have_text(expected)
@@ -77,8 +88,18 @@ def exercise(p, out):
     visible_within(selected, rail)
     p.set_viewport_size({"width": 360, "height": 670})
     p.emulate_media(color_scheme="dark")
+    p.keyboard.press("Control+k")
+    switcher_layout(p)
+    p.keyboard.press("ArrowUp")
+    expect(active).to_have_text(expected)
+    p.screenshot(path=out / "mobile-switch.png")
+    p.keyboard.press("Enter")
+    expect(p.locator("main .objective")).to_have_text(expected)
+    expect(nav).not_to_be_visible()
     p.locator("header .mobile").click()
     expect(nav).to_be_visible()
+    expect(selected).to_have_text(expected)
+    visible_within(selected, rail)
     p.screenshot(path=out / "mobile.png")
     p.locator("#close-nav").click()
     expect(nav).not_to_be_visible()
@@ -104,7 +125,7 @@ if __name__ == "__main__":
                           wasm=digest(args.dist / "dreaming_web_bg.wasm"), missions=15,
                           checks=["empty search and return focus", "keyboard fold", "long rail",
                                   "status and Unicode search", "no match", "last to first",
-                                  "narrow drawer"])
+                                  "one-line Esc", "narrow drawer reveals previous selection"])
             (args.out / "cases.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         finally:
             browser.close()
