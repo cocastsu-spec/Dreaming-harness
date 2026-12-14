@@ -1,0 +1,376 @@
+use super::*;
+use std::collections::{HashMap, HashSet};
+use tokio::time::Instant;
+
+pub(super) fn configure(cmd: &mut Command, turn: &NativeTurn) {
+    cmd.args([
+        "app-server",
+        "--listen",
+        "stdio://",
+        "-c",
+        "mcp_servers={}",
+        "-c",
+        "web_search=\"disabled\"",
+        "-c",
+        "features.apps=false",
+        "-c",
+        "features.hooks=false",
+        "-c",
+        "features.multi_agent=false",
+    ]);
+    if turn.no_tools {
+        cmd.args([
+            "-c",
+            "features.shell_tool=false",
+            "-c",
+            "features.unified_exec=false",
+        ]);
+    }
+}
+
+async fn rpc(pipe: &mut Pipe, method: &str, params: Value) -> Result<Value> {
+    pipe.write(json!({"id":method,"method":method,"params":params}))
+        .await?;
+    loop {
+        let v = pipe.read().await?;
+        if v["id"] == method && v["method"].is_null() {
+            return v
+                .get("result")
+                .filter(|v| v.is_object())
+                .cloned()
+                .ok_or_else(|| {
+                    format!("Codex rejected {method}. Check native login, model and permissions.")
+                });
+        }
+        if !v["id"].is_null() {
+            return Err(INVALID.into());
+        }
+    }
+}
+
+// The experimental no-environment selector must not be sent blindly to older
+// servers which silently ignore unknown fields.
+fn environments_supported(agent: &str) -> bool {
+    let Some((name, version)) = agent.split_once('/') else {
+        return false;
+    };
+    if !matches!(
+        name,
+        "Codex Desktop" | "codex_cli_rs" | "codex-cli" | "codex_app_server" | "dreaming"
+    ) {
+        return false;
+    }
+    let mut v = version.split('.');
+    matches!(
+        (v.next(), v.next().and_then(|s| s.parse::<u32>().ok())),
+        (Some("0"), Some(177..))
+    )
+}
+async fn prepare(t: &NativeTurn, pipe: &mut Pipe) -> Result<(String, Value)> {
+    let init = rpc(
+        pipe,
+        "initialize",
+        json!({"clientInfo":{"name":"dreaming","version":env!("CARGO_PKG_VERSION")},
+        "capabilities":{"experimentalApi":true}}),
+    )
+    .await?;
+    if t.no_tools && !environments_supported(init["userAgent"].as_str().unwrap_or("")) {
+        return Err("Codex 0.177 or newer with disabled environments is required.".into());
+    }
+    pipe.write(json!({"method":"initialized"})).await?;
+    let account = rpc(pipe, "account/read", json!({"refreshToken":false})).await?;
+    if account["account"].is_null() && account["requiresOpenaiAuth"] != false {
+        return Err("Codex is not signed in. Sign in using the configured CLI.".into());
+    }
+    if t.no_tools {
+        let tools = rpc(pipe, "mcpServerStatus/list", json!({})).await?;
+        if !tools["data"].as_array().is_some_and(Vec::is_empty) || !tools["nextCursor"].is_null() {
+            return Err(
+                "The Codex profile exposes external tools. Use an isolated profile.".into(),
+            );
+        }
+    }
+    let mode = if t.writable {
+        "workspace-write"
+    } else {
+        "read-only"
+    };
+    let policy = if t.no_tools { "never" } else { "untrusted" };
+    let mut params = json!({"cwd":t.cwd,"sandbox":mode,"approvalPolicy":policy,
+        "approvalsReviewer":"user","model":t.model,"useSearchMcp":false});
+    let method = if let Some(id) = &t.resume {
+        params["threadId"] = json!(id);
+        "thread/resume"
+    } else {
+        params["allowProviderModelFallback"] = json!(false);
+        if t.no_tools {
+            params["environments"] = json!([]);
+        }
+        "thread/start"
+    };
+    let result = rpc(pipe, method, params).await?;
+    let session = identity(&result["thread"]["id"])?;
+    let sandbox = if t.writable {
+        "workspaceWrite"
+    } else {
+        "readOnly"
+    };
+    if result["approvalPolicy"] != policy
+        || result["approvalsReviewer"] != "user"
+        || result["sandbox"]["type"] != sandbox
+        || result["sandbox"]["networkAccess"] != false
+        || !result["cwd"]
+            .as_str()
+            .is_some_and(|v| Path::new(v).canonicalize().as_ref().ok() == Some(&t.cwd))
+        || t.model.as_ref().is_some_and(|m| result["model"] != *m)
+        || t.resume.as_ref().is_some_and(|expected| {
+            expected != &session
+                || !result["thread"]["turns"].as_array().is_some_and(|turns| {
+                    turns
+                        .last()
+                        .is_some_and(|last| last["status"] == "completed")
+                })
+        })
+    {
+        return Err("Codex returned a different session, model, working directory or policy, or the last turn is unresolved.".into());
+    }
+    let mut sandbox_policy = json!({"type":sandbox,"networkAccess":false});
+    if t.writable {
+        sandbox_policy["writableRoots"] = json!([t.cwd]);
+        sandbox_policy["excludeTmpdirEnvVar"] = json!(true);
+        sandbox_policy["excludeSlashTmp"] = json!(true);
+    }
+    let mut start = json!({"threadId":session,"input":[{"type":"text","text":t.prompt}],
+        "approvalPolicy":policy,"approvalsReviewer":"user","sandboxPolicy":sandbox_policy,
+        "model":result["model"],"effort":t.effort});
+    if t.no_tools {
+        start["environments"] = json!([]);
+    }
+    Ok((session, start))
+}
+
+struct Approval {
+    id: String,
+    request: Value,
+}
+
+pub(super) async fn run(
+    t: &NativeTurn,
+    pipe: &mut Pipe,
+    controls: &mut Receiver<NativeControl>,
+    emit: &mut Emit<'_>,
+) -> Result<NativeEvent> {
+    let (thread, start) = tokio::select! {
+        biased;
+        _=controls.recv()=>return Ok(NativeEvent::Interrupted),
+        result=timeout(Duration::from_secs(60),prepare(t,pipe))=>result.map_err(|_|"Codex initialization timed out.")??,
+    };
+    emit(NativeEvent::Session(thread.clone()))?;
+    emit(NativeEvent::Sending)?;
+    pipe.write(json!({"method":"turn/start","id":"turn","params":start}))
+        .await?;
+    emit(NativeEvent::Sent)?;
+    let mut turn = None::<String>;
+    let mut approval = None::<Approval>;
+    let mut used = HashSet::new();
+    let mut streamed = HashSet::new();
+    let mut changes = HashMap::<String, Value>::new();
+    let mut stopping = false;
+    let mut deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let frame = tokio::select! {
+            biased;
+            control=controls.recv(),if !stopping=> {
+                match control {
+                    Some(NativeControl::Decide{id,allow})=>{
+                        if approval.as_ref().is_some_and(|a|a.id==id) {
+                            let a=approval.take().ok_or(INVALID)?;
+                            pipe.write(json!({"id":a.request,"result":{"decision":if allow{"accept"}else{"decline"}}})).await?;
+                            emit(NativeEvent::ApprovalResolved(id))?;
+                        }
+                    }
+                    Some(NativeControl::Interrupt)|None=>{
+                        stopping=true;
+                        deadline=Instant::now()+Duration::from_secs(5);
+                        if let Some(turn)=&turn {
+                            pipe.write(json!({"id":"interrupt","method":"turn/interrupt","params":{"threadId":thread,"turnId":turn}})).await?;
+                        }
+                    }
+                }
+                continue;
+            },
+            _=tokio::time::sleep_until(deadline)=>return Err(if stopping {"Native interrupt unconfirmed. The local process was closed."}else{"Codex response timed out."}.into()),
+            v=pipe.read()=>v?,
+        };
+        let method = frame["method"].as_str().unwrap_or("");
+        let p = &frame["params"];
+        if method.is_empty() && frame["id"] == "turn"
+            || method == "turn/started" && p["threadId"] == thread
+        {
+            let id = if method.is_empty() {
+                if !frame["error"].is_null() {
+                    return Err(
+                        "Codex rejected the turn. Check the model, quota and native sandbox."
+                            .into(),
+                    );
+                }
+                identity(&frame["result"]["turn"]["id"])?
+            } else {
+                identity(&p["turn"]["id"])?
+            };
+            if let Some(active) = &turn {
+                if *active != id {
+                    return Err(INVALID.into());
+                }
+            } else {
+                emit(NativeEvent::Started(id.clone()))?;
+                if stopping {
+                    pipe.write(json!({"id":"interrupt","method":"turn/interrupt","params":{"threadId":thread,"turnId":id}})).await?;
+                } else {
+                    deadline = Instant::now() + Duration::from_secs(3600);
+                }
+                turn = Some(id);
+            }
+            continue;
+        }
+        if !method.is_empty() && !frame["id"].is_null() {
+            let request = frame["id"].clone();
+            if !(request.is_i64() || request.as_str().is_some_and(valid))
+                || used.len() >= 256
+                || !used.insert(request.to_string())
+            {
+                return Err(INVALID.into());
+            }
+            if p["threadId"] != thread || turn.as_ref().is_none_or(|id| p["turnId"] != *id) {
+                return Err(INVALID.into());
+            }
+            let mut action = p.clone();
+            let supported = match method {
+                "item/commandExecution/requestApproval" => {
+                    p["command"].as_str().is_some_and(valid)
+                        && p["cwd"].as_str().is_some_and(valid)
+                        && p["availableDecisions"]
+                            .as_array()
+                            .is_none_or(|v| v.iter().any(|d| d == "accept"))
+                }
+                "item/fileChange/requestApproval" => {
+                    action["changes"] = changes
+                        .get(&identity(&p["itemId"])?)
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    action["changes"].as_array().is_some_and(|v| !v.is_empty())
+                        && p["grantRoot"].is_null()
+                }
+                _ => {
+                    pipe.write(json!({"id":request,"error":{"code":-32601,"message":"Unsupported native action"}})).await?;
+                    continue;
+                }
+            };
+            let description = format!("{method}\n{action}");
+            if stopping
+                || t.no_tools
+                || approval.is_some()
+                || !supported
+                || description.len() > 32_768
+            {
+                pipe.write(json!({"id":request,"result":{"decision":"decline"}}))
+                    .await?;
+                continue;
+            }
+            let id = random_id()?;
+            emit(NativeEvent::Approval {
+                id: id.clone(),
+                description,
+            })?;
+            approval = Some(Approval { id, request });
+            continue;
+        }
+        if p["threadId"] != thread {
+            continue;
+        }
+        if method == "serverRequest/resolved" {
+            if approval
+                .as_ref()
+                .is_some_and(|a| a.request == p["requestId"])
+            {
+                emit(NativeEvent::ApprovalResolved(
+                    approval.take().ok_or(INVALID)?.id,
+                ))?;
+            }
+            if used.len() >= 256 {
+                return Err(INVALID.into());
+            }
+            used.insert(p["requestId"].to_string());
+            continue;
+        }
+        let Some(id) = turn.as_ref() else {
+            continue;
+        };
+        if method == "turn/completed" && p["turn"]["id"] == *id {
+            return match p["turn"]["status"].as_str() {
+                Some("completed") => Ok(NativeEvent::Completed),
+                Some("interrupted") => Ok(NativeEvent::Interrupted),
+                _ => Err(
+                    "Codex turn failed. Check native authentication, quota, model and sandbox."
+                        .into(),
+                ),
+            };
+        }
+        if p["turnId"] != *id || stopping {
+            continue;
+        }
+        match method {
+            "item/agentMessage/delta" => {
+                streamed.insert(identity(&p["itemId"])?);
+                emit(NativeEvent::Text(
+                    p["delta"].as_str().ok_or(INVALID)?.into(),
+                ))?;
+            }
+            "item/started" | "item/completed" => {
+                let item = &p["item"];
+                let kind = item["type"].as_str().ok_or(INVALID)?;
+                let item_id = identity(&item["id"])?;
+                match kind {
+                    "agentMessage"
+                        if method == "item/completed" && !streamed.contains(&item_id) =>
+                    {
+                        emit(NativeEvent::Text(
+                            item["text"].as_str().ok_or(INVALID)?.into(),
+                        ))?;
+                    }
+                    "commandExecution"
+                    | "fileChange"
+                    | "mcpToolCall"
+                    | "dynamicToolCall"
+                    | "webSearch"
+                    | "collabAgentToolCall" => {
+                        if t.no_tools {
+                            return Err("Unexpected tool request in a tools-disabled turn.".into());
+                        }
+                        if kind == "fileChange" && method == "item/started" {
+                            changes.insert(item_id, item["changes"].clone());
+                        }
+                        emit(NativeEvent::Tool(
+                            format!("{method} {item}").chars().take(16_384).collect(),
+                        ))?;
+                    }
+                    _ => {}
+                }
+            }
+            "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                if t.no_tools {
+                    return Err(INVALID.into());
+                }
+                emit(NativeEvent::Tool(
+                    p["delta"]
+                        .as_str()
+                        .ok_or(INVALID)?
+                        .chars()
+                        .take(16_384)
+                        .collect(),
+                ))?;
+            }
+            _ => {}
+        }
+    }
+}

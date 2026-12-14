@@ -2,7 +2,7 @@
 
 There is one owner of the provider session. The service, not the client, looks up
 the active profile, model, native binding, current generation, effective grants
-and any authenticated peer. These Rust adapters do not spawn an additional
+and any authenticated peer. The protocol builders do not spawn an additional
 daemon, read credentials or authorize tools.
 
 - Commit the queued intent and mailbox together before acknowledging enqueue.
@@ -86,8 +86,7 @@ separate. On partial write or flush failure the outcome is ambiguous.
 
 Only an unused, still-owned turn **and** an authoritative cancelled intent may
 settle a pre-write Stop. Never mint another turn to prove a negative. Recovery
-depends on the store's durable single claim, not an in-memory flag. This crate
-does not choose a binary, spawn a native model, or assert sandbox enforcement.
+depends on the store's durable single claim, not an in-memory flag. The frame builder does not own the transport.
 
 ## Readiness
 
@@ -102,3 +101,33 @@ snapshot must reflect disconnects, expiry and revocation without a network call.
 The owner retains process lifetime and rechecks all policy on each claim.
 An ambiguous write quarantines that writer until owner reconciliation. No
 writer is installed from PATH, browser data, stored workspace state or tests.
+
+## Local stdio runtime
+
+The paired host shares one process adapter for native chat and authorized
+SLP calls. At startup set DREAMING_CODEX_BIN or DREAMING_CLAUDE_BIN to a
+trusted absolute executable outside the project. Windows requires an exe.
+No PATH fallback or shell shim is accepted. Use the CLI's own login and a
+dedicated CODEX_HOME or CLAUDE_CONFIG_DIR as appropriate. The child receives
+a small environment allowlist. Chat availability reports executable readiness
+only. Authentication, model support and quota can still block a send.
+
+Codex uses App Server over stdio and starts or resumes only a host-bound
+thread. Ordinary chat asks for a read-only sandbox, no network and user
+review. Command and file-change requests require an exact live decision.
+Unknown requests and incomplete or overlapping actions fail closed. Approval
+of a sandbox escape can allow the displayed action beyond the sandbox.
+For tool-free SLP calls the adapter requires Codex 0.177+, an empty MCP list,
+read-only policy and disabled environments. This is provider enforcement,
+not OS-level confinement of reads to a directory.
+
+Claude Code uses restricted print mode with stream-json, builtins and MCP
+disabled. An installed CLI supporting these flags is required. Only verified
+session UUIDs are resumed. Stop closes its owned process tree. There is no
+Claude tool approval or pre-prompt session confirmation in this mode.
+
+A server restart recovers the transcript and treats any unfinished delivery
+as uncertain. It never repeats a send. Only completed conversations can
+continue. Child stdio tests run with cargo test --locked -p dreaming-providers
+--test process_loopback. They exercise the compiled test as the subprocess
+and do not establish model availability or quota.

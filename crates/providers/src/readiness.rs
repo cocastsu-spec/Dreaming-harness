@@ -118,7 +118,7 @@ impl Slot {
 // Cheap drift check for a host-approved local executable, not a substitute
 // for host attestation, a file lease, or verification of the running image.
 #[derive(PartialEq, Eq)]
-struct ExecutableStamp {
+pub(crate) struct ExecutableStamp {
     len: u64,
     modified: std::time::SystemTime,
     #[cfg(unix)]
@@ -127,7 +127,7 @@ struct ExecutableStamp {
     created: u64,
 }
 
-fn executable(path: &Path) -> Option<ExecutableStamp> {
+pub(crate) fn executable(path: &Path) -> Option<ExecutableStamp> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     #[cfg(windows)]

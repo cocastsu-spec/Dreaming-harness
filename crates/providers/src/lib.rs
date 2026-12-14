@@ -4,6 +4,7 @@
 //! transaction. Grants and permits below are assembled from server-owned state,
 //! never deserialized from a peer. A queue receipt is not a provider receipt.
 mod mailbox;
+pub mod process;
 mod protocol;
 mod readiness;
 mod session;

@@ -1,0 +1,269 @@
+//! One stdio child per turn. Only the server chooses the executable, working
+//! directory, tool policy and prior session. Disconnects are never replayed.
+mod claude;
+mod codex;
+mod tree;
+use crate::{
+    readiness::{executable, ExecutableStamp},
+    valid, Provider,
+};
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStdin, ChildStdout, Command},
+    sync::mpsc::Receiver,
+    time::timeout,
+};
+
+pub struct NativeTurn {
+    pub provider: Provider,
+    pub cwd: PathBuf,
+    pub resume: Option<String>,
+    pub prompt: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub writable: bool,
+    pub no_tools: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NativeEvent {
+    Session(String),
+    Sending,
+    Sent,
+    Started(String),
+    Text(String),
+    Tool(String),
+    Approval { id: String, description: String },
+    ApprovalResolved(String),
+    Completed,
+    Interrupted,
+}
+pub enum NativeControl {
+    Interrupt,
+    Decide { id: String, allow: bool },
+}
+
+type Result<T> = std::result::Result<T, String>;
+type Emit<'a> = dyn FnMut(NativeEvent) -> Result<()> + Send + 'a;
+const DISCONNECTED: &str =
+    "Native provider disconnected. Delivery is uncertain. No automatic retry.";
+const INVALID: &str = "Invalid or uncorrelated native provider response.";
+const IO_LIMIT: Duration = Duration::from_secs(15);
+
+struct Pin {
+    path: PathBuf,
+    stamp: ExecutableStamp,
+}
+
+#[derive(Clone)]
+pub struct NativeRuntime {
+    pins: [Option<Arc<Pin>>; 2],
+}
+
+impl NativeRuntime {
+    pub fn from_env() -> Self {
+        let pins = ["DREAMING_CODEX_BIN", "DREAMING_CLAUDE_BIN"].map(|key| {
+            let path = PathBuf::from(std::env::var_os(key)?);
+            if !path.is_absolute() || path.symlink_metadata().ok()?.file_type().is_symlink() {
+                return None;
+            }
+            let path = path.canonicalize().ok()?;
+            let stamp = executable(&path)?;
+            Some(Arc::new(Pin { path, stamp }))
+        });
+        Self { pins }
+    }
+    fn binary(&self, provider: Provider) -> Option<&Path> {
+        let pin = self.pins[usize::from(provider == Provider::Claude)].as_ref()?;
+        (executable(&pin.path).as_ref() == Some(&pin.stamp)).then_some(&pin.path)
+    }
+    pub fn available(&self, provider: Provider) -> bool {
+        self.binary(provider).is_some()
+    }
+
+    pub async fn run(
+        &self,
+        mut turn: NativeTurn,
+        mut controls: Receiver<NativeControl>,
+        mut emit: impl FnMut(NativeEvent) -> Result<()> + Send,
+    ) -> Result<()> {
+        if turn.prompt.trim().is_empty()
+            || turn.prompt.len() > 2_097_152
+            || turn.prompt.contains('\0')
+            || !turn.cwd.is_absolute()
+            || !turn.cwd.is_dir()
+            || turn
+                .model
+                .as_ref()
+                .is_some_and(|v| !valid(v) || v.trim() != v || v.starts_with('-') || v.len() > 256)
+            || turn.resume.as_ref().is_some_and(|v| !valid(v))
+            || turn.effort.as_deref().is_some_and(|v| {
+                !matches!(
+                    v,
+                    "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                )
+            })
+            || turn.writable && (turn.no_tools || turn.provider == Provider::Claude)
+            || turn.no_tools && turn.resume.is_some() && turn.provider == Provider::Codex
+        {
+            return Err("Unsupported native turn or permissions.".into());
+        }
+        let binary = self
+            .binary(turn.provider)
+            .ok_or("Native executable unavailable or changed. Check the host configuration.")?;
+        turn.cwd = turn
+            .cwd
+            .canonicalize()
+            .map_err(|_| "Working directory unavailable.")?;
+        if binary.starts_with(&turn.cwd) {
+            return Err("Native executable must be outside the working directory.".into());
+        }
+        let mut command = Command::new(binary);
+        command
+            .current_dir(&turn.cwd)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        // Do not forward host tokens, connection strings, inherited agent IDs
+        // or untrusted loader/preload settings. Each CLI uses its own login.
+        for key in [
+            "PATH",
+            "HOME",
+            "USER",
+            "USERPROFILE",
+            "USERNAME",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "SystemRoot",
+            "WINDIR",
+            "COMSPEC",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "PATHEXT",
+            "PROGRAMFILES",
+            "PROGRAMDATA",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+        ] {
+            if let Some(v) = std::env::var_os(key) {
+                command.env(key, v);
+            }
+        }
+        let home = match turn.provider {
+            Provider::Codex => "CODEX_HOME",
+            Provider::Claude => "CLAUDE_CONFIG_DIR",
+        };
+        if let Some(value) = std::env::var_os(home).filter(|v| Path::new(v).is_absolute()) {
+            command.env(home, value);
+        }
+        match turn.provider {
+            Provider::Codex => codex::configure(&mut command, &turn),
+            Provider::Claude => claude::configure(&mut command, &turn)?,
+        }
+        tree::configure(&mut command);
+        let mut child = command
+            .spawn()
+            .map_err(|_| "Native executable could not be started.")?;
+        let tree = match tree::attach(&child) {
+            Ok(tree) => tree,
+            Err(_) => {
+                reap(&mut child).await?;
+                return Err("Could not establish native process ownership.".into());
+            }
+        };
+        let mut pipe = Pipe {
+            input: child.stdin.take(),
+            output: BufReader::new(child.stdout.take().ok_or(DISCONNECTED)?),
+            partial: vec![],
+        };
+        let exchange = async {
+            match turn.provider {
+                Provider::Codex => codex::run(&turn, &mut pipe, &mut controls, &mut emit).await,
+                Provider::Claude => claude::run(&turn, &mut pipe, &mut controls, &mut emit).await,
+            }
+        };
+        let outcome = timeout(Duration::from_secs(3600), exchange).await;
+        drop(pipe);
+        drop(tree);
+        reap(&mut child).await?;
+        let event = outcome.map_err(|_| "Native turn deadline expired. No automatic retry.")??;
+        emit(event)
+    }
+}
+
+async fn reap(child: &mut tokio::process::Child) -> Result<()> {
+    let _ = child.start_kill();
+    timeout(Duration::from_secs(5), child.wait())
+        .await
+        .map_err(|_| "Native process shutdown unconfirmed.")?
+        .map_err(|_| "Native process shutdown unconfirmed.")?;
+    Ok(())
+}
+
+struct Pipe {
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+    partial: Vec<u8>,
+}
+
+impl Pipe {
+    async fn write(&mut self, frame: Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&frame).map_err(|_| INVALID)?;
+        bytes.push(b'\n');
+        let input = self.input.as_mut().ok_or(DISCONNECTED)?;
+        timeout(IO_LIMIT, async {
+            input.write_all(&bytes).await?;
+            input.flush().await
+        })
+        .await
+        .map_err(|_| DISCONNECTED)?
+        .map_err(|_| DISCONNECTED.into())
+    }
+    // Keep the incomplete line across select! cancellations. Don't allocate
+    // an unbounded string if a provider writes garbage without a newline.
+    async fn read(&mut self) -> Result<Value> {
+        loop {
+            let chunk = self.output.fill_buf().await.map_err(|_| DISCONNECTED)?;
+            if chunk.is_empty() {
+                return Err(DISCONNECTED.into());
+            }
+            let newline = chunk.iter().position(|&v| v == b'\n');
+            let size = newline.unwrap_or(chunk.len());
+            if self.partial.len() + size > 4 * 1024 * 1024 {
+                return Err("Native frame exceeds 4 MiB.".into());
+            }
+            self.partial.extend_from_slice(&chunk[..size]);
+            self.output.consume(size + usize::from(newline.is_some()));
+            if newline.is_some() {
+                let result = serde_json::from_slice(&self.partial).map_err(|_| INVALID.to_owned());
+                self.partial.clear();
+                return result;
+            }
+        }
+    }
+}
+
+fn identity(value: &Value) -> Result<String> {
+    value
+        .as_str()
+        .filter(|s| valid(s))
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| INVALID.into())
+}
+fn random_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| "Could not create native request identity.")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}

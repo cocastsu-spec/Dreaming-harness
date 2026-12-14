@@ -1,0 +1,244 @@
+//! Exercise both wire protocols using this separately launched binary. No
+//! credentials, network, authentication or live provider turn is involved.
+use dreaming_providers::{process::*, Provider};
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::{self, Write},
+    time::Duration,
+};
+use tokio::sync::mpsc;
+
+fn receive() -> Value {
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+fn send(v: Value) {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{v}").unwrap();
+    stdout.flush().unwrap();
+}
+fn respond(method: &str, result: Value) -> Value {
+    let req = receive();
+    assert_eq!(req["method"], method);
+    send(json!({"id":req["id"],"result":result}));
+    req["params"].clone()
+}
+
+const THREAD: &str = "native%3Athread";
+const TURN: &str = "opaque%3Arun";
+const UUID: &str = "72b90ed1-3af8-45c6-9b7a-f14a803ee2aa";
+
+fn codex() {
+    assert!(env::var_os("DREAMING_PRIVATE_TEST_TOKEN").is_none());
+    respond(
+        "initialize",
+        json!({"userAgent":"Codex Desktop/0.177.4 (Windows)"}),
+    );
+    assert_eq!(receive()["method"], "initialized");
+    assert_eq!(
+        respond("account/read", json!({"account":{"type":"chatgpt"}}))["refreshToken"],
+        false
+    );
+    let mut req = receive();
+    let isolated = req["method"] == "mcpServerStatus/list";
+    if isolated {
+        send(json!({"id":req["id"],"result":{"data":[]}}));
+        req = receive();
+        assert_eq!(req["params"]["environments"], json!([]));
+        assert_eq!(req["params"]["approvalPolicy"], "never");
+    }
+    assert_eq!(req["params"]["sandbox"], "read-only");
+    if req["method"] == "thread/resume" {
+        assert_eq!(req["params"]["threadId"], THREAD);
+    } else {
+        assert_eq!(req["method"], "thread/start");
+    }
+    let model = &req["params"]["model"];
+    send(
+        json!({"id":req["id"],"result":{"thread":{"id":THREAD,"turns":[{"status":"completed"}]},
+        "model":model,"cwd":env::current_dir().unwrap(),"approvalPolicy":req["params"]["approvalPolicy"],
+        "approvalsReviewer":"user","sandbox":{"type":"readOnly","networkAccess":false}}}),
+    );
+    let start = receive();
+    assert_eq!(start["method"], "turn/start");
+    assert_eq!(start["params"]["threadId"], THREAD);
+    assert_eq!(
+        start["params"]["sandboxPolicy"],
+        json!({"type":"readOnly","networkAccess":false})
+    );
+    let prompt = &start["params"]["input"][0]["text"];
+    if prompt == "disconnect" {
+        return;
+    }
+    if isolated {
+        assert_eq!(start["params"]["environments"], json!([]));
+    }
+    send(json!({"id":start["id"],"result":{"turn":{"id":TURN}}}));
+    send(json!({"method":"turn/started","params":{"threadId":THREAD,"turn":{"id":TURN}}}));
+    if prompt == "interrupt" {
+        let action = receive();
+        assert_eq!(action["method"], "turn/interrupt");
+        assert_eq!(action["params"], json!({"threadId":THREAD,"turnId":TURN}));
+        send(
+            json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"interrupted"}}}),
+        );
+        return;
+    }
+    if !isolated {
+        send(
+            json!({"method":"item/started","params":{"threadId":THREAD,"turnId":TURN,"item":{"id":"tool","type":"commandExecution","command":"test"}}}),
+        );
+        let request = if prompt == "allow" {
+            json!(27)
+        } else {
+            json!("27")
+        };
+        send(
+            json!({"method":"item/commandExecution/requestApproval","id":request,"params":
+            {"threadId":THREAD,"turnId":TURN,"itemId":"tool","command":"test","cwd":env::current_dir().unwrap()}}),
+        );
+        assert_eq!(
+            receive(),
+            json!({"id":request,"result":{"decision":if prompt=="allow" {"accept"}else{"decline"}}})
+        );
+    }
+    for (id, delta) in [("unrelated", "wrong"), (TURN, "OK "), (TURN, "字")] {
+        send(
+            json!({"method":"item/agentMessage/delta","params":{"threadId":THREAD,"turnId":id,"itemId":"text","delta":delta}}),
+        );
+    }
+    send(
+        json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":TURN,"item":{"type":"agentMessage","id":"text","text":"OK 字"}}}),
+    );
+    send(
+        json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"completed"}}}),
+    );
+}
+
+fn claude() {
+    let args = env::args().collect::<Vec<_>>();
+    assert!(args.windows(2).any(|p| p == ["--tools", ""]));
+    assert!(args.iter().any(|v| v == "--restricted"));
+    let input = receive();
+    if input["session_id"] == UUID {
+        assert!(args.windows(2).any(|p| p == ["--resume", UUID]));
+    }
+    assert_eq!(input["message"]["role"], "user");
+    send(
+        json!({"type":"system","subtype":"init","session_id":UUID,"tools":[],"uuid":"event-uuid","model":"fixture"}),
+    );
+    send(
+        json!({"type":"stream_event","session_id":UUID,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"OK 字"}}}),
+    );
+    send(
+        json!({"type":"assistant","session_id":UUID,"message":{"content":[{"type":"text","text":"OK 字"}]}}),
+    );
+    send(
+        json!({"type":"result","session_id":UUID,"subtype":"success","is_error":false,"result":"OK 字"}),
+    );
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    match env::args().nth(1).as_deref() {
+        Some("app-server") => return codex(),
+        Some("--print") => return claude(),
+        _ => {}
+    }
+    let cwd = env::temp_dir().join(format!("dreaming process 字 {}", std::process::id()));
+    fs::create_dir(&cwd).unwrap();
+    env::set_var("DREAMING_PRIVATE_TEST_TOKEN", "never forward");
+    for name in ["DREAMING_CODEX_BIN", "DREAMING_CLAUDE_BIN"] {
+        env::set_var(name, env::current_exe().unwrap());
+    }
+    let runtime = NativeRuntime::from_env();
+    for (provider, prompt, resume) in [
+        (Provider::Codex, "allow", None),
+        (Provider::Codex, "deny", Some(THREAD)),
+        (Provider::Codex, "isolated", None),
+        (Provider::Codex, "disconnect", None),
+        (Provider::Codex, "interrupt", None),
+        (Provider::Claude, "initial", None),
+        (Provider::Claude, "continue", Some(UUID)),
+        (Provider::Claude, "invalid", Some("../session.json")),
+    ] {
+        let (tx, rx) = mpsc::channel(4);
+        let turn = NativeTurn {
+            provider,
+            prompt: prompt.into(),
+            cwd: cwd.clone(),
+            model: Some("fixture".into()),
+            effort: None,
+            resume: resume.map(Into::into),
+            writable: false,
+            no_tools: prompt == "isolated",
+        };
+        let mut events = vec![];
+        let result = tokio::time::timeout(
+            Duration::from_secs(12),
+            runtime.run(turn, rx, |event| {
+                match &event {
+                    NativeEvent::Approval { id, .. } => {
+                        tx.try_send(NativeControl::Decide {
+                            id: "stale".into(),
+                            allow: true,
+                        })
+                        .unwrap();
+                        tx.try_send(NativeControl::Decide {
+                            id: id.clone(),
+                            allow: prompt == "allow",
+                        })
+                        .unwrap();
+                    }
+                    NativeEvent::Started(_) if prompt == "interrupt" => {
+                        tx.try_send(NativeControl::Interrupt).unwrap()
+                    }
+                    _ => {}
+                }
+                events.push(event);
+                Ok(())
+            }),
+        )
+        .await
+        .expect("transport timed out");
+        if matches!(prompt, "disconnect" | "invalid") {
+            assert!(result.is_err());
+            assert!(!events.contains(&NativeEvent::Completed));
+            if prompt == "invalid" {
+                assert!(events.is_empty());
+            }
+            continue;
+        }
+        result.unwrap();
+        if prompt == "interrupt" {
+            assert_eq!(events.last(), Some(&NativeEvent::Interrupted));
+            continue;
+        }
+        assert_eq!(events.last(), Some(&NativeEvent::Completed));
+        let text = events
+            .iter()
+            .filter_map(|e| {
+                if let NativeEvent::Text(s) = e {
+                    Some(s.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect::<String>();
+        assert_eq!(text, "OK 字");
+        if provider == Provider::Codex {
+            assert_eq!(
+                &events[..3],
+                &[
+                    NativeEvent::Session(THREAD.into()),
+                    NativeEvent::Sending,
+                    NativeEvent::Sent
+                ]
+            );
+        }
+    }
+    fs::remove_dir(cwd).unwrap();
+    println!("8 isolated process scenarios passed");
+}
