@@ -183,8 +183,11 @@ impl Host<'_> {
                 return Err("Native SLP turn failed. Check the configured CLI, login, model, quota and tool isolation.");
             }
         }
-        self.live()?;
-        if !completed || text.is_empty() {
+        if self.live().is_err() || !completed || text.is_empty() {
+            if let Some(launch) = &launch {
+                (self.observe.mail)(m, actor, Mail::Failed(&launch.scope().session_id));
+            }
+            self.live()?;
             return Err(INVALID);
         }
         // Emit only public role decisions. Edits, skill bodies and provider metadata
@@ -214,6 +217,8 @@ impl Host<'_> {
                 "decision",
                 &Value::Object(visible).to_string(),
             );
+        } else if let Some(launch) = &launch {
+            (self.observe.mail)(m, actor, Mail::Failed(&launch.scope().session_id));
         }
         let launch = launch.ok_or(INVALID)?;
         let delivery = launch.receipt(&extra, None).map_err(|_| STALE)?;

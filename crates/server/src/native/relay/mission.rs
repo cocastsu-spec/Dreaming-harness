@@ -11,6 +11,8 @@ pub(super) struct Pending {
     pub generation: u64,
     pub task: Option<String>,
     pub question: Option<dreaming_providers::Message>,
+    #[serde(default)]
+    pub sender: Option<Endpoint>,
 }
 
 pub(super) fn receive(
@@ -37,7 +39,14 @@ pub(super) fn receive(
         .missions
         .into_iter()
         .find(|row| row.id == m.id())?;
-    if current.generation != m.generation()
+    let current_task = h.relay.exchanges[i].mission.as_ref()?.task.as_deref();
+    if current_task.is_some_and(|id| {
+        !current
+            .tasks
+            .iter()
+            .any(|t| t.id == id && t.owner.as_deref() == Some(actor))
+    }) || current_task.is_none() && current.lead != actor
+        || current.generation != m.generation()
         || matches!(
             current.status.as_str(),
             "stopping" | "stopped" | "completed"
@@ -45,8 +54,19 @@ pub(super) fn receive(
     {
         return None;
     }
+    let (next, output) = transition(&h, i, event)?;
+    owner.store.chat_write(&next).ok()?;
+    *h = next;
+    output
+}
+
+fn transition(h: &History, i: usize, event: Mail<'_>) -> Option<(History, Option<String>)> {
     let mut next = h.clone();
     let mut e = next.relay.exchanges[i].clone();
+    if !e.authorized(h) {
+        return None;
+    }
+    let actor = e.recipient.clone();
     let pending = e.mission.as_ref()?;
     let mut output = None;
     if let Mail::Delivered(session) | Mail::Completed(session, _) | Mail::Failed(session) = &event {
@@ -57,12 +77,12 @@ pub(super) fn receive(
     match event {
         Mail::Claim(session) if e.delivery.is_none() => {
             let question = pending.question.clone()?;
-            let sender = endpoint(thread(&next, &e.sender).ok()?, e.generation).ok()?;
+            let sender = pending.sender.clone()?;
             let route = Route {
                 sender,
                 recipient: Endpoint {
-                    actor: actor.into(),
-                    generation: m.generation(),
+                    actor: actor.clone(),
+                    generation: pending.generation,
                     link_origin: None,
                     binding: Binding {
                         provider: Provider::Codex,
@@ -72,7 +92,7 @@ pub(super) fn receive(
                     },
                 },
                 conversation: question.message_id.clone(),
-                mission: Some(m.id().into()),
+                mission: Some(pending.mission.clone()),
                 task: pending.task.clone(),
             };
             let receipt = next
@@ -145,7 +165,87 @@ pub(super) fn receive(
         _ => return None,
     }
     next.relay.exchanges[i] = e;
-    owner.store.chat_write(&next).ok()?;
-    *h = next;
-    output
+    Some((next, output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn one_claim_and_one_session_bound_reply_with_no_cross_scope_or_replay() {
+        let config:Config=serde_json::from_value(json!({
+            "projectId":"p","requestId":"test","threadId":"mission:m","missionId":"m","provider":"codex",
+            "systemPrompt":"supervise","enabled":true,"observeTranscript":false,"observeFiles":false,
+            "observeTools":false,"allowSend":true,"generation":7,"actors":["engineer"]
+        })).unwrap();
+        let sender:Thread=serde_json::from_value(json!({"id":"supervisor","provider":"codex","title":"Private",
+            "status":"completed","turnId":"s","session":"source","messages":[],"stopping":false,"supervisorFor":"mission:m"})).unwrap();
+        let question = dreaming_providers::Message {
+            message_id: "q".into(),
+            correlation_id: "q".into(),
+            idempotency_key: "key".into(),
+            reply_to: None,
+            causation_id: None,
+            created_at_ms: now(),
+            payload: Payload::Question("What is ready?".into()),
+        };
+        let mut h = History::default();
+        h.relay.supervisors.push(Attachment {
+            config,
+            supervisor_thread_id: sender.id.clone(),
+            history_start: 0,
+            observations: vec![],
+        });
+        h.relay.exchanges.push(Exchange {
+            sender: sender.id.clone(),
+            recipient: "engineer".into(),
+            generation: 7,
+            mission: Some(Pending {
+                mission: "m".into(),
+                generation: 2,
+                task: Some("task".into()),
+                question: Some(question),
+                sender: Some(endpoint(&sender, 7).unwrap()),
+            }),
+            turn: None,
+            offset: 0,
+            route: None,
+            seq: None,
+            delivery: None,
+            done: false,
+        });
+        h.threads.push(sender);
+        let mut denied = h.clone();
+        denied.relay.supervisors[0].config.actors.clear();
+        assert!(transition(&denied, 0, Mail::Claim("role")).is_none());
+        let (claimed, body) = transition(&h, 0, Mail::Claim("role")).unwrap();
+        assert!(body.unwrap().contains("What is ready?"));
+        assert!(transition(&claimed, 0, Mail::Claim("duplicate")).is_none());
+        assert!(transition(&claimed, 0, Mail::Delivered("other")).is_none());
+        let (delivered, _) = transition(&claimed, 0, Mail::Delivered("role")).unwrap();
+        let mut revoked = delivered.clone();
+        revoked.relay.supervisors[0].config.enabled = false;
+        assert!(transition(&revoked, 0, Mail::Completed("role", Some("late"))).is_none());
+        assert!(transition(
+            &delivered,
+            0,
+            Mail::Completed("other", Some("other answer"))
+        )
+        .is_none());
+        let (reply, _) = transition(
+            &delivered,
+            0,
+            Mail::Completed("role", Some("Ready for review.")),
+        )
+        .unwrap();
+        assert_eq!(reply.relay.inbox()[0]["stage"], "replied");
+        assert_eq!(reply.relay.inbox()[1]["replyTo"], "q");
+        assert_eq!(reply.threads[0].messages[0].role, "peer");
+        assert!(transition(&reply, 0, Mail::Completed("role", Some("again"))).is_none());
+        let mut restored: History =
+            serde_json::from_slice(&serde_json::to_vec(&claimed).unwrap()).unwrap();
+        restored.relay.recover();
+        assert_eq!(restored.relay.inbox()[0]["stage"], "unknown");
+        assert!(transition(&restored, 0, Mail::Claim("role")).is_none());
+    }
 }

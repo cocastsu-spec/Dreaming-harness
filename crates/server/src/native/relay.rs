@@ -173,6 +173,7 @@ fn observed(a: &Attachment, h: &History) -> Vec<Observation> {
         .enumerate()
         .rev()
         .filter_map(|(i, m)| {
+            let mut metadata = None;
             let kind = match m.role.as_str() {
                 "tool"
                     if m.text.starts_with("item/started ")
@@ -186,6 +187,12 @@ fn observed(a: &Attachment, h: &History) -> Vec<Observation> {
                         }
                         "fileChange"
                     } else if c.observe_tools {
+                        if !c.observe_files {
+                            // Commands and their output can contain arbitrary file bodies.
+                            metadata = Some(
+                                json!({"type":item["type"],"status":item["status"]}).to_string(),
+                            );
+                        }
                         "tool"
                     } else {
                         return None;
@@ -197,7 +204,19 @@ fn observed(a: &Attachment, h: &History) -> Vec<Observation> {
                     }
                     "fileChange"
                 }
-                "tool" if c.observe_tools => "tool",
+                "tool" if c.observe_tools => {
+                    if !c.observe_files {
+                        metadata = Some(
+                            if m.text.contains("requestApproval") {
+                                "Approval requested"
+                            } else {
+                                "Tool output withheld"
+                            }
+                            .into(),
+                        );
+                    }
+                    "tool"
+                }
                 "file" if c.observe_files => "fileChange",
                 "assistant" | "user" | "peer" if c.observe_transcript => m.role.as_str(),
                 _ => return None,
@@ -207,7 +226,7 @@ fn observed(a: &Attachment, h: &History) -> Vec<Observation> {
                 cursor: (i + 1) as u64,
                 at_ms: m.at_ms,
                 kind: kind.into(),
-                text: safe(&m.text),
+                text: safe(metadata.as_deref().unwrap_or(&m.text)),
             })
         })
         .take(64)
@@ -582,7 +601,7 @@ async fn send_peer(State(host): State<Host>, Json(q): Json<SendPeer>) -> Respons
             }
             let task=m.tasks.iter().find(|t|t.owner.as_ref()==Some(&q.recipient_thread_id)).map(|t|t.id.clone());
             if m.lead!=q.recipient_thread_id && task.is_none(){return Err(Error::Conflict)}
-            pending=Some(mission::Pending{mission:m.id,generation:m.generation,task,question:None});
+            pending=Some(mission::Pending{mission:m.id,generation:m.generation,task,question:None,sender:None});
         } else if q.recipient_thread_id=="external" {
             if !host.native.peer.as_ref().is_some_and(|peer|peer.available()) ||
                 h.relay.exchanges.iter().any(|e|!e.done && e.recipient=="external") {
@@ -700,6 +719,7 @@ impl Exchange {
         }
         if let Some(p) = &mut self.mission {
             let id = crate::key()?;
+            p.sender = Some(endpoint(source, self.generation)?);
             p.question = Some(dreaming_providers::Message {
                 message_id: id.clone(),
                 idempotency_key: id.clone(),
