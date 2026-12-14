@@ -58,3 +58,11 @@ A Windows release check must exercise the actual executable on a Windows machine
 ### Reopen a recent conversation
 
 From **New chat**, **Reopen last chat** opens the most recently sent direct conversation in this project when its last turn completed, its CLI is still available and the private host can identify its saved session. This is a history shortcut, not a provider login check, resend or restored editing grant. If a draft is already open in New chat, it stays there when you return. No unsent draft is saved across an app restart. Other conversations stay in the chat list. There is no separate recent-item file or browser storage.
+
+### Pin a reviewed Markdown skill
+
+1. Open the intended project. Read the file yourself first: a skill contains instructions that can affect how a provider uses the permissions you already gave it. Keep secrets out of it.
+2. Choose **Project → Install Markdown skill…**. Use a non-empty local UTF-8 `.md` file up to 64 KiB, outside Dreaming data. Check the project, source and digest in the native confirmation. Linked paths are not supported. A changed source requires another confirmation. Installing an identical file again does not overwrite it.
+3. In **Profiles**, create or edit a profile. Press **Installed skills**, select the matching digest and choose **Add to profile**. Adjust the ID and version, check the required flag and **save**. If more than 256 files are installed, use **+ Skill** and enter the full digest from the native confirmation. Browser preview keeps manual pins, not the desktop list or installer.
+
+Installing makes a private project copy; it neither creates permissions nor dispatches a request. It can satisfy an existing pin, even an optional one. Using a profile with that digest can send the skill body to its provider. A changed file has a different digest: install it separately and explicitly update the profile. Changing or deleting the original does not edit the installed copy.

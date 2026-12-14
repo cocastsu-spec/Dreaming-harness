@@ -32,11 +32,12 @@ pub(super) fn add(action: &str) {
         "add-skill" => ("skill-items", editor::skill(&Value::Null)),
         _ => return,
     };
+    append(list, markup.into_string());
+}
+
+pub(super) fn append(list: &str, markup: String) {
     if let Some(items) = element(list) {
-        if items
-            .insert_adjacent_html("beforeend", &markup.into_string())
-            .is_ok()
-        {
+        if items.insert_adjacent_html("beforeend", &markup).is_ok() {
             if let Some(first) = items
                 .last_element_child()
                 .and_then(|row| field(&row, "[data-field]"))
@@ -63,7 +64,7 @@ pub(super) fn remove(button: &Element) {
     }
 }
 
-fn entries(root: &Element, permission: bool) -> Option<Vec<Value>> {
+pub(super) fn entries(root: &Element, permission: bool) -> Option<Vec<Value>> {
     let mut child = field(
         root,
         if permission {
@@ -177,6 +178,7 @@ pub(super) fn show(action: &str, row: &ProfileRow, details: &Value) {
             element("profile-editor").and_then(|e| e.dyn_into::<HtmlDialogElement>().ok())
         {
             if el.show_modal().is_ok() && matches!(action, "profile.create" | "profile.edit") {
+                skills::show();
                 picker::open(details);
             }
         }

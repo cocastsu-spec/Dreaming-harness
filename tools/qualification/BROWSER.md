@@ -78,3 +78,51 @@ The first journey compares direct chat and the saved Engineer profile,
 including a model with no effort levels. The second requires a visible
 explanation and explicit manual fallback when the list is empty. Neither
 should send the draft, infer provider access, or grant desktop authority.
+
+## Controlled edit: real local changes, scripted provider
+
+This test is deliberately separate from [native qualification](README.md).
+It exercises the actual private Rust dispatcher with a disposable Git
+project and no Mission. It tests the transcript, not model intelligence.
+Do not give it user files or credentials. Linux with Python 3 at
+`/usr/bin/python3` and Git at `/usr/bin/git` is required.
+
+```sh
+out="$(mktemp -d)"
+cargo test --locked -p dreaming-server --features desktop --test controlled_edit \
+  --no-run --message-format=json > "$out/controlled-build.jsonl"
+export DREAMING_CONTROLLED_EDIT="$(python3 - "$out/controlled-build.jsonl" <<'PY'
+import json, sys
+rows = [json.loads(s) for s in open(sys.argv[1], encoding="utf-8")]
+[path] = [r["executable"] for r in rows if r.get("executable")
+          and r["target"]["name"] == "controlled_edit"]
+print(path)
+PY
+)"
+python3 ui/tests/controlled_edit.py --server target/release/dreaming-server \
+  --dist ui/dist --chromium "$(command -v chromium)" --profile release \
+  --revision "$(git rev-parse HEAD)" --out "$out/invoice"
+```
+
+Use a fresh private `out` directory, the real browser prerequisites above
+and a release build from the same source. The Rust test binary is a debug
+test controller; `--profile` describes the paired server and renderer.
+Run the test executable without arguments for host-only verification.
+The paired driver passes `--review-fixture` only inside its disposable
+directory, to retain the project briefly for the recording. Do not use
+that switch in a shared working directory.
+
+1. The test host creates a fresh project, Engineer profile and isolated
+   executable. The scripted provider has no real login and accepts no task
+   supplied by a user. The request is denied until the test host grants
+   project edits. This is a lifecycle test, **not** an OS sandbox test.
+2. The actor runs a real fixed Python check. Three units at 0.025 give
+   six cents instead of eight when each unit is rounded too early. The
+   actor changes the calculation, registers and creates a tie regression,
+   and runs that check again. The host reconciles status, receipts, actual
+   source, untracked regression and untouched Git index.
+3. Dropping the host and reopening loses the grant. A fresh continuation
+   is refused; the history survives. Only then does the paired Chromium
+   review begin. Its video is a readback, not a recording of native actions.
+   Keep `cases.json` and the film together. Do not count runner checks as
+   extra user workflows or call this an autonomous coding success.

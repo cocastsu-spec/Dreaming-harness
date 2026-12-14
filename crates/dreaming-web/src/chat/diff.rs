@@ -7,6 +7,29 @@ const MAX_BYTES: usize = 32_768; // Codex receipt body limit, before the truncat
 const MAX_FILES: usize = 64;
 const MAX_LINES: usize = 2_048;
 
+impl Thread {
+    /// Only ordinary settled conversations. In the supported protocol a
+    /// final patch is a terminal tool message. Look back only through recent
+    /// receipts, without reading whole output strings or running during Stop.
+    pub(crate) fn latest_patch(&self) -> Option<usize> {
+        if self.supervisor_for.is_some()
+            || self.stopping
+            || !matches!(self.status.as_str(), "completed" | "failed" | "interrupted")
+            || self.mode != "workspace-write"
+            || self.provider != "codex"
+        {
+            return None;
+        }
+        self.messages
+            .iter()
+            .enumerate()
+            .rev()
+            .take(2_048)
+            .find(|(_, m)| m.role == "tool" && m.text.starts_with("Diff\n") && m.text.len() > 5)
+            .map(|(i, _)| i)
+    }
+}
+
 struct File<'a> {
     path: &'a str,
     text: &'a str,

@@ -41,6 +41,13 @@ impl Chat {
     }
 
     pub(crate) fn access_valid(&self, w: &Workspace) -> bool {
+        if self
+            .snapshot
+            .as_ref()
+            .is_none_or(|s| s.project_id != w.project_id)
+        {
+            return false;
+        }
         let t = self.thread();
         let assigned = t.map_or_else(|| self.profile.is_some(), |t| t.profile.is_some());
         match self.choice {
@@ -86,21 +93,57 @@ impl Chat {
         }
     }
 
+    fn can_choose_profile(&self, w: &Workspace) -> bool {
+        !self.pending
+            && self.selected.is_none()
+            && self.choice == Choice::Edit
+            && self.edits_available()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.project_id == w.project_id)
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn choose_profile(&mut self, w: &Workspace, id: &str) {
-        if self.pending
-            || self.selected.is_some()
-            || self.choice != Choice::Edit
-            || !self.edits_available()
-        {
+        if !self.can_choose_profile(w) {
             return;
         }
         if id.is_empty() {
             self.profile = None;
         } else if let Some(p) = w.profiles.iter().find(|p| p.id == id && p.chat_writable) {
+            // The pin *replaces* manual overrides on the wire, not in the
+            // draft. Keep its model, effort and catalog provenance together.
+            if self.local.pending.is_some() {
+                self.local = Local::error("Local lookup canceled. Refresh models or enter an ID.");
+            }
+            if self.provider.is_empty() {
+                self.provider = "codex".into();
+            }
             self.profile = Some((p.id.clone(), p.version));
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn expire_profile_draft(&mut self, next: &Snapshot) {
+        if self.profile.is_none() {
+            return;
+        }
+        if !next.local
+            || !next.workspace_write_available
+            || !next
+                .providers
+                .iter()
+                .any(|p| p.provider == "codex" && p.available)
+            || self
+                .snapshot
+                .as_ref()
+                .is_none_or(|s| s.project_id != next.project_id)
+        {
+            self.choice = Choice::Confirm;
             self.model.clear();
             self.effort.clear();
+            self.local = Local::error("Access changed. Refresh models or choose Enter ID.");
         }
     }
 
@@ -148,7 +191,7 @@ pub(super) fn access(chat: &Chat, w: &Workspace) -> Html {
                     }
                 }
                 @if writing && t.is_none() && (chat.profile.is_some() || w.profiles.iter().any(|p|p.chat_writable)) {
-                    select #chat-profile aria-label="Coding profile" disabled[!enabled || chat.pending] {
+                    select #chat-profile aria-label="Coding profile" disabled[!chat.can_choose_profile(w)] {
                         option value="" selected[chat.profile.is_none()] { "No profile" }
                         @if chat.profile.is_some() && chat.pinned(w).is_none() {
                             option disabled selected { "Profile changed" }
@@ -157,6 +200,9 @@ pub(super) fn access(chat: &Chat, w: &Workspace) -> Html {
                             option value=(p.id) selected[chat.pinned(w)==Some(p)] { (p.name) " · v" (p.version) " · " (p.model) }
                         }
                     }
+                } @else if chat.choice == Choice::Edit && enabled && t.is_none() {
+                    small { "No compatible profile. You can still edit without one." }
+                    button type="button" data-action="profiles" disabled[chat.pending] { "Open Profiles" }
                 }
                 @if !enabled {
                     small { "Select a project folder, then choose Project → Allow project edits…" }

@@ -3,10 +3,12 @@ mod drawer;
 mod editor_dom;
 mod events;
 mod palette;
+mod patch;
 mod picker;
 mod profile_check;
 mod recovery;
 mod relay_dom;
+mod skills;
 mod switch;
 use super::*;
 use std::cell::{Cell, RefCell};
@@ -602,6 +604,8 @@ fn action(name: &str, id: Option<String>) {
         "palette.chat" => return palette::open_chat(id),
         "close-editor" => return editor_dom::close(),
         "add-grant" | "add-skill" => return editor_dom::add(name),
+        "skill.list" => return skills::list(),
+        "skill.use" => return skills::add(),
         "workspace-preset" => return picker::workspace_preset(),
         "profile.discover-local" => return picker::discover_local(),
         "profile.create" | "profile.edit" | "profile.archive" | "profile.duplicate" => {
@@ -928,6 +932,10 @@ pub fn mount() -> Result<(), JsValue> {
                         .is_some_and(|e| e.id() == "message") =>
             {
                 "chat.send"
+            }
+            "Escape" if patch::escape() => {
+                ev.prevent_default();
+                return;
             }
             "Escape" => "dismiss",
             "Enter"

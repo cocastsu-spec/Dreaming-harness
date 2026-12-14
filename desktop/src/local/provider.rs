@@ -8,9 +8,9 @@ use dreaming_providers::{
 use std::sync::Weak;
 
 pub struct Scope {
-    root: PathBuf,
-    project: PathBuf,
-    instance: Weak<Embedded>,
+    pub(super) root: PathBuf,
+    pub(super) project: PathBuf,
+    pub(super) instance: Weak<Embedded>,
 }
 pub struct Change {
     scope: Scope,
@@ -75,7 +75,7 @@ fn file(root: &Path, project: &Path, provider: Provider) -> PathBuf {
     ))
 }
 
-fn displayable(path: &Path) -> bool {
+pub(super) fn displayable(path: &Path) -> bool {
     // Never show truncated or bidirectionally overridden native consent text.
     path.to_str().is_some_and(|s|s.chars().count()<=1024 && !s.chars().any(|c|
         c.is_control() || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')))

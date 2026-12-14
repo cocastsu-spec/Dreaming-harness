@@ -272,6 +272,19 @@
 :is(.mission-thread, .advisor) .identities[open] {
   margin-bottom: 8px;
 }
+.provider-usage { margin-block: 2px 6px; }
+.provider-usage summary { padding-block: 3px; cursor: pointer; }
+.provider-usage summary:hover { color: var(--text); }
+.provider-usage table {
+  width: min(100%, 32rem);
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.provider-usage :is(td, th) { padding: 2px 4px; text-align: end; }
+.provider-usage th:first-child { text-align: start; }
+.provider-usage tbody th { font-weight: normal; }
+.provider-usage :is(td, thead th) { color: var(--text); }
 .identities p,
 .review-log .finding {
   color: var(--text);
@@ -438,6 +451,7 @@
 .chat-options kbd + .primary { margin-left: 3px; }
 .chat-state { padding: 8px 0; color: var(--muted); font-size: 13px; }
 .chat-state strong { color: var(--text); }
+#chat-patch { color: var(--focus); padding: 2px 6px; min-height: 26px; font-size: inherit; }
 .chat-state .status { text-transform: capitalize; }
 .chat-state .status { margin-left: auto; }
 :is(.row i, .status)[data-state=approval] { color: var(--warning); }

@@ -407,6 +407,7 @@ async fn configure(State(host): State<Host>, Json(mut c): Json<Config>) -> Respo
                 messages: vec![],
                 approval: None,
                 session: None,
+                usage: None,
                 model: c.model.clone(),
                 effort: None,
                 stopping: false,
@@ -491,7 +492,7 @@ struct Job {
 }
 impl Job {
     fn launch(self, host: &Host, h: &mut History) {
-        launch(host, h, self.turn, self.id, self.system, None)
+        launch(host, h, self.turn, self.id, self.system, None, false)
     }
 }
 
@@ -574,6 +575,7 @@ fn prepare(host: &Host, h: &mut History, id: &str, text: String, role: &str) -> 
         .find(|t| t.id == id)
         .ok_or(Error::Conflict)?;
     t.turn_id = turn_id.clone();
+    t.usage = None;
     t.status = "running".into();
     t.message(role, text);
     Ok(Job {

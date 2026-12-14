@@ -1,6 +1,7 @@
 mod activity;
 pub(super) mod catalog;
 mod diagnostic;
+pub(super) mod usage;
 mod workspace;
 use super::*;
 use std::collections::{HashMap, HashSet};
@@ -288,6 +289,9 @@ pub(super) async fn run(
     // not a quadratic series of duplicate patches.
     let mut diff = None;
     let mut commands = workspace::Commands::default();
+    // Snapshots replace, never add. Publish at most once on success. A
+    // missing or malformed latest report must not resurrect a prior one.
+    let mut usage = None;
     let mut stopping = false;
     let mut deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -440,7 +444,14 @@ pub(super) async fn run(
                 emit(NativeEvent::Tool(text))?;
             }
             return match p["turn"]["status"].as_str() {
-                Some("completed") if p["turn"]["error"].is_null() => Ok(NativeEvent::Completed),
+                Some("completed") if p["turn"]["error"].is_null() => {
+                    if !stopping {
+                        if let Some(sample)=usage.take() {
+                            emit(NativeEvent::Usage(sample))?;
+                        }
+                    }
+                    Ok(NativeEvent::Completed)
+                }
                 Some("interrupted") => Ok(NativeEvent::Interrupted),
                 Some("failed") => Err(diagnostic::failure(&p["turn"]["error"]).into()),
                 _ => Err("Codex returned an inconsistent turn outcome. Review the project before sending again.".into()),
@@ -450,6 +461,9 @@ pub(super) async fn run(
             continue;
         }
         match method {
+            "thread/tokenUsage/updated" if !t.no_tools && route.is_none() => {
+                usage = TokenUsage::read(&p["tokenUsage"]);
+            }
             "turn/diff/updated" if t.writable => {
                 let patch = p["diff"].as_str().ok_or(INVALID)?;
                 diff = (!patch.is_empty()).then(|| workspace::receipt("Diff", patch));

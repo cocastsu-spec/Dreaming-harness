@@ -36,6 +36,9 @@ async fn options_create_requires_paired_exact_project_and_revision() {
     let mut c = q.clone();
     c["requestId"] = json!(ID);
     let post = |path, body| request(&app, path, Some(body), &cookie, HOST, ORIGIN);
+    let mut private = q.clone();
+    private["listInstalledSkills"] = json!(true);
+    assert_eq!(post(OPTIONS, private).await.0, 422);
     let choices = post(OPTIONS, q.clone()).await;
     assert_eq!(choices.0, 200);
     assert_eq!(choices.2["canCreateWorktree"], false);

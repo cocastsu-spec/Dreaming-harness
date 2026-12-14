@@ -30,6 +30,23 @@ fn rpc(method: &str, result: Value) -> Value {
     req["params"].clone()
 }
 
+// A failed check identifies a requirement, not a leaked setting or a
+// claim that an omitted field means a feature is actually enabled.
+fn prerequisite(scenario: &str) -> Option<&'static str> {
+    Some(match scenario {
+        "overlay" | "login" | "missing-shell" => "shell",
+        "plugins" => "plugins",
+        "hooks" | "notify" => "hooks",
+        "proxy" => "endpoint",
+        "config-root" | "shared-temp" => "write access",
+        "config-network" => "network",
+        "apps" => "apps",
+        "configured-mcp" => "MCP",
+        "no-config" => "project settings",
+        _ => return None,
+    })
+}
+
 fn provider() {
     let cwd = env::current_dir().unwrap();
     let scenario = cwd.file_name().unwrap().to_str().unwrap();
@@ -82,12 +99,19 @@ fn provider() {
     });
     match scenario {
         "overlay" => {
-            config["shell_environment_policy"]["set"] = json!({"FIXTURE_LABEL":"unrequested"})
+            config["shell_environment_policy"]["set"] = json!({"PRIVATE-FIXTURE":"unrequested"})
         }
         "login" => config["allow_login_shell"] = json!(true),
-        "plugins" => config["plugins"] = json!({"external":{"enabled":true}}),
+        "missing-shell" => config["shell_environment_policy"] = Value::Null,
+        "apps" => config["features"]["apps"] = json!(true),
+        "notify" => config["notify"] = json!(["PRIVATE-FIXTURE"]),
+        "configured-mcp" => config["mcp_servers"] = json!({"PRIVATE-FIXTURE":{}}),
+        "config-network" => config["sandbox_workspace_write"]["network_access"] = json!(true),
+        "shared-temp" => config["sandbox_workspace_write"]["exclude_slash_tmp"] = json!(false),
+        "no-config" => config = Value::Null,
+        "plugins" => config["plugins"] = json!({"PRIVATE-FIXTURE":{"enabled":true}}),
         "hooks" => config["features"]["hooks"] = json!(true),
-        "proxy" => config["openai_base_url"] = json!("http://127.0.0.1:9"),
+        "proxy" => config["openai_base_url"] = json!("http://127.0.0.1:9/PRIVATE-FIXTURE"),
         "config-root" => {
             config["sandbox_workspace_write"]["writable_roots"] = json!([cwd.parent()])
         }
@@ -95,10 +119,7 @@ fn provider() {
     }
     let params = rpc("config/read", json!({"config":config}));
     assert_eq!(params["cwd"], json!(cwd));
-    if matches!(
-        scenario,
-        "hooks" | "plugins" | "proxy" | "config-root" | "overlay" | "login"
-    ) {
+    if prerequisite(scenario).is_some() {
         return;
     }
     if scenario == "mcp" {
@@ -441,6 +462,23 @@ async fn scenario(runtime: &NativeRuntime, root: &Path, name: &str) {
         );
         return;
     }
+    if let Some(check) = prerequisite(name) {
+        let error = result.unwrap_err();
+        assert!(
+            events.is_empty(),
+            "must reject {name} before session or send"
+        );
+        assert!(
+            error.contains("No turn was sent")
+                && error.contains(check)
+                && !error.contains("PRIVATE-FIXTURE")
+                && !error.contains("unrequested")
+                && !error.contains("127.0.0.1")
+                && !error.contains("Dreaming codex"),
+            "{name}: {error}"
+        );
+        return;
+    }
     if matches!(name, "host-sandbox" | "mixed-reply") {
         let error = result.unwrap_err();
         assert!(events.is_empty(), "never send when thread setup fails");
@@ -561,6 +599,13 @@ async fn main() {
         "signed-out",
         "proxy",
         "config-root",
+        "shared-temp",
+        "config-network",
+        "configured-mcp",
+        "apps",
+        "notify",
+        "missing-shell",
+        "no-config",
         "mcp",
         "bad-root",
         "runtime-root",

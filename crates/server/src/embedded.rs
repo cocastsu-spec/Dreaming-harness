@@ -15,6 +15,20 @@ const HOST: &str = "dreaming.localhost";
 pub const WINDOW: &str = "dreaming";
 const MARKER: &str = "x-dreaming-view";
 
+/// Native imports and installed skill choices must agree on the bytes
+/// that are safe to represent as a non-empty Markdown instruction.
+pub fn valid_skill_body(bytes: &[u8]) -> bool {
+    (1..=65_536).contains(&bytes.len())
+        && std::str::from_utf8(bytes).is_ok_and(|text| {
+            !text
+                .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                .is_empty()
+                && !text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+        })
+}
+
 pub struct Embedded {
     app: Router,
     service: Arc<Mutex<Service>>,

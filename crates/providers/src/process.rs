@@ -4,7 +4,7 @@ mod claude;
 mod image;
 pub use image::LocalImage;
 mod codex;
-pub use codex::catalog::LocalCatalog;
+pub use codex::{catalog::LocalCatalog, usage::TokenUsage};
 pub mod peer;
 mod scratch;
 mod tree;
@@ -52,6 +52,7 @@ pub enum NativeEvent {
     Started(String),
     Text(String),
     Tool(String),
+    Usage(TokenUsage),
     Approval { id: String, description: String },
     ApprovalResolved(String),
     Completed,

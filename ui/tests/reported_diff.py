@@ -2,7 +2,8 @@
 
 Build cargo test -p dreaming-server --features desktop --test embedded_chat
 --release --no-run. Set DREAMING_HISTORY_FIXTURE to that test executable,
-then run as for core_journey.py. No direct store writes or mocked HTTP.
+then run as for core_journey.py. Set DREAMING_DIFF_CASE=navigate for a long
+transcript and the jump / return journey, or pending for a held send. No direct store writes or mocked HTTP.
 """
 import json
 import os
@@ -92,12 +93,129 @@ def exercise(page, origin, case):
          writes=len(posts), width=page.viewport_size["width"])
 
 
+def navigate(page, origin, case):
+    writes = []
+    page.on("request", lambda req: writes.append(True) if req.method != "GET" else None)
+    page.goto(origin, wait_until="domcontentloaded")
+    row = page.locator("#chat-list .row")
+    row.click()
+    history = page.locator("#chat-history")
+    jump = page.locator("#chat-patch")
+    diff = history.locator('[data-kind="diff"]')
+    anchor = history.locator('[data-kind="command"]').nth(17)
+    feed = page.locator("#feed")
+
+    def position():
+        return feed.evaluate("e => e.scrollTop")
+
+    expect(history.locator('[data-kind="command"]')).to_have_count(37)
+    anchor.locator("summary").click()
+    expect(anchor.locator("code")).to_contain_text("Check fixture section 17")
+    visible(anchor.locator("code"))
+    page.wait_for_timeout(700)
+    before = position()
+    require(before > 0, "Not reading partway through a long transcript")
+    expect(diff).not_to_be_in_viewport()
+    expect(jump).to_have_text("Latest diff")
+    jump.focus()
+    page.keyboard.press("Enter")
+    top = diff.locator(":scope > summary")
+    expect(top).to_be_focused()
+    page.keyboard.press("Tab")
+    page.keyboard.press("Enter")
+    source = diff.locator(".diff-file").first.locator("code")
+    expect(source).to_contain_text("count.saturating_sub(1)")
+    expect(source).to_be_in_viewport(ratio=0.98)
+    expect(jump).to_contain_text("Back")
+    page.wait_for_timeout(900)
+    require(position() > before, "Patch did not become the reading target")
+    case("diff-jump", "Open an earlier command and use Latest diff, Tab, Enter",
+         "Latest reported file accessible without finding it by scrolling",
+         initialOffset=before, patchOffset=position())
+
+    page.keyboard.press("Escape")
+    expect(jump).to_be_focused()
+    expect(jump).to_have_text("Latest diff")
+    page.wait_for_timeout(800)
+    require(abs(position() - before) <= 1, "Incorrect scroll position on Escape")
+    visible(anchor.locator("code"))
+    expect(diff).not_to_have_attribute("open", "")
+    case("diff-return", "Press Escape within the target",
+         "Earlier expanded command is back at its prior position; focus on Latest diff",
+         initialOffset=before, restoredOffset=position())
+
+    jump.click()
+    visible(source)
+    jump.click()
+    expect(jump).to_have_text("Latest diff")
+    visible(anchor.locator("code"))
+    require(abs(position() - before) <= 1, "Incorrect scroll position on pointer return")
+    jump.click()
+    page.keyboard.press("Alt+c")
+    expect(jump).to_have_count(0)
+    row.click()
+    expect(jump).to_have_text("Latest diff")
+    expect(diff).not_to_have_attribute("open", "")
+    page.wait_for_timeout(700)
+    require(not writes, "Local review caused a write")
+    case("diff-return-scope", "Click Back, jump again, switch to New chat and reopen the old thread",
+         "Pointer also restores the command; no pending jump crosses chat navigation",
+         writes=len(writes))
+
+
+def pending(page, origin, case):
+    """A separate New chat request waits; playback must not resend it."""
+    held = []
+    page.goto(origin, wait_until="domcontentloaded")
+    row = page.locator("#chat-list .row")
+    expect(row).to_have_count(1)
+    page.keyboard.press("Alt+c")
+    page.locator("#chat-model").fill("fixture")
+    page.locator("#message").fill("Keep this separate draft")
+    url = "**/api/v1/chat/send"
+    page.route(url, lambda route: held.append(route))
+    with page.expect_request(url):
+        page.keyboard.press("Control+Enter")
+    try:
+        expect(page.locator("#chat-pending")).to_have_text("Sending…")
+        row.click()
+        expect(page.locator("#chat-pending")).to_have_text("Waiting for confirmation…")
+        jump = page.locator("#chat-patch")
+        diff = page.locator('#chat-history [data-kind="diff"]')
+        expect(jump).to_be_enabled()
+        jump.click()
+        expect(diff.locator(":scope > summary")).to_be_focused(timeout=1500)
+        expect(jump).to_contain_text("Back")
+        page.wait_for_timeout(850)
+        page.keyboard.press("Escape")
+        expect(jump).to_be_focused()
+        expect(jump).to_have_text("Latest diff")
+        expect(page.locator(".chat-composer button.primary")).to_be_disabled()
+        require(len(held) == 1, "Local navigation repeated a send")
+    finally:
+        for request in held:
+            request.abort()
+    expect(page.locator("#chat-error")).to_contain_text("No confirmation")
+    page.keyboard.press("Alt+c")
+    expect(page.locator("#message")).to_have_value("Keep this separate draft")
+    page.wait_for_timeout(600)
+    expect(row).to_have_count(1)
+    require(len(held) == 1, "Dropped request replayed")
+    case("diff-pending", "Hold a different new chat send, reopen the old thread and jump back",
+         "Local patch review works while the send is held; no second send, no lost draft",
+         heldAndAborted=len(held))
+
+
 def main():
     args = options()
     require(re.fullmatch("[0-9a-f]{40}", args.revision), "Use a full revision")
+    scenario = os.environ.get("DREAMING_DIFF_CASE", "paths")
+    runs = {"paths": exercise, "navigate": navigate, "pending": pending}
+    require(scenario in runs, "Unknown diff scenario")
+    mode = "--review-long-diff" if scenario == "navigate" else "--review-diff"
     fixture = Path(os.environ["DREAMING_HISTORY_FIXTURE"]).resolve(strict=True)
     require(fixture.stem.startswith("embedded_chat-"), "Use cargo's embedded_chat test executable")
-    report = dict(candidate=args.revision, profile=args.profile, platform=platform.platform(),
+    report = dict(scenario=scenario, candidate=args.revision, profile=args.profile, platform=platform.platform(),
                   requirement="CORE_A reported diff review (paired browser only)",
                   setup="Fresh private desktop host, grant, scripted turn, drop + reopen, paired browser",
                   mode="Rust Embedded + WASM + stdio fixture; no model, no native window, no project edits",
@@ -107,7 +225,7 @@ def main():
                   cases=[], complete=False)
     with tempfile.TemporaryDirectory(prefix="dreaming-review-") as folder, sync_playwright() as pw:
         owner = Path(folder).resolve()
-        result = subprocess.run([fixture, "--review-diff"], cwd=owner, env=isolated(owner),
+        result = subprocess.run([fixture, mode], cwd=owner, env=isolated(owner),
                                 check=True, capture_output=True, timeout=25)
         root = Path(json.loads(result.stdout.splitlines()[-1])["review"]).resolve(strict=True)
         require(root.parent == owner, "Unexpected temporary fixture location")
@@ -115,8 +233,8 @@ def main():
                                      args=["--disable-background-networking"], env=isolated(root))
         report["browser"] = browser.version
         try:
-            with service(args, root) as (origin, token):
-                record(args, browser, origin, token, root, report, exercise)
+            with service(args, root, process_fixture=fixture if scenario == "pending" else None) as (origin, token):
+                record(args, browser, origin, token, root, report, runs[scenario])
             report["complete"] = True
         finally:
             browser.close()

@@ -19,7 +19,8 @@ use windows::{
                 FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
             },
             WindowsAndMessaging::{
-                MessageBoxW, IDOK, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_OKCANCEL,
+                MessageBoxW, IDOK, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING,
+                MB_OK, MB_OKCANCEL,
             },
         },
     },
@@ -32,8 +33,15 @@ pub fn startup_error() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Pick {
+    Folder,
+    Program(Provider),
+    Skill,
+}
+
 // On the WebView's STA, using a trusted native picker, never renderer input.
-fn picker(hwnd: HWND, cli: Option<Provider>) -> windows::core::Result<PathBuf> {
+fn picker(hwnd: HWND, choice: Pick) -> windows::core::Result<PathBuf> {
     // SAFETY: The parent handle belongs to this live window; GetDisplayName
     // supplies an allocated UTF-16 string released here even on decode errors.
     unsafe {
@@ -41,7 +49,7 @@ fn picker(hwnd: HWND, cli: Option<Provider>) -> windows::core::Result<PathBuf> {
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(
             dialog.GetOptions()?
-                | if cli.is_some() {
+                | if !matches!(choice, Pick::Folder) {
                     FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS
                 } else {
                     FOS_PICKFOLDERS
@@ -50,7 +58,7 @@ fn picker(hwnd: HWND, cli: Option<Provider>) -> windows::core::Result<PathBuf> {
                 | FOS_NOCHANGEDIR
                 | FOS_DONTADDTORECENT,
         )?;
-        if let Some(provider) = cli {
+        if let Pick::Program(provider) = choice {
             dialog.SetTitle(match provider {
                 Provider::Codex => w!("Choose the trusted local Codex CLI"),
                 Provider::Claude => w!("Choose the trusted local Claude Code CLI"),
@@ -58,6 +66,12 @@ fn picker(hwnd: HWND, cli: Option<Provider>) -> windows::core::Result<PathBuf> {
             dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
                 pszName: w!("Windows executable"),
                 pszSpec: w!("*.exe"),
+            }])?;
+        } else if matches!(choice, Pick::Skill) {
+            dialog.SetTitle(w!("Choose a Markdown skill you trust"))?;
+            dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                pszName: w!("Markdown skill (UTF-8)"),
+                pszSpec: w!("*.md"),
             }])?;
         } else {
             dialog.SetTitle(w!("Choose a trusted local project folder"))?;
@@ -107,7 +121,7 @@ impl Controller {
 
     fn switch(&self, hwnd: HWND, open: bool) -> bool {
         let folder = if open {
-            let Ok(path) = picker(hwnd, None) else {
+            let Ok(path) = picker(hwnd, Pick::Folder) else {
                 return false;
             };
             Some(path)
@@ -132,6 +146,71 @@ impl Controller {
     }
 }
 
+fn install_skill(window: &tauri::Window, controller: &Controller) {
+    let Ok(hwnd) = window.hwnd() else { return };
+    if window.label() != WINDOW {
+        return;
+    }
+    let Some(scope) = controller.provider_scope() else {
+        // SAFETY: the native parent is live and the strings are static.
+        unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                w!("Open the target project first."),
+                w!("Dreaming"),
+                MB_ICONERROR | MB_OK,
+            );
+        }
+        return;
+    };
+    let Ok(path) = picker(hwnd, Pick::Skill) else {
+        return;
+    };
+    let Ok(import) = scope.prepare_skill(path) else {
+        // SAFETY: live window, static text, no source body is interpolated.
+        unsafe {
+            MessageBoxW(Some(hwnd),w!("Choose a non-empty UTF-8 .md file up to 64 KiB on a local drive, outside Dreaming data. Links and shortcuts are not supported."),w!("Dreaming"),MB_ICONERROR|MB_OK);
+        }
+        return;
+    };
+    let prompt = HSTRING::from(import.prompt());
+    // SAFETY: this synchronous dialog borrows the owned UTF-16 string.
+    if unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &prompt,
+            w!("Install project skill?"),
+            MB_ICONWARNING | MB_OKCANCEL | MB_DEFBUTTON2,
+        )
+    } != IDOK
+    {
+        return;
+    }
+    let Some(view) = window.get_webview_window(WINDOW) else {
+        return;
+    };
+    if !view.hwnd().is_ok_and(|current| current == hwnd) {
+        return;
+    }
+    let Some(digest) = controller.install_skill(import) else {
+        // SAFETY: same window; static text.
+        unsafe {
+            MessageBoxW(Some(hwnd),w!("Not installed. Finish pending work, check the selected project and source file, then try again. Existing files are never overwritten."),w!("Dreaming"),MB_ICONERROR|MB_OK);
+        }
+        return;
+    };
+    let message=HSTRING::from(format!("Installed in this project:\n{digest}\n\nIn Profiles, create or edit a profile, choose Installed skills, then select this digest. If more than 256 files are installed, use + Skill and enter the full digest. Ctrl+C copies this dialog. Nothing was sent."));
+    // SAFETY: live window; message lives through this synchronous call.
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &message,
+            w!("Dreaming"),
+            MB_ICONINFORMATION | MB_OK,
+        );
+    }
+}
+
 fn provider_menu(
     window: &tauri::Window,
     controller: Arc<Controller>,
@@ -152,7 +231,7 @@ fn provider_menu(
         return;
     };
     let selected = if enable {
-        let Ok(path) = picker(hwnd, Some(provider)) else {
+        let Ok(path) = picker(hwnd, Pick::Program(provider)) else {
             return;
         };
         Some(path)
@@ -236,8 +315,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 true,
                 None::<&str>,
             )?;
-            let project =
-                Submenu::with_items(app, "&Project", true, &[&choose, &home, &allow, &disable])?;
+            let install = MenuItem::with_id(
+                app,
+                "install-skill",
+                "Install Markdown skill…",
+                true,
+                None::<&str>,
+            )?;
+            let project = Submenu::with_items(
+                app,
+                "&Project",
+                true,
+                &[&choose, &home, &install, &allow, &disable],
+            )?;
             let codex = MenuItem::with_id(
                 app,
                 "pick-codex",
@@ -282,6 +372,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .title("Dreaming")
             .menu(menu)
             .on_menu_event(move |window, event| {
+                if event.id().as_ref() == "install-skill" {
+                    install_skill(window, &controller);
+                    return;
+                }
                 let choice = match event.id().as_ref() {
                     "pick-codex" => Some((Provider::Codex, true)),
                     "pick-claude" => Some((Provider::Claude, true)),

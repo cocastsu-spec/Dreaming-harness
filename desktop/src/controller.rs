@@ -80,6 +80,15 @@ impl Controller {
         self.owner.try_read().ok()?.as_ref()?.provider_scope()
     }
 
+    pub fn install_skill(&self, import: crate::local::skill::Import) -> Option<String> {
+        self.owner
+            .try_write()
+            .ok()?
+            .as_ref()?
+            .install_skill(import)
+            .ok()
+    }
+
     pub fn change_provider(&self, change: Change) -> bool {
         self.owner.try_write().is_ok_and(|owner| {
             owner

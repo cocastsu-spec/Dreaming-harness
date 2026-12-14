@@ -121,6 +121,19 @@ fn codex() {
             json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":TURN,"item":item}}),
         );
     }
+    let meter = |thread: &str, turn: &str, total: i64| {
+        let usage = json!({"last":{"inputTokens":100,"cachedInputTokens":70,
+            "outputTokens":27,"reasoningOutputTokens":9,"totalTokens":total},
+            "total":{"inputTokens":500,"outputTokens":254,"totalTokens":754,
+                "cachedInputTokens":201,"reasoningOutputTokens":51,"cacheWriteInputTokens":14},
+            "modelContextWindow":16384,"privateId":"PRIVATE-IGNORE"});
+        send(json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":thread,"turnId":turn,"tokenUsage":usage}}));
+    };
+    meter(THREAD, TURN, 105);
+    meter(THREAD, TURN, if prompt == "deny" { -1 } else { 127 });
+    meter("foreign", TURN, 901);
+    meter(THREAD, "unrelated", 902);
     for (id, delta) in [("unrelated", "wrong"), (TURN, "OK "), (TURN, "字")] {
         send(
             json!({"method":"item/agentMessage/delta","params":{"threadId":THREAD,"turnId":id,"itemId":"text","delta":delta}}),
@@ -260,6 +273,27 @@ async fn main() {
             })
             .collect::<String>();
         assert_eq!(text, "OK 字");
+        let reports: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                NativeEvent::Usage(usage) => Some(serde_json::to_value(usage).unwrap()),
+                _ => None,
+            })
+            .collect();
+        if prompt == "allow" {
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0]["last"]["totalTokens"], 127);
+            assert_eq!(reports[0]["last"]["cachedInputTokens"], 70);
+            assert_eq!(reports[0]["total"]["totalTokens"], 754);
+            assert_eq!(reports[0]["modelContextWindow"], 16384);
+            assert!(!reports[0].to_string().contains("PRIVATE-"));
+            assert!(matches!(events[events.len() - 2], NativeEvent::Usage(_)));
+        } else {
+            assert!(
+                reports.is_empty(),
+                "no stale, malformed or non-direct usage"
+            )
+        }
         if matches!(prompt, "allow" | "deny") {
             let mut items = Vec::new();
             for event in &events {

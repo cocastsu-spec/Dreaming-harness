@@ -1,5 +1,7 @@
 //! The editor resolves owner-only choices on demand. Never wait for Git
 //! under the service lock, and recheck the router grant at response time.
+#[cfg(feature = "desktop")]
+mod skills;
 use super::*;
 use crate::native::profile;
 use crate::{response, Host};
@@ -17,6 +19,8 @@ use dreaming_slp::checkout::LinkedOptions;
 pub(crate) struct List {
     #[serde(default)]
     discover_local_codex: bool,
+    #[serde(default)]
+    list_installed_skills: bool,
     // Absent is ordinary editor discovery. Explicit null must not silently
     // fall through to an unrelated Git or CLI operation.
     #[serde(default, deserialize_with = "desktop_selector")]
@@ -44,6 +48,12 @@ pub(crate) async fn list(
     headers: HeaderMap,
     Json(mut input): Json<List>,
 ) -> Response {
+    if input.list_installed_skills {
+        #[cfg(feature = "desktop")]
+        return skills::list(host, headers, input).await;
+        #[cfg(not(feature = "desktop"))]
+        return crate::problem(StatusCode::UNPROCESSABLE_ENTITY);
+    }
     if let Some(selection) = input.check_desktop_profile.take() {
         if input.discover_local_codex {
             return crate::problem(StatusCode::UNPROCESSABLE_ENTITY);
@@ -126,6 +136,7 @@ pub(crate) async fn create(State(host): State<Host>, Json(input): Json<Create>) 
         host,
         List {
             discover_local_codex: false,
+            list_installed_skills: false,
             check_desktop_profile: None,
             project_id: input.project_id,
             expected_revision: input.expected_revision,

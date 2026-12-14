@@ -6,6 +6,7 @@ mod local;
 mod prefix;
 pub(crate) mod recent;
 mod reuse;
+mod usage;
 use super::*;
 use crate::view::icon;
 pub(crate) use access::Choice;
@@ -60,6 +61,7 @@ pub struct Thread {
     pub stopping: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub usage: Option<Value>,
     pub messages: Vec<Message>,
     pub approval: Option<Approval>,
 }
@@ -142,6 +144,7 @@ impl Chat {
     }
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn replace_snapshot(&mut self, snapshot: Snapshot) -> Option<Snapshot> {
+        self.expire_profile_draft(&snapshot);
         // The first displayed provider becomes a choice, not a live fallback.
         // If its executable disappears never route this draft, model, effort
         // or workspace access to another available provider.
@@ -454,12 +457,16 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 } } }
                 @if let Some(model)=&t.model { span { (model) } }
                 @if let Some(effort)=&t.effort { span { (effort) } }
+                @if t.latest_patch().is_some() {
+                    button #chat-patch type="button" data-action="chat.patch" data-id=(t.id) { "Latest diff" }
+                }
                 span.status data-state=(t.status) role="status" { @if t.stopping {"Stopping…"} @else { (t.status) } }
                 @if t.active() {
                     button.stop data-action="chat.interrupt" disabled[t.stopping || chat.pending] { (icon("M6 6h12v12H6z")) "Stop turn" }
                 }
             }
             (access::receipt(t))
+            (usage::view(t))
             @if let Some(pin)=&t.cockpit_pin {
                 details.identities {
                     summary { "Cockpit · Native Codex" }
@@ -639,6 +646,52 @@ mod tests {
         })).unwrap()),..Default::default()}
     }
     #[test]
+    fn patch_jump_only_targets_the_last_report_in_this_settled_direct_thread() {
+        let mut c = active();
+        c.selected = Some("t%3Aβ".into());
+        let t = &mut c.snapshot.as_mut().unwrap().threads[0];
+        let patch = Message {
+            role: "tool".into(),
+            text: "Diff\n+old".to_string().into(),
+        };
+        t.messages.push(patch.clone());
+        t.messages.push(patch.clone());
+        for role in ["user", "assistant", "peer"] {
+            t.messages.push(Message {
+                role: role.into(),
+                text: "Diff\n+not-a-patch".to_string().into(),
+            });
+        }
+        t.mode = "workspace-write".into();
+        assert_eq!(t.latest_patch(), None);
+        t.approval = None;
+        t.status = "completed".into();
+        assert_eq!(t.latest_patch(), Some(2));
+        t.supervisor_for = Some("mission".into());
+        assert_eq!(t.latest_patch(), None);
+        t.supervisor_for = None;
+        t.mode = "read-only".into();
+        assert_eq!(t.latest_patch(), None);
+        t.mode = "workspace-write".into();
+        t.messages.resize(
+            2_051,
+            Message {
+                role: "tool".into(),
+                text: "Output\n...".to_string().into(),
+            },
+        );
+        assert_eq!(t.latest_patch(), None);
+        t.messages.push(patch);
+        assert_eq!(t.latest_patch(), Some(2_051));
+        assert!(controls(&c, &workspace())
+            .into_string()
+            .contains("chat.patch"));
+        c.selected = None;
+        assert!(!controls(&c, &workspace())
+            .into_string()
+            .contains("chat.patch"));
+    }
+    #[test]
     fn retries_keep_identity_and_only_completed_sessions_resume() {
         let mut c = active();
         let send = |c: &mut Chat, id: &str| c.command(&workspace(), "chat.send", "Hi", id).unwrap();
@@ -805,8 +858,7 @@ mod tests {
         c.snapshot.as_mut().unwrap().providers[0].provider = "claude".into();
         assert!(!c.access_valid(&w));
     }
-    #[test]
-    fn desktop_profile_pin_has_no_overrides_or_client_receipt_and_never_falls_back() {
+    fn profile_draft() -> (Chat, Workspace) {
         let mut c = active();
         let mut w = workspace();
         w.profiles.push(ProfileRow {
@@ -823,6 +875,117 @@ mod tests {
         c.model = "loose".into();
         c.effort = "low".into();
         c.choose_mode("workspace-write");
+        (c, w)
+    }
+    #[test]
+    fn desktop_profile_toggle_keeps_only_the_direct_draft() {
+        let (mut c, w) = profile_draft();
+        c.drafts.insert(None, "unsent β".into());
+        c.draft_positions.insert(None, (3, 5, "forward".into()));
+        c.choose_profile(&w, "engineer");
+        let pinned = c.command(&w, "chat.send", "example", "one").unwrap();
+        assert!(pinned.get("model").is_none() && pinned.get("effort").is_none());
+        c.choose_profile(&w, "");
+        let direct = c.command(&w, "chat.send", "example", "two").unwrap();
+        assert_eq!(direct["model"], "loose");
+        assert_eq!(direct["effort"], "low");
+        assert!(direct.get("profile").is_none());
+        assert_eq!(c.drafts[&None], "unsent β");
+        assert_eq!(c.draft_positions[&None].0, 3);
+    }
+    #[test]
+    fn desktop_profile_roundtrip_never_converts_a_lookup_to_manual() {
+        let (mut c, w) = profile_draft();
+        let reply = json!({"projectId":"p","revision":0,"localCodex":{
+            "source":"codex-app-server","status":"available","observedAtMs":1,
+            "models":[{"id":"loose","displayName":"Loose","reasoning":["low"]}]
+        }});
+        c.local = Local::loading(1);
+        assert!(c.accept_local(1, "p", 0, &reply));
+        c.choose_profile(&w, "engineer");
+        c.choose_profile(&w, "");
+        assert!(c.can_send(&w));
+        assert!(controls(&c, &w).into_string().contains("Loose"));
+        c.choose_profile(&w, "engineer");
+        c.invalidate_local();
+        c.choose_profile(&w, "");
+        assert!(!c.can_send(&w));
+        c.local = Local::loading(2);
+        c.choose_profile(&w, "engineer");
+        c.choose_profile(&w, "");
+        assert!(!c.accept_local(2, "p", 0, &reply));
+        assert!(!c.can_send(&w));
+    }
+    #[test]
+    fn desktop_profile_switch_is_bound_to_project_provider_and_grant() {
+        let (mut c, mut w) = profile_draft();
+        c.drafts.insert(None, "private draft".into());
+        c.choose_profile(&w, "engineer");
+        w.project_id = "other".into();
+        assert!(c.command(&w, "chat.send", "sensitive", "one").is_none());
+        for expired in ["grant", "provider"] {
+            let (mut c, w) = profile_draft();
+            c.choose_profile(&w, "engineer");
+            let mut next = profile_draft().0.snapshot.unwrap();
+            next.workspace_write_available = expired != "grant";
+            next.providers[0].available = expired != "provider";
+            next.providers.push(Provider {
+                provider: "claude".into(),
+                detail: "Ready".into(),
+                available: true,
+            });
+            c.replace_snapshot(next);
+            assert_eq!(c.provider, "codex");
+            assert!(!c.can_send(&w));
+            c.replace_snapshot(profile_draft().0.snapshot.unwrap());
+            assert!(!c.can_send(&w));
+            let picker_disabled = |c: &Chat| {
+                let pane = controls(c, &w).into_string();
+                let (_, picker) = pane.split_once("<select id=\"chat-profile\"").unwrap();
+                picker.split_once('>').unwrap().0.contains("disabled")
+            };
+            assert!(picker_disabled(&c), "Confirming {expired} must come first");
+            c.choose_profile(&w, "");
+            assert!(c.profile.is_some(), "Reconfirm before dropping the pin");
+            c.choose_mode("workspace-write");
+            assert!(!picker_disabled(&c));
+            c.choose_profile(&w, "");
+            assert!(c.model.is_empty() && c.effort.is_empty());
+            assert!(
+                !c.can_send(&w),
+                "No implicit provider defaults after {expired}"
+            );
+        }
+        let mut session = Session {
+            desktop: true,
+            paired: true,
+            chat: c,
+            data: Some(workspace()),
+            ..Default::default()
+        };
+        assert!(!session.receive(w));
+        assert_eq!(session.data.as_ref().unwrap().project_id, "p");
+        session.deny_access("chat", 403);
+        assert!(session.chat.model.is_empty() && session.chat.profile.is_none());
+        assert!(session.chat.drafts.is_empty() && session.chat.snapshot.is_none());
+    }
+    #[test]
+    fn only_the_granted_desktop_draft_offers_help_for_unlisted_profiles() {
+        let (mut c, mut w) = profile_draft();
+        w.profiles[0].chat_writable = false;
+        let pane = controls(&c, &w).into_string();
+        assert!(
+            pane.contains("No compatible profile") && pane.contains("data-action=\"profiles\"")
+        );
+        assert!(c.can_send(&w), "Profiles must remain optional");
+        c.choose_mode("read-only");
+        assert!(!controls(&c, &w)
+            .into_string()
+            .contains("No compatible profile"));
+    }
+    #[test]
+    fn desktop_profile_pin_has_no_overrides_or_client_receipt_and_never_falls_back() {
+        let (mut c, mut w) = profile_draft();
         c.choose_profile(&w, "engineer");
         let pane = controls(&c, &w).into_string();
         assert!(pane.contains("Test &lt;engineer&gt;") && !pane.contains("id=\"chat-model\""));

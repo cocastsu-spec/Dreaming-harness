@@ -44,6 +44,7 @@ index c05eda1..0000000
 ";
 const PROMPT: &str = "Audit the fixture";
 const SKILL: &str = "Give a verifiable answer";
+const LONG: &str = "Review the synthetic tool output first";
 const SESSION: &str = "opaque-fixture-session";
 
 fn read() -> Value {
@@ -117,9 +118,31 @@ fn fixture() {
                     "environment":{"private-key":"private-value"}}}}),
             );
         }
+        if prompt.ends_with(LONG) {
+            // Distinct scripted items (not chunks, which may be coalesced)
+            // give a reader several screens of stable history to return to.
+            for n in 1..=36 {
+                for method in ["item/started", "item/completed"] {
+                    send(
+                        json!({"method":method,"params":{"threadId":SESSION,"turnId":"work",
+                        "item":{"type":"commandExecution","id":format!("section-{n}"),
+                            "command":format!("Check fixture section {n}"),"cwd":cwd,
+                            "status":if method=="item/started" {"inProgress"} else {"completed"},
+                            "exitCode":0,"aggregatedOutput":"Synthetic test data"}}}),
+                    );
+                }
+            }
+        }
         send(
             json!({"method":"turn/diff/updated","params":{"threadId":SESSION,"turnId":"work",
             "diff":PATCH}}),
+        );
+        let sample = json!({"inputTokens":682,"cachedInputTokens":300,"outputTokens":34,
+            "reasoningOutputTokens":10,"totalTokens":716});
+        send(
+            json!({"method":"thread/tokenUsage/updated","params":{"threadId":SESSION,
+            "turnId":"work","tokenUsage":{"last":sample,"total":sample,
+            "modelContextWindow":null,"privateId":"private-value"}}}),
         );
         "completed"
     };
@@ -215,8 +238,13 @@ async fn main() {
         "grants":[{"capability":"read","resource":"host-readable"},{"capability":"write","resource":"project"},
         {"capability":"shell","resource":"sandbox"}]}}})),200).await;
     assert_eq!(created["missions"], json!([]));
+    let review = env::args().nth(1);
+    let initial = match review.as_deref() {
+        Some("--review-long-diff") => LONG,
+        _ => "first",
+    };
     let mut req = json!({"requestId":"one","projectId":id,"provider":"codex","mode":"workspace-write",
-        "prompt":"first","profile":{"id":"build","version":1}});
+        "prompt":initial,"profile":{"id":"build","version":1}});
     call(&app, "chat/send", Some(req.clone()), 422).await;
     assert!(app.set_project_edits(true));
     let send = call(&app, "chat/send", Some(req.clone()), 200).await;
@@ -224,7 +252,7 @@ async fn main() {
     assert_eq!(send["selectedThreadId"], thread["id"]);
     assert_eq!(thread["mode"], "workspace-write");
     assert_eq!(thread["profile"]["loadedSkills"], 1);
-    assert_eq!(thread["messages"][0]["text"], "first");
+    assert_eq!(thread["messages"][0]["text"], initial);
     assert!(thread["messages"]
         .as_array()
         .unwrap()
@@ -250,6 +278,9 @@ async fn main() {
     ] {
         assert!(!thread.to_string().contains(hidden));
     }
+    assert_eq!(thread["usage"]["last"]["totalTokens"], 716);
+    assert_eq!(thread["usage"]["last"]["cachedInputTokens"], 300);
+    assert!(thread["usage"]["modelContextWindow"].is_null());
     let repeated = call(&app, "chat/send", Some(req.clone()), 200).await;
     assert_eq!(repeated["threads"], json!([thread]));
     drop(app);
@@ -262,11 +293,15 @@ async fn main() {
     assert_eq!(reopened["threads"][0]["messages"], thread["messages"]);
     assert_eq!(reopened["recentDirectTurn"], thread["turnId"]);
     assert!(!reopened.to_string().contains(SESSION));
+    assert_eq!(reopened["threads"][0]["usage"], thread["usage"]);
     println!("PASS embedded_chat/command-receipt-reopen");
     // Optional test-only handoff to ui/tests/reported_diff.py. The caller
     // owns TMPDIR and removes the isolated store after browser playback.
     // No path, patch, credentials or CLI arguments are accepted as input.
-    if env::args().nth(1).as_deref() == Some("--review-diff") {
+    if matches!(
+        review.as_deref(),
+        Some("--review-diff" | "--review-long-diff")
+    ) {
         drop(app);
         println!("{}", json!({"review":tmp.keep()}));
         return;
@@ -286,6 +321,7 @@ async fn main() {
     fs::write(&skill, SKILL).unwrap();
     call(&app, "chat/send", Some(req.clone()), 200).await;
     let pending = wait(&app, "running").await;
+    assert!(pending["usage"].is_null());
     assert!(!app.chat_idle());
     assert!(!app.set_project_edits(false));
     req["requestId"] = json!("three");
@@ -293,12 +329,13 @@ async fn main() {
     call(&app, "chat/send", Some(req), 422).await;
     let stop = json!({"projectId":id,"threadId":thread["id"],"turnId":pending["turnId"]});
     call(&app, "chat/interrupt", Some(stop), 200).await;
-    wait(&app, "interrupted").await;
+    assert!(wait(&app, "interrupted").await["usage"].is_null());
     assert!(call(&app, "chat", None, 200)
         .await
         .get("recentDirectTurn")
         .is_none());
     println!("PASS embedded_chat/recent-direct-turn-invalidated");
+    println!("PASS embedded_chat/provider-usage-persist-and-clear");
     assert!(app.set_project_edits(false));
     println!("PASS embedded_chat: private write grant, profile/skill, receipt, restart, resume, single writer and stop (controlled subprocess only)");
 }

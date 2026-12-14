@@ -119,6 +119,7 @@ struct Project {
 }
 
 pub(crate) mod provider;
+pub(crate) mod skill;
 
 pub struct Desktop {
     root: PathBuf,

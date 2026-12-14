@@ -161,6 +161,13 @@ on the turn. It declines unexpected native escape prompts. A mismatched
 provider or a CLI that cannot attest the required fields fails closed. A
 sandbox failure is not a reason to retry with a weaker policy.
 
+If a project settings check fails, the transcript names the first requirement
+the local CLI could not confirm. Check the effective project settings in
+the dedicated Codex environment. A missing field may mean the CLI cannot
+report it, not that an option is enabled. Dreaming does not print setting
+values, change them or resend the request. Review the original prompt in
+a new draft and choose access again before sending.
+
 In the tool transcript, `Command` marks a start, `Output` is live progress,
 `Result` carries command status, exit code and aggregate output, and
 `Files` describes reported file changes. Command numbers are local to a single
@@ -234,3 +241,21 @@ from other models. At most eight pages of 32 rows are read, under one
 deadline. Ambiguous slugs, cursor loops, malformed or incomplete pages
 fail the whole refresh. `cargo test --locked -p dreaming-providers --test
 catalog_loopback` uses a separate scripted process; it is not a live login.
+
+## Direct Codex token report
+
+After a successful direct local Codex turn, expand **Latest call** under the
+chat status. The host keeps the latest matching `thread/tokenUsage/updated`
+snapshot received before completion. **Latest call** is the provider's
+`tokenUsage.last` and **Cumulative** is its separate `tokenUsage.total`; do
+not add updates together or treat the last call as all the calls in a turn.
+Cache reads, cache writes, reasoning, and context window are reported fields,
+not locally inferred savings, remaining quota or cost.
+
+An absent or invalid final report shows **unknown**, not zero. A new turn
+clears the preceding values. No extra provider calls are made. The scoped
+report is not available for Cockpit, relay handoffs, Supervisor or Claude.
+The selection of fields follows the T3-derived `CodexAdapterV2.ts` at
+`ec6317f6` and Codex app-server v2 `ThreadTokenUsageUpdatedNotification`
+(0.177.4). Use `ui/tests/provider_usage.py` with the same paired browser
+fixture as `core_journey.py` to check both successful and invalid telemetry.

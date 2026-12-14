@@ -124,6 +124,9 @@ pub fn skill(row: &Value) -> Html {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod installed;
+
 fn launch_fields(p: &Value) -> Html {
     let c = choices::Choices::loading(p);
     html! {
@@ -140,7 +143,9 @@ fn launch_fields(p: &Value) -> Html {
         }
         section {
             strong { "Skills" }
-            p.meta { "Install each pinned skill under skills/<digest>.md in the server data directory. Use the 64 hex digits as the filename. Missing required skills block launch." }
+            div #skill-source {
+                p.meta { "Install each pinned skill under skills/<digest>.md in the server data directory. Use the 64 hex digits as the filename. Missing required skills block launch." }
+            }
             div #skill-items {
                 @for row in p["skills"].as_array().into_iter().flatten() { (skill(row)) }
             }

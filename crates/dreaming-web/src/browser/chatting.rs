@@ -65,6 +65,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
                 action("chat.open", thread);
             }
         }
+        "chat.patch" => patch::toggle(id.as_deref()),
         "chat.reuse" => {
             if SESSION.with_borrow_mut(|s| s.chat.draft_last_request(id.as_deref())) {
                 action("chat.new", None);
@@ -177,7 +178,6 @@ pub(super) fn change(target: &Element) {
                 if el.id() == "chat-mode" {
                     s.chat.choose_mode(&el.value());
                 } else if let Some(w) = &s.data {
-                    s.chat.local = chat::Local::default();
                     s.chat.choose_profile(w, &el.value());
                 }
             });
@@ -548,6 +548,7 @@ pub(super) fn request(action: &str) {
                 )
             };
             controls |= prev.map(signature) != now.map(signature)
+                || prev.and_then(|t| t.usage.as_ref()) != now.and_then(|t| t.usage.as_ref())
                 || old.as_ref().map(|v| &v.providers) != c.snapshot.as_ref().map(|v| &v.providers);
             changed = prev != now;
             if changed {

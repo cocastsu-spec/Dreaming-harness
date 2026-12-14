@@ -44,3 +44,8 @@ harness = false
 [[test]]
 name = "catalog_reopen"
 harness = false
+
+[[test]]
+name = "controlled_edit"
+required-features = ["desktop"]
+harness = false

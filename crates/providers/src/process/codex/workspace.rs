@@ -77,37 +77,54 @@ pub(super) async fn check_config(project: &Path, pipe: &mut Pipe, account: &Valu
     let c = &response["config"];
     let limits = &c["sandbox_workspace_write"];
     let shell = &c["shell_environment_policy"];
-    if c["model_provider"] != "openai"
+    // Name the first requirement the effective configuration cannot attest.
+    // Missing fields are not proof that a feature is enabled. Never copy a
+    // project value (endpoint, command, paths, environment) into the error.
+    let check: &'static str = if !c.is_object() {
+        "Check that your Codex CLI can report project settings."
+    } else if c["model_provider"] != "openai"
         || !c["model_providers"]["openai"].is_null()
         || !c["openai_base_url"].is_null()
         || !c["chatgpt_base_url"].is_null()
             && c["chatgpt_base_url"] != "https://chatgpt.com/backend-api/"
         || !c["experimental_thread_store_endpoint"].is_null()
-        || !c["notify"].is_null()
-        || c["allow_login_shell"] != false
+    {
+        "Check that the Codex project uses the built-in OpenAI provider without custom endpoints."
+    } else if !c["notify"].is_null() || c["features"]["hooks"] != false {
+        "Check the Codex project settings for hooks or notification commands. Project edits require both to be off."
+    } else if c["allow_login_shell"] != false
         || shell["inherit"] != "core"
         || shell["ignore_default_excludes"] != false
         || shell["experimental_use_profile"] != false
         || (!shell["set"].is_null() && !shell["set"].as_object().is_some_and(|m| m.is_empty()))
-        || c["web_search"] != "disabled"
+    {
+        "Check the Codex shell settings. Use the core environment with default exclusions, no login shell and no overrides."
+    } else if c["web_search"] != "disabled"
         || c["features"]["apps"] != false
-        || c["features"]["hooks"] != false
         || c["features"]["multi_agent"] != false
-        || !c["plugins"].is_null()
-            && !c["plugins"]
-                .as_object()
-                .is_some_and(|plugins| plugins.values().all(|p| p["enabled"] == false))
-        || !c["mcp_servers"].as_object().is_some_and(|v| v.is_empty())
-        || limits["network_access"] != false
-        || limits["exclude_slash_tmp"] != true
+    {
+        "Check that web search, apps and multi-agent mode are off in the Codex project settings."
+    } else if !c["plugins"].is_null()
+        && !c["plugins"]
+            .as_object()
+            .is_some_and(|plugins| plugins.values().all(|p| p["enabled"] == false))
+    {
+        "Check that no plugins are enabled for this Codex project."
+    } else if !c["mcp_servers"].as_object().is_some_and(|v| v.is_empty()) {
+        "Check that the Codex project settings contain no MCP servers."
+    } else if limits["network_access"] != false {
+        "Check that network access is off for sandboxed Codex commands."
+    } else if limits["exclude_slash_tmp"] != true
         || limits["exclude_tmpdir_env_var"] != true
         || !limits["writable_roots"]
             .as_array()
             .is_some_and(Vec::is_empty)
     {
-        return Err("Codex configuration does not match local workspace policy. Use a dedicated login with no shell overrides, plugins, hooks, MCP servers or custom endpoints.".into());
-    }
-    Ok(())
+        "Check Codex sandbox write access. Only the project may be writable, not shared temp folders or extra roots."
+    } else {
+        return Ok(());
+    };
+    Err(format!("Project edits blocked. No turn was sent. {check}"))
 }
 
 pub(super) fn check_thread(t: &NativeTurn, result: &Value) -> Result<()> {

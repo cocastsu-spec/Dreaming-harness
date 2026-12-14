@@ -493,3 +493,15 @@ button.create-profile,
 #private-history > div { padding-block: 8px; }
 #private-history [data-role=user] { padding: 10px; border-radius: 10px; background: var(--subtle); }
 #private-history strong { font-size: 12px; color: var(--muted); text-transform: capitalize; }
+
+#skill-source, #skill-choices {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+#skill-source button { justify-self: start; }
+#skill-choices:empty, #skill-status:empty { display: none; }
+#skill-list[aria-disabled] { cursor: progress; opacity: .65; }
+@media (min-width: 620px) {
+  #skill-choices { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
+}
