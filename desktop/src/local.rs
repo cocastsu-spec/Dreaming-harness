@@ -88,6 +88,29 @@ fn canonical(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+// Project IDs keep their tagged form. Only the on-disk component uses
+// the bare digest: a colon is not an ordinary Windows directory character.
+fn store_path(stores: &Path, name: &str) -> io::Result<PathBuf> {
+    let id = dreaming_slp::sha256(name.as_bytes());
+    let path = stores.join(id.strip_prefix("sha256:").ok_or_else(invalid)?);
+    check_optional(&path, true)?;
+    // Prior Unix builds could create a directory named "sha256:<hex>".
+    // Preserve it in place; do not merge, copy, or choose between two DBs.
+    // Never probe that spelling on Windows (alternate stream syntax).
+    #[cfg(unix)]
+    {
+        let legacy = stores.join(id);
+        check_optional(&legacy, true)?;
+        if legacy.try_exists()? {
+            if path.try_exists()? {
+                return Err(invalid());
+            }
+            return Ok(legacy);
+        }
+    }
+    Ok(path)
+}
+
 struct Project {
     path: PathBuf,
     // A failed in-process host drops its store and credential before the
@@ -173,11 +196,19 @@ impl Desktop {
         let stores = self.root.join("Stores");
         directory(&stores)?;
         let name = path.to_str().ok_or_else(invalid)?;
-        let data = stores.join(dreaming_slp::sha256(name.as_bytes()));
-        check_optional(&data, true)?;
+        let data = store_path(&stores, name)?;
         if data.try_exists()? {
+            // The shared Store validates allowed names, digest file shape,
+            // and links. Also reject Windows reparse points at both levels.
             for entry in fs::read_dir(&data)? {
-                ordinary(&entry?.path(), false)?;
+                let entry = entry?;
+                let skills = entry.file_name() == "skills";
+                ordinary(&entry.path(), skills)?;
+                if skills {
+                    for skill in fs::read_dir(entry.path())? {
+                        ordinary(&skill?.path(), false)?;
+                    }
+                }
             }
         }
         let service = Service::open(&data, &path).map_err(|_| invalid())?;
@@ -302,5 +333,52 @@ mod tests {
         assert_eq!(a["revision"], 1);
         assert_eq!(a["missions"].as_array().unwrap().len(), 1);
         assert!(app.current().is_some());
+    }
+
+    #[test]
+    fn desktop_store_component_is_windows_safe_and_reopens_with_pinned_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Desktop");
+        let app = Desktop::new(&root).unwrap();
+        assert!(app.current().is_some());
+        drop(app);
+        let folder = root.join("Workspace").canonicalize().unwrap();
+        let project_id = dreaming_slp::sha256(folder.to_str().unwrap().as_bytes());
+        let hex = project_id.strip_prefix("sha256:").unwrap();
+        let data = root.join("Stores").join(hex);
+        assert!(
+            data.join("dreaming.sqlite3").is_file(),
+            "digest prefix contains ':'"
+        );
+        let skills = data.join("skills");
+        fs::create_dir(&skills).unwrap();
+        let skill = skills.join(format!("{}.md", &dreaming_slp::sha256(b"Review")[7..]));
+        fs::write(&skill, "Review").unwrap();
+        assert!(Desktop::new(&root).unwrap().current().is_some());
+        assert_eq!(fs::read(&skill).unwrap(), b"Review");
+        fs::write(skills.join("other.md"), "not a pinned file").unwrap();
+        assert!(Desktop::new(&root).unwrap().current().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_legacy_store_but_refuses_ambiguous_roots_or_linked_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Desktop");
+        drop(Desktop::new(&root).unwrap());
+        let folder = root.join("Workspace").canonicalize().unwrap();
+        let project_id = dreaming_slp::sha256(folder.to_str().unwrap().as_bytes());
+        let modern = root.join("Stores").join(&project_id[7..]);
+        let legacy = root.join("Stores").join(project_id);
+        fs::rename(&modern, &legacy).unwrap();
+        assert!(Desktop::new(&root).unwrap().current().is_some());
+        assert!(!modern.exists());
+        fs::create_dir(&modern).unwrap();
+        assert!(Desktop::new(&root).unwrap().current().is_none());
+        fs::remove_dir(&modern).unwrap();
+        let other = tmp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(other, legacy.join("skills")).unwrap();
+        assert!(Desktop::new(&root).unwrap().current().is_none());
     }
 }
