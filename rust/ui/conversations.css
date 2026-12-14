@@ -15,38 +15,45 @@
   padding-block: 24px;
 }
 .draft-head {
-  margin-bottom: 22px;
-  font-size: 30px;
-  line-height: 1.2;
-  font-weight: 400;
-  text-align: center;
-  text-wrap: balance;
-}
-.draft-head bdi {
-  color: var(--accent);
+  font-size: 32px;
+  line-height: 1.22;
   font-weight: 550;
+  text-align: center;
+}
+.draft-project {
+  margin: 8px 0 26px;
+  color: var(--muted);
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.draft-project bdi {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .column .dock {
   width: 100%;
 }
 .composer {
   grid-template-columns: minmax(0, 1fr);
-  border: 1px solid var(--line);
-  border-radius: 16px;
+  border: 1px solid var(--edge);
+  border-radius: 18px;
   background: var(--card);
-  padding: 10px;
-  box-shadow:
-    var(--shadow),
-    0 10px 30px -18px rgb(0 0 0 / 20%);
+  padding: 12px;
+  gap: 6px;
 }
 .composer:focus-within {
   border-color: var(--focus);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 .composer textarea {
   display: block;
   field-sizing: content;
-  min-height: 78px;
-  max-height: max(78px, 28dvh);
+  min-height: 82px;
+  max-height: max(82px, 28dvh);
   padding: 5px 6px;
   background: transparent;
   border: 0;
@@ -67,6 +74,7 @@
   max-width: 100%;
   padding-inline: 5px;
   color: var(--text);
+  font-size: 13px;
 }
 .composer kbd {
   margin-inline-start: auto;
@@ -74,7 +82,9 @@
 }
 .composer .primary {
   flex: none;
-  border-radius: 999px;
+  border-radius: 10px;
+  min-height: 34px;
+  font-weight: 600;
 }
 .composer .primary .icon {
   stroke-width: 2.2;
@@ -91,26 +101,70 @@
   .composer .primary span {
     display: none;
   }
-  .composer button.primary {
-    width: 36px;
-    min-height: 36px;
-    padding: 0;
-  }
   .composer textarea {
     font-size: 16px;
   }
+  .draft-project {
+    margin-bottom: 18px;
+  }
+  .composer {
+    padding: 9px;
+  }
+  .composer button.primary {
+    padding: 0;
+    width: 44px;
+    min-height: 44px;
+    border-radius: 50%;
+  }
+  .lead-choice {
+    padding: 0;
+  }
 }
 #start-info {
-  display: grid;
-  gap: 4px;
-  margin: 12px 6px 0;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 10px 6px 0;
   font-size: 12px;
 }
+#start-info > small {
+  order: -1;
+  flex: 1 1 24rem;
+}
 .requested {
+  color: var(--muted);
+}
+.requested summary {
+  padding-block: 4px;
+}
+.requested[open] {
+  flex-basis: 100%;
+}
+.requested button {
+  margin-top: 6px;
+  padding-inline: 0;
+  color: var(--focus);
+}
+.requested summary:hover {
+  color: var(--text);
+}
+/* Pending commands must not move the Stop or New mission buttons. */
+#conversation > .dock {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  column-gap: 10px;
+  flex-direction: column;
+}
+#conversation > .dock #busy {
+  order: -1;
+}
+#busy:empty {
+  display: none;
+}
+#notices {
+  margin-top: 4px;
+}
+#notices:empty {
+  display: none;
 }
 #start-info .warning {
   padding: 0;
@@ -137,6 +191,7 @@
   font-size: 13px;
 }
 .preflight {
+  flex-basis: 100%;
   margin-top: 6px;
 }
 .preflight .title {
@@ -163,17 +218,18 @@
   margin-top: 4px;
 }
 .feed .mission-thread {
-  margin-top: 24px;
+  margin-top: 16px;
 }
 .objective {
   width: fit-content;
   max-width: 80%;
-  margin: 0 0 26px auto;
-  border-radius: 16px;
-  padding: 10px 16px;
+  margin: 0 0 32px auto;
+  border-radius: 16px 16px 6px;
+  padding: 11px 16px;
   white-space: pre-wrap;
-  background: var(--hover);
+  background: var(--current);
   color: var(--text);
+  font-size: 15px;
   line-height: 1.6;
 }
 .run-heading,
@@ -188,7 +244,10 @@
   gap: 12px;
 }
 .run-heading .icon {
-  color: var(--accent);
+  color: var(--muted);
+}
+.run-heading .status {
+  text-transform: capitalize;
 }
 .mission-thread > .meta {
   margin: 4px 0 10px;
@@ -220,7 +279,7 @@
 }
 .plan-note,
 .tasks {
-  margin: 20px 0 0;
+  margin: 14px 0 18px;
 }
 .plan-note {
   align-items: flex-start;
@@ -228,7 +287,12 @@
   font-size: 13px;
 }
 .plan-note .icon {
-  margin-top: 2px;
+  margin-top: 3px;
+}
+.plan-note p {
+  color: var(--text);
+  margin-bottom: 2px;
+  font-size: 14px;
 }
 .tasks {
   padding: 0;
@@ -258,11 +322,19 @@
   white-space: pre-wrap;
 }
 .run-controls {
-  padding: 10px 0;
+  padding: 14px 0 max(16px, env(safe-area-inset-bottom));
   border-top: 1px solid var(--line);
 }
-.run-controls .stop {
-  border-radius: 999px;
+.run-controls button {
+  min-height: 34px;
+  border: 1px solid var(--edge);
+  background: var(--card);
+}
+@media (max-width: 720px) {
+  .run-controls button,
+  .composer select {
+    min-height: 44px;
+  }
 }
 .run-controls .stop .icon {
   fill: currentColor;
@@ -281,7 +353,15 @@
 .advisor {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
+  gap: 14px;
+}
+.advisor select {
+  width: 100%;
+  background: var(--bg);
+  min-height: 36px;
+}
+.advisor form button.primary {
+  min-height: 36px;
 }
 .scope-tabs {
   display: grid;
@@ -304,8 +384,7 @@
   font-weight: 550;
 }
 .local-limit {
-  padding-inline-start: 10px;
-  border-left: 2px solid var(--line);
+  line-height: 1.6;
 }
 .advisor form {
   grid-template-columns: minmax(0, 1fr);
