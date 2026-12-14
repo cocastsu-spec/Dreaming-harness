@@ -1080,3 +1080,84 @@ fn matching_host_labels_do_not_make_placeholders_or_ambiguous_selections_valid()
         assert_eq!(code, result);
     }
 }
+
+fn selector_fixture(
+    runtime: &str,
+    instance: &str,
+    model: &str,
+) -> (ProfileService, LaunchContext, LaunchScope, ManifestPin) {
+    let (mut svc, mut host, mut scope, _) = launch_setup();
+    let mut profile = svc.detail("worker", 1).unwrap().clone();
+    profile.runtime = runtime.into();
+    profile.provider_instance = instance.into();
+    profile.model = model.into();
+    host.runtime = profile.runtime.clone();
+    host.provider_instance = profile.provider_instance.clone();
+    host.model = profile.model.clone();
+    scope.provider = host.runtime.clone();
+    scope.instance_id = host.provider_instance.clone();
+    scope.model = host.model.clone();
+    host.context_id = scope.context_id();
+    // The historical policy resolver can still read saved records. A
+    // coherent old digest is not permission to select an invalid runtime.
+    let mut historical = Profiles::default();
+    historical.save("legacy", 0, profile.clone()).unwrap();
+    let saved = historical.resolve("legacy", &host).unwrap();
+    svc.apply(
+        "profile.create",
+        json!({"id":"legacy","name":"Legacy","profileVersion":0,"profile":profile}),
+    )
+    .unwrap();
+    (svc, host, scope, saved.pin().clone())
+}
+
+#[test]
+fn unsupported_native_selectors_cannot_launch_or_resume_from_a_matching_old_pin() {
+    let mut accepted = Vec::new();
+    for (runtime, instance, model) in [
+        ("router_api", "native", "exact"),
+        ("codex", "native", "dEfAuLt"),
+        ("claude", "native", "UNAVAILABLE"),
+        ("codex", "native", "-option"),
+        ("claude", "native", "padded "),
+        ("codex", "native", "line\nbreak"),
+        ("claude", " leading", "exact"),
+        ("codex", "control\tinside", "exact"),
+    ] {
+        let (mut svc, host, scope, pin) = selector_fixture(runtime, instance, model);
+        let admission = svc.resolve("legacy", 1, Role::Engineer, &host).err();
+        svc.apply("profile.archive", json!({"id":"legacy","profileVersion":1}))
+            .unwrap();
+        let restored: ProfileService =
+            serde_json::from_slice(&serde_json::to_vec(&svc).unwrap()).unwrap();
+        let recovery = restored.prepare_launch(&pin, scope, &host).err();
+        if admission != Some(Error::Unsupported) || recovery != Some(Error::Unsupported) {
+            accepted.push((runtime, instance, model, admission, recovery));
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "unexpected selector decisions: {accepted:?}"
+    );
+}
+
+#[test]
+fn explicit_native_binding_keeps_literal_opaque_labels_through_delivery() {
+    for runtime in ["codex", "claude"] {
+        let (svc, host, scope, pin) = selector_fixture(runtime, "Windows%3A:β", "model%3A:東京");
+        assert_eq!(
+            svc.resolve("legacy", 1, Role::Engineer, &host)
+                .unwrap()
+                .pin(),
+            &pin
+        );
+        let launch = svc.prepare_launch(&pin, scope.clone(), &host).unwrap();
+        let receipt = launch
+            .receipt(&launch.additional_context().unwrap(), None)
+            .unwrap();
+        assert_eq!(receipt.scope, scope);
+        assert_eq!(receipt.scope.instance_id, "Windows%3A:β");
+        assert_eq!(receipt.scope.model, "model%3A:東京");
+        launch.check_continuation(&receipt).unwrap();
+    }
+}

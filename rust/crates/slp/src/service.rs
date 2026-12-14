@@ -247,10 +247,7 @@ impl ProfileService {
     ) -> Result<Manifest, Error> {
         let p = self.detail(id, version)?;
         require(p.role == role, Error::Denied)?;
-        require(
-            p.runtime != "planning" && p.model != "unavailable",
-            Error::Unsupported,
-        )?;
+        p.native_selector()?;
         self.profiles.resolve(id, host)
     }
 }

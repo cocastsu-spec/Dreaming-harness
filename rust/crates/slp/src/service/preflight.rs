@@ -2,7 +2,7 @@
 //! or grants from a command. The owner must verify lease lifetime, exclusive
 //! registration, account binding and transport independently in the same scope.
 use super::{text, Error, LaunchContext, Manifest, ProfileService, Role};
-use crate::{launch::skill_content, Injection};
+use crate::{launch::skill_content, Injection, Profile};
 
 /// Trusted canonical identifiers, not caller-controlled checkout paths.
 pub struct PreflightLease {
@@ -60,6 +60,28 @@ fn exact_label(value: &str) -> bool {
     text(value) && value.trim() == value && !value.chars().any(char::is_control)
 }
 
+impl Profile {
+    fn native_runtime(&self) -> bool {
+        matches!(self.runtime.as_str(), "codex" | "claude")
+    }
+
+    fn explicit_model(&self) -> bool {
+        exact_label(&self.model)
+            && !self.model.starts_with('-')
+            && !self.model.eq_ignore_ascii_case("default")
+            && !self.model.eq_ignore_ascii_case("unavailable")
+    }
+
+    /// Keep unsupported configurations editable without pinning or delivering
+    /// them merely because a matching host snapshot or old digest exists.
+    pub(crate) fn native_selector(&self) -> Result<(), Error> {
+        crate::require(
+            self.native_runtime() && exact_label(&self.provider_instance) && self.explicit_model(),
+            Error::Unsupported,
+        )
+    }
+}
+
 impl ProfileService {
     /// Verify one current native Lead configuration, before mission creation.
     /// A matching manifest is private input to further host checks, not a
@@ -80,7 +102,7 @@ impl ProfileService {
         if p.role != Role::Lead {
             return Err(NotLead);
         }
-        if !matches!(p.runtime.as_str(), "codex" | "claude") {
+        if !p.native_runtime() {
             return Err(UnsupportedRuntime);
         }
         let host = host
@@ -92,13 +114,7 @@ impl ProfileService {
         {
             return Err(RuntimeMismatch);
         }
-        if !exact_label(&p.model)
-            || p.model.starts_with('-')
-            || p.model.eq_ignore_ascii_case("default")
-            || p.model.eq_ignore_ascii_case("unavailable")
-            || p.model != host.model
-            || p.reasoning != host.reasoning
-        {
+        if !p.explicit_model() || p.model != host.model || p.reasoning != host.reasoning {
             return Err(ModelUnavailable);
         }
         if host.injection != Injection::AdditionalContext {
