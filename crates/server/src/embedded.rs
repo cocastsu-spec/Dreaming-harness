@@ -17,6 +17,7 @@ const MARKER: &str = "x-dreaming-view";
 
 pub struct Embedded {
     app: Router,
+    service: Arc<Mutex<Service>>,
     chat: native::Chat,
     project: Arc<same_file::Handle>,
     observing: AtomicBool,
@@ -96,6 +97,7 @@ impl Embedded {
             Ok(Bytes::from_static(assets[i]))
         })?;
         Ok(Self {
+            service: host.service.clone(),
             grant: host.pairing.clone(),
             chat: host.native.clone(),
             project,
@@ -114,6 +116,16 @@ impl Embedded {
     /// A project switch must not strand a live turn in the old host.
     pub fn chat_idle(&self) -> bool {
         self.chat.idle()
+    }
+
+    /// The trusted owner holds an exclusive request gate during this check.
+    /// Rebinding an in-flight or resumable Mission would silently reroute it.
+    pub fn can_rebind(&self) -> bool {
+        self.chat.idle()
+            && self.service.try_lock().is_ok_and(|s| {
+                same_file::Handle::from_path(&s.path).is_ok_and(|p| p == *self.project)
+                    && s.can_rebind()
+            })
     }
 
     /// Install one payload-free hint stream per service, before the first

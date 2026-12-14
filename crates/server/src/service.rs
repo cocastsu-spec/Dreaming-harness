@@ -94,6 +94,19 @@ fn review_row(line: ReviewLine<'_>) -> Result<ReviewRow, Error> {
 
 impl Service {
     pub fn open(root: &Path, project: &Path) -> Result<Self, Error> {
+        Self::open_with_runtime(
+            root,
+            project,
+            dreaming_providers::process::NativeRuntime::from_env(),
+        )
+    }
+
+    /// Trusted owner only. The web router cannot supply paths or change a pin.
+    pub fn open_with_runtime(
+        root: &Path,
+        project: &Path,
+        runtime: dreaming_providers::process::NativeRuntime,
+    ) -> Result<Self, Error> {
         let canonical = project.canonicalize()?;
         if !canonical.is_dir() {
             return Err(Error::Invalid);
@@ -124,13 +137,26 @@ impl Service {
             id,
             path,
             clients: dreaming_providers::NativeClients::default(),
-            runtime: dreaming_providers::process::NativeRuntime::from_env(),
+            runtime,
             scheduler: worker::Scheduler::default(),
             probe: None,
             router: None,
         };
         service.revisions.send_replace(service.view()?.revision);
         Ok(service)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn can_rebind(&self) -> bool {
+        self.scheduler.idle()
+            && self.store.read::<Project>().is_ok_and(|snapshot| {
+                let project = snapshot.state;
+                project.executions.keys().all(|id| {
+                    project.missions.iter().any(|m| {
+                        m.id() == id && matches!(m.status(), Status::Stopped | Status::Completed)
+                    })
+                })
+            })
     }
 
     // Direct chat and model discovery must use the same approved binaries.

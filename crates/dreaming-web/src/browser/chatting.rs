@@ -42,7 +42,9 @@ fn schedule() {
     }
     let tick = Closure::once_into_js(|| {
         TIMER.set(false);
-        if SESSION.with_borrow(|s| s.paired && s.chat.threads().iter().any(chat::Thread::active)) {
+        if SESSION.with_borrow(|s| {
+            s.paired && s.chat.error.is_none() && s.chat.threads().iter().any(chat::Thread::active)
+        }) {
             request("chat.refresh");
         }
     });
@@ -310,6 +312,10 @@ async fn exchange(path: &str, body: Option<String>) -> Result<chat::Snapshot, (u
         .await
         .map_err(|_| unconfirmed())?;
     let status = r.status();
+    if matches!(status, 401 | 403) {
+        // A truncated denial body must not turn into a retryable read.
+        return Err((status, "Workspace access denied.".into()));
+    }
     let text = JsFuture::from(r.text().map_err(|_| unconfirmed())?)
         .await
         .map_err(|_| unconfirmed())?
@@ -411,7 +417,30 @@ pub(super) fn request(action: &str) {
     LOADING.set(true);
     let pairing = PAIRING.get();
     spawn_local(async move {
-        let reply = exchange(path, body).await;
+        let mut reply = exchange(path, body).await;
+        // A timer can fire while this GET is in flight. If the response is
+        // lost, an error would then swallow every later activity hint. Allow
+        // one fresh read of the current scope, never a command or HTTP denial.
+        if refresh
+            && matches!(reply, Err((0, _)))
+            && REQUEST.get() == sequence
+            && PAIRING.get() == pairing
+            && SESSION.with_borrow_mut(|s| {
+                if !s.paired
+                    || s.chat.pending
+                    || s.chat.error.is_some()
+                    || s.data.as_ref().is_none_or(|w| w.project_id != project)
+                {
+                    return false;
+                }
+                if let Some(prior) = s.chat.snapshot.as_mut() {
+                    prior.forget_prefix();
+                }
+                true
+            })
+        {
+            reply = exchange(path, None).await;
+        }
         if let Err((status @ (401 | 403), _)) = reply {
             return editor_dom::denied(pairing, status);
         }

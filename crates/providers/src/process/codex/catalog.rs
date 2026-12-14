@@ -171,7 +171,7 @@ impl NativeRuntime {
     }
 
     async fn probe(&self, project: &Path, data: &Path) -> Result<(Status, Vec<Model>)> {
-        let bin = self.binary(Provider::Codex).ok_or(INVALID)?;
+        let bin = self.launch_path(Provider::Codex).await.ok_or(INVALID)?;
         let home = workspace::home(project)?;
         let scratch = scratch::Scratch::new("catalog", project, data, bin, Some(&home))?;
         let cwd = scratch.path();

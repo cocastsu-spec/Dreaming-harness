@@ -31,7 +31,11 @@ impl Peer {
         };
         let stamp = executable(&path)?;
         Some(Self {
-            pin: Arc::new(Pin { path, stamp }),
+            pin: Arc::new(Pin {
+                path,
+                stamp,
+                verification: None,
+            }),
             endpoint: Endpoint {
                 actor: "external".into(),
                 generation: 1,
@@ -56,16 +60,20 @@ impl Peer {
     /// reply. The caller validates each frame and commits before acknowledging.
     pub async fn exchange(
         &self,
-        cwd: &Path,
+        project: &Path,
+        data: &Path,
         mut handle: impl FnMut(usize, &[u8]) -> Result<Vec<Vec<u8>>> + Send,
     ) -> Result<()> {
-        if !self.available() || !cwd.is_absolute() || !cwd.is_dir() {
+        if !self.available() {
             return Err("Pinned peer unavailable.".into());
         }
+        // Give this offer its own disposable cwd. A peer interrupted before
+        // the first receipt must not leave unknown files in the owner store.
+        let scratch = scratch::Scratch::peer(project, data, &self.pin.path)?;
         let mut command = Command::new(&self.pin.path);
         command
             .arg("--dreaming-peer-stdio")
-            .current_dir(cwd)
+            .current_dir(scratch.path())
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

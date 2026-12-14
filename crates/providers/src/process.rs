@@ -1,6 +1,8 @@
 //! One stdio child per turn. Only the server chooses the executable, working
 //! directory, tool policy and prior session. Disconnects are never replayed.
 mod claude;
+mod image;
+pub use image::LocalImage;
 mod codex;
 pub use codex::catalog::LocalCatalog;
 pub mod peer;
@@ -71,6 +73,7 @@ const IO_LIMIT: Duration = Duration::from_secs(15);
 struct Pin {
     path: PathBuf,
     stamp: ExecutableStamp,
+    verification: Option<image::Verification>,
 }
 
 #[derive(Clone)]
@@ -87,13 +90,17 @@ impl NativeRuntime {
             }
             let path = path.canonicalize().ok()?;
             let stamp = executable(&path)?;
-            Some(Arc::new(Pin { path, stamp }))
+            Some(Arc::new(Pin {
+                path,
+                stamp,
+                verification: None,
+            }))
         });
         Self { pins }
     }
     fn binary(&self, provider: Provider) -> Option<&Path> {
         let pin = self.pins[usize::from(provider == Provider::Claude)].as_ref()?;
-        (executable(&pin.path).as_ref() == Some(&pin.stamp)).then_some(&pin.path)
+        pin.valid().then_some(&pin.path)
     }
     pub fn available(&self, provider: Provider) -> bool {
         self.binary(provider).is_some()
@@ -192,7 +199,8 @@ impl NativeRuntime {
             return Err("Unsupported native turn or permissions.".into());
         }
         let binary = self
-            .binary(turn.provider)
+            .launch_path(turn.provider)
+            .await
             .ok_or("Native executable unavailable or changed. Check the host configuration.")?;
         let canonical = turn
             .cwd

@@ -9,12 +9,20 @@ With Microsoft Edge WebView2 Runtime installed, extract the **entire** trusted b
 
 ## Direct coding without a Mission
 
-1. Configure a trusted, signed-in native Codex CLI outside the project, using the [supported policy](../crates/providers/README.md). Set `DREAMING_CODEX_BIN` to its absolute executable path before launching Dreaming. A configured executable is not proof of an authenticated model.
+1. Configure a trusted, signed-in native Codex CLI outside the project, using the [supported policy](../crates/providers/README.md). Choose **Providers → Choose Codex executable…** in the open project, or set `DREAMING_CODEX_BIN` to its absolute executable path before launching Dreaming. A configured executable is not proof of an authenticated model.
 2. Open a trusted project with **Ctrl+O**, then choose **Project → Allow project edits…**. Confirm the exact folder in the native dialog. The built-in private workspace cannot receive this grant. No browser or web request can enable it.
 3. Start a direct Codex conversation with workspace edits selected. You can use a saved workspace Engineer profile instead of separate model/effort overrides. Required skills must be present and match the pinned digest. Start a new chat to change modes or profiles.
 4. Review output and file changes before committing. To revoke access, finish or interrupt active turns, then choose **Project → Disable project edits**. Switching projects or reopening the service also clears edit access. Reconfirm before continuing a saved editing chat.
 
 The grant permits editing, creating and deleting project files and running local commands under the provider's workspace sandbox. It **does not isolate reads to the project**: files accessible to your account may be read and their contents may be sent to the provider. Use a dedicated, trusted workspace. Command network access and requests for higher sandbox privileges are denied. No write grant is supplied to browser preview, Claude, Cockpit, Supervisor or peer exchanges through this flow.
+
+## Choose a native provider for one project
+
+Use **Providers → Choose Codex executable…** or **Choose Claude Code executable…**. Select a trusted installed CLI on a local drive, not a script, shortcut, file in the current project, or file inside Dreaming data. Inspect both the full program path and target project in the confirmation. This is a native menu only. The browser cannot select an executable and never receives the choice's path. Choosing a CLI does not run it, sign in, grant edit access or prove model availability.
+
+Save drafts before confirming. Finish active chats and stop active native Missions before changing the selection. Confirmation reloads the selected project and clears its edit grant. It applies to future work, including continuations of existing conversations. The independent **Disable … for this project** command clears that slot and prevents an environment fallback. Other projects retain their own settings. When no choice has ever been saved in a project, the existing environment settings still apply.
+
+The private desktop root stores a per-project provider file containing paths, file details and digest, not a token. Selection computes a SHA-256 digest on a worker. On reopen, the cheap availability indicator checks file details only. The first use by the new service verifies the saved bytes before starting the CLI; later use checks for ordinary file drift. Reselect a trusted updated executable after an upgrade. These checks do not authenticate a publisher, protect against a compromised OS account or prevent malicious local races. Only trust installations you control.
 
 ## Build from source
 
@@ -23,7 +31,7 @@ Use Windows with [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/
 ```powershell
 cargo test --locked --manifest-path .\desktop\Cargo.toml
 if ($LASTEXITCODE) { throw 'Desktop tests failed' }
-cargo build --locked --release --manifest-path .\desktop\Cargo.toml --bin Dreaming
+cargo build --locked --release --manifest-path .\desktop\Cargo.toml --bin Dreaming --features tauri/custom-protocol
 if ($LASTEXITCODE) { throw 'Desktop build failed' }
 ```
 

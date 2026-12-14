@@ -229,6 +229,10 @@ fn external() {
     let hello = receive();
     assert_eq!(hello["protocol"], "dreaming-peer/1");
     let offer = receive();
+    fs::File::create_new("fixture-residue")
+        .unwrap()
+        .write_all(b"peer")
+        .unwrap();
     let message = &offer["message"];
     assert!(message["payload"]["question"].is_string());
     for forbidden in [
@@ -289,6 +293,24 @@ async fn invalid_homes(path: &Path) {
         assert!(store.read_dir().unwrap().next().is_none());
     }
     env::set_var("CODEX_HOME", path.join("CODEX_HOME"));
+    // Clearing a peer's env is not enough if its initial directory is
+    // inside a provider's state. Neither helper may be invoked in that case.
+    let peer = dreaming_providers::process::peer::Peer::from_env(project.to_str().unwrap(), &store)
+        .unwrap();
+    for key in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+        for temp in ["TMPDIR", "TEMP", "TMP"] {
+            env::set_var(temp, path.join(key));
+        }
+        let reason = peer
+            .exchange(&project, &store, |_, _| panic!("unexpected handoff"))
+            .await
+            .unwrap_err();
+        assert!(reason.contains("isolated provider directory"), "{reason}");
+        assert!(path.join(key).read_dir().unwrap().next().is_none());
+    }
+    for temp in ["TMPDIR", "TEMP", "TMP"] {
+        env::set_var(temp, path.join("cache"));
+    }
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -478,8 +500,8 @@ async fn main() {
         residue.push(fs::read_to_string(dir.join("fixture-residue")).unwrap());
     }
     residue.sort();
-    assert_eq!(residue, ["claude", "codex"]);
-    println!("PASS private supervisor output and invalid homes cannot strand the store");
+    assert_eq!(residue, ["claude", "codex", "peer"]);
+    println!("PASS private supervisor and peer output and invalid homes cannot strand the store");
     println!("PASS scoped Mission attachment, foreign actor denial and isolated Claude-mode chat");
     println!("PASS controlled private stdio bridge: handshake, scoped offer, remote receipts, reply and dedup");
     println!("PASS controlled stdio and paired router: scoped Supervisor, revoke/restart, active queue, dedup, replies in both directions");

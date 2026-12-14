@@ -79,6 +79,15 @@ fn fixture() {
         assert_eq!(stop["params"]["threadId"], SESSION);
         "interrupted"
     } else {
+        for method in ["item/started", "item/completed"] {
+            send(
+                json!({"method":method,"params":{"threadId":SESSION,"turnId":"work",
+                "item":{"type":"commandExecution","id":"private-native-item","command":"check fixture",
+                    "status":if method=="item/started" {"inProgress"} else {"failed"},
+                    "exitCode":1,"durationMs":32,"cwd":cwd,"aggregatedOutput":"fixture error",
+                    "environment":{"private-key":"private-value"}}}}),
+            );
+        }
         send(
             json!({"method":"turn/diff/updated","params":{"threadId":SESSION,"turnId":"work",
             "diff":"+test evidence"}}),
@@ -192,7 +201,24 @@ async fn main() {
         .unwrap()
         .iter()
         .any(|m| m["text"] == "Diff\n+test evidence"));
-    for hidden in [SESSION, PROMPT, SKILL] {
+    for expected in [
+        "Command\n#1 · check fixture\ncwd: .",
+        "Result\n#1 · failed · exit 1 · 32 ms\ncwd: .\nfixture error",
+    ] {
+        assert!(thread["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m["text"] == expected));
+    }
+    for hidden in [
+        SESSION,
+        PROMPT,
+        SKILL,
+        "private-native-item",
+        "private-value",
+        "private-key",
+    ] {
         assert!(!thread.to_string().contains(hidden));
     }
     let repeated = call(&app, "chat/send", Some(req.clone()), 200).await;
@@ -203,6 +229,9 @@ async fn main() {
         call(&app, "chat", None, 200).await["workspaceWriteAvailable"],
         false
     );
+    let reopened = call(&app, "chat", None, 200).await;
+    assert_eq!(reopened["threads"][0]["messages"], thread["messages"]);
+    println!("PASS embedded_chat/command-receipt-reopen");
     req["threadId"] = thread["id"].clone();
     req["requestId"] = json!("two");
     req["prompt"] = json!("second");

@@ -77,10 +77,9 @@ async fn exchange(host: &Host, peer: &Peer, channel: &str, d: &Delivery) -> Resu
         },
     };
     let mut bridge = None;
-    let dir = host.native.scratch.join(format!("peer-{channel}"));
-    std::fs::create_dir(&dir).map_err(|_| FAILED)?;
+    let (project, data) = (&host.native.cwd, &host.native.scratch);
     let result = peer
-        .exchange(&dir, |step, frame| {
+        .exchange(project, data, |step, frame| {
             let mut h = host.native.state.lock().map_err(|_| FAILED)?;
             let i = h
                 .relay
@@ -158,6 +157,5 @@ async fn exchange(host: &Host, peer: &Peer, channel: &str, d: &Delivery) -> Resu
             Ok(output)
         })
         .await;
-    let _ = std::fs::remove_dir(dir);
-    result
+    result.map_err(|_| FAILED.to_owned())
 }

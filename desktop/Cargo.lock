@@ -746,9 +746,11 @@ dependencies = [
 name = "dreaming-desktop"
 version = "0.1.0"
 dependencies = [
+ "dreaming-providers",
  "dreaming-server",
  "dreaming-slp",
  "http",
+ "same-file",
  "serde_json",
  "tauri",
  "tauri-build",

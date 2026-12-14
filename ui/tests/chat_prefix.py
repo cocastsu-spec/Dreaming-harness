@@ -1,13 +1,82 @@
 """Validate reuse in a real paired client. No mocked HTTP or live provider."""
 import json
 import tempfile
+from base64 import b64decode
 from pathlib import Path
+from time import monotonic
 
 from playwright.sync_api import expect, sync_playwright
 
 from browser import connect, digest, isolated, options, service
 from core_p20 import send, verify
 from p20_provider import install_fixture
+
+
+def interrupted_reads(page, context, endpoint, first, last):
+    """Drop one compact GET, then hold a genuine pre-command GET past a send."""
+    cdp = context.new_cdp_session(page)
+    waiting = []
+    cdp.on("Fetch.requestPaused", lambda e: waiting.append(e["requestId"]))
+
+    def intercept():
+        waiting.clear()
+        cdp.send("Fetch.enable", {"patterns": [{"urlPattern": endpoint, "requestStage": "Response"}]})
+
+    def paused():
+        deadline = monotonic() + 4
+        while not waiting:
+            verify(monotonic() < deadline, "Expected a chat response to pause")
+            page.wait_for_timeout(10)
+        req = waiting.pop(0)
+        packet = cdp.send("Fetch.getResponseBody", {"requestId": req})
+        raw = packet["body"]
+        doc = json.loads(b64decode(raw) if packet["base64Encoded"] else raw)
+        return req, doc
+
+    answers = page.locator("#chat-history .answer p")
+    status = page.locator("#chat-controls .status")
+    send(page, "background")
+    expect(status).to_have_attribute("data-state", "running")
+    expect(answers.last).to_contain_text("[b02]")
+    intercept()
+    req, data = paused()
+    verify(data["messagePrefix"]["reused"], "Did not intercept a compact reply")
+    # Hold past the fallback timer while more activity is queued. Losing a
+    # response at this point must not leave the thread stuck on running.
+    page.wait_for_timeout(525)
+    cdp.send("Fetch.failRequest", {"requestId": req, "errorReason": "Aborted"})
+    _, recovered = paused()
+    verify(not recovered["messagePrefix"]["reused"] and
+           recovered["threads"][0]["messages"][0]["text"] == "alpha",
+           "Interrupted GET did not trigger a full read")
+    cdp.send("Fetch.disable")
+    expect(status).to_have_attribute("data-state", "completed")
+    expected = [first, last, "".join(f"[b{i:02}]" for i in range(48))]
+    verify(answers.all_inner_texts() == expected, "Missing or duplicate text after a lost read")
+    full = context.request.get(endpoint).json()["threads"][0]["messages"]
+    verify([m["text"] for m in full if m["role"] == "assistant"] == expected,
+           "UI and full host transcript disagree after a lost read")
+
+    # Begin new chat while a real read of the old projection is delayed.
+    # Command receipts are full and newer than this deliberately stale GET.
+    intercept()
+    page.keyboard.press("Alt+c")
+    _, old = paused()
+    verify(len(old["threads"]) == 1, "Expected only the old conversation")
+    page.locator("#chat-model").fill("fixture")
+    with page.expect_response(endpoint + "/send") as sent:
+        send(page, "beta")
+    verify(sent.value.ok, "New turn not admitted")
+    selected = page.locator('#chat-list [aria-current="true"]')
+    expect(selected).to_have_attribute("title", "beta")
+    cdp.send("Fetch.disable")
+    expect(status).to_have_attribute("data-state", "completed")
+    expect(answers).to_have_count(1)
+    verify(answers.last.inner_text().endswith("beta"), "Late read overwrote a newer conversation")
+    page.locator('#chat-list button[title="alpha"]').click()
+    expect(answers).to_have_count(3)
+    verify(answers.all_inner_texts() == expected, "Reload changed the original ordered transcript")
+    cdp.detach()
 
 
 def main():
@@ -69,6 +138,7 @@ def main():
             fresh = context.request.get(endpoint, headers=reuse).json()
             verify(not fresh["messagePrefix"]["reused"] and
                    fresh["threads"][0]["messages"][-1]["text"] == last, "Old turn was reused")
+            interrupted_reads(page, context, endpoint, first, last)
             context.clear_cookies()
             verify(context.request.get(endpoint, headers=reuse).status == 401, "Validator authorized")
             verify(not errors, "Unexpected page errors")
@@ -77,7 +147,8 @@ def main():
                       "fixtureSha256": digest(fixture), "nativeModel": False, "compactLiveReads": len(sizes),
                       "largestCompactBytes": max(sizes),
                       "passed": ["legacy read", "settled prefix reuse", "full ordered answers",
-                                 "WASM requested compact tails", "stale turn sent in full", "cookie revoked"]}
+                                 "WASM requested compact tails", "stale turn sent in full",
+                                 "aborted compact response", "late GET after newer turn", "cookie revoked"]}
             (args.out / "cases.json").write_text(json.dumps(report, indent=2) + "\n")
         browser.close()
 

@@ -153,6 +153,47 @@ fn provider() {
     if scenario == "resume" {
         assert_eq!(params["threadId"], THREAD);
     }
+    if scenario == "interleaved" {
+        let _ = rpc("turn/start", json!({"turn":{"id":TURN}}));
+        let item = |method: &str, item: Value| {
+            send(json!({"method":method,"params":{"threadId":THREAD,"turnId":TURN,"item":item}}));
+        };
+        let output = |turn: &str, id: &str, delta: &str| {
+            send(
+                json!({"method":"item/commandExecution/outputDelta","params":{"threadId":THREAD,"turnId":turn,
+                "itemId":id,"delta":delta}}),
+            );
+        };
+        for (n, dir) in [(1, cwd.join("module β")), (2, cwd.clone())] {
+            item(
+                "item/started",
+                json!({"type":"commandExecution","id":format!("PRIVATE-{n}"),
+                "cwd":dir,"command":format!("test {n}"),"status":"inProgress","commandActions":[],
+                "environment":{"DO_NOT_SHARE":"PRIVATE-OVERLAY"}}),
+            );
+        }
+        output("different", "PRIVATE-2", "WRONG TURN");
+        output(TURN, "PRIVATE-2", "two");
+        output(TURN, "PRIVATE-1", "one");
+        for (n, dir, duration) in [
+            (2, cwd.clone(), json!(0)),
+            (1, cwd.join("module β"), json!(27)),
+            (3, cwd.parent().unwrap().join("PRIVATE-outside"), json!(-1)),
+            (4, cwd.join("..").join("PRIVATE-outside"), json!("15")),
+            (5, cwd.join("PRIVATE-alias"), json!(null)),
+        ] {
+            item(
+                "item/completed",
+                json!({"type":"commandExecution","id":format!("PRIVATE-{n}"),
+                "cwd":dir,"command":format!("test {n}"),"status":"completed","commandActions":[],
+                "durationMs":duration, "exitCode":0,"aggregatedOutput":format!("end {n}")}),
+            );
+        }
+        send(
+            json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"completed"}}}),
+        );
+        return;
+    }
     if scenario.starts_with("failure-") {
         let start = rpc("turn/start", json!({"turn":{"id":TURN}}));
         assert_eq!(start["threadId"], THREAD);
@@ -275,6 +316,11 @@ async fn scenario(runtime: &NativeRuntime, root: &Path, name: &str) {
     let cwd = root.join(name);
     fs::create_dir(&cwd).unwrap();
     let cwd = cwd.canonicalize().unwrap();
+    if name == "interleaved" {
+        fs::create_dir(cwd.join("module β")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(cwd.join("module β"), cwd.join("PRIVATE-alias")).unwrap();
+    }
     let home = if name == "profile-root" {
         cwd.clone()
     } else {
@@ -309,6 +355,38 @@ async fn scenario(runtime: &NativeRuntime, root: &Path, name: &str) {
     )
     .await
     .unwrap();
+    if name == "interleaved" {
+        #[cfg(unix)]
+        fs::remove_file(root.join(name).join("PRIVATE-alias")).unwrap();
+        fs::remove_dir(root.join(name).join("module β")).unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        let tools: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                NativeEvent::Tool(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.last(), Some(&NativeEvent::Completed));
+        assert!(tools.iter().all(|t| !t.contains("PRIVATE-")
+            && !t.contains("WRONG TURN")
+            && !t.contains(root.to_str().unwrap())));
+        assert_eq!(
+            &tools[1..],
+            [
+                "Command\n#1 · test 1\ncwd: module β",
+                "Command\n#2 · test 2\ncwd: .",
+                "Output\n#2 · two",
+                "Output\n#1 · one",
+                "Result\n#2 · completed · exit 0 · 0 ms\ncwd: .\nend 2",
+                "Result\n#1 · completed · exit 0 · 27 ms\ncwd: module β\nend 1",
+                "Result\n#3 · completed · exit 0 · duration unknown\ncwd: unknown\nend 3",
+                "Result\n#4 · completed · exit 0 · duration unknown\ncwd: unknown\nend 4",
+                "Result\n#5 · completed · exit 0 · duration unknown\ncwd: unknown\nend 5",
+            ]
+        );
+        return;
+    }
     if matches!(name, "host-sandbox" | "mixed-reply") {
         let error = result.unwrap_err();
         assert!(events.is_empty(), "never send when thread setup fails");
@@ -379,11 +457,11 @@ async fn scenario(runtime: &NativeRuntime, root: &Path, name: &str) {
         })
         .collect::<Vec<_>>();
     for text in [
-        "Command\nvalidate sample",
-        "Output\nchecking…",
-        "Result\nfailed · exit 1\nvalue missing",
+        "Command\n#1 · validate sample\ncwd: unknown",
+        "Output\n#1 · checking…",
+        "Result\n#1 · failed · exit 1 · duration unknown\ncwd: unknown\nvalue missing",
         "Files\ncompleted\nsample.toml",
-        "Result\ncompleted · exit 0\nok",
+        "Result\n#2 · completed · exit 0 · duration unknown\ncwd: unknown\nok",
     ] {
         assert!(lines.contains(&text), "missing {text}");
     }
@@ -410,6 +488,7 @@ async fn main() {
     env::set_var("DREAMING_CODEX_BIN", env::current_exe().unwrap());
     let runtime = NativeRuntime::from_env();
     for name in [
+        "interleaved",
         "positive",
         "resume",
         "oversize",

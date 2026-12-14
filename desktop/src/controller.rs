@@ -1,4 +1,7 @@
-use crate::local::{unavailable, Desktop};
+use crate::local::{
+    provider::{Change, Scope},
+    unavailable, Desktop,
+};
 use dreaming_server::embedded::Embedded;
 use std::path::PathBuf;
 use tokio::sync::RwLock;
@@ -70,6 +73,18 @@ impl Controller {
             owner
                 .as_ref()
                 .is_some_and(|desktop| desktop.allow_edits(target, enabled))
+        })
+    }
+
+    pub fn provider_scope(&self) -> Option<Scope> {
+        self.owner.try_read().ok()?.as_ref()?.provider_scope()
+    }
+
+    pub fn change_provider(&self, change: Change) -> bool {
+        self.owner.try_write().is_ok_and(|owner| {
+            owner
+                .as_ref()
+                .is_some_and(|desktop| desktop.change_provider(change).is_ok())
         })
     }
 

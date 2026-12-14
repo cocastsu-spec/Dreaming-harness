@@ -45,6 +45,10 @@ pub(super) struct Scheduler {
     active: Option<(String, Arc<AtomicBool>)>,
 }
 impl Scheduler {
+    #[cfg(feature = "desktop")]
+    pub(super) fn idle(&self) -> bool {
+        self.active.is_none()
+    }
     pub(super) fn wake(&self) {
         if let Some(tx) = &self.sender {
             let _ = tx.try_send(());

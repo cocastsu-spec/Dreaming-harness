@@ -118,6 +118,8 @@ struct Project {
     host: Option<Arc<Embedded>>,
 }
 
+pub(crate) mod provider;
+
 pub struct Desktop {
     root: PathBuf,
     active: RwLock<Option<Project>>,
@@ -218,7 +220,8 @@ impl Desktop {
                 }
             }
         }
-        let service = Service::open(&data, &path).map_err(|_| invalid())?;
+        let runtime = provider::runtime(&self.root, &path);
+        let service = Service::open_with_runtime(&data, &path, runtime).map_err(|_| invalid())?;
         let host = Embedded::new(service, ASSETS).map_err(|_| invalid())?;
         if remember {
             // Commit the selection only AFTER opening the matching database.

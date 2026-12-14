@@ -146,31 +146,172 @@ pub(super) fn receipt(kind: &str, body: &str) -> String {
     format!("{kind}\n{}{suffix}", &body[..end])
 }
 
-pub(super) fn item(method: &str, item: &Value) -> Result<String> {
-    let status = item["status"].as_str().unwrap_or("unknown");
-    match item["type"].as_str() {
-        Some("commandExecution") if method == "item/started" => {
-            Ok(receipt("Command", item["command"].as_str().ok_or(INVALID)?))
+// Turn-local numbers connect command output to its result, even when two
+// commands interleave. Never put the raw native item ID in a transcript.
+#[derive(Default)]
+pub(super) struct Commands {
+    numbers: HashMap<String, Option<usize>>,
+}
+
+impl Commands {
+    fn number(&mut self, id: &Value, event: &str) -> String {
+        let Some(id) = id.as_str().filter(|s| s.len() <= 512 && valid(s)) else {
+            return "unknown".into();
+        };
+        // Tombstones prevent a late delta or reused ID from being stamped
+        // as an older command. Never guess based on "last command started".
+        if let Some(slot) = self.numbers.get_mut(id) {
+            let value = match event {
+                "output" => *slot,
+                "item/completed" => slot.take(),
+                _ => {
+                    *slot = None;
+                    None
+                }
+            };
+            return value.map_or_else(|| "unknown".into(), |n| format!("#{n}"));
         }
-        Some("commandExecution") => {
-            let code = item["exitCode"]
-                .as_i64()
-                .map(|i| i.to_string())
-                .unwrap_or_else(|| "unknown".into());
-            let output = item["aggregatedOutput"].as_str().unwrap_or_default();
-            Ok(receipt(
-                "Result",
-                &format!("{status} · exit {code}\n{output}"),
-            ))
+        if self.numbers.len() >= 1024 || event == "output" {
+            return "unknown".into();
         }
-        Some("fileChange") => {
-            let mut text = status.to_owned();
-            for change in item["changes"].as_array().ok_or(INVALID)? {
-                text.push('\n');
-                text.push_str(change["path"].as_str().ok_or(INVALID)?);
+        let number = self.numbers.len() + 1;
+        self.numbers
+            .insert(id.into(), (event == "item/started").then_some(number));
+        format!("#{number}")
+    }
+
+    pub(super) fn output(&mut self, id: &Value, delta: &str) -> String {
+        receipt(
+            "Output",
+            &format!("{} · {delta}", self.number(id, "output")),
+        )
+    }
+
+    pub(super) fn item(&mut self, project: &Path, method: &str, item: &Value) -> Result<String> {
+        let status = item["status"]
+            .as_str()
+            .filter(|s| matches!(*s, "inProgress" | "completed" | "failed" | "declined"))
+            .unwrap_or("unknown");
+        match item["type"].as_str() {
+            Some("commandExecution") => {
+                let number = self.number(&item["id"], method);
+                let cwd = directory(project, &item["cwd"]).unwrap_or("unknown");
+                if method == "item/started" {
+                    let command = item["command"].as_str().ok_or(INVALID)?;
+                    return Ok(receipt(
+                        "Command",
+                        &format!("{number} · {command}\ncwd: {cwd}"),
+                    ));
+                }
+                let code = item["exitCode"]
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                let duration = item["durationMs"]
+                    .as_i64()
+                    .filter(|n| *n >= 0)
+                    .map(|n| format!("{n} ms"))
+                    .unwrap_or_else(|| "duration unknown".into());
+                let output = item["aggregatedOutput"].as_str().unwrap_or_default();
+                Ok(receipt(
+                    "Result",
+                    &format!(
+                        "{number} · {status} · exit {code} · {duration}\ncwd: {cwd}\n{output}"
+                    ),
+                ))
             }
-            Ok(receipt("Files", &text))
+            Some("fileChange") => {
+                let mut text = status.to_owned();
+                for change in item["changes"].as_array().ok_or(INVALID)? {
+                    text.push('\n');
+                    text.push_str(change["path"].as_str().ok_or(INVALID)?);
+                }
+                Ok(receipt("Files", &text))
+            }
+            _ => Err("Unexpected external tool in Codex workspace mode.".into()),
         }
-        _ => Err("Unexpected external tool in Codex workspace mode.".into()),
+    }
+}
+
+// The CLI supplies a directory, not a label. Do not expose host paths,
+// follow aliases, or invent project-relative breadcrumbs for ambiguous input.
+// This is display only; it never participates in authorization.
+fn directory<'a>(project: &Path, cwd: &'a Value) -> Option<&'a str> {
+    let raw = cwd.as_str().filter(|s| valid(s))?;
+    let path = Path::new(raw);
+    let tail = path.strip_prefix(project).ok();
+    // The Windows CLI may return legacy C:\ paths for canonical \\?\C:\ roots.
+    #[cfg(windows)]
+    let tail = tail.or_else(|| {
+        let legacy = Path::new(project.to_str()?.strip_prefix(r"\\?\")?);
+        if !legacy.is_absolute() {
+            return None;
+        }
+        path.strip_prefix(legacy).ok()
+    });
+    let tail = tail?;
+    if tail.components().count() > 24 || project.canonicalize().ok()? != project {
+        return None;
+    }
+    let mut probe = project.to_owned();
+    for part in tail.components() {
+        let std::path::Component::Normal(name) = part else {
+            return None;
+        };
+        probe.push(name);
+        // Check each component before descending; do not follow links.
+        let info = probe.symlink_metadata().ok()?;
+        if !info.is_dir() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if info.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+        }
+    }
+    if tail.as_os_str().is_empty() {
+        Some(".")
+    } else {
+        tail.to_str()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_and_late_output_is_never_attributed_to_another_command() {
+        let mut c = Commands::default();
+        let id = json!("private-native-id");
+        assert_eq!(c.number(&id, "output"), "unknown");
+        assert_eq!(c.number(&id, "item/started"), "#1");
+        assert_eq!(c.number(&id, "output"), "#1");
+        assert_eq!(c.number(&id, "item/completed"), "#1");
+        assert_eq!(c.number(&id, "output"), "unknown");
+        assert_eq!(c.number(&id, "item/started"), "unknown");
+        assert_eq!(c.number(&Value::Null, "output"), "unknown");
+        assert_eq!(c.number(&json!("new"), "item/started"), "#2");
+        assert_eq!(Commands::default().number(&id, "item/started"), "#1");
+    }
+
+    #[test]
+    fn no_absolute_or_nonexistent_directory_breadcrumb() {
+        let project = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(directory(&project, &json!(project)), Some("."));
+        for invalid in [
+            Value::Null,
+            json!("."),
+            json!(project.parent()),
+            json!(project.join("..")),
+            json!(project.join("Cargo.toml")),
+            json!(project.join("does-not-exist-in-this-checkout")),
+        ] {
+            assert!(directory(&project, &invalid).is_none());
+        }
     }
 }

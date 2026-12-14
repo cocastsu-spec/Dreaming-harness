@@ -163,7 +163,12 @@ sandbox failure is not a reason to retry with a weaker policy.
 
 In the tool transcript, `Command` marks a start, `Output` is live progress,
 `Result` carries command status, exit code and aggregate output, and
-`Files` describes reported file changes. The last provider `Diff` is a
+`Files` describes reported file changes. Command numbers are local to a single
+turn. They tie interleaved output and results back to the right command;
+they are not process IDs. Duration comes from the CLI's `durationMs`, not a
+measurement of UI latency. The working directory is shown relative to the
+project only when it can be validated. Missing or ambiguous details are
+`unknown` rather than guessed. The last provider `Diff` is a
 cumulative snapshot at the end of the turn, not evidence of the whole disk
 state. Receipts are bounded and marked if truncated. A completed turn can
 include failed tests or no diff at all. Review the working tree before

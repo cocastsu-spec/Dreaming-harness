@@ -14,6 +14,36 @@ impl Scratch {
         bin: &Path,
         login: Option<&Path>,
     ) -> Result<Self> {
+        Self::isolated(kind, project, data, bin, login, &[])
+    }
+
+    pub(super) fn peer(project: &Path, data: &Path, bin: &Path) -> Result<Self> {
+        // A cleared environment must not be undermined by starting a peer
+        // inside *either* account directory. No account is required.
+        let home = std::env::home_dir();
+        let mut exclusions = Vec::new();
+        for (key, default) in [("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude")] {
+            let configured = std::env::var_os(key).map(PathBuf::from);
+            let fallback = home.as_ref().map(|p| p.join(default));
+            for candidate in configured.into_iter().chain(fallback) {
+                match candidate.canonicalize() {
+                    Ok(path) => exclusions.push(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(ISOLATION.into()),
+                }
+            }
+        }
+        Self::isolated("peer", project, data, bin, None, &exclusions)
+    }
+
+    fn isolated(
+        kind: &'static str,
+        project: &Path,
+        data: &Path,
+        bin: &Path,
+        login: Option<&Path>,
+        exclusions: &[PathBuf],
+    ) -> Result<Self> {
         let temp = std::env::temp_dir();
         if !temp.is_absolute()
             || project.starts_with(data)
@@ -32,6 +62,7 @@ impl Scratch {
         for root in [project, data, bin.parent().ok_or(ISOLATION)?]
             .into_iter()
             .chain(login)
+            .chain(exclusions.iter().map(PathBuf::as_path))
         {
             if !root.is_absolute()
                 || !root.is_dir()

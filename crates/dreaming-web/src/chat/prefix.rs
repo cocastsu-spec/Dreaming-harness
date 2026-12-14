@@ -114,11 +114,43 @@ mod tests {
         assert!(next.threads[0].stopping);
         let messages = &next.threads[0].messages;
         assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].text, "Hello");
-        assert_eq!(messages[1].text, "Hello β");
+        assert_eq!(messages[0].text.as_str(), "Hello");
+        assert_eq!(messages[1].text.as_str(), "Hello β");
         let mut again = frame(true);
         assert!(again.restore_prefix(Some(&next)));
         assert_eq!(again.threads[0].messages.len(), 2);
+    }
+
+    #[test]
+    fn large_transcripts_share_only_the_admitted_prefix_and_release_with_the_view() {
+        use std::rc::Rc;
+        let mut old = frame(false);
+        old.threads[0].messages[0].text = Rc::new("x".repeat(4 * 1024 * 1024));
+        let stable = Rc::downgrade(&old.threads[0].messages[0].text);
+        let changing = Rc::downgrade(&old.threads[0].messages[1].text);
+        for _ in 0..64 {
+            let mut next = frame(true);
+            assert!(next.restore_prefix(Some(&old)));
+            assert!(Rc::ptr_eq(
+                &old.threads[0].messages[0].text,
+                &next.threads[0].messages[0].text
+            ));
+            assert!(!Rc::ptr_eq(
+                &old.threads[0].messages[1].text,
+                &next.threads[0].messages[1].text
+            ));
+            old = next;
+            assert_eq!(stable.strong_count(), 1);
+            assert!(changing.upgrade().is_none());
+        }
+        drop(old);
+        assert!(stable.upgrade().is_none());
+        // A fresh full read may allocate identical text independently.
+        let a = frame(false);
+        let mut b = frame(false);
+        assert!(a == b);
+        b.threads[0].messages[0].role = "assistant".into();
+        assert!(a != b);
     }
 
     #[test]
@@ -136,7 +168,7 @@ mod tests {
                 5 => data.threads[0].provider = "claude".into(),
                 _ => data.threads[0].messages.push(super::super::Message {
                     role: "tool".into(),
-                    text: "foreign".into(),
+                    text: "foreign".to_owned().into(),
                 }),
             }
             if n == 2 {

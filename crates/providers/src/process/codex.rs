@@ -286,6 +286,7 @@ pub(super) async fn run(
     // Each diff replaces the entire previous snapshot. Persist only the last,
     // not a quadratic series of duplicate patches.
     let mut diff = None;
+    let mut commands = workspace::Commands::default();
     let mut stopping = false;
     let mut deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -497,7 +498,7 @@ pub(super) async fn run(
                             return Err("Unexpected tool request in a tools-disabled turn.".into());
                         }
                         if t.writable {
-                            emit(NativeEvent::Tool(workspace::item(method, item)?))?;
+                            emit(NativeEvent::Tool(commands.item(&t.cwd, method, item)?))?;
                             continue;
                         }
                         if kind == "fileChange" && method == "item/started" {
@@ -515,11 +516,15 @@ pub(super) async fn run(
                     return Err(INVALID.into());
                 }
                 let output = p["delta"].as_str().ok_or(INVALID)?;
-                emit(NativeEvent::Tool(if t.writable {
-                    workspace::receipt("Output", output)
-                } else {
-                    format!("{method} {output}").chars().take(16_384).collect()
-                }))?;
+                emit(NativeEvent::Tool(
+                    if t.writable && method == "item/commandExecution/outputDelta" {
+                        commands.output(&p["itemId"], output)
+                    } else if t.writable {
+                        workspace::receipt("Output", output)
+                    } else {
+                        format!("{method} {output}").chars().take(16_384).collect()
+                    },
+                ))?;
             }
             _ => {}
         }

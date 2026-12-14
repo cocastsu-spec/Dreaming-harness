@@ -10,7 +10,7 @@ pub(crate) use access::Choice;
 pub(crate) use local::Local;
 use maud::{html, Html};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 #[derive(Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -61,10 +61,23 @@ pub struct Thread {
     pub approval: Option<Approval>,
 }
 
-#[derive(Clone, Deserialize, PartialEq)]
+#[derive(Clone, Deserialize)]
 pub struct Message {
     pub role: String,
-    pub text: String,
+    // A compact read borrows this completed body from the previous view.
+    // Never copy an entire transcript just to compare a new live tail.
+    #[serde(deserialize_with = "shared_text")]
+    pub text: Rc<String>,
+}
+
+fn shared_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rc<String>, D::Error> {
+    String::deserialize(d).map(Rc::new)
+}
+
+impl PartialEq for Message {
+    fn eq(&self, other: &Self) -> bool {
+        self.role == other.role && (Rc::ptr_eq(&self.text, &other.text) || self.text == other.text)
+    }
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -526,7 +539,11 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 button data-action="router" { "Check Cockpit" }
             } @else if let Some(p)=provider {
                 @if !thread.map_or(chat.choice!=Choice::Read, |t| t.mode=="workspace-write") {
-                    small #provider-note { (p.detail) }
+                    small #provider-note {
+                        @if !p.available && chat.snapshot.as_ref().is_some_and(|s|s.local) && matches!(p.provider.as_str(),"codex"|"claude") {
+                            "Use Providers → Choose " (if p.provider=="codex" {"Codex"} else {"Claude Code"}) " executable… for this project. Sign in separately through the CLI."
+                        } @else { (p.detail) }
+                    }
                 }
             } @else if !chat.provider.is_empty() {
                 small role="status" { "Provider unavailable. Choose another provider explicitly to start a new chat." }
@@ -691,7 +708,7 @@ mod tests {
         ] {
             t.messages.push(Message {
                 role: "tool".into(),
-                text: text.into(),
+                text: text.to_owned().into(),
             });
         }
         let page = history(&c).into_string();
@@ -739,6 +756,26 @@ mod tests {
         assert!(c.error.is_some());
     }
 
+    #[test]
+    fn executable_picker_advice_is_limited_to_unavailable_desktop_slots() {
+        let mut c = active();
+        c.snapshot=Some(serde_json::from_value(json!({
+            "projectId":"p","providers":[{"provider":"codex","available":false,"detail":"Host guidance"}],"threads":[]
+        })).unwrap());
+        let w = workspace();
+        assert!(controls(&c, &w).into_string().contains("Host guidance"));
+        c.snapshot.as_mut().unwrap().local = true;
+        assert!(controls(&c, &w)
+            .into_string()
+            .contains("Providers → Choose Codex executable"));
+        c.snapshot.as_mut().unwrap().providers[0].provider = "claude".into();
+        c.provider = "claude".into();
+        assert!(controls(&c, &w)
+            .into_string()
+            .contains("Providers → Choose Claude Code executable"));
+        c.snapshot.as_mut().unwrap().providers[0].available = true;
+        assert!(controls(&c, &w).into_string().contains("Host guidance"));
+    }
     #[test]
     fn native_mode_needs_both_local_transport_and_current_grant() {
         let mut c = active();

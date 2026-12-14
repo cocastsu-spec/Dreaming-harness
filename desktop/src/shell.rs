@@ -1,4 +1,5 @@
 use crate::controller::Controller;
+use dreaming_providers::Provider;
 use dreaming_server::embedded::{ORIGIN, WINDOW};
 use std::{path::PathBuf, sync::Arc};
 use tauri::{
@@ -13,8 +14,9 @@ use windows::{
         System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
         UI::{
             Shell::{
-                FileOpenDialog, IFileOpenDialog, FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM,
-                FOS_NOCHANGEDIR, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+                Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, FOS_DONTADDTORECENT,
+                FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_NODEREFERENCELINKS,
+                FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
             },
             WindowsAndMessaging::{
                 MessageBoxW, IDOK, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_OKCANCEL,
@@ -31,7 +33,7 @@ pub fn startup_error() {
 }
 
 // On the WebView's STA, using a trusted native picker, never renderer input.
-fn folder(hwnd: HWND) -> windows::core::Result<PathBuf> {
+fn picker(hwnd: HWND, cli: Option<Provider>) -> windows::core::Result<PathBuf> {
     // SAFETY: The parent handle belongs to this live window; GetDisplayName
     // supplies an allocated UTF-16 string released here even on decode errors.
     unsafe {
@@ -39,12 +41,27 @@ fn folder(hwnd: HWND) -> windows::core::Result<PathBuf> {
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(
             dialog.GetOptions()?
-                | FOS_PICKFOLDERS
+                | if cli.is_some() {
+                    FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS
+                } else {
+                    FOS_PICKFOLDERS
+                }
                 | FOS_FORCEFILESYSTEM
                 | FOS_NOCHANGEDIR
                 | FOS_DONTADDTORECENT,
         )?;
-        dialog.SetTitle(w!("Choose a trusted local project folder"))?;
+        if let Some(provider) = cli {
+            dialog.SetTitle(match provider {
+                Provider::Codex => w!("Choose the trusted local Codex CLI"),
+                Provider::Claude => w!("Choose the trusted local Claude Code CLI"),
+            })?;
+            dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                pszName: w!("Windows executable"),
+                pszSpec: w!("*.exe"),
+            }])?;
+        } else {
+            dialog.SetTitle(w!("Choose a trusted local project folder"))?;
+        }
         dialog.Show(Some(hwnd))?;
         let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
         let text = path.to_string();
@@ -90,7 +107,7 @@ impl Controller {
 
     fn switch(&self, hwnd: HWND, open: bool) -> bool {
         let folder = if open {
-            let Ok(path) = folder(hwnd) else {
+            let Ok(path) = picker(hwnd, None) else {
                 return false;
             };
             Some(path)
@@ -113,6 +130,60 @@ impl Controller {
         }
         ok
     }
+}
+
+fn provider_menu(
+    window: &tauri::Window,
+    controller: Arc<Controller>,
+    provider: Provider,
+    enable: bool,
+) {
+    let Ok(hwnd) = window.hwnd() else { return };
+    let Some(scope) = controller.provider_scope() else {
+        // SAFETY: the native window is live and both strings are static.
+        unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                w!("Open a local workspace or project first."),
+                w!("Dreaming"),
+                MB_ICONERROR | MB_OK,
+            );
+        }
+        return;
+    };
+    let selected = if enable {
+        let Ok(path) = picker(hwnd, Some(provider)) else {
+            return;
+        };
+        Some(path)
+    } else {
+        None
+    };
+    // Hashing a large CLI must not block WebView2 input. Revalidate both the
+    // live window and the project that opened this dialog after the work.
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = scope.prepare(provider, selected);
+        let dispatch = app.clone();
+        let _=dispatch.run_on_main_thread(move||{
+            let Some(view)=app.get_webview_window(WINDOW) else{return};
+            let Ok(hwnd)=view.hwnd() else{return};
+            let Ok(change)=result else {
+                // SAFETY: the native window is live and both strings are static.
+                unsafe{MessageBoxW(Some(hwnd),w!("Choose an installed .exe on a local drive, outside this project and Dreaming data. Shortcuts, scripts and links are not supported."),w!("Dreaming"),MB_ICONERROR|MB_OK);}
+                return;
+            };
+            let message=HSTRING::from(change.prompt());
+            // SAFETY: message is live during this synchronous native prompt.
+            if unsafe{MessageBoxW(Some(hwnd),&message,w!("Change project provider?"),MB_ICONWARNING|MB_OKCANCEL|MB_DEFBUTTON2)}!=IDOK{return;}
+            if !controller.change_provider(change) {
+                // SAFETY: the native window is live and both strings are static.
+                unsafe{MessageBoxW(Some(hwnd),w!("Provider unchanged. Finish pending actions or stop active native work, verify the current project and choose the executable again."),w!("Dreaming"),MB_ICONERROR|MB_OK);}
+            } else if view.reload().is_err(){
+                let _=view.close();
+            }
+        });
+    });
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -167,7 +238,41 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             let project =
                 Submenu::with_items(app, "&Project", true, &[&choose, &home, &allow, &disable])?;
-            let menu = Menu::with_items(app, &[&project])?;
+            let codex = MenuItem::with_id(
+                app,
+                "pick-codex",
+                "Choose Codex executable…",
+                true,
+                None::<&str>,
+            )?;
+            let no_codex = MenuItem::with_id(
+                app,
+                "off-codex",
+                "Disable Codex for this project…",
+                true,
+                None::<&str>,
+            )?;
+            let claude = MenuItem::with_id(
+                app,
+                "pick-claude",
+                "Choose Claude Code executable…",
+                true,
+                None::<&str>,
+            )?;
+            let no_claude = MenuItem::with_id(
+                app,
+                "off-claude",
+                "Disable Claude Code for this project…",
+                true,
+                None::<&str>,
+            )?;
+            let providers = Submenu::with_items(
+                app,
+                "Pro&viders",
+                true,
+                &[&codex, &no_codex, &claude, &no_claude],
+            )?;
+            let menu = Menu::with_items(app, &[&project, &providers])?;
             let allowed = Url::parse(&format!("{ORIGIN}/"))?;
             WebviewWindowBuilder::new(
                 app,
@@ -177,6 +282,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .title("Dreaming")
             .menu(menu)
             .on_menu_event(move |window, event| {
+                let choice = match event.id().as_ref() {
+                    "pick-codex" => Some((Provider::Codex, true)),
+                    "pick-claude" => Some((Provider::Claude, true)),
+                    "off-codex" => Some((Provider::Codex, false)),
+                    "off-claude" => Some((Provider::Claude, false)),
+                    _ => None,
+                };
+                if let Some((provider, enable)) = choice {
+                    provider_menu(window, controller.clone(), provider, enable);
+                    return;
+                }
                 if matches!(event.id().as_ref(), "allow-edits" | "disable-edits") {
                     if let Ok(hwnd) = window.hwnd() {
                         controller.edit_access(hwnd, event.id().as_ref() == "allow-edits");
