@@ -1,4 +1,5 @@
 //! A single-origin browser and desktop host. Local, non-default, no tunnel.
+mod assets;
 mod events;
 pub mod service;
 mod supervisor;
@@ -34,7 +35,7 @@ struct Host {
     subscribers: Arc<tokio::sync::Semaphore>,
     service: Arc<Mutex<Service>>,
     pairing: Arc<Mutex<Pairing>>,
-    assets: Arc<HashMap<&'static str, (&'static str, Bytes)>>,
+    assets: Arc<HashMap<&'static str, assets::Asset>>,
     authority: String,
 }
 
@@ -103,24 +104,33 @@ async fn guard(State(host): State<Host>, req: axum::extract::Request, next: Next
     let headers = req.headers();
     let post = req.method() == Method::POST;
     let origin = format!("http://{}", host.authority);
-    if unique(headers, header::HOST) != Some(host.authority.as_str())
+    let path = req.uri().path();
+    let revalidate = matches!(*req.method(), Method::GET | Method::HEAD) && assets::eligible(path);
+    let mut response = if unique(headers, header::HOST) != Some(host.authority.as_str())
         || (post || headers.contains_key(header::ORIGIN))
             && unique(headers, header::ORIGIN) != Some(origin.as_str())
         || req.uri().authority().is_some()
         || req.uri().query().is_some()
     {
-        return problem(StatusCode::FORBIDDEN);
-    }
-    let path = req.uri().path();
-    if path.starts_with("/api/")
+        problem(StatusCode::FORBIDDEN)
+    } else if path.starts_with("/api/")
         && path != "/api/v1/pair"
         && !host.pairing.lock().is_ok_and(|p| p.authorized(headers))
     {
-        return problem(StatusCode::UNAUTHORIZED);
-    }
-    let mut response = next.run(req).await;
+        problem(StatusCode::UNAUTHORIZED)
+    } else {
+        next.run(req).await
+    };
+    let policy = if revalidate
+        && matches!(response.status(), StatusCode::OK | StatusCode::NOT_MODIFIED)
+        && response.headers().contains_key(header::ETAG)
+    {
+        "private, no-cache"
+    } else {
+        "no-store"
+    };
     for (k,v) in [
-        ("cache-control","no-store"),
+        ("cache-control", policy),
         ("x-content-type-options","nosniff"),
         ("referrer-policy","no-referrer"),
         ("cross-origin-resource-policy","same-origin"),
@@ -148,7 +158,7 @@ async fn pair(State(host): State<Host>, Json(input): Json<Pair>) -> Response {
     ([(header::SET_COOKIE, cookie)], Json(json!({"paired":true}))).into_response()
 }
 
-async fn asset(State(host): State<Host>, uri: Uri, method: Method) -> Response {
+async fn asset(State(host): State<Host>, uri: Uri, method: Method, headers: HeaderMap) -> Response {
     if method != Method::GET && method != Method::HEAD {
         return problem(StatusCode::METHOD_NOT_ALLOWED);
     }
@@ -157,7 +167,7 @@ async fn asset(State(host): State<Host>, uri: Uri, method: Method) -> Response {
         p => p,
     };
     match host.assets.get(path) {
-        Some((mime, bytes)) => ([(header::CONTENT_TYPE, *mime)], bytes.clone()).into_response(),
+        Some(file) => file.response(&headers),
         None => problem(StatusCode::NOT_FOUND),
     }
 }
@@ -211,16 +221,20 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
         if !meta.is_file() || meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
             return Err(Error::Invalid);
         }
-        assets.insert(path, (mime, Bytes::from(fs::read(file)?)));
+        assets.insert(
+            path,
+            assets::Asset::new(path, mime, Bytes::from(fs::read(file)?))?,
+        );
     }
     assets.insert(
         "/brand.png",
-        (
+        assets::Asset::new(
+            "/brand.png",
             "image/png",
             Bytes::from_static(include_bytes!(
                 "../../../../assets/dreaming-slp/icon-192x192.png"
             )),
-        ),
+        )?,
     );
     let code = key()?;
     let host = Host {

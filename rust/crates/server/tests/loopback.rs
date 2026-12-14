@@ -518,3 +518,6 @@ mod mission_status;
 
 #[path = "loopback/cockpit.rs"]
 mod cockpit;
+
+#[path = "loopback/revalidate.rs"]
+mod revalidate;
