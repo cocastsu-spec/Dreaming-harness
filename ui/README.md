@@ -11,7 +11,10 @@ cargo install --locked --version '=0.2.130' wasm-bindgen-cli
 sh ui/build.sh
 ```
 
-Serve `ui/dist/` **only via the matching Rust service**, not a static
+The [Windows app](../desktop/README.md) embeds this UI with its private service.
+It opens directly without asking for a browser code.
+
+For **browser mode**, serve `ui/dist/` **only via the matching Rust service**, not a static
 development server. Navigate to the service's origin, then enter the single-use
 code in Connect. Don't put the code in URLs or capture it in logs. A paired
 session is an HttpOnly cookie; no provider credentials belong in the browser.

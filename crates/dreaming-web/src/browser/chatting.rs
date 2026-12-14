@@ -35,6 +35,9 @@ fn schedule() {
 }
 
 pub(super) fn action(name: &str, id: Option<String>) {
+    if SESSION.with_borrow(|s| s.desktop) {
+        return;
+    }
     match name {
         "chat.new" | "chat.open" => {
             SESSION.with_borrow_mut(|s| {
@@ -165,7 +168,7 @@ pub(super) fn request(action: &str) {
     let prompt = input_text("message").map(|e| e.value()).unwrap_or_default();
     let Some((project, selection, body)) = SESSION.with_borrow_mut(|s| {
         let project = &s.data.as_ref()?.project_id;
-        if !s.paired || s.chat.pending {
+        if s.desktop || !s.paired || s.chat.pending {
             return None;
         }
         let body = if refresh {

@@ -302,8 +302,17 @@ pub(crate) fn attach(
     let (sender, mut wake) = mpsc::channel(1);
     {
         let mut owner = service.lock().map_err(|_| Error::Invalid)?;
+        if owner
+            .scheduler
+            .sender
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed())
+        {
+            return Ok(());
+        }
+        let queued = owner.store.next_queued(KIND)?.is_some();
         owner.scheduler.sender = Some(sender);
-        if owner.store.next_queued(KIND)?.is_some() {
+        if queued {
             owner.scheduler.wake();
         }
     }

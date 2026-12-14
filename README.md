@@ -1,6 +1,6 @@
 # Dreaming Harness
 
-[Tiếng Việt](README.vi.md) · [Windows](#windows) · [Linux](#linux) · [First run](#connect) · [Optional desktop client](desktop/README.md)
+[Tiếng Việt](README.vi.md) · [Windows](#windows) · [Linux](#linux) · [First run](#connect) · [Desktop app](desktop/README.md)
 
 Dreaming runs a local Rust service and a Rust/WebAssembly interface for planning missions in a Git project. Choose a Lead profile, start a mission, inspect its state and stop it. The standalone host **does not run a live model**. Selecting a model, a runtime or a worktree is not permission to execute.
 
@@ -16,6 +16,8 @@ cd Dreaming-harness
 ```
 
 ## Windows
+
+**Using a Windows build?** Extract the whole folder, keep any supplied DLL beside **Dreaming.exe**, and double-click it. WebView2 is required. No terminal or code is needed. Choose **Project → Open project folder…** to change folders. On restart Dreaming reopens the last project. See the [desktop guide](desktop/README.md).
 
 Use **Developer PowerShell** with the [MSVC C++ build tools](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup), the Windows SDK and the stable MSVC Rust toolchain. Browser mode needs **no WSL** and does not build Tauri. These are source build instructions, not evidence of a Windows or WebView2 test.
 
@@ -38,7 +40,9 @@ $Styles = 'app','navigation','conversations','settings' | ForEach-Object {
 [IO.File]::WriteAllText((Join-Path (Resolve-Path .\ui\dist).Path 'app.css'), ($Styles -join ''), [Text.UTF8Encoding]::new($false))
 ```
 
-Start the server in this terminal with a fresh demo project, then [connect](#connect).
+**Desktop:** continue with the [desktop build](desktop/README.md#build-from-source) and skip the remaining browser steps.
+
+**Browser only:** start the server in this terminal with a fresh demo project, then [connect](#connect).
 
 ```powershell
 $Demo = Join-Path $env:LOCALAPPDATA ("Dreaming-demo-" + [guid]::NewGuid())

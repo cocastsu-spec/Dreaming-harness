@@ -119,6 +119,10 @@ fn render_status() {
 }
 
 pub(super) fn sync(retry: bool) {
+    // The single-window embedded host has no external writers or SSE route.
+    if SESSION.with_borrow(|s| s.desktop) {
+        return;
+    }
     let project = SESSION.with_borrow(|s| {
         s.data
             .as_ref()

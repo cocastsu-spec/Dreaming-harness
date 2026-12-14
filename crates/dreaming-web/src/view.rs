@@ -55,6 +55,13 @@ fn connect(s: &Session) -> Html {
                 div.logo { img.mark alt="" src="/brand.png"; "Dreaming" }
                 @if !s.ready {
                     p role="status" { "Checking workspace…" }
+                } @else if s.desktop {
+                    div {
+                        h1 { "Workspace unavailable" }
+                        p role="alert" { "Dreaming couldn’t open your local workspace. If this continues, close and reopen the app." }
+                    }
+                    button.primary type="button" data-action="refresh" { "Try again" }
+                    div #busy role="status" {}
                 } @else {
                     @if !s.paired {
                         div {
@@ -598,9 +605,11 @@ pub fn page(s: &Session) -> Html {
                         (icon("M6 6l12 12M18 6 6 18"))
                     }
                 }
-                button.new data-action="chat.new" aria-keyshortcuts="Alt+C" {
-                    (icon("M21 11a8 8 0 0 1-8 8H8l-5 3 1.3-5A8.5 8.5 0 1 1 21 11ZM8 11h8M8 8h5"))
-                    "New chat" kbd aria-hidden="true" { "Alt C" }
+                @if !s.desktop {
+                    button.new data-action="chat.new" aria-keyshortcuts="Alt+C" {
+                        (icon("M21 11a8 8 0 0 1-8 8H8l-5 3 1.3-5A8.5 8.5 0 1 1 21 11ZM8 11h8M8 8h5"))
+                        "New chat" kbd aria-hidden="true" { "Alt C" }
+                    }
                 }
                 button.new data-action="new" aria-keyshortcuts="Alt+N" {
                     (icon(NEW_ICON))
@@ -618,7 +627,7 @@ pub fn page(s: &Session) -> Html {
                         (icon("m6 9 6 6 6-6"))
                     }
                     div.rail #mission-list {
-                        div #chat-list { (chat::rail(&s.chat)) }
+                        @if !s.desktop { div #chat-list { (chat::rail(&s.chat)) } }
                         @if w.missions.is_empty() {
                             p.meta { "No missions yet" }
                         }
@@ -660,8 +669,10 @@ pub fn page(s: &Session) -> Html {
                             @if s.chat.open { (s.chat.title()) } @else { (s.mission().map_or("New mission", |row| row.objective.as_str())) }
                         }
                     }
-                    button.quick.chat-quick data-action="chat.new" aria-label="New chat" title="New chat (Alt+C)" {
-                        (icon("M21 11a8 8 0 0 1-8 8H8l-5 3 1.3-5A8.5 8.5 0 1 1 21 11ZM8 11h8M8 8h5"))
+                    @if !s.desktop {
+                        button.quick.chat-quick data-action="chat.new" aria-label="New chat" title="New chat (Alt+C)" {
+                            (icon("M21 11a8 8 0 0 1-8 8H8l-5 3 1.3-5A8.5 8.5 0 1 1 21 11ZM8 11h8M8 8h5"))
+                        }
                     }
                     button.quick data-action="new" aria-label="New mission" title="New mission (Alt+N)" {
                         (icon(NEW_ICON))

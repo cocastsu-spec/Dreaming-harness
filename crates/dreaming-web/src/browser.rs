@@ -4,6 +4,7 @@ mod editor_dom;
 mod events;
 mod palette;
 mod picker;
+mod recovery;
 mod switch;
 use super::*;
 use std::cell::{Cell, RefCell};
@@ -102,13 +103,13 @@ fn draw() {
 // Limit only the browser's wait, not the server operation. Hold this guard
 // until the response body settles. Drop disarms early completions, including
 // superseded Starts and Stops, without cancelling any other request.
-struct MissionDeadline {
+struct ReadbackDeadline {
     signal: AbortSignal,
     timer: i32,
     _abort: Closure<dyn FnMut()>,
 }
 
-impl MissionDeadline {
+impl ReadbackDeadline {
     fn arm() -> Result<Self, JsValue> {
         let controller = AbortController::new()?;
         let signal = controller.signal();
@@ -127,7 +128,7 @@ impl MissionDeadline {
     }
 }
 
-impl Drop for MissionDeadline {
+impl Drop for ReadbackDeadline {
     fn drop(&mut self) {
         if let Some(window) = web_sys::window() {
             window.clear_timeout_with_handle(self.timer);
@@ -142,13 +143,18 @@ async fn fetch(path: &str, body: Option<String>) -> Result<Response, JsValue> {
 async fn send(
     path: &str,
     body: Option<String>,
-    deadline: Option<&MissionDeadline>,
+    deadline: Option<&ReadbackDeadline>,
 ) -> Result<Response, JsValue> {
     let init = RequestInit::new();
     if let Some(deadline) = deadline {
         init.set_signal(Some(&deadline.signal));
     }
-    init.set_credentials(RequestCredentials::SameOrigin);
+    let desktop = SESSION.with_borrow(|s| s.desktop);
+    init.set_credentials(if desktop {
+        RequestCredentials::Omit
+    } else {
+        RequestCredentials::SameOrigin
+    });
     init.set_cache(RequestCache::NoStore);
     init.set_mode(RequestMode::SameOrigin);
     init.set_redirect(RequestRedirect::Error);
@@ -157,6 +163,11 @@ async fn send(
         init.set_body_opt_str(Some(text));
     }
     let request = Request::new_with_str_and_init(path, &init)?;
+    if desktop {
+        // Non-secret request marker, never an access credential. The native
+        // adapter owns the actual session outside the renderer.
+        request.headers().set("x-dreaming-view", "workspace")?;
+    }
     if body.is_some() {
         request.headers().set("Content-Type", "application/json")?;
     }
@@ -178,12 +189,14 @@ enum Failure {
 }
 
 async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failure> {
-    let deadline = matches!(action, "start" | "stop")
-        .then(MissionDeadline::arm)
+    let desktop = SESSION.with_borrow(|s| s.desktop);
+    let bounded = desktop || matches!(action, "start" | "stop");
+    let deadline = bounded
+        .then(ReadbackDeadline::arm)
         .transpose()
         .map_err(|_| Failure::Unconfirmed)?;
     let response = match action {
-        "refresh" => fetch("/api/v1/workspace", None).await,
+        "refresh" => send("/api/v1/workspace", None, deadline.as_ref()).await,
         "pair" => {
             let p = fetch("/api/v1/pair", body)
                 .await
@@ -217,6 +230,8 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
                 .ok_or(Failure::Invalid)?;
             serde_json::from_str(&text).map_err(|_| Failure::Invalid)
         }
+        // Only a transport failure or a retired native service may retry.
+        other if desktop && action == "refresh" && other != 503 => Err(Failure::Invalid),
         _ => Err(Failure::Unconfirmed),
     }
 }
@@ -290,10 +305,15 @@ fn submit(action: String, body: Option<String>) {
     BUSY.set(true);
     SEQUENCE.set(sequence);
     if let Some(el) = element("busy") {
-        el.set_text_content(Some("Waiting for the server…"));
+        let opening = action == "refresh" && SESSION.with_borrow(|s| s.desktop && !s.paired);
+        el.set_text_content(Some(if opening {
+            "Opening workspace…"
+        } else {
+            "Waiting for the server…"
+        }));
     }
     spawn_local(async move {
-        let reply = readback(&action, body).await;
+        let (reply, uncertain) = recovery::request(sequence, &action, body).await;
         // Release even on transport errors and superseded responses. Only
         // the latest sequence can still affect the displayed workspace.
         if action == "stop" {
@@ -315,6 +335,7 @@ fn submit(action: String, body: Option<String>) {
         // An earlier SSE hint may already have disabled and removed the
         // trigger. Never steal focus back from a draft or a different Lead.
         let restore_check = check_target.is_some()
+            && !uncertain
             && reply.is_ok()
             && document()
                 .active_element()
@@ -327,15 +348,17 @@ fn submit(action: String, body: Option<String>) {
             }
             match reply {
                 Ok(snapshot) => {
-                    let started = if action == "start" {
+                    let started = if action == "start" && !uncertain {
                         snapshot.missions.iter().find(|m|
                             !s.data.as_ref().is_some_and(|d|d.missions.iter().any(|prev|prev.id==m.id))
                         ).map(|m|m.id.clone())
                     } else { None };
                     // An explicit refresh may discover the first Mission while
                     // the owner is still composing a different objective.
-                    let editing = matches!(action.as_str(),"refresh"|"profile.preflight") && input_text("objective").is_some_and(|el| !el.value().is_empty());
+                    let editing = (uncertain || matches!(action.as_str(),"refresh"|"profile.preflight"))
+                        && input_text("objective").is_some_and(|el| uncertain || !el.value().is_empty());
                     if s.receive(snapshot) {
+                        if uncertain { s.notice=Some(recovery::warning(&action)); }
                         if editing { s.drafting=true; }
                         if let Some(id) = started {
                             s.drafting=false;
@@ -534,6 +557,9 @@ fn action(name: &str, id: Option<String>) {
             return editor_dom::open(name, id.as_deref().unwrap_or_default());
         }
         "pair" => {
+            if SESSION.with_borrow(|s| s.desktop) {
+                return;
+            }
             if let Some(e) = element("token").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
                 let token = e.value();
                 e.set_value("");
@@ -665,6 +691,10 @@ fn on(event: &str, cb: impl FnMut(Event) + 'static) -> Result<(), JsValue> {
 #[wasm_bindgen(start)]
 pub fn mount() -> Result<(), JsValue> {
     mark("dreaming:wasm-ready");
+    // Only the shell's exact WebView origin uses local recovery and no SSE.
+    // As in the browser, the first real readback still has to succeed.
+    let origin = web_sys::window().unwrap_throw().location().origin()?;
+    SESSION.with_borrow_mut(|s| s.desktop = origin == "https://dreaming.localhost");
     // A mobile drawer cannot keep a wider viewport inert after a resize.
     let resize = Closure::wrap(Box::new(|| {
         if SESSION.with_borrow(|s| s.nav)
@@ -794,7 +824,7 @@ pub fn mount() -> Result<(), JsValue> {
         let name = match key.key().as_str() {
             "k" | "K" if key.meta_key() || key.ctrl_key() => "palette",
             "n" | "N" if key.alt_key() => "new",
-            "c" | "C" if key.alt_key() => "chat.new",
+            "c" | "C" if key.alt_key() && !SESSION.with_borrow(|s| s.desktop) => "chat.new",
             "Enter"
                 if (key.meta_key() || key.ctrl_key())
                     && document()
