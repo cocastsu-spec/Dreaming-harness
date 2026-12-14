@@ -44,6 +44,19 @@ def exercise(p, out):
     assert search.get_attribute("aria-activedescendant") is None
     p.locator('[aria-label="Close search"]').click()
     expect(nav.locator('[data-action="palette"]')).to_be_focused()
+    # Keep both core actions accessible without reopening the desktop rail.
+    toggle = p.locator("#toggle-rail")
+    toggle.click()
+    expect(nav).not_to_be_visible()
+    quick = p.locator('header [data-action="palette"]')
+    quick.click()
+    expect(search).to_be_focused()
+    expect(p.locator("#mission-search")).to_have_accessible_name("Missions")
+    p.keyboard.press("Escape")
+    expect(quick).to_be_focused()
+    p.locator('header [data-action="new"]').click()
+    expect(target).to_be_focused()
+    toggle.click()
     heading.focus()
     p.keyboard.press("Enter")
     expect(rail).not_to_be_visible()
@@ -124,6 +137,18 @@ def exercise(p, out):
     p.locator("#close-nav").click()
     expect(nav).not_to_be_visible()
     assert p.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    p.set_viewport_size({"width": 320, "height": 568})
+    p.locator(".run-controls .next-mission").click()
+    expect(target).to_be_focused()
+    assert p.locator("#mission-title").evaluate("e => e.scrollWidth <= e.clientWidth")
+    target.fill("Chọn hồ sơ")
+    p.locator("#start-info summary").first.click()
+    p.locator('#start-info [data-action="profiles"]').click()
+    expect(p.locator("#inspector .profiles")).to_be_visible()
+    p.keyboard.press("Escape")
+    expect(target).to_have_value("Chọn hồ sơ")
+    expect(p.locator("header .quick[data-action=new]")).to_be_visible()
+
 
 
 if __name__ == "__main__":
@@ -145,7 +170,9 @@ if __name__ == "__main__":
                           wasm=digest(args.dist / "dreaming_web_bg.wasm"), missions=15,
                           checks=["empty search and return focus", "keyboard fold", "long rail",
                                   "status and Unicode search", "NFC/NFD exact ID and tone marks", "no match", "last to first",
-                                  "one-line Esc", "narrow drawer reveals previous selection"])
+                                  "one-line Esc", "narrow drawer reveals previous selection",
+                                  "collapsed quick actions and return focus", "mobile stopped to new",
+                                  "mobile profile shortcut preserves draft"])
             (args.out / "cases.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         finally:
             browser.close()

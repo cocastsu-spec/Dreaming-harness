@@ -1,7 +1,7 @@
 /* The title and view switcher stay in reach as long profile lists scroll. */
 #inspector > .title {
   flex: none;
-  height: 52px;
+  height: var(--toolbar-height);
   padding: 0 10px 0 16px;
 }
 #inspector > .title button,
@@ -17,7 +17,7 @@
   flex: none;
   margin: 0 12px;
   padding: 3px;
-  background: var(--hover);
+  background: var(--subtle);
   border-radius: 10px;
 }
 .tabs button {
@@ -82,13 +82,20 @@ button.create-profile,
 }
 .profile-row {
   gap: 6px;
+  padding-block: 18px;
+}
+.profile-row > .title {
+  margin-bottom: 2px;
+  line-height: 1.4;
+}
+.profile-row > .title strong {
+  font-weight: 600;
+  font-size: 14px;
 }
 .profile-version {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-  border: 1px solid var(--line);
-  padding: 0 5px;
-  border-radius: 5px;
+  padding: 0 2px;
 }
 .profile-identity {
   display: flex;
@@ -99,12 +106,9 @@ button.create-profile,
 }
 .profile-identity span:first-child {
   flex: none;
-  padding: 1px 6px;
-  color: var(--muted);
-  font-weight: 500;
+  color: var(--text);
+  font-weight: 600;
   text-transform: capitalize;
-  background: var(--hover);
-  border-radius: 5px;
 }
 .profile-actions {
   display: flex;
@@ -131,14 +135,10 @@ button.create-profile,
   padding: min(7vh, 52px) 12px 12px;
 }
 .router-empty .icon {
-  box-sizing: content-box;
-  padding: 10px;
-  background: var(--hover);
   color: var(--muted);
-  border-radius: 12px;
-  margin-bottom: 6px;
-  width: 20px;
-  height: 20px;
+  margin-bottom: 8px;
+  width: 24px;
+  height: 24px;
 }
 .router-section details {
   padding-block: 4px;
@@ -161,7 +161,7 @@ button.create-profile,
 #profile-editor {
   inset: 0;
   margin: auto;
-  width: min(620px, calc(100% - 24px));
+  width: min(660px, calc(100% - 24px));
   max-height: min(90dvh, 840px);
   padding: 0;
   box-shadow: var(--shadow-pop, 0 12px 48px #0004);
@@ -218,17 +218,18 @@ button.create-profile,
   min-width: 0;
   gap: 4px;
   font-size: 12px;
+  font-weight: 500;
 }
 #profile-editor :is(input, textarea, select) {
   width: 100%;
   min-width: 0;
   max-width: 100%;
   margin: 0;
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   font-size: 13px;
-  padding: 6px 9px;
+  padding: 7px 9px;
   font-weight: 400;
-  background: var(--card);
+  background: var(--bg);
 }
 #profile-editor :is(input, textarea):user-invalid {
   border-color: var(--danger);
@@ -317,5 +318,140 @@ button.create-profile,
 @media (max-width: 344px) {
   .tabs {
     grid-template-columns: 1fr 1fr;
+  }
+}
+
+/* Single-select harnesses use native radios (arrow keys, one tab stop).
+   Keep unavailable choices visible without implying a runnable session. */
+#launch-options {
+  border-top: 1px solid var(--line);
+}
+#launch-options + section {
+  padding-top: 2px;
+}
+#profile-editor #runtime {
+  display: block;
+  border: 0;
+  padding: 0;
+}
+#runtime legend {
+  font: inherit;
+  font-weight: 600;
+  padding: 0 0 8px;
+  color: var(--text);
+}
+.runtime-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  background: var(--subtle);
+  padding: 4px;
+  border-radius: 10px;
+}
+#profile-editor .runtime-options label {
+  position: relative;
+  flex: 1 1 8rem;
+  cursor: pointer;
+}
+#profile-editor .runtime-options input {
+  position: absolute;
+  opacity: 0;
+  inset: 0;
+  height: 100%;
+  cursor: inherit;
+}
+.runtime-options span {
+  display: grid;
+  align-items: center;
+  padding: 7px 9px;
+  text-align: center;
+  color: var(--muted);
+  font-weight: 500;
+  border-radius: 7px;
+}
+#profile-editor .runtime-options input:disabled {
+  cursor: not-allowed;
+}
+.runtime-options input:checked + span {
+  color: var(--text);
+  background: var(--card);
+  box-shadow: var(--shadow);
+  font-weight: 600;
+}
+.runtime-options input:enabled:not(:checked):hover + span {
+  color: var(--text);
+  background: var(--current);
+}
+.runtime-options input:focus-visible + span {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+#profile-editor select:disabled {
+  background: var(--subtle);
+  color: var(--muted);
+  opacity: 1;
+  cursor: not-allowed;
+}
+#model-options {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  margin-block: 4px;
+}
+@media (min-width: 560px) {
+  .model-options {
+    grid-template-columns: 3fr 2fr;
+  }
+}
+#new-worktree summary {
+  display: list-item;
+  width: fit-content;
+  padding: 6px 10px;
+  color: var(--text);
+  font-weight: 500;
+  background: var(--subtle);
+  border: 1px solid var(--edge);
+  border-radius: var(--radius);
+}
+#new-worktree summary:hover {
+  background: var(--hover);
+}
+#new-worktree[open] summary {
+  margin-bottom: 8px;
+}
+#new-worktree button {
+  margin-top: 8px;
+  color: var(--on-accent);
+  background: var(--accent);
+}
+#new-worktree button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, var(--on-accent));
+}
+@media (max-width: 480px) {
+  .runtime-options {
+    flex-direction: column;
+  }
+  #profile-editor .runtime-options label {
+    flex: none;
+  }
+  .runtime-options span,
+  #profile-editor button,
+  #new-worktree summary {
+    min-height: 44px;
+  }
+  #new-worktree summary {
+    padding-block: 11px;
+  }
+  #profile-editor > .title button {
+    min-width: 44px;
+  }
+}
+@media (forced-colors: active) {
+  .runtime-options input:checked + span {
+    outline: 1px solid Highlight;
+  }
+  .runtime-options input:disabled + span {
+    color: GrayText;
   }
 }

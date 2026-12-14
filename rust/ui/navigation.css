@@ -6,11 +6,12 @@
 #project-nav .logo {
   flex: none;
   font-size: 14px;
-  padding-inline: 10px 2px;
+  padding-inline: var(--control-inset) 2px;
+  gap: var(--control-gap);
 }
 #project-nav .mark {
-  width: 20px;
-  height: 20px;
+  width: 23px;
+  height: 23px;
 }
 #close-nav {
   margin-left: auto;
@@ -22,14 +23,13 @@
   justify-content: flex-start;
   width: 100%;
   gap: 10px;
-  min-height: 30px;
-  padding: 5px 10px;
-  border-radius: var(--radius, 8px);
+  min-height: 36px;
+  padding: 6px var(--control-inset);
+  border-radius: var(--radius);
   font-size: 13px;
   line-height: 20px;
 }
-#project-nav button:not(.row),
-#project-nav h3 {
+#project-nav button:not(.row) {
   flex: none;
 }
 #project-nav .icon,
@@ -38,9 +38,21 @@
   color: var(--muted);
 }
 #project-nav .new {
-  margin-block: 2px;
+  margin-block: 4px;
+  font-weight: 600;
 }
-#project-nav .new .icon {
+#project-nav .new:hover {
+  background: var(--hover);
+}
+#project-nav .new .icon,
+#project-nav :is(.find, .rail-tools button):hover .icon {
+  color: var(--text);
+}
+#project-nav .find,
+#project-nav .rail-tools button {
+  color: var(--muted);
+}
+#project-nav :is(.find, .rail-tools button):hover {
   color: var(--text);
 }
 #project-nav kbd,
@@ -54,13 +66,12 @@
 #project-nav kbd {
   margin-left: auto;
 }
-#project-nav h3 {
-  font-size: 12px;
-  margin: 20px 10px 3px;
-}
 .project {
+  margin-top: 16px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
   flex: 1;
-  min-height: 68px;
+  min-height: 90px;
   display: flex;
   flex-direction: column;
 }
@@ -83,6 +94,10 @@
 }
 .project summary .icon:last-child {
   width: 13px;
+  transition: transform var(--hover-time) var(--ease);
+}
+.project summary .path {
+  font-weight: 600;
 }
 .project:not([open]) summary .icon:last-child {
   transform: rotate(-90deg);
@@ -100,23 +115,31 @@
   padding: 2px 0;
 }
 .rail .meta {
-  margin: 3px 10px 2px 36px;
+  margin: 6px 10px 4px 36px;
   text-wrap: pretty;
 }
 #project-nav .rail .row {
-  padding-left: 15px;
-  gap: 14px;
+  padding-left: 36px;
+  gap: 10px;
   font-weight: 400;
+  color: var(--muted);
+}
+#project-nav .rail .row:hover {
+  color: var(--text);
 }
 .rail .row:focus-visible,
 #matches button:focus-visible {
   outline-offset: -2px;
 }
 #project-nav .rail .row[aria-current="true"] {
-  background: var(--current);
-  font-weight: 500;
+  background: var(--card);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-weight: 550;
 }
 .row i {
+  order: 1;
+  margin: 0 4px 0 auto;
   flex: 0 0 7px;
   height: 7px;
   color: var(--muted);
@@ -151,7 +174,7 @@
   transform: translateX(-50%);
   padding: 0;
   width: min(36rem, calc(100% - 24px));
-  box-shadow: var(--shadow-pop, 0 12px 48px #0004);
+  box-shadow: var(--shadow-pop);
 }
 #mission-search[open] {
   display: flex;
@@ -198,8 +221,12 @@
 .search-bar:focus-within {
   border-color: var(--focus);
 }
-#palette-title {
-  margin: 9px 16px 4px;
+#mission-search h3 {
+  margin: 10px 16px 6px;
+  font-weight: 600;
+}
+#palette-hint {
+  font-weight: 400;
 }
 #matches {
   position: relative;
@@ -216,7 +243,6 @@
 }
 #matches button[aria-selected="true"] {
   background: var(--current);
-  box-shadow: inset 2px 0 var(--focus);
 }
 #matches span {
   flex: 1;
@@ -247,7 +273,19 @@
   #project-nav .rail-tools button,
   #close-nav,
   #matches button {
-    min-height: 40px;
+    min-height: 44px;
+  }
+  #close-nav,
+  .search-bar button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  #project-nav kbd {
+    display: none;
+  }
+  .search-bar {
+    gap: 6px;
+    padding: 4px 8px 4px 12px;
   }
   #mission-search {
     top: 5dvh;

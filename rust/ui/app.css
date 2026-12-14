@@ -3,19 +3,27 @@
 :root {
   color-scheme: light dark;
   font:
-    14px/1.5 Inter,
+    14px/1.5 "Segoe UI Variable Text",
     "Segoe UI",
+    -apple-system,
+    BlinkMacSystemFont,
     system-ui,
     sans-serif;
+  font-variant-numeric: tabular-nums;
+  --control-gap: 8px;
+  --control-inset: 10px;
+  --hover-time: 100ms;
+  --ease: cubic-bezier(0.2, 0.7, 0.3, 1);
   --bg: #fcfcfd;
-  --rail: #fafafa;
+  --rail: #f2f3f5;
   --card: #fff;
   --text: #18181b;
   --muted: #60606a;
-  --line: #e4e4e7;
-  --hover: #f1f1f3;
-  --current: #e9e9ec;
-  --focus: #2563eb;
+  --line: #e2e3e7;
+  --edge: #d5d6dc;
+  --hover: #ebecef;
+  --current: #e4e6eb;
+  --focus: #1956b9;
   --positive: #15803d;
   --warning: #a34201;
   --danger: #bb232c;
@@ -24,7 +32,7 @@
   --sidebar-width: 256px;
   --toolbar-height: 52px;
   --radius: 8px;
-  --accent: #2453d9;
+  --accent: #222329;
   --on-accent: #fff;
   --accent-soft: #eaf0ff;
   --subtle: #f4f4f5;
@@ -32,23 +40,30 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #000;
-    --rail: #0e0e10;
-    --card: #141416;
+    --bg: #19191c;
+    --rail: #141416;
+    --card: #232326;
     --text: #f4f4f5;
-    --muted: #a1a1aa;
-    --line: #29292d;
-    --hover: #1d1d20;
-    --current: #28282d;
-    --focus: #93c5fd;
+    --muted: #aaaab4;
+    --line: #303034;
+    --edge: #424249;
+    --hover: #2c2c31;
+    --current: #34343b;
+    --focus: #85bcff;
     --positive: #6ee7a1;
     --warning: #fdba74;
     --danger: #fda4af;
-    --accent: #3462e2;
+    --accent: #ececf0;
+    --on-accent: #141416;
     --accent-soft: #1b284c;
-    --subtle: #1b1b1d;
+    --subtle: #1e1e21;
     --shadow: 0 2px 6px #0003;
     --shadow-pop: 0 14px 50px #0006, 0 2px 6px #0004;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --hover-time: 0ms;
   }
 }
 * {
@@ -140,6 +155,21 @@ select {
   padding: 5px 10px;
   background: transparent;
 }
+/* Only decorative hover feedback eases. Selection, press and content
+   changes land synchronously, regardless of keyboard or pointer input. */
+@media (hover: hover) {
+  button:not([aria-current], [aria-pressed], [aria-selected]),
+  summary,
+  select {
+    transition:
+      background-color var(--hover-time) var(--ease),
+      color var(--hover-time) var(--ease);
+  }
+  button:enabled:active,
+  summary:active {
+    transition-duration: 0s;
+  }
+}
 button:hover:not(:disabled),
 select:hover {
   background: var(--hover);
@@ -162,7 +192,7 @@ button.primary {
   padding-inline: 14px;
 }
 button.primary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 90%, black);
+  background: color-mix(in srgb, var(--accent) 88%, var(--on-accent));
 }
 button.stop {
   border: 1px solid var(--line);
@@ -201,17 +231,13 @@ form {
   min-height: 100dvh;
   place-items: center;
   padding: 20px;
-  background: var(--rail);
+  background: var(--bg);
 }
 .connection {
   display: grid;
   gap: 20px;
-  width: min(390px, 100%);
-  padding: clamp(20px, 4vw, 32px);
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 18px;
-  box-shadow: var(--shadow-pop);
+  width: min(344px, 100%);
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 .connection .logo {
@@ -225,8 +251,9 @@ form {
   border-radius: 7px;
 }
 .connection h1 {
-  font-size: 22px;
-  margin-bottom: 4px;
+  font-size: 26px;
+  line-height: 1.22;
+  margin-bottom: 8px;
 }
 .connection p {
   color: var(--muted);
@@ -237,7 +264,8 @@ form {
   font-weight: 550;
 }
 .connection input {
-  background: var(--bg);
+  background: var(--card);
+  border-color: var(--edge);
   padding-inline: 12px;
   letter-spacing: 0.15em;
 }
@@ -279,7 +307,7 @@ aside {
   min-height: 0;
 }
 nav {
-  padding: 0 8px 8px;
+  padding: 0 var(--control-gap) var(--control-gap);
   background: var(--rail);
   border-right: 1px solid var(--line);
 }
@@ -287,8 +315,8 @@ nav {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 52px;
-  padding: 10px;
+  height: var(--toolbar-height);
+  padding: var(--control-inset);
   font-weight: 600;
   letter-spacing: -0.02em;
 }
@@ -324,11 +352,26 @@ header {
   border-bottom: 1px solid var(--line);
 }
 header button[aria-label] {
-  padding: 5px 7px;
+  flex: none;
+  padding: 6px 8px;
   color: var(--muted);
 }
 header button[aria-label]:hover {
   color: var(--text);
+}
+header [data-action="supervisor"] {
+  margin-inline: 2px;
+  border: 1px solid var(--line);
+  background: var(--card);
+}
+header [data-action="supervisor"][aria-label] {
+  color: var(--text);
+}
+header .quick {
+  display: none;
+}
+.shell[data-collapsed="true"] header .quick {
+  display: inline-flex;
 }
 header .icon {
   width: 17px;
@@ -344,7 +387,7 @@ header .icon {
   margin: 0 8px;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
 }
 #project-title {
   flex: 0 1 auto;
@@ -353,10 +396,14 @@ header .icon {
 }
 .crumb-divider {
   color: var(--muted);
-  opacity: 0.6;
+  display: inline-flex;
+}
+.crumb-divider .icon {
+  width: 13px;
+  height: 13px;
 }
 #mission-title {
-  font-weight: 550;
+  font-weight: 600;
   font-size: 14px;
 }
 .mobile {
@@ -497,8 +544,22 @@ dialog input {
   .desktop {
     display: none;
   }
-  .mobile {
+  .mobile,
+  header .quick {
     display: inline-flex;
+  }
+  header button[aria-label] {
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  header [data-action="supervisor"] {
+    margin: 0;
+    background: none;
+    border: 0;
+  }
+  .breadcrumb {
+    margin-inline: 2px;
   }
   header {
     gap: 0;
@@ -514,7 +575,16 @@ dialog input {
   }
 }
 
-@media (max-width: 520px), (min-width: 981px) and (max-width: 1140px) {
+@media (max-width: 479px) {
+  #mission-title {
+    font-size: 12px;
+  }
+  header [data-action="palette"].quick,
+  .shell[data-collapsed="true"] header [data-action="palette"].quick {
+    display: none;
+  }
+}
+@media (max-width: 600px), (min-width: 981px) and (max-width: 1140px) {
   header [data-action="supervisor"] span,
   #project-title,
   .crumb-divider {

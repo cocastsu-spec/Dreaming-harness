@@ -95,9 +95,11 @@ pub(crate) fn start_info(s: &Session) -> Html {
     html! {
         @if let Some(row) = s.current_profile() {
             @if let Some(e) = &row.eligibility {
-                p.meta.requested {
-                    span { "Requested · v" (row.version) " · " (e.runtime) " · " (row.permission_mode) }
-                    " " span { "Permissions: " (e.requested_grants) " · Skills: " (e.requested_skills) }
+                details.requested {
+                    summary { "Profile settings" }
+                    p { "Requested · v" (row.version) " · " (e.runtime) " · " (row.permission_mode.replace('_'," ")) }
+                    p { "Permissions: " (e.requested_grants) " · Skills: " (e.requested_skills) }
+                    button type="button" data-action="profiles" { "Manage profiles" }
                 }
             }
         }
@@ -174,12 +176,6 @@ fn track(s: &Session) -> Html {
                     h2 { (icon("M3 5h18v14H3z M7 10l2 2-2 2 M12 14h4")) "Mission" }
                     (status(&m.status))
                 }
-                div.meta { "Generation " (m.generation) " · Revision " (m.revision) }
-                details.identities { summary { "Mission identifiers" }
-                    p { "Mission " code { (m.id) } }
-                    p { "Lead " code { (m.lead) } }
-                }
-                (lead_pin(m))
                 (reviews("Staging reviews",&m.reviews))
                 @if m.tasks.is_empty() {
                     div.plan-note {
@@ -204,6 +200,12 @@ fn track(s: &Session) -> Html {
                         }
                     }
                 }
+                details.identities { summary { "Mission identifiers" }
+                    p { "Generation " (m.generation) " · Revision " (m.revision) }
+                    p { "Mission " code { (m.id) } }
+                    p { "Lead " code { (m.lead) } }
+                }
+                (lead_pin(m))
             }
         } @else {
             section.mission-thread {
@@ -220,20 +222,22 @@ fn dock(s: &Session, w: &Workspace, mission: Option<&MissionRow>) -> Html {
             div #updates role="status" aria-live="polite" {}
             @if let Some(row)=mission {
                 div.title.run-controls {
-                    small { "Version " (row.revision) }
+                    small { "Mission revision " (row.revision) }
                     @if s.allowed("stop") && !matches!(row.status.as_str(),"completed"|"stopped"|"stopping") {
                         button.stop data-action="stop" { (icon("M6 6h12v12H6z")) "Stop mission" }
+                    } @else if matches!(row.status.as_str(),"completed"|"stopped") {
+                        button.next-mission data-action="new" { (icon(NEW_ICON)) "New mission" }
                     }
                 }
             } @else {
                 form.composer data-action="start" {
-                    textarea #objective rows="3" required aria-label="Mission objective" placeholder="Describe the change you want your Lead to plan…" {}
+                    textarea #objective rows="3" required aria-label="Mission objective" placeholder="Describe a change for your Lead to plan…" {}
                     div.title {
                         label.lead-choice for="lead" {
                             (icon("M5 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2 M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0"))
                             (profile_select(s,w))
                         }
-                        kbd { "Ctrl Enter" }
+                        kbd aria-hidden="true" { "Ctrl + Enter" }
                         button.primary disabled[s.start_profile().is_err()] aria-describedby="start-info"
                             title="Start mission (Ctrl or ⌘ + Enter)" aria-label="Start mission" aria-keyshortcuts="Control+Enter Meta+Enter" {
                             span { "Start mission" }
@@ -255,7 +259,8 @@ pub(crate) fn conversation(s: &Session, w: &Workspace) -> Html {
             div.column {
                 @if m.is_none() {
                     @let name = w.project_path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(&w.project_id);
-                    h1.draft-head { "What should we build in " bdi title=(name) { (name) } "?" }
+                    h1.draft-head { "What should we build?" }
+                    p.draft-project { (icon(FOLDER_ICON)) bdi title=(name) { (name) } }
                     (dock(s,w,None))
                 }
                 div #notices { (notice(s)) }
@@ -554,24 +559,23 @@ pub fn page(s: &Session) -> Html {
                     }
                 }
                 button.new data-action="new" aria-keyshortcuts="Alt+N" {
-                    (icon("M14 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-9M17 4l3 3M9 15l1-4 9-9 3 3-9 9-4 1Z"))
+                    (icon(NEW_ICON))
                     "New mission" kbd aria-hidden="true" { "Alt N" }
                 }
                 button.find data-action="palette" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" {
                     (icon(SEARCH_ICON))
-                    "Search" kbd aria-hidden="true" { "Ctrl K" }
+                    "Search missions" kbd aria-hidden="true" { "Ctrl K" }
                 }
-                h3 { "Project" }
                 details.project open {
                     summary title=(w.project_path) {
-                        (icon("M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"))
+                        (icon(FOLDER_ICON))
                         span.path { (name) }
                         span.count { (w.missions.len()) }
                         (icon("m6 9 6 6 6-6"))
                     }
                     div.rail #mission-list {
                         @if w.missions.is_empty() {
-                            p.meta { "Your missions will appear here." }
+                            p.meta { "No missions yet" }
                         }
                         @for (i, row) in w.missions.iter().enumerate() {
                             button.row id=(format!("mission-row-{i}")) data-action="mission" data-id=(row.id)
@@ -606,10 +610,16 @@ pub fn page(s: &Session) -> Html {
                     }
                     div.breadcrumb {
                         span.path #project-title title=(w.project_path) dir="auto" { (name) }
-                        span.crumb-divider aria-hidden="true" { "/" }
+                        span.crumb-divider aria-hidden="true" { (icon("m9 6 6 6-6 6")) }
                         strong.path #mission-title dir="auto" {
                             (s.mission().map_or("New mission", |row| row.objective.as_str()))
                         }
+                    }
+                    button.quick data-action="new" aria-label="New mission" title="New mission (Alt+N)" {
+                        (icon(NEW_ICON))
+                    }
+                    button.quick data-action="palette" aria-label="Search missions" aria-haspopup="dialog" title="Search missions (Ctrl+K)" {
+                        (icon(SEARCH_ICON))
                     }
                     button data-action="refresh" aria-label="Refresh workspace" title="Refresh workspace" {
                         (icon("M3 10a9 9 0 0 1 15-4l3 3m0-6v6h-6M21 14a9 9 0 0 1-15 4l-3-3m0 6v-6h6"))
@@ -631,20 +641,24 @@ pub fn page(s: &Session) -> Html {
     }
 }
 
+const NEW_ICON: &str =
+    "M14 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-9M17 4l3 3M9 15l1-4 9-9 3 3-9 9-4 1Z";
+const FOLDER_ICON: &str =
+    "M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18";
 const SEARCH_ICON: &str = "M17.5 10.5a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 5 5";
 
 pub(crate) fn palette(w: &Workspace) -> Html {
     let first = (!w.missions.is_empty()).then_some("mission-result-0");
     html! {
-        dialog #mission-search aria-labelledby="palette-title" {
+        dialog #mission-search aria-labelledby="palette-title" aria-describedby="palette-hint" {
             div.search-bar {
                 (icon(SEARCH_ICON))
                 input #search role="combobox" aria-autocomplete="list" aria-controls="matches" aria-expanded="true"
                     aria-activedescendant=[first] aria-label="Filter missions"
-                    placeholder="Search by objective or status…" autocomplete="off" spellcheck="false" autofocus;
+                    placeholder="Search missions…" autocomplete="off" spellcheck="false" autofocus;
                 button data-action="palette" aria-label="Close search" { "Esc" }
             }
-            h3 #palette-title { "Missions" }
+            h3.title { span #palette-title { "Missions" } span #palette-hint { "Objective or status" } }
             div #matches role="listbox" aria-label="Matching missions" {
                 @for (i,row) in w.missions.iter().enumerate() {
                     button id=(format!("mission-result-{i}")) type="button" role="option" tabindex="-1"
