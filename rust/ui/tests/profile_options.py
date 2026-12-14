@@ -70,6 +70,10 @@ def exercise(page, root):
     known = choices["worktrees"][0]["id"]
     tree.select_option(known)
     expect(tree).to_have_value(known)
+    # The full managed branch name often does not fit in a native select
+    # on a phone. Show it in a wrapping receipt, not a hover-only tooltip.
+    wide = page.viewport_size
+    page.set_viewport_size({"width": 320, "height": 568})
     editor.locator("#new-worktree summary").click()
     expect(editor.locator("#checkout-effect")).to_be_visible()
     assert writes == [] and base_state() == before
@@ -83,6 +87,16 @@ def exercise(page, root):
     assert str(root) not in json.dumps(result, ensure_ascii=False)
     expect(tree).to_have_value(created)
     expect(tree).to_be_focused()
+    label = next(item["label"] for item in result["worktrees"] if item["id"] == created)
+    note = editor.locator("#worktree-note")
+    expect(note).to_contain_text(label, timeout=1000)
+    assert note.evaluate("e => e.scrollWidth <= e.clientWidth")
+    assert tree.evaluate("""e => {
+        const box = e.closest('label').getBoundingClientRect();
+        const body = e.closest('.editor-body').getBoundingClientRect();
+        return box.top >= body.top - 1 && box.bottom <= body.bottom + 1;
+    }""")
+    page.set_viewport_size(wide)
     expect(editor.locator("#profile-prompt")).to_have_value("Keep this draft β")
     editor.locator('button[type="submit"]').click()
     row = page.locator("aside article").filter(has_text="Tree selection")
@@ -90,7 +104,9 @@ def exercise(page, root):
     open_editor(row.locator('[data-action="profile.edit"]'))
     expect(tree).to_have_value(created)
     expect(editor.locator("#profile-prompt")).to_have_value("Keep this draft β")
+    expect(note).to_contain_text(label)
     tree.select_option(known)
+    expect(note).not_to_contain_text(label)
     page.keyboard.press("Escape")
     assert writes == [True] and base_state() == before
     entries = git("worktree", "list", "--porcelain", "-z").split("\0\0")
@@ -123,7 +139,8 @@ if __name__ == "__main__":
                               server=digest(args.server), wasm=digest(args.dist / "dreaming_web_bg.wasm"),
                               router="unconfigured", native="not run",
                               checks=["no HEAD", "runtime availability", "no model or effort invented",
-                                      "select existing", "explicit create at HEAD", "saved choice readback",
+                                      "select existing", "explicit create at HEAD", "narrow branch receipt",
+                                      "saved choice readback",
                                       "original branch, commit and uncommitted work preserved"])
                 (args.out / "cases.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
             finally:

@@ -216,9 +216,32 @@ impl Choices {
             .any(|i| i.id == created && i.id != "none");
         retain(&mut self.worktree, if new_tree { created } else { &tree });
         self.can_create = snapshot["canCreateWorktree"] == true;
-        self.worktree_note = if new_tree {
-            "Created and selected. Save the profile to keep this choice."
-        } else if self.worktree.len() == 1 {
+        self.update_worktree_note(new_tree);
+    }
+
+    // Native selects truncate long labels on narrow screens. Repeat the
+    // verified display label in the wrapping receipt, never the local path.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn update_worktree_note(&mut self, created: bool) {
+        if let Some(row) = self
+            .worktree
+            .iter()
+            .find(|row| row.selected && !row.disabled && row.id != "none")
+        {
+            self.worktree_note = if created {
+                format!(
+                    "Created and selected: {}. Save the profile to keep this choice.",
+                    row.label
+                )
+            } else {
+                format!(
+                    "Requested: {}. A selection does not grant checkout access.",
+                    row.label
+                )
+            };
+            return;
+        }
+        self.worktree_note = if self.worktree.len() == 1 {
             if self.can_create {
                 "No worktrees yet."
             } else {
@@ -264,7 +287,7 @@ impl Choices {
             }
             "model" => self.set_effort(value, ""),
             "reasoning" => self.update_model_note(),
-            "worktree" => self.worktree_note.clear(),
+            "worktree" => self.update_worktree_note(false),
             _ => {}
         }
         true
@@ -382,5 +405,9 @@ mod tests {
         r["worktrees"] = json!([{"id":"verified%3Aβ","label":"new"}]);
         c.apply(&r);
         assert_eq!(selected(&c.worktree), "verified%3Aβ");
+        assert!(c.worktree_note.contains("Created and selected: new"));
+        assert!(!c.worktree_note.contains("verified%3Aβ"));
+        assert!(c.choose("worktree", "none"));
+        assert!(!c.worktree_note.contains("Created and selected"));
     }
 }

@@ -193,7 +193,8 @@ button.create-profile,
   overflow: auto;
   overscroll-behavior: contain;
   padding: 0 20px;
-  scroll-padding-block: 12px;
+  /* Include a full label when a keyboard or completed checkout moves focus. */
+  scroll-padding-block: 30px;
 }
 .editor-body section {
   display: grid;
