@@ -69,3 +69,16 @@ index, provider search, cross-project navigation or automatic commands.
 `ui/tests/chat_palette.py` uses the same isolated `DREAMING_PROCESS_FIXTURE`
 as `native_chat.py`; rerun `navigation.py` for Mission-only keyboard behavior.
 These are paired browser checks, not Windows or live-model qualification.
+
+### Pending approvals with the sidebar closed
+
+Choose the clock and count in the header, or press **Alt+A**, to see which
+direct chats in this project are waiting. Open a chat with **Enter** to
+inspect the request. Opening the list or choosing a chat never grants
+permission. Approve once, decline or stop in the chat itself.
+
+If another window resolves the highlighted request, choose a new one
+with an arrow key, a filter or a click. Enter alone won't jump to its
+replacement. A workspace revision hides these results until refresh.
+The count excludes Missions, Supervisor conversations and Cockpit routes.
+`ui/tests/chat_waiting.py` uses the same isolated two-tab setup as above.

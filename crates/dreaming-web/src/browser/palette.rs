@@ -2,9 +2,12 @@
 use super::*;
 use web_sys::HtmlDialogElement;
 
-pub(super) fn toggle() {
+pub(super) fn toggle(waiting: bool) {
     if let Some(dialog) = element("mission-search") {
-        SESSION.with_borrow_mut(|s| s.menu = false);
+        SESSION.with_borrow_mut(|s| {
+            s.menu = false;
+            s.waiting_only = false;
+        });
         if let Some(el) = dialog.dyn_ref::<HtmlDialogElement>() {
             el.close();
         }
@@ -30,10 +33,22 @@ pub(super) fn toggle() {
             // Either launcher can disappear when a desktop window narrows.
             // Don't override a valid native return target (especially a draft).
             focus("toggle-nav");
+            if document()
+                .active_element()
+                .is_none_or(|el| el.tag_name() == "BODY")
+            {
+                focus("toggle-rail");
+            }
         }
     } else {
-        let markup =
-            SESSION.with_borrow(|s| s.data.as_ref().map(|w| view::palette(s, w).into_string()));
+        let markup = SESSION.with_borrow_mut(|s| {
+            let w = s.data.as_ref()?;
+            if waiting && view::waiting_count(s, w) == 0 {
+                return None;
+            }
+            s.waiting_only = waiting;
+            Some(view::palette(s, w).into_string())
+        });
         if let (Some(root), Some(markup)) = (element("workspace"), markup) {
             if root.insert_adjacent_html("beforeend", &markup).is_ok() {
                 SESSION.with_borrow_mut(|s| s.menu = true);
@@ -88,7 +103,10 @@ pub(super) fn activate() {
         // Let native autofocus place the caret without a second O(n) DOM walk.
         if dialog.show_modal().is_err() {
             dialog.remove();
-            SESSION.with_borrow_mut(|s| s.menu = false);
+            SESSION.with_borrow_mut(|s| {
+                s.menu = false;
+                s.waiting_only = false;
+            });
         }
     }
 }
@@ -139,12 +157,32 @@ pub(super) fn open_chat(id: Option<String>) {
         s.menu
             && s.data
                 .as_ref()
-                .is_some_and(|w| view::visible_chats(s, w).any(|t| t.id == id))
+                .is_some_and(|w| view::choices(s, w).any(|t| t.id == id))
     }) {
         // Native close restores the prior draft selection before chat.open
         // captures it. The normal chat action owns access reset and readback.
-        toggle();
+        toggle(false);
         action("chat.open", Some(id));
+    }
+}
+
+// Keep a folded toolbar current without recreating its focused button.
+pub(super) fn decisions_changed() {
+    let Some(cue) = element("chat-awaiting") else {
+        return;
+    };
+    let count = SESSION.with_borrow(|s| s.data.as_ref().map_or(0, |w| view::waiting_count(s, w)));
+    if let Some(label) = element("waiting-count") {
+        label.set_text_content(Some(&count.to_string()));
+    }
+    let _ = cue.set_attribute("aria-label", &view::waiting_label(count));
+    if count == 0 {
+        let _ = cue.set_attribute("hidden", "");
+    } else {
+        let _ = cue.remove_attribute("hidden");
+    }
+    if SESSION.with_borrow(|s| s.menu && s.waiting_only) {
+        refresh();
     }
 }
 
@@ -165,35 +203,31 @@ pub(super) fn refresh() {
         if let Some(w) = &s.data {
             list.set_inner_html(&view::palette_rows(s, w).into_string());
             if let Some(title) = element("palette-title") {
-                title.set_text_content(Some(if view::visible_chats(s, w).next().is_some() {
-                    "Chats and missions"
-                } else {
-                    "Missions"
-                }));
+                title.set_text_content(Some(view::palette_title(s, w)));
+            }
+            if let Some(note) = element("no-matches") {
+                note.set_text_content(Some(view::empty_palette(
+                    s,
+                    list.first_element_child().is_none(),
+                )));
             }
         }
     });
-    if let Some(note) = element("no-matches") {
-        note.set_text_content(Some(if list.first_element_child().is_some() {
-            "No matches."
-        } else {
-            "No missions yet."
-        }));
-    }
     if let Some(first) = list.first_element_child() {
         let _ = first.set_attribute("aria-selected", "false");
     }
-    apply(&input.value(), keep);
+    apply(&input.value(), keep, true);
 }
 
 pub(super) fn filter(query: &str) {
-    apply(query, None);
+    apply(query, None, false);
 }
 
-fn apply(query: &str, keep: Option<(String, String)>) {
+fn apply(query: &str, keep: Option<(String, String)>, live: bool) {
     let query = search_key(query.trim());
     let mut row = element("matches").and_then(|e| e.first_element_child());
     let mut first = None;
+    let mut matched = false;
     // Compare only visible title and status, never the ID or transcript.
     while let Some(el) = row {
         let show = query.is_empty()
@@ -205,7 +239,9 @@ fn apply(query: &str, keep: Option<(String, String)>) {
             if el.has_attribute("hidden") {
                 let _ = el.remove_attribute("hidden");
             }
-            if first.is_none() || (keep.is_some() && identity(&el) == keep) {
+            let exact = keep.is_some() && identity(&el) == keep;
+            if first.is_none() || exact {
+                matched |= exact;
                 first = Some(el.clone());
             }
         } else if !el.has_attribute("hidden") {
@@ -213,7 +249,18 @@ fn apply(query: &str, keep: Option<(String, String)>) {
         }
         row = el.next_element_sibling();
     }
+    // Never move Enter to a different pending request after a resolution
+    // in another window. A new query or explicit arrow chooses again.
+    let lost = live && !matched && first.is_some() && SESSION.with_borrow(|s| s.waiting_only);
+    if lost {
+        first = None;
+    }
     if let Some(note) = element("no-matches") {
+        if lost {
+            note.set_text_content(Some("Choose a chat to review."));
+        } else if element("matches").is_some_and(|list| list.first_element_child().is_some()) {
+            note.set_text_content(Some("No matches."));
+        }
         if first.is_none() {
             let _ = note.remove_attribute("hidden");
         } else {
@@ -256,7 +303,7 @@ pub(super) fn key(key: &KeyboardEvent) {
         || ((key.ctrl_key() || key.meta_key()) && key.key().eq_ignore_ascii_case("k"))
     {
         key.prevent_default();
-        toggle();
+        toggle(false);
         return;
     }
     let Some(input) = document().active_element().filter(|e| e.id() == "search") else {
@@ -272,6 +319,16 @@ pub(super) fn key(key: &KeyboardEvent) {
         .and_then(|id| element(&id))
         .filter(|r| !r.has_attribute("hidden"))
     else {
+        if name != "Enter" {
+            if let Some(row) = element("matches")
+                .and_then(|list| list.query_selector("button:not([hidden])").ok().flatten())
+            {
+                if let Some(note) = element("no-matches") {
+                    let _ = note.set_attribute("hidden", "");
+                }
+                choose(Some(&row));
+            }
+        }
         return;
     };
     if name == "Enter" {

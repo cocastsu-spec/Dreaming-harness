@@ -52,6 +52,7 @@ pub enum NativeEvent {
     Started(String),
     Text(String),
     Tool(String),
+    StartModel(String),
     Usage(TokenUsage),
     Approval { id: String, description: String },
     ApprovalResolved(String),

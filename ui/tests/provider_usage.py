@@ -9,7 +9,7 @@ def check(page, origin, case):
     expect(page.locator("nav")).to_be_visible()
     page.keyboard.press("Alt+c")
     page.locator("#chat-provider").select_option("codex")
-    page.locator("#chat-model").fill("fixture")
+    page.locator("#chat-model").fill("")
     usage = page.locator("details.provider-usage")
     status = page.locator(".chat-state .status")
     message = page.locator("#message")
@@ -27,12 +27,14 @@ def check(page, origin, case):
         visible(page.locator(".approval"))
         visible(page.locator('[data-action="chat.interrupt"]'))
         expect(usage).to_have_count(0)
-        require(snapshot().get("usage") is None, "Previous turn counters survived into a pending turn")
+        thread = snapshot()
+        require(thread.get("usage") is None and thread.get("startModel") is None,
+                "Previous turn report survived into a pending turn")
 
     pending("allow")
     page.locator('[data-action="chat.allow"]').click()
     expect(status).to_have_text("completed")
-    expect(usage.locator("summary")).to_have_text("Latest call · 127 tokens")
+    expect(usage.locator("summary")).to_have_text("Model & usage · 127 tokens last call")
     usage.locator("summary").click()
     visible(usage.get_by_role("table"))
     rows = [[c.strip() for c in row.locator("th, td").all_text_contents()]
@@ -43,12 +45,16 @@ def check(page, origin, case):
     expect(usage).to_contain_text("Model context window: 16,384")
     expect(usage).to_contain_text("Reported by Codex")
     first = snapshot()
+    expect(usage.locator(".model-receipt")).to_have_text("Requested: CLI default · At turn start: fixture-default")
+    require(first["model"] is None and first["startModel"] == "fixture-default",
+            "Requested default mutated into a pinned launch model")
     require(first["usage"]["last"]["totalTokens"] == 127, "Wrong latest report")
     page.wait_for_timeout(850)
     case("usage-reported", "Open the reported usage disclosure after approval",
-         "Latest not summed, cumulative separate, absent cache writes unknown", rows=rows)
+         "CLI default reported without pinning; latest not summed, absent cache writes unknown", rows=rows)
 
     page.set_viewport_size({"width": 375, "height": 667})
+    expect(usage.locator(".model-receipt")).to_be_in_viewport(ratio=1)
     expect(usage.get_by_role("table")).to_be_in_viewport(ratio=1)
     require(page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Narrow overflow")
     page.wait_for_timeout(500)
@@ -56,22 +62,40 @@ def check(page, origin, case):
     page.set_viewport_size({"width": 1370, "height": 900})
     page.reload(wait_until="domcontentloaded")
     page.locator("#chat-list .row").click()
-    expect(usage.locator("summary")).to_have_text("Latest call · 127 tokens")
-    require(snapshot()["usage"] == first["usage"], "Usage changed after reload")
+    expect(usage.locator("summary")).to_have_text("Model & usage · 127 tokens last call")
+    restored = snapshot()
+    require(restored["usage"] == first["usage"] and restored["startModel"] == first["startModel"],
+            "Turn evidence changed after reload")
     page.wait_for_timeout(650)
     case("usage-reload", "Reload and revisit the thread", "Identical provider counts without replay")
 
     pending("deny")
     page.locator('[data-action="chat.decline"]').click()
     expect(status).to_have_text("completed")
-    expect(usage.locator("summary")).to_have_text("Token usage · unknown")
+    expect(usage.locator("summary")).to_have_text("Model & usage · tokens unknown")
     usage.locator("summary").click()
     expect(usage).to_contain_text("Unknown does not mean zero")
     expect(usage.get_by_role("table")).to_have_count(0)
-    require(snapshot()["usage"] is None, "Malformed latest report retained older numbers")
+    latest = snapshot()
+    require(latest["usage"] is None, "Malformed latest report retained older numbers")
+    require(latest["model"] is None and latest["startModel"] == "fixture-resumed",
+            "Reloaded turn silently pinned or retained the previous CLI default")
+    expect(usage.locator(".model-receipt")).to_have_text("Requested: CLI default · At turn start: fixture-resumed")
     page.wait_for_timeout(700)
     case("usage-unknown", "Continue, decline, and inspect the malformed telemetry path",
-         "No previous-turn readout, phantom zero or report from an unrelated thread")
+         "New startup model, no previous-turn readout, phantom zero or unrelated report")
+
+    pending("no-ack")
+    page.locator('[data-action="chat.decline"]').click()
+    expect(status).to_have_text("completed")
+    usage.locator("summary").click()
+    expect(usage.locator(".model-receipt")).to_have_text("Requested: CLI default · At turn start: Unknown")
+    current = snapshot()
+    require(current["model"] is None and current["startModel"] is None
+            and current["usage"]["last"]["totalTokens"] == 127, "Assumed model despite absent acknowledgement")
+    page.wait_for_timeout(700)
+    case("model-unconfirmed", "Review a turn with notifications but no start reply",
+         "Unknown launch model, independent matching token report still visible")
 
 
 if __name__ == "__main__":

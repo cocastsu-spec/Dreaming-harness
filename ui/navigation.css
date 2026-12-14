@@ -308,3 +308,17 @@
     display: none;
   }
 }
+
+/* Visible outside the rail. This opens a list, never a decision. */
+header #chat-awaiting {
+  gap: 5px;
+  color: var(--warning);
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+@media (max-width: 980px) {
+  #chat-awaiting .waiting-label {
+    display: none;
+  }
+}

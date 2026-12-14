@@ -32,6 +32,8 @@ def exercise(page, origin, case):
     history = page.locator("#chat-history")
     request = history.locator(".objective")
     expect(request).to_have_text(TASK)
+    # A restored transcript opens at the latest message. Reveal its beginning for review.
+    request.scroll_into_view_if_needed()
     expect(page.locator(".chat-access")).to_contain_text("only in the desktop app")
     expect(page.locator("#chat-mode")).to_have_count(0)
     expect(page.locator(".chat-composer button.primary")).to_be_disabled()

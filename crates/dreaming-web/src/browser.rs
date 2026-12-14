@@ -255,6 +255,9 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
 }
 
 fn update_start_info() {
+    if SESSION.with_borrow(|s| s.start_stale) {
+        palette::decisions_changed();
+    }
     if SESSION.with_borrow_mut(|s| s.start_stale && s.chat.invalidate_local()) {
         chatting::render_controls();
     }
@@ -263,6 +266,7 @@ fn update_start_info() {
         if s.start_stale {
             picker::invalidate();
             profile_check::invalidate();
+            skills::invalidate();
         }
         // A revision hint may be a revocation. Remove the old sample nodes
         // immediately, using the same rule as full and scoped rerenders. Do
@@ -600,7 +604,8 @@ fn action(name: &str, id: Option<String>) {
         "dismiss" if SESSION.with_borrow(|s| !s.menu && s.nav) => return toggle_navigation(false),
         "dismiss" if SESSION.with_borrow(|s| !s.menu && !s.inspect) => return,
         "refresh" => return submit(name.into(), None),
-        "palette" => return palette::toggle(),
+        "palette" => return palette::toggle(false),
+        "palette.waiting" => return palette::toggle(true),
         "palette.chat" => return palette::open_chat(id),
         "close-editor" => return editor_dom::close(),
         "add-grant" | "add-skill" => return editor_dom::add(name),
@@ -866,6 +871,7 @@ pub fn mount() -> Result<(), JsValue> {
     on("input", |ev| {
         if let Some(target) = ev.target().and_then(|e| e.dyn_into::<Element>().ok()) {
             chatting::input(&target);
+            skills::input(&target);
         }
         if let Some(prompt) = ev
             .target()
@@ -923,6 +929,15 @@ pub fn mount() -> Result<(), JsValue> {
         }
         let name = match key.key().as_str() {
             "k" | "K" if key.meta_key() || key.ctrl_key() => "palette",
+            "a" | "A"
+                if key.alt_key()
+                    && !key.ctrl_key()
+                    && !key.meta_key()
+                    && !key.shift_key()
+                    && element("chat-awaiting").is_some_and(|el| !el.has_attribute("hidden")) =>
+            {
+                "palette.waiting"
+            }
             "n" | "N" if key.alt_key() => "new",
             "c" | "C" if key.alt_key() => "chat.new",
             "Enter"

@@ -277,6 +277,8 @@ pub(super) async fn run(
     if !ready_to_send(controls, emit)? {
         return Ok(NativeEvent::Interrupted);
     }
+    let mut start_model = usage::start_model(&start["model"]);
+    let mut acknowledged = None;
     pipe.write(json!({"method":"turn/start","id":"turn","params":start}))
         .await?;
     emit(NativeEvent::Sent)?;
@@ -331,6 +333,23 @@ pub(super) async fn run(
                             .into(),
                     );
                 }
+                // A thread reply or turn/started notification alone does not
+                // acknowledge this turn/start request.
+                let response = &frame["result"]["turn"];
+                let matches = acknowledged.is_none()
+                    && frame.get("method").is_none()
+                    && frame.get("error").is_none()
+                    && response["error"].is_null()
+                    && response["items"].is_array()
+                    && matches!(
+                        response["status"].as_str(),
+                        Some("inProgress" | "completed")
+                    )
+                    && response.get("threadId").is_none_or(|id| id == &thread)
+                    && frame["result"]
+                        .get("threadId")
+                        .is_none_or(|id| id == &thread);
+                acknowledged = Some(matches);
                 identity(&frame["result"]["turn"]["id"])?
             } else {
                 identity(&p["turn"]["id"])?
@@ -446,6 +465,11 @@ pub(super) async fn run(
             return match p["turn"]["status"].as_str() {
                 Some("completed") if p["turn"]["error"].is_null() => {
                     if !stopping {
+                        if acknowledged == Some(true) && !t.no_tools && route.is_none() {
+                            if let Some(model) = start_model.take() {
+                                emit(NativeEvent::StartModel(model))?;
+                            }
+                        }
                         if let Some(sample)=usage.take() {
                             emit(NativeEvent::Usage(sample))?;
                         }

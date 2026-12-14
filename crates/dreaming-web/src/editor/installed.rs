@@ -11,12 +11,33 @@ pub(crate) fn controls() -> Html {
 }
 
 fn bare(digest: &str) -> Option<&str> {
-    let hex = digest.strip_prefix("sha256:")?;
+    valid_hex(digest.strip_prefix("sha256:")?)
+}
+
+fn valid_hex(hex: &str) -> Option<&str> {
     (hex.len() == 64
         && hex
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
     .then_some(hex)
+}
+
+/// Compare only a complete, canonical pin. A failed or stale check must
+/// never be mistaken for a successful lookup of an empty project.
+pub(crate) fn comparison(
+    digest: &str,
+    required: bool,
+    lookup: impl FnOnce(&str) -> Option<bool>,
+) -> &'static str {
+    let Some(hex) = valid_hex(digest.strip_prefix("sha256:").unwrap_or(digest)) else {
+        return DIGEST_HINT;
+    };
+    match lookup(hex) {
+        None => "Not checked. Choose Installed skills to compare.",
+        Some(true) => "Last check: exact match.",
+        Some(false) if required => "Required · no exact match at last check.",
+        Some(false) => "Optional · no exact match at last check.",
+    }
 }
 
 pub(crate) fn list(project: &str, revision: u64, data: Value) -> Option<(usize, Html)> {
@@ -88,6 +109,30 @@ pub(crate) fn proposal(digest: &str, rows: &[Value]) -> Result<Html, &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compare_only_complete_pins_and_distinguish_missing_from_unchecked() {
+        let hex = "a".repeat(64);
+        let lookup = |value: &str| Some(value == hex);
+        for pin in [&hex, &format!("sha256:{hex}")] {
+            assert_eq!(comparison(pin, true, lookup), "Last check: exact match.");
+            assert!(comparison(pin, false, |_| None).starts_with("Not checked"));
+            assert!(comparison(pin, true, |_| Some(false)).starts_with("Required"));
+        }
+        let nearby = format!("{}b", &hex[..63]);
+        assert!(comparison(&nearby, false, lookup).starts_with("Optional"));
+        for bad in [
+            "",
+            &hex[..12],
+            &hex.to_uppercase(),
+            &format!("\"{}", &hex[1..]),
+            &format!("sha256:sha256:{hex}"),
+        ] {
+            assert_eq!(
+                comparison(bad, false, |_| panic!("invalid lookup")),
+                DIGEST_HINT
+            );
+        }
+    }
     #[test]
     fn verifier_stays_with_the_current_project_and_rejects_hidden_metadata() {
         let hash = format!("sha256:{}", "a".repeat(64));

@@ -6,6 +6,21 @@ use serde_json::Value;
 
 const SAFE: u64 = (1_u64 << 53) - 1;
 
+// The thread response supplies the model carried on turn/start. Limit the
+// receipt to a plain launch slug: a path, URL or opaque object isn't a name.
+pub(super) fn start_model(value: &Value) -> Option<String> {
+    let name = value.as_str()?;
+    (name.len() <= 128
+        && name.as_bytes().first()?.is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        && !["default", "unavailable", "unknown"]
+            .iter()
+            .any(|s| name.eq_ignore_ascii_case(s)))
+    .then(|| name.to_owned())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
@@ -53,6 +68,30 @@ impl TokenUsage {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn report_only_named_start_models() {
+        assert_eq!(
+            start_model(&json!("example-3.1_dev")).as_deref(),
+            Some("example-3.1_dev")
+        );
+        for value in [
+            Value::Null,
+            json!(""),
+            json!("DEFAULT"),
+            json!("Unavailable"),
+            json!("unknown"),
+            json!("--private"),
+            json!("one two"),
+            json!("../path"),
+            json!("file:///example"),
+            json!("<unknown>"),
+            json!("a".repeat(129)),
+            json!({"model":"private"}),
+        ] {
+            assert!(start_model(&value).is_none());
+        }
+    }
 
     #[test]
     fn missing_invalid_or_ambiguous_is_unknown_never_inferred_from_another_field() {

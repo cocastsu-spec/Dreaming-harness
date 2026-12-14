@@ -106,6 +106,8 @@ pub fn grant(row: &Value) -> Html {
     }
 }
 
+const DIGEST_HINT: &str = "64 lowercase hex digits, with or without sha256:";
+
 pub fn skill(row: &Value) -> Html {
     html! {
         fieldset {
@@ -116,7 +118,7 @@ pub fn skill(row: &Value) -> Html {
                 "SHA-256 digest"
                 input required data-field="digest" spellcheck="false" value=(text(&row["digest"]))
                     pattern="(?:sha256:)?[0-9a-f]{64}" title="64 lowercase hex digits, optionally prefixed with sha256:";
-                small { "64 lowercase hex digits, with or without sha256:" }
+                small { (DIGEST_HINT) }
             }
             label.toggle { input type="checkbox" data-field="required" checked[row["required"]==true]; "Required for launch" }
             button type="button" data-action="remove-entry" { "Remove skill" }

@@ -705,6 +705,14 @@ pub fn page(s: &Session) -> Html {
                             @if s.chat.open { (s.chat.title()) } @else { (s.mission().map_or("New mission", |row| row.objective.as_str())) }
                         }
                     }
+                    @let count = waiting_count(s, w);
+                    button #chat-awaiting data-action="palette.waiting" hidden[count == 0]
+                        aria-haspopup="dialog" aria-keyshortcuts="Alt+A"
+                        aria-label=(waiting_label(count)) title="Chats awaiting approval (Alt+A)" {
+                        (icon("M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0"))
+                        span #waiting-count { (count) }
+                        span.waiting-label { "waiting" }
+                    }
                     button.quick.chat-quick data-action="chat.new" aria-label="New chat" title="New chat (Alt+C)" {
                         (icon("M21 11a8 8 0 0 1-8 8H8l-5 3 1.3-5A8.5 8.5 0 1 1 21 11ZM8 11h8M8 8h5"))
                     }
@@ -755,10 +763,59 @@ pub(crate) fn visible_chats<'a>(
         .filter(|t| t.supervisor_for.is_none())
 }
 
+// This count is only a way to navigate. Never copy an approval ID into
+// the toolbar, infer a request from text, or queue a decision.
+fn waiting(s: &Session, t: &chat::Thread) -> bool {
+    !s.start_stale
+        && s.pending_revision.is_none()
+        && !s.chat.pending
+        && s.chat.error.is_none()
+        && t.cockpit_pin.is_none()
+        && !t.stopping
+        && t.status == "approval"
+        && t.approval.as_ref().is_some_and(|a| !a.id.is_empty())
+}
+
+pub(crate) fn waiting_count(s: &Session, w: &Workspace) -> usize {
+    visible_chats(s, w).filter(|t| waiting(s, t)).count()
+}
+
+pub(crate) fn waiting_label(count: usize) -> String {
+    format!("Review pending chat approvals: {count}")
+}
+
+pub(crate) fn choices<'a>(s: &'a Session, w: &Workspace) -> impl Iterator<Item = &'a chat::Thread> {
+    visible_chats(s, w).filter(|t| !s.waiting_only || waiting(s, t))
+}
+
+pub(crate) fn palette_title(s: &Session, w: &Workspace) -> &'static str {
+    if s.waiting_only {
+        "Pending approvals"
+    } else if visible_chats(s, w).next().is_some() {
+        "Chats and missions"
+    } else {
+        "Missions"
+    }
+}
+
+pub(crate) fn empty_palette(s: &Session, empty: bool) -> &'static str {
+    if !empty {
+        "No matches."
+    } else if !s.waiting_only {
+        "No missions yet."
+    } else if s.chat.error.is_some() || s.start_stale || s.pending_revision.is_some() {
+        "Refresh to check pending requests."
+    } else if s.chat.pending {
+        "Checking requests…"
+    } else {
+        "No chats waiting for approval."
+    }
+}
+
 pub(crate) fn palette_rows(s: &Session, w: &Workspace) -> Html {
-    let mixed = visible_chats(s, w).next().is_some();
+    let mixed = choices(s, w).next().is_some();
     html! {
-        @for (i,row) in visible_chats(s,w).enumerate() {
+        @for (i,row) in choices(s,w).enumerate() {
             button id=(format!("chat-result-{i}")) type="button" role="option" tabindex="-1"
                 aria-selected=(i == 0) data-action="palette.chat" data-id=(row.id)
                 aria-description=(row.status) title=(row.title) {
@@ -767,41 +824,43 @@ pub(crate) fn palette_rows(s: &Session, w: &Workspace) -> Html {
                 small data-state=(row.status) aria-hidden="true" {}
             }
         }
-        @for (i,row) in w.missions.iter().enumerate() {
-            button id=(format!("mission-result-{i}")) type="button" role="option" tabindex="-1"
-                aria-selected=(!mixed && i == 0) data-action="mission" data-id=(row.id)
-                aria-description=(row.status) title=(row.objective) {
-                @if mixed { em { "Mission" } }
-                span dir="auto" { (row.objective) }
-                small data-state=(row.status) aria-hidden="true" {}
+        @if !s.waiting_only {
+            @for (i,row) in w.missions.iter().enumerate() {
+                button id=(format!("mission-result-{i}")) type="button" role="option" tabindex="-1"
+                    aria-selected=(!mixed && i == 0) data-action="mission" data-id=(row.id)
+                    aria-description=(row.status) title=(row.objective) {
+                    @if mixed { em { "Mission" } }
+                    span dir="auto" { (row.objective) }
+                    small data-state=(row.status) aria-hidden="true" {}
+                }
             }
         }
     }
 }
 
 pub(crate) fn palette(s: &Session, w: &Workspace) -> Html {
-    let mixed = visible_chats(s, w).next().is_some();
+    let mixed = choices(s, w).next().is_some();
     let first = if mixed {
         Some("chat-result-0")
     } else {
-        (!w.missions.is_empty()).then_some("mission-result-0")
+        (!s.waiting_only && !w.missions.is_empty()).then_some("mission-result-0")
     };
     html! {
         dialog #mission-search aria-labelledby="palette-title" aria-describedby="palette-hint" {
             div.search-bar {
                 (icon(SEARCH_ICON))
                 input #search role="combobox" aria-autocomplete="list" aria-controls="matches" aria-expanded="true"
-                    aria-activedescendant=[first] aria-label="Filter chats and missions"
-                    placeholder="Find a chat or mission…" autocomplete="off" spellcheck="false" autofocus;
+                    aria-activedescendant=[first] aria-label=(if s.waiting_only {"Filter waiting chats"} else {"Filter chats and missions"})
+                    placeholder=(if s.waiting_only {"Find a waiting chat…"} else {"Find a chat or mission…"}) autocomplete="off" spellcheck="false" autofocus;
                 button data-action="palette" aria-label="Close search" { "Esc" }
             }
             h3.title {
-                span #palette-title { @if mixed { "Chats and missions" } @else { "Missions" } }
-                span #palette-hint { "Title or status" }
+                span #palette-title { (palette_title(s,w)) }
+                span #palette-hint { @if s.waiting_only { "Open to review" } @else { "Title or status" } }
             }
-            div #matches role="listbox" aria-label="Matching chats and missions" { (palette_rows(s,w)) }
+            div #matches role="listbox" aria-label=(if s.waiting_only {"Chats awaiting approval"} else {"Matching chats and missions"}) { (palette_rows(s,w)) }
             p.meta #no-matches role="status" hidden[first.is_some()] {
-                @if first.is_none() { "No missions yet." } @else { "No matches." }
+                (empty_palette(s,first.is_none()))
             }
             div.search-help {
                 kbd { "↑ ↓" } "Navigate"
@@ -815,6 +874,66 @@ pub(crate) fn palette(s: &Session, w: &Workspace) -> Html {
 #[cfg(test)]
 mod palette_tests {
     use super::*;
+
+    #[test]
+    fn waiting_is_scoped_navigation_not_a_copy_of_consent() {
+        let w = Workspace {
+            project_id: "a".into(),
+            ..Default::default()
+        };
+        let mut s = Session {
+            paired: true,
+            waiting_only: true,
+            ..Default::default()
+        };
+        let base = json!({"id":"thread", "provider":"codex", "title":"Review cache",
+            "turnId":"hidden-turn", "status":"approval", "stopping":false, "messages":[],
+            "approval":{"id":"hidden-request","description":"hidden-command"}});
+        let mut rows = vec![base.clone()];
+        for (key, value) in [
+            ("supervisorFor", json!("restricted")),
+            ("stopping", json!(true)),
+            ("cockpitPin", json!({"model":"private"})),
+            ("status", json!("completed")),
+            ("approval", Value::Null),
+            ("approval", json!({"id":"","description":"hidden-command"})),
+        ] {
+            let mut excluded = base.clone();
+            excluded[key] = value;
+            excluded["title"] = json!("Excluded");
+            rows.push(excluded);
+        }
+        s.chat.snapshot = Some(
+            serde_json::from_value(json!({"projectId":"a","providers":[],"threads":rows})).unwrap(),
+        );
+        assert_eq!(waiting_count(&s, &w), 1);
+        let html = palette(&s, &w).into_string();
+        assert!(html.contains("Review cache"));
+        assert!(
+            !html.contains("hidden-") && !html.contains("Excluded") && !html.contains("chat.allow")
+        );
+        let empty = |s: &Session| {
+            assert_eq!(waiting_count(s, &w), 0);
+            assert!(palette_rows(s, &w).into_string().is_empty());
+        };
+        s.chat.pending = true;
+        empty(&s);
+        s.chat.pending = false;
+        s.chat.error = Some("lost".into());
+        empty(&s);
+        s.chat.error = None;
+        s.pending_revision = Some(9);
+        empty(&s);
+        s.pending_revision = None;
+        s.start_stale = true;
+        empty(&s);
+        s.start_stale = false;
+        s.paired = false;
+        empty(&s);
+        s.paired = true;
+        s.chat.snapshot.as_mut().unwrap().project_id = "other".into();
+        empty(&s);
+    }
 
     #[test]
     fn only_ordinary_titles_from_the_paired_project_are_searchable() {

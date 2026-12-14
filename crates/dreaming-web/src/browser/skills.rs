@@ -17,6 +17,77 @@ fn scope() -> Option<(String, u64)> {
 pub(super) fn show() {
     if let (Some(_), Some(slot)) = (scope(), element("skill-source")) {
         slot.set_inner_html(&installed::controls().into_string());
+        compare_all(None);
+    }
+}
+
+// Use this dialog's already validated options as a short-lived index.
+// No background lookup, permission change, or second copy of the catalog.
+fn compare(row: &Element, choices: Option<&Element>) {
+    let field = |selector| row.query_selector(selector).ok().flatten();
+    let input = |s| field(s)?.dyn_into::<HtmlInputElement>().ok();
+    let (Some(digest), Some(required), Some(note)) = (
+        input("[data-field=digest]"),
+        input("[data-field=required]"),
+        field(".digest small"),
+    ) else {
+        return;
+    };
+    let text = installed::comparison(&digest.value(), required.checked(), |hex| {
+        // Only a validated 64-digit lowercase hexadecimal value reaches here.
+        let query = format!("option[value='sha256:{hex}']");
+        Some(choices?.query_selector(&query).ok()?.is_some())
+    });
+    if note.text_content().as_deref() != Some(text) {
+        note.set_text_content(Some(text));
+    }
+}
+
+fn compare_all(choices: Option<&Element>) {
+    let mut next = element("skill-items").and_then(|items| items.first_element_child());
+    while let Some(row) = next {
+        compare(&row, choices);
+        next = row.next_element_sibling();
+    }
+}
+
+fn current(choices: &Element) -> bool {
+    let pin = choices.get_attribute("data-project").zip(
+        choices
+            .get_attribute("data-revision")
+            .and_then(|v| v.parse().ok()),
+    );
+    pin.is_some() && pin == scope()
+}
+
+pub(super) fn input(target: &Element) {
+    if !matches!(
+        target.get_attribute("data-field").as_deref(),
+        Some("digest" | "required")
+    ) {
+        return;
+    }
+    if let (Some(slot), Ok(Some(row))) = (
+        element("skill-choices"),
+        target.closest("#skill-items fieldset"),
+    ) {
+        compare(&row, current(&slot).then_some(&slot));
+    }
+}
+
+fn clear(choices: &Element) {
+    choices.set_inner_html("");
+    let _ = choices.remove_attribute("data-project");
+    let _ = choices.remove_attribute("data-revision");
+    compare_all(None);
+}
+
+pub(super) fn invalidate() {
+    if let Some(choices) = element("skill-choices") {
+        clear(&choices);
+        if let Some(note) = element("skill-status") {
+            note.set_text_content(Some(STALE));
+        }
     }
 }
 
@@ -31,7 +102,7 @@ pub(super) fn list() {
     if BUSY.get() || button.has_attribute("aria-disabled") {
         return;
     }
-    choices.set_inner_html("");
+    clear(&choices);
     let Some((project, revision)) = scope() else {
         note.set_text_content(Some(STALE));
         return;
@@ -68,6 +139,9 @@ pub(super) fn list() {
             .and_then(|data| installed::list(&project, revision, data))
         {
             choices.set_inner_html(&html.into_string());
+            let _ = choices.set_attribute("data-project", &project);
+            let _ = choices.set_attribute("data-revision", &revision.to_string());
+            compare_all(Some(&choices));
             if count == 0 {
                 "No verified skills found. Install a file for this project, then check again."
             } else {
@@ -102,13 +176,8 @@ pub(super) fn add() {
     ) else {
         return;
     };
-    let pin = select.get_attribute("data-project").zip(
-        select
-            .get_attribute("data-revision")
-            .and_then(|v| v.parse().ok()),
-    );
-    if pin.is_none() || pin != scope() {
-        note.set_text_content(Some(STALE));
+    if !current(&select) {
+        invalidate();
         return;
     }
     let Some(rows) = editor_dom::entries(&root, false) else {
@@ -120,6 +189,9 @@ pub(super) fn add() {
                 "Added to this draft. Review the skill ID and version before saving.",
             ));
             editor_dom::append("skill-items", markup.into_string());
+            if let Some(slot) = element("skill-choices") {
+                compare_all(current(&slot).then_some(&slot));
+            }
         }
         Err(message) => note.set_text_content(Some(message)),
     }

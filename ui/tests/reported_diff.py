@@ -3,7 +3,8 @@
 Build cargo test -p dreaming-server --features desktop --test embedded_chat
 --release --no-run. Set DREAMING_HISTORY_FIXTURE to that test executable,
 then run as for core_journey.py. Set DREAMING_DIFF_CASE=navigate for a long
-transcript and the jump / return journey, or pending for a held send. No direct store writes or mocked HTTP.
+transcript and the jump / return journey, pending for a held send,
+or outcomes to review reported results separately from turn completion. No direct store writes or mocked HTTP.
 """
 import json
 import os
@@ -206,13 +207,72 @@ def pending(page, origin, case):
          heldAndAborted=len(held))
 
 
+def outcomes(page, origin, case):
+    writes = []
+    page.on("request", lambda req: writes.append(True) if req.method != "GET" else None)
+    page.goto(origin, wait_until="domcontentloaded")
+    page.locator("#chat-list .row").click()
+    status = page.locator(".chat-state .status")
+    expect(status).to_have_attribute("data-state", "completed")
+    expect(status).to_have_text("Turn completed")
+    summary = page.locator("#command-report")
+    visible(summary)
+    expect(summary).to_contain_text("36 succeeded")
+    expect(summary).to_contain_text("1 failed")
+    actions = page.locator("#chat-history [data-kind=result]")
+    expect(actions).to_have_count(37)
+    failed = actions.first
+    expect(failed).not_to_be_in_viewport()
+    page.wait_for_timeout(700)
+    case("command-outcomes", "Read a settled turn with 37 reported command results",
+         "Turn completion is separate from the failed command and subsequent successes",
+         commandReport=summary.inner_text())
+
+    jump = page.locator("#chat-failure")
+    before = page.locator("#feed").evaluate("feed => feed.scrollTop")
+    jump.focus()
+    page.keyboard.press("Enter")
+    expect(failed.locator("summary")).to_be_focused()
+    expect(failed.locator("code")).to_be_in_viewport(ratio=0.98)
+    expect(failed.locator("code")).to_contain_text("#1 · failed · exit 1 · 32 ms")
+    expect(failed.locator("code")).to_contain_text("fixture error")
+    page.wait_for_timeout(850)
+    page.keyboard.press("Escape")
+    expect(jump).to_be_focused()
+    require(abs(page.locator("#feed").evaluate("feed => feed.scrollTop") - before) <= 1,
+            "Did not return to the previous source position")
+    case("command-show-failure", "Open the reported failure and return with Escape",
+         "Matching exit code, duration and output are visible; keyboard returns to the reader",
+         command=failed.locator("summary").inner_text())
+
+    patch = page.locator("#chat-patch")
+    jump.click()
+    patch.click()
+    expect(jump).not_to_contain_text("Back")
+    expect(patch).to_contain_text("Back")
+    visible(page.locator(".diff-file").first)
+    page.wait_for_timeout(650)
+    jump.click()
+    expect(patch).to_have_text("Latest diff")
+    expect(jump).to_contain_text("Back")
+    visible(failed.locator("code"))
+    jump.click()
+    expect(failed).not_to_be_in_viewport()
+    page.keyboard.press("Alt+c")
+    expect(summary).to_have_count(0)
+    require(not writes, "Review attempted to rerun a command")
+    case("command-switch-target", "Move between diff and failed command, then start a new draft",
+         "Only one return target; no repeated command and no outcome carried to a new chat",
+         writes=len(writes))
+
+
 def main():
     args = options()
     require(re.fullmatch("[0-9a-f]{40}", args.revision), "Use a full revision")
     scenario = os.environ.get("DREAMING_DIFF_CASE", "paths")
-    runs = {"paths": exercise, "navigate": navigate, "pending": pending}
+    runs = {"paths": exercise, "navigate": navigate, "pending": pending, "outcomes": outcomes}
     require(scenario in runs, "Unknown diff scenario")
-    mode = "--review-long-diff" if scenario == "navigate" else "--review-diff"
+    mode = "--review-long-diff" if scenario in ("navigate", "outcomes") else "--review-diff"
     fixture = Path(os.environ["DREAMING_HISTORY_FIXTURE"]).resolve(strict=True)
     require(fixture.stem.startswith("embedded_chat-"), "Use cargo's embedded_chat test executable")
     report = dict(scenario=scenario, candidate=args.revision, profile=args.profile, platform=platform.platform(),

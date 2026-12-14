@@ -65,7 +65,8 @@ pub(super) fn action(name: &str, id: Option<String>) {
                 action("chat.open", thread);
             }
         }
-        "chat.patch" => patch::toggle(id.as_deref()),
+        "chat.patch" => patch::toggle(patch::Destination::Patch, id.as_deref()),
+        "chat.failure" => patch::toggle(patch::Destination::Failure, id.as_deref()),
         "chat.reuse" => {
             if SESSION.with_borrow_mut(|s| s.chat.draft_last_request(id.as_deref())) {
                 action("chat.new", None);
@@ -415,6 +416,9 @@ pub(super) fn request(action: &str) {
         "chat.interrupt" => "/api/v1/chat/interrupt",
         _ => "/api/v1/chat",
     };
+    if !refresh {
+        palette::decisions_changed();
+    }
     let sending = action == "chat.send";
     if relay_action {
         if let Some(el) = element("relay-error") {
@@ -484,8 +488,10 @@ pub(super) fn request(action: &str) {
         let mut relay_changed = relay_action;
         let mut controls = !refresh && !relay_action;
         let mut rail = false;
+        let mut decisions = !refresh;
         SESSION.with_borrow_mut(|s| {
             let c = &mut s.chat;
+            decisions |= c.error.is_some();
             c.pending = false;
             let mut snapshot = match reply {
                 Ok(data) if data.project_id == project => data,
@@ -547,8 +553,13 @@ pub(super) fn request(action: &str) {
                     t.approval.as_ref().map(|x| x.id.clone()),
                 )
             };
+            // A coalesced notification can skip the intermediate running state.
+            // Never carry an older turn's receipt summary into a new turn.
             controls |= prev.map(signature) != now.map(signature)
+                || prev.map(|t| &t.turn_id) != now.map(|t| &t.turn_id)
                 || prev.and_then(|t| t.usage.as_ref()) != now.and_then(|t| t.usage.as_ref())
+                || prev.and_then(|t| t.start_model.as_ref())
+                    != now.and_then(|t| t.start_model.as_ref())
                 || old.as_ref().map(|v| &v.providers) != c.snapshot.as_ref().map(|v| &v.providers);
             changed = prev != now;
             if changed {
@@ -575,8 +586,13 @@ pub(super) fn request(action: &str) {
         if let Some(node) = element("chat-pending") {
             node.set_text_content(None);
         }
+        if decisions || rail || SESSION.with_borrow(|s| s.chat.error.is_some()) {
+            palette::decisions_changed();
+        }
         if rail {
-            palette::refresh();
+            if SESSION.with_borrow(|s| s.menu && !s.waiting_only) {
+                palette::refresh();
+            }
             if let Some(node) = element("chat-list") {
                 SESSION.with_borrow(|s| node.set_inner_html(&chat::rail(&s.chat).into_string()));
             }

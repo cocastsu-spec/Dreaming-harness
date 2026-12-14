@@ -81,6 +81,8 @@ struct Thread {
     session: Option<String>,
     #[serde(default)]
     usage: Option<TokenUsage>,
+    #[serde(default)]
+    start_model: Option<String>,
     model: Option<String>,
     effort: Option<String>,
     stopping: bool,
@@ -232,9 +234,12 @@ impl Chat {
             .enumerate()
             .map(|(i, t)| {
                 let start = prefix.as_ref().map_or(0, |p| p.skip(i));
+                let direct_report = t.status=="completed" && t.provider==Provider::Codex
+                    && t.supervisor_for.is_none() && t.cockpit_pin.is_none();
                 json!({"id":t.id,"provider":t.provider,"title":t.title,
             "mode":t.mode,"profile":t.profile,"turnId":t.turn_id,"status":t.status,"messages":&t.messages[start..],"approval":t.approval,
-            "usage":t.usage.as_ref().filter(|_| t.status=="completed" && t.provider==Provider::Codex && t.supervisor_for.is_none() && t.cockpit_pin.is_none()),
+            "usage":t.usage.as_ref().filter(|_| direct_report),
+            "startModel":t.start_model.as_ref().filter(|_| direct_report),
             "model":t.model,"effort":t.effort,"cockpitPin":t.cockpit_pin,"stopping":t.stopping,"supervisorFor":t.supervisor_for})
             })
             .collect::<Vec<_>>();
@@ -491,6 +496,7 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             approval: None,
             session: None,
             usage: None,
+            start_model: None,
             model: request.model,
             effort: request.effort,
             stopping: false,
@@ -543,6 +549,7 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
     };
     t.turn_id = turn_id.clone();
     t.usage = None;
+    t.start_model = None;
     t.status = "running".into();
     t.message("user", request.prompt);
     if let Some((index, _)) = &prior {
@@ -581,7 +588,7 @@ fn launch(
     let worker = host.clone();
     tokio::spawn(async move {
         let emit = |event| {
-            if !direct && matches!(event, NativeEvent::Usage(_)) {
+            if !direct && matches!(event, NativeEvent::Usage(_) | NativeEvent::StartModel(_)) {
                 return Ok(());
             }
             observe(&worker, &turn_id, event)
@@ -668,6 +675,10 @@ fn observe(host: &Host, turn_id: &str, event: NativeEvent) -> Result<(), String>
         .ok_or("Stale native turn.")?;
     let mut terminal = false;
     let success = event == NativeEvent::Completed && !t.stopping;
+    let direct_report = t.provider == Provider::Codex
+        && t.supervisor_for.is_none()
+        && t.cockpit_pin.is_none()
+        && !t.stopping;
     match event {
         NativeEvent::Session(id) => t.session = Some(id),
         NativeEvent::Sending if t.stopping => return Err("Cancelled before send.".into()),
@@ -698,14 +709,16 @@ fn observe(host: &Host, turn_id: &str, event: NativeEvent) -> Result<(), String>
             host.native.changes.send_replace(());
             return Ok(());
         }
+        // The terminal receipt handles persistence and projection. These
+        // observations never change the requested model or wake a tool feed.
+        NativeEvent::StartModel(model) => {
+            if direct_report {
+                t.start_model = Some(model);
+            }
+            return Ok(());
+        }
         NativeEvent::Usage(report) => {
-            // The immediately following terminal receipt performs the sole
-            // persistence and projection. Telemetry never wakes a tool feed.
-            if t.provider == Provider::Codex
-                && t.supervisor_for.is_none()
-                && t.cockpit_pin.is_none()
-                && !t.stopping
-            {
+            if direct_report {
                 t.usage = Some(report);
             }
             return Ok(());

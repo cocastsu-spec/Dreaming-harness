@@ -12,12 +12,7 @@ impl Thread {
     /// final patch is a terminal tool message. Look back only through recent
     /// receipts, without reading whole output strings or running during Stop.
     pub(crate) fn latest_patch(&self) -> Option<usize> {
-        if self.supervisor_for.is_some()
-            || self.stopping
-            || !matches!(self.status.as_str(), "completed" | "failed" | "interrupted")
-            || self.mode != "workspace-write"
-            || self.provider != "codex"
-        {
+        if !self.settled_workspace() {
             return None;
         }
         self.messages

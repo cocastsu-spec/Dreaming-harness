@@ -3,6 +3,7 @@ mod access;
 mod approval;
 mod diff;
 mod local;
+mod outcomes;
 mod prefix;
 pub(crate) mod recent;
 mod reuse;
@@ -62,6 +63,7 @@ pub struct Thread {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub usage: Option<Value>,
+    pub start_model: Option<String>,
     pub messages: Vec<Message>,
     pub approval: Option<Approval>,
 }
@@ -448,6 +450,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
     let provider = chat.provider();
     html! {
         @if let Some(t)=thread {
+            @let commands = t.commands();
             div.chat-state {
                 strong { (name(&t.provider)) }
                 @if t.provider=="codex" { span.access-label { @match t.mode.as_str() {
@@ -460,7 +463,12 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 @if t.latest_patch().is_some() {
                     button #chat-patch type="button" data-action="chat.patch" data-id=(t.id) { "Latest diff" }
                 }
-                span.status data-state=(t.status) role="status" { @if t.stopping {"Stopping…"} @else { (t.status) } }
+                span.status data-state=(t.status) role="status" {
+                    @if t.stopping {"Stopping…"}
+                    @else if commands.is_some() { "Turn " (t.status) }
+                    @else { (t.status) }
+                }
+                @if let Some(reported)=commands { (reported.view(t)) }
                 @if t.active() {
                     button.stop data-action="chat.interrupt" disabled[t.stopping || chat.pending] { (icon("M6 6h12v12H6z")) "Stop turn" }
                 }

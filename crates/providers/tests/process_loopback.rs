@@ -55,7 +55,11 @@ fn codex() {
     } else {
         assert_eq!(req["method"], "thread/start");
     }
-    let model = &req["params"]["model"];
+    let model = match req["params"]["model"].as_str() {
+        Some(model) => model,
+        None if req["method"] == "thread/resume" => "fixture-resumed",
+        None => "fixture-default",
+    };
     send(
         json!({"id":req["id"],"result":{"thread":{"id":THREAD,"turns":[{"status":"completed"}]},
         "model":model,"cwd":env::current_dir().unwrap(),"approvalPolicy":req["params"]["approvalPolicy"],
@@ -64,6 +68,7 @@ fn codex() {
     let start = receive();
     assert_eq!(start["method"], "turn/start");
     assert_eq!(start["params"]["threadId"], THREAD);
+    assert_eq!(start["params"]["model"], model);
     assert_eq!(
         start["params"]["sandboxPolicy"],
         json!({"type":"readOnly","networkAccess":false})
@@ -75,7 +80,18 @@ fn codex() {
     if isolated {
         assert_eq!(start["params"]["environments"], json!([]));
     }
-    send(json!({"id":start["id"],"result":{"turn":{"id":TURN}}}));
+    let mut ack =
+        json!({"id":start["id"],"result":{"turn":{"id":TURN,"items":[],"status":"inProgress"}}});
+    match prompt.as_str() {
+        Some("foreign-ack") => ack["result"]["turn"]["threadId"] = json!("different"),
+        Some("bad-ack") => ack["result"]["turn"]["status"] = json!("failed"),
+        Some("minimal-ack") => ack["result"]["turn"] = json!({"id":TURN}),
+        Some("duplicate-ack") => send(ack.clone()),
+        _ => {}
+    }
+    if prompt != "no-ack" {
+        send(ack);
+    }
     send(json!({"method":"turn/started","params":{"threadId":THREAD,"turn":{"id":TURN}}}));
     if prompt == "interrupt" {
         let action = receive();
@@ -187,6 +203,13 @@ async fn main() {
     for (provider, prompt, resume) in [
         (Provider::Codex, "allow", None),
         (Provider::Codex, "deny", Some(THREAD)),
+        (Provider::Codex, "default", None),
+        (Provider::Codex, "default", Some(THREAD)),
+        (Provider::Codex, "no-ack", None),
+        (Provider::Codex, "minimal-ack", None),
+        (Provider::Codex, "bad-ack", None),
+        (Provider::Codex, "duplicate-ack", None),
+        (Provider::Codex, "foreign-ack", None),
         (Provider::Codex, "isolated", None),
         (Provider::Codex, "disconnect", None),
         (Provider::Codex, "interrupt", None),
@@ -200,7 +223,7 @@ async fn main() {
             provider,
             prompt: prompt.into(),
             cwd: cwd.clone(),
-            model: Some("fixture".into()),
+            model: (prompt != "default").then(|| "fixture".into()),
             effort: None,
             resume: resume.map(Into::into),
             writable: false,
@@ -238,6 +261,19 @@ async fn main() {
         )
         .await
         .expect("transport timed out");
+        let start_models: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                NativeEvent::StartModel(model) => Some(model.as_str()),
+                _ => None,
+            })
+            .collect();
+        match (prompt, resume) {
+            ("allow" | "deny", _) => assert_eq!(start_models, ["fixture"]),
+            ("default", None) => assert_eq!(start_models, ["fixture-default"]),
+            ("default", Some(_)) => assert_eq!(start_models, ["fixture-resumed"]),
+            _ => assert!(start_models.is_empty(), "{prompt}"),
+        }
         if matches!(prompt, "disconnect" | "invalid") {
             assert!(result.is_err());
             assert!(!events.contains(&NativeEvent::Completed));
@@ -280,7 +316,7 @@ async fn main() {
                 _ => None,
             })
             .collect();
-        if prompt == "allow" {
+        if provider == Provider::Codex && !matches!(prompt, "deny" | "isolated") {
             assert_eq!(reports.len(), 1);
             assert_eq!(reports[0]["last"]["totalTokens"], 127);
             assert_eq!(reports[0]["last"]["cachedInputTokens"], 70);

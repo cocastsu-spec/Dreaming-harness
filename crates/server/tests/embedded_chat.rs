@@ -98,7 +98,10 @@ fn fixture() {
         "approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"workspaceWrite",
         "writableRoots":[],"networkAccess":false,"excludeSlashTmp":true,"excludeTmpdirEnvVar":true}}}),
     );
-    let turn = answer("turn/start", json!({"turn":{"id":"work"}}));
+    let turn = answer(
+        "turn/start",
+        json!({"turn":{"id":"work","items":[],"status":"inProgress"}}),
+    );
     assert_eq!(turn["sandboxPolicy"]["writableRoots"], json!([cwd]));
     let prompt = turn["input"][0]["text"].as_str().unwrap();
     assert!(prompt.contains(PROMPT) && prompt.contains(SKILL));
@@ -278,6 +281,8 @@ async fn main() {
     ] {
         assert!(!thread.to_string().contains(hidden));
     }
+    assert_eq!(thread["model"], "fixture");
+    assert_eq!(thread["startModel"], "fixture");
     assert_eq!(thread["usage"]["last"]["totalTokens"], 716);
     assert_eq!(thread["usage"]["last"]["cachedInputTokens"], 300);
     assert!(thread["usage"]["modelContextWindow"].is_null());
@@ -293,6 +298,7 @@ async fn main() {
     assert_eq!(reopened["threads"][0]["messages"], thread["messages"]);
     assert_eq!(reopened["recentDirectTurn"], thread["turnId"]);
     assert!(!reopened.to_string().contains(SESSION));
+    assert_eq!(reopened["threads"][0]["startModel"], thread["startModel"]);
     assert_eq!(reopened["threads"][0]["usage"], thread["usage"]);
     println!("PASS embedded_chat/command-receipt-reopen");
     // Optional test-only handoff to ui/tests/reported_diff.py. The caller
@@ -321,6 +327,7 @@ async fn main() {
     fs::write(&skill, SKILL).unwrap();
     call(&app, "chat/send", Some(req.clone()), 200).await;
     let pending = wait(&app, "running").await;
+    assert!(pending["startModel"].is_null());
     assert!(pending["usage"].is_null());
     assert!(!app.chat_idle());
     assert!(!app.set_project_edits(false));

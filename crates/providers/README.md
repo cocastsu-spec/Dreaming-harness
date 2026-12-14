@@ -242,10 +242,18 @@ deadline. Ambiguous slugs, cursor loops, malformed or incomplete pages
 fail the whole refresh. `cargo test --locked -p dreaming-providers --test
 catalog_loopback` uses a separate scripted process; it is not a live login.
 
-## Direct Codex token report
+## Direct Codex model and token report
 
-After a successful direct local Codex turn, expand **Latest call** under the
-chat status. The host keeps the latest matching `thread/tokenUsage/updated`
+After a successful direct local Codex turn, expand **Model & usage** under
+the chat status. **Requested** is the caller’s choice, or **CLI default**
+if left unset. **At turn start** is the plain model name returned on
+`thread/start` or `thread/resume` and forwarded on the acknowledged
+`turn/start`. It is not a claim about subsequent routing, execution or
+billing. A missing or ambiguous acknowledgement shows **Unknown**; old
+history is not backfilled. A provider default is not pinned as a new choice
+on the next turn.
+
+The host keeps the latest matching `thread/tokenUsage/updated`
 snapshot received before completion. **Latest call** is the provider's
 `tokenUsage.last` and **Cumulative** is its separate `tokenUsage.total`; do
 not add updates together or treat the last call as all the calls in a turn.

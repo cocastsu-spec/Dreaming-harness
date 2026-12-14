@@ -38,6 +38,7 @@ pub struct Session {
     pub paired: bool,
     pub ready: bool,
     pub menu: bool,
+    pub(crate) waiting_only: bool,
     /// The mobile overlay never changes the desktop sidebar preference.
     pub nav: bool,
     pub collapsed: bool,

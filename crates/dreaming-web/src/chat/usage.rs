@@ -1,4 +1,4 @@
-//! Counts reported by the selected provider, never a local estimate or bill.
+//! Startup configuration and reported counts. Neither proves execution or cost.
 //! Keep the answer, Stop, and the composer independent of this disclosure.
 use super::*;
 
@@ -41,11 +41,16 @@ pub(super) fn view(t: &Thread) -> Html {
         details.identities.provider-usage {
             summary {
                 @if reported {
-                    "Latest call · " (format_count(&last["totalTokens"])) " tokens"
+                    "Model & usage · " (format_count(&last["totalTokens"])) " tokens last call"
                 } @else {
-                    "Token usage · unknown"
+                    "Model & usage · tokens unknown"
                 }
             }
+            p.model-receipt {
+                "Requested: " bdi { (t.model.as_deref().unwrap_or("CLI default")) }
+                " · At turn start: " bdi { (t.start_model.as_deref().unwrap_or("Unknown")) }
+            }
+            small { "Start settings do not confirm the final model used." }
             @if reported {
                 table aria-label="Token usage reported by Codex" {
                     thead { tr {
@@ -82,7 +87,20 @@ mod tests {
             "id":"thread","turnId":"turn","stopping":false,"title":"sample"}),
         )
         .unwrap();
-        assert!(view(&t).into_string().contains("Token usage · unknown"));
+        let legacy = view(&t).into_string();
+        assert!(
+            legacy.contains("tokens unknown")
+                && legacy.contains("CLI default")
+                && legacy.contains("Unknown")
+        );
+        t.model = Some("fixture".into());
+        assert!(view(&t)
+            .into_string()
+            .contains("At turn start: <bdi>Unknown</bdi>"));
+        t.start_model = Some("model-2.1".into());
+        let named = view(&t).into_string();
+        assert!(named.contains("Requested: <bdi>fixture</bdi>"));
+        assert!(named.contains("At turn start: <bdi>model-2.1</bdi>"));
         t.usage = Some(
             json!({"last":{"totalTokens":1234,"cachedInputTokens":0},"total":{"totalTokens":80021},
             "modelContextWindow":null,"extra":"private"}),
