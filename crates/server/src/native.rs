@@ -279,7 +279,31 @@ async fn read(State(host): State<Host>, headers: axum::http::HeaderMap) -> Respo
     let prior = prefix::request(&headers);
     run(host, move |h, data| {
         let prior = prior.as_deref().map(|key| (key, *h.revisions.borrow()));
-        Ok(h.native.snapshot_with_prefix(data, prior))
+        let view = h.native.snapshot_with_prefix(data, prior);
+        // Presentation only. Do not persist an extra pointer or disclose the
+        // underlying provider session. A fresh read derives it from the newest
+        // direct send in this store. Never silently fall back to an older chat.
+        #[cfg(feature = "desktop")]
+        if h.origin == crate::embedded::ORIGIN {
+            if let Some(t) = data.threads.first().filter(|t| {
+                t.status == "completed"
+                    && !t.stopping
+                    && t.approval.is_none()
+                    && t.supervisor_for.is_none()
+                    && t.cockpit_pin.is_none()
+                    && t.session.as_ref().is_some_and(|v| !v.is_empty())
+                    && t.messages
+                        .iter()
+                        .rev()
+                        .find(|m| matches!(m.role.as_str(), "user" | "peer"))
+                        .is_some_and(|m| m.role == "user")
+            }) {
+                let mut view = view;
+                view["recentDirectTurn"] = json!(t.turn_id);
+                return Ok(view);
+            }
+        }
+        Ok(view)
     })
     .await
 }

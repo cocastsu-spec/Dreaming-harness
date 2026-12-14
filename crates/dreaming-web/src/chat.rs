@@ -1,8 +1,10 @@
 //! Owner-only projections. A chat can resume only its own completed provider session.
 mod access;
 mod approval;
+mod diff;
 mod local;
 mod prefix;
+pub(crate) mod recent;
 mod reuse;
 use super::*;
 use crate::view::icon;
@@ -24,6 +26,7 @@ pub struct Snapshot {
     pub workspace_write_available: bool,
     pub project_id: String,
     pub selected_thread_id: Option<String>,
+    recent_direct_turn: Option<String>,
     pub providers: Vec<Provider>,
     pub threads: Vec<Thread>,
     #[serde(default)]
@@ -331,7 +334,7 @@ fn activity(raw: &str) -> Html {
         Some(("Result", body)) => ("result", "Result", body),
         Some(("Files", body)) => ("files", "File activity", body),
         Some(("Output", body)) => ("output", "Output", body),
-        Some(("Diff", body)) => ("diff", "Reported diff", body),
+        Some(("Diff", body)) => return diff::render(body),
         Some(("Policy", body)) => ("policy", "Policy", body),
         _ => ("tool", "Tool activity", raw),
     };
@@ -350,17 +353,7 @@ fn activity(raw: &str) -> Html {
         details.tool data-kind=(kind) {
             summary { strong { (label) } " " bdi { (excerpt) } }
             code dir="ltr" tabindex="0" aria-label=(label) {
-                @if kind=="diff" {
-                    @for line in body.split_inclusive('\n') {
-                        @let shade = match line.as_bytes().first() {
-                            Some(b'+') if !line.starts_with("+++ ") => "add",
-                            Some(b'-') if !line.starts_with("--- ") => "remove",
-                            Some(b'@') if line.starts_with("@@") => "hunk",
-                            _ => "",
-                        };
-                        @if shade.is_empty() { (line) } @else { span class=(shade) { (line) } }
-                    }
-                } @else { (body) }
+                (body)
             }
         }
     }
@@ -583,6 +576,7 @@ pub fn conversation(s: &Session, w: &Workspace) -> Html {
                     p.draft-project { (icon("M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"))
                         bdi { (w.project_path.rsplit(['/', '\\']).next().unwrap_or(&w.project_id)) } }
                 }
+                @if new && s.desktop { div #chat-recent { (recent::recent(s)) } }
                 @if let Some(n)=&s.notice { p.warning role="alert" { (n) } }
                 div #chat-history { (history(chat)) }
             }

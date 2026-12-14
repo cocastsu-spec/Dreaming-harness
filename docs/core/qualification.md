@@ -53,3 +53,35 @@ The timing proxy exceeded the 20 ms maximum. Native providers, real
 multi-project edits, Windows startup/restart and WebView2 remain open.
 See [native qualification](../../tools/qualification/README.md). Never
 transfer a verdict to a later integration because the build looks similar.
+
+## Paired recording appendix: e70fbfe1
+
+[Five recordings](films-e70fbfe1.json) bind a second, **separate**
+release run to its public source: `9a4d35e1` and `e70fbfe1` have the same
+Git tree. The earlier catalog recording of `d770377e` likewise maps to
+`08bb4e36`. Keep the release builds separate. Of 19 results in the new
+packet, 12 revisit browser/API rows in the first ledger and five revisit
+that earlier catalog run. The two other behaviors are recovering a lost
+read and reconciling a lost send receipt without repeating a command. They
+are not extra credit on top of the corresponding prefix/command-loss tests.
+
+Each run names the exact recording driver and hashes the report, uncut
+recording and playback. Use `actualPointer` in the private report, not
+the picture, for the observed result. The preview denial is an API case,
+not a filmed UI transition. The final chat step clears the test cookie;
+it does not revoke a session on the host. The owner packet includes
+`INDEX.md` with Vietnamese descriptions. Keep it private; match its
+SHA-256 to the manifest before inspection. These fixture observations
+do not establish live provider, timing, native Windows or SLP acceptance.
+The first ledger's verifier intentionally supports its own schema only.
+
+Reproduce the first four runs as in the [browser runbook](../../tools/qualification/BROWSER.md).
+For the last run use the same release arguments with
+`ui/tests/recovery_journey.py` instead of `core_journey.py`, in a fresh
+output directory. The original driver came from `9e6b5177`, after the
+product build; the integrated copy drops one final blank line. Both file
+digests are recorded. Use its matching `p20_provider.py` fixture and the
+product server and assets from `e70fbfe1`. The driver drops two real HTTP
+responses in the paired test browser: one read while the transcript grows,
+then one send already admitted by the host. It never drops a request
+before acceptance or asks the provider to execute a real command.

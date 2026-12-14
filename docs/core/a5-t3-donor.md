@@ -52,3 +52,20 @@ The first implementation uses the current Rust chat owner and existing
 authenticated browser stream, not a second daemon. A Linux paired-browser
 run does not qualify Windows/WebView2, live-model use, broader T3 parity or
 the SLP gate.
+
+### Direct navigation recovered: Ctrl+K
+
+[CommandPaletteThreadItems](https://github.com/pingdotgg/t3code/blob/bc0f04da94f64b5e487c598761a43b4cf06b2ac9/apps/web/src/components/CommandPaletteThreadItems.tsx)
+and the pre-Rust tree expose visible thread shells as choices. At `9a4d35e1`
+Ctrl+K in a project with chats but no missions returned zero rows. The
+Rust palette now includes ordinary chats independently of Missions. Filter
+on title or status (for example, `approval`), use ↑/↓ and Enter, or Esc
+to return to a draft. A chat and a Mission with the same title have distinct
+labels. A new chat in another tab updates choices without replacing the
+query or reassigning a highlighted item by row number.
+
+Scope: current paired project, no private Supervisor threads, transcript
+index, provider search, cross-project navigation or automatic commands.
+`ui/tests/chat_palette.py` uses the same isolated `DREAMING_PROCESS_FIXTURE`
+as `native_chat.py`; rerun `navigation.py` for Mission-only keyboard behavior.
+These are paired browser checks, not Windows or live-model qualification.

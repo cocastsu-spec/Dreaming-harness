@@ -651,9 +651,9 @@ pub fn page(s: &Session) -> Html {
                     (icon(NEW_ICON))
                     "New mission" kbd aria-hidden="true" { "Alt N" }
                 }
-                button.find data-action="palette" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" {
+                button.find data-action="palette" aria-label="Quick switch: search chats and missions" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" {
                     (icon(SEARCH_ICON))
-                    "Search missions" kbd aria-hidden="true" { "Ctrl K" }
+                    "Quick switch" kbd aria-hidden="true" { "Ctrl K" }
                 }
                 details.project open {
                     summary title=(w.project_path) {
@@ -711,7 +711,7 @@ pub fn page(s: &Session) -> Html {
                     button.quick data-action="new" aria-label="New mission" title="New mission (Alt+N)" {
                         (icon(NEW_ICON))
                     }
-                    button.quick data-action="palette" aria-label="Search missions" aria-haspopup="dialog" title="Search missions (Ctrl+K)" {
+                    button.quick data-action="palette" aria-label="Search chats and missions" aria-haspopup="dialog" title="Search chats and missions (Ctrl+K)" {
                         (icon(SEARCH_ICON))
                     }
                     button data-action="refresh" aria-label="Refresh workspace" title="Refresh workspace" {
@@ -729,7 +729,7 @@ pub fn page(s: &Session) -> Html {
                 div #conversation { (conversation(s,w)) }
             }
             (inspector(s,w))
-            @if s.menu { (palette(w)) }
+            @if s.menu { (palette(s,w)) }
         }
     }
 }
@@ -740,30 +740,68 @@ const FOLDER_ICON: &str =
     "M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18";
 const SEARCH_ICON: &str = "M17.5 10.5a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 5 5";
 
-pub(crate) fn palette(w: &Workspace) -> Html {
-    let first = (!w.missions.is_empty()).then_some("mission-result-0");
+/// One authorized project only. Deliberately omit message text, private
+/// Supervisor sessions, model/provider details, drafts and tool receipts.
+pub(crate) fn visible_chats<'a>(
+    s: &'a Session,
+    w: &Workspace,
+) -> impl Iterator<Item = &'a chat::Thread> {
+    s.chat
+        .snapshot
+        .as_ref()
+        .filter(|snapshot| s.paired && snapshot.project_id == w.project_id)
+        .into_iter()
+        .flat_map(|snapshot| &snapshot.threads)
+        .filter(|t| t.supervisor_for.is_none())
+}
+
+pub(crate) fn palette_rows(s: &Session, w: &Workspace) -> Html {
+    let mixed = visible_chats(s, w).next().is_some();
+    html! {
+        @for (i,row) in visible_chats(s,w).enumerate() {
+            button id=(format!("chat-result-{i}")) type="button" role="option" tabindex="-1"
+                aria-selected=(i == 0) data-action="palette.chat" data-id=(row.id)
+                aria-description=(row.status) title=(row.title) {
+                em { "Chat" }
+                span dir="auto" { (row.title) }
+                small data-state=(row.status) aria-hidden="true" {}
+            }
+        }
+        @for (i,row) in w.missions.iter().enumerate() {
+            button id=(format!("mission-result-{i}")) type="button" role="option" tabindex="-1"
+                aria-selected=(!mixed && i == 0) data-action="mission" data-id=(row.id)
+                aria-description=(row.status) title=(row.objective) {
+                @if mixed { em { "Mission" } }
+                span dir="auto" { (row.objective) }
+                small data-state=(row.status) aria-hidden="true" {}
+            }
+        }
+    }
+}
+
+pub(crate) fn palette(s: &Session, w: &Workspace) -> Html {
+    let mixed = visible_chats(s, w).next().is_some();
+    let first = if mixed {
+        Some("chat-result-0")
+    } else {
+        (!w.missions.is_empty()).then_some("mission-result-0")
+    };
     html! {
         dialog #mission-search aria-labelledby="palette-title" aria-describedby="palette-hint" {
             div.search-bar {
                 (icon(SEARCH_ICON))
                 input #search role="combobox" aria-autocomplete="list" aria-controls="matches" aria-expanded="true"
-                    aria-activedescendant=[first] aria-label="Filter missions"
-                    placeholder="Search missions…" autocomplete="off" spellcheck="false" autofocus;
+                    aria-activedescendant=[first] aria-label="Filter chats and missions"
+                    placeholder="Find a chat or mission…" autocomplete="off" spellcheck="false" autofocus;
                 button data-action="palette" aria-label="Close search" { "Esc" }
             }
-            h3.title { span #palette-title { "Missions" } span #palette-hint { "Objective or status" } }
-            div #matches role="listbox" aria-label="Matching missions" {
-                @for (i,row) in w.missions.iter().enumerate() {
-                    button id=(format!("mission-result-{i}")) type="button" role="option" tabindex="-1"
-                        aria-selected=(i == 0) data-action="mission" data-id=(row.id)
-                        aria-description=(row.status) title=(row.objective) {
-                        span dir="auto" { (row.objective) }
-                        small data-state=(row.status) aria-hidden="true" {}
-                    }
-                }
+            h3.title {
+                span #palette-title { @if mixed { "Chats and missions" } @else { "Missions" } }
+                span #palette-hint { "Title or status" }
             }
+            div #matches role="listbox" aria-label="Matching chats and missions" { (palette_rows(s,w)) }
             p.meta #no-matches role="status" hidden[first.is_some()] {
-                @if w.missions.is_empty() { "No missions yet." } @else { "No matching missions." }
+                @if first.is_none() { "No missions yet." } @else { "No matches." }
             }
             div.search-help {
                 kbd { "↑ ↓" } "Navigate"
@@ -771,5 +809,41 @@ pub(crate) fn palette(w: &Workspace) -> Html {
                 kbd { "Esc" } "Close"
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    #[test]
+    fn only_ordinary_titles_from_the_paired_project_are_searchable() {
+        let w = Workspace {
+            project_id: "paired".into(),
+            ..Default::default()
+        };
+        let mut s = Session::default();
+        s.chat.snapshot = Some(
+            serde_json::from_value(json!({
+                "projectId":"paired","providers":[],
+                "threads":[
+                    {"id":"β", "provider":"private-provider", "title":"<svg> Read this",
+                     "turnId":"private-turn", "status":"completed","stopping":false,
+                     "messages":[{"role":"tool","text":"private-receipt"}]},
+                    {"id":"private", "provider":"codex", "title":"private-supervisor",
+                     "turnId":"private-turn", "status":"running","stopping":false,
+                     "supervisorFor":"private-mission","messages":[]}
+                ]
+            }))
+            .unwrap(),
+        );
+        assert!(palette_rows(&s, &w).into_string().is_empty());
+        s.paired = true;
+        let html = palette_rows(&s, &w).into_string();
+        assert!(html.contains("Read this") && html.contains("β"));
+        assert!(!html.contains("private") && !html.contains("<svg>"));
+        assert_eq!(html.matches("role=\"option\"").count(), 1);
+        s.chat.snapshot.as_mut().unwrap().project_id = "other".into();
+        assert!(palette_rows(&s, &w).into_string().is_empty());
     }
 }

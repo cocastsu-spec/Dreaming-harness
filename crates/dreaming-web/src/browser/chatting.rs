@@ -59,6 +59,12 @@ pub(super) fn action(name: &str, id: Option<String>) {
     }
     match name {
         "chat.discover" => discover(),
+        "chat.reopen" => {
+            let thread = SESSION.with_borrow(|s| s.reopen_id(id.as_deref()));
+            if thread.is_some() {
+                action("chat.open", thread);
+            }
+        }
         "chat.reuse" => {
             if SESSION.with_borrow_mut(|s| s.chat.draft_last_request(id.as_deref())) {
                 action("chat.new", None);
@@ -114,12 +120,12 @@ pub(super) fn action(name: &str, id: Option<String>) {
     }
 }
 
-pub(super) fn reveal_decision(event: Event) {
+pub(super) fn reveal_receipt(event: Event) {
     let Some(row) = event
         .target()
         .and_then(|e| e.dyn_into::<Element>().ok())
         .filter(|el| {
-            el.matches("#chat-history details.decision[open]")
+            el.matches("#chat-history details:is(.decision,.diff-file,[data-kind=diff])[open]")
                 .unwrap_or(false)
         })
     else {
@@ -236,7 +242,27 @@ fn render_choice(changed: &Element) {
     });
 }
 
+fn render_recent() {
+    let Some(node) = element("chat-recent") else {
+        return;
+    };
+    // Preserve keyboard focus when an unrelated chat changes.
+    if let Some(id) = node
+        .first_element_child()
+        .and_then(|b| b.get_attribute("data-id"))
+    {
+        if SESSION.with_borrow(|s| s.reopen_id(Some(&id)).is_some()) {
+            return;
+        }
+    }
+    let next = SESSION.with_borrow(|s| chat::recent::recent(s).into_string());
+    if !next.is_empty() || node.first_element_child().is_some() {
+        node.set_inner_html(&next);
+    }
+}
+
 pub(super) fn render_controls() {
+    render_recent();
     if let Some(node) = element("chat-controls") {
         let active = document()
             .active_element()
@@ -395,6 +421,7 @@ pub(super) fn request(action: &str) {
             el.set_text_content(Some("Waiting for confirmation…"));
         }
     } else if !refresh {
+        render_recent();
         error(None);
         if let Some(node) = element("chat-pending") {
             node.set_text_content(Some(if sending {
@@ -548,6 +575,7 @@ pub(super) fn request(action: &str) {
             node.set_text_content(None);
         }
         if rail {
+            palette::refresh();
             if let Some(node) = element("chat-list") {
                 SESSION.with_borrow(|s| node.set_inner_html(&chat::rail(&s.chat).into_string()));
             }
@@ -596,6 +624,8 @@ pub(super) fn request(action: &str) {
             }
             if controls {
                 render_controls();
+            } else {
+                render_recent();
             }
             SESSION.with_borrow(|s| error(s.chat.error.as_deref()));
         }

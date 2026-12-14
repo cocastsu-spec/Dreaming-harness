@@ -599,6 +599,7 @@ fn action(name: &str, id: Option<String>) {
         "dismiss" if SESSION.with_borrow(|s| !s.menu && !s.inspect) => return,
         "refresh" => return submit(name.into(), None),
         "palette" => return palette::toggle(),
+        "palette.chat" => return palette::open_chat(id),
         "close-editor" => return editor_dom::close(),
         "add-grant" | "add-skill" => return editor_dom::add(name),
         "workspace-preset" => return picker::workspace_preset(),
@@ -799,8 +800,8 @@ pub fn mount() -> Result<(), JsValue> {
         notify.forget();
     }
     // A details toggle does not bubble. Only reveal an explicitly expanded
-    // operator receipt, not every tool, stream append, or native inspector.
-    let disclose = Closure::wrap(Box::new(chatting::reveal_decision) as Box<dyn FnMut(Event)>);
+    // decision or reported diff, not every tool, stream append, or native inspector.
+    let disclose = Closure::wrap(Box::new(chatting::reveal_receipt) as Box<dyn FnMut(Event)>);
     document().add_event_listener_with_callback_and_bool(
         "toggle",
         disclose.as_ref().unchecked_ref(),

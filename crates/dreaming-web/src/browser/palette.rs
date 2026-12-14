@@ -33,7 +33,7 @@ pub(super) fn toggle() {
         }
     } else {
         let markup =
-            SESSION.with_borrow(|s| s.data.as_ref().map(|w| view::palette(w).into_string()));
+            SESSION.with_borrow(|s| s.data.as_ref().map(|w| view::palette(s, w).into_string()));
         if let (Some(root), Some(markup)) = (element("workspace"), markup) {
             if root.insert_adjacent_html("beforeend", &markup).is_ok() {
                 SESSION.with_borrow_mut(|s| s.menu = true);
@@ -126,30 +126,93 @@ fn search_key(text: &str) -> String {
         .into()
 }
 
+fn identity(row: &Element) -> Option<(String, String)> {
+    Some((
+        row.get_attribute("data-action")?,
+        row.get_attribute("data-id")?,
+    ))
+}
+
+pub(super) fn open_chat(id: Option<String>) {
+    let Some(id) = id else { return };
+    if SESSION.with_borrow(|s| {
+        s.menu
+            && s.data
+                .as_ref()
+                .is_some_and(|w| view::visible_chats(s, w).any(|t| t.id == id))
+    }) {
+        // Native close restores the prior draft selection before chat.open
+        // captures it. The normal chat action owns access reset and readback.
+        toggle();
+        action("chat.open", Some(id));
+    }
+}
+
+/// A second tab may create, finish or request approval while search is open.
+/// Keep the input, IME composition and selected identity, not a stale index.
+pub(super) fn refresh() {
+    let Some(input) = element("search").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) else {
+        return;
+    };
+    let Some(list) = element("matches") else {
+        return;
+    };
+    let keep = input
+        .get_attribute("aria-activedescendant")
+        .and_then(|key| element(&key))
+        .and_then(|el| identity(&el));
+    SESSION.with_borrow(|s| {
+        if let Some(w) = &s.data {
+            list.set_inner_html(&view::palette_rows(s, w).into_string());
+            if let Some(title) = element("palette-title") {
+                title.set_text_content(Some(if view::visible_chats(s, w).next().is_some() {
+                    "Chats and missions"
+                } else {
+                    "Missions"
+                }));
+            }
+        }
+    });
+    if let Some(note) = element("no-matches") {
+        note.set_text_content(Some(if list.first_element_child().is_some() {
+            "No matches."
+        } else {
+            "No missions yet."
+        }));
+    }
+    if let Some(first) = list.first_element_child() {
+        let _ = first.set_attribute("aria-selected", "false");
+    }
+    apply(&input.value(), keep);
+}
+
 pub(super) fn filter(query: &str) {
+    apply(query, None);
+}
+
+fn apply(query: &str, keep: Option<(String, String)>) {
     let query = search_key(query.trim());
     let mut row = element("matches").and_then(|e| e.first_element_child());
     let mut first = None;
-    // The menu and its options are always rendered together from this exact
-    // readback. Match the projection, not inlined icons, hints or DOM labels.
-    SESSION.with_borrow(|s| {
-        let Some(w) = &s.data else { return };
-        for mission in &w.missions {
-            let Some(el) = row else { break };
-            let show = query.is_empty()
-                || search_key(&mission.objective).contains(&query)
-                || search_key(&mission.status).contains(&query);
-            if show {
-                if el.has_attribute("hidden") {
-                    let _ = el.remove_attribute("hidden");
-                }
-                first.get_or_insert_with(|| el.clone());
-            } else if !el.has_attribute("hidden") {
-                let _ = el.set_attribute("hidden", "");
+    // Compare only visible title and status, never the ID or transcript.
+    while let Some(el) = row {
+        let show = query.is_empty()
+            || ["title", "aria-description"].iter().any(|attr| {
+                el.get_attribute(attr)
+                    .is_some_and(|value| search_key(&value).contains(&query))
+            });
+        if show {
+            if el.has_attribute("hidden") {
+                let _ = el.remove_attribute("hidden");
             }
-            row = el.next_element_sibling();
+            if first.is_none() || (keep.is_some() && identity(&el) == keep) {
+                first = Some(el.clone());
+            }
+        } else if !el.has_attribute("hidden") {
+            let _ = el.set_attribute("hidden", "");
         }
-    });
+        row = el.next_element_sibling();
+    }
     if let Some(note) = element("no-matches") {
         if first.is_none() {
             let _ = note.remove_attribute("hidden");
@@ -212,8 +275,10 @@ pub(super) fn key(key: &KeyboardEvent) {
         return;
     };
     if name == "Enter" {
-        if let Some(id) = active.get_attribute("data-id") {
-            action("mission", Some(id));
+        if let Some((name, id)) = identity(&active) {
+            if matches!(name.as_str(), "mission" | "palette.chat") {
+                action(&name, Some(id));
+            }
         }
         return;
     }

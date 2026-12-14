@@ -54,3 +54,7 @@ A failed service is retired in the app process. A trusted workspace read can reo
 ## Validation boundary
 
 A Windows release check must exercise the actual executable on a Windows machine: first launch, start and stop, folder selection including Unicode, close and reopen, expiry, unavailable-project retry, duplicate launch and exit. Record the Windows build and WebView2 version. Linux controller tests, Chromium tests and a linked Windows binary are not evidence of a Windows/WebView2 run.
+
+### Reopen a recent conversation
+
+From **New chat**, **Reopen last chat** opens the most recently sent direct conversation in this project when its last turn completed, its CLI is still available and the private host can identify its saved session. This is a history shortcut, not a provider login check, resend or restored editing grant. If a draft is already open in New chat, it stays there when you return. No unsent draft is saved across an app restart. Other conversations stay in the chat list. There is no separate recent-item file or browser storage.

@@ -13,6 +13,35 @@ use std::{
     time::Duration,
 };
 
+// Fixed application-server output, not a filesystem observation. Include
+// literal markup in a source line to catch accidental HTML interpolation.
+const PATCH: &str = "diff --git a/src/lib.rs b/src/lib.rs
+index e1663af..7d53d68 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ pub fn total(count: usize) -> usize {
+-    count - 1
++    count.saturating_sub(1)
+ }
+diff --git a/tests/empty input.rs b/tests/empty input.rs
+new file mode 100644
+index 0000000..ac3fa77
+--- /dev/null
++++ b/tests/empty input.rs
+@@ -0,0 +1,4 @@
++#[test]
++fn empty_input() {
++    assert_eq!(total(0), 0, \"<mark>empty β</mark>\");
++}
+diff --git a/docs/legacy.md b/docs/legacy.md
+deleted file mode 100644
+index c05eda1..0000000
+--- a/docs/legacy.md
++++ /dev/null
+@@ -1 +0,0 @@
+-Subtract one even for an empty input.
+";
 const PROMPT: &str = "Audit the fixture";
 const SKILL: &str = "Give a verifiable answer";
 const SESSION: &str = "opaque-fixture-session";
@@ -90,7 +119,7 @@ fn fixture() {
         }
         send(
             json!({"method":"turn/diff/updated","params":{"threadId":SESSION,"turnId":"work",
-            "diff":"+test evidence"}}),
+            "diff":PATCH}}),
         );
         "completed"
     };
@@ -146,7 +175,7 @@ async fn main() {
     env::remove_var("DREAMING_CLAUDE_BIN");
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
-    let project = tmp.path().join("example β");
+    let project = tmp.path().join("Dreaming demo β");
     fs::create_dir(&project).unwrap();
     fs::create_dir(tmp.path().join("fixture-home")).unwrap();
     env::set_var("CODEX_HOME", tmp.path().join("fixture-home"));
@@ -200,7 +229,7 @@ async fn main() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|m| m["text"] == "Diff\n+test evidence"));
+        .any(|m| m["text"] == format!("Diff\n{PATCH}")));
     for expected in [
         "Command\n#1 · check fixture\ncwd: .",
         "Result\n#1 · failed · exit 1 · 32 ms\ncwd: .\nfixture error",
@@ -231,7 +260,17 @@ async fn main() {
     );
     let reopened = call(&app, "chat", None, 200).await;
     assert_eq!(reopened["threads"][0]["messages"], thread["messages"]);
+    assert_eq!(reopened["recentDirectTurn"], thread["turnId"]);
+    assert!(!reopened.to_string().contains(SESSION));
     println!("PASS embedded_chat/command-receipt-reopen");
+    // Optional test-only handoff to ui/tests/reported_diff.py. The caller
+    // owns TMPDIR and removes the isolated store after browser playback.
+    // No path, patch, credentials or CLI arguments are accepted as input.
+    if env::args().nth(1).as_deref() == Some("--review-diff") {
+        drop(app);
+        println!("{}", json!({"review":tmp.keep()}));
+        return;
+    }
     req["threadId"] = thread["id"].clone();
     req["requestId"] = json!("two");
     req["prompt"] = json!("second");
@@ -255,6 +294,11 @@ async fn main() {
     let stop = json!({"projectId":id,"threadId":thread["id"],"turnId":pending["turnId"]});
     call(&app, "chat/interrupt", Some(stop), 200).await;
     wait(&app, "interrupted").await;
+    assert!(call(&app, "chat", None, 200)
+        .await
+        .get("recentDirectTurn")
+        .is_none());
+    println!("PASS embedded_chat/recent-direct-turn-invalidated");
     assert!(app.set_project_edits(false));
     println!("PASS embedded_chat: private write grant, profile/skill, receipt, restart, resume, single writer and stop (controlled subprocess only)");
 }

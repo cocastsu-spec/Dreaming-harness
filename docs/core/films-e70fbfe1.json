@@ -1,0 +1,385 @@
+{
+  "revision": "e70fbfe179df9649aae67013a5b7dc94e96f5864",
+  "candidate": "9a4d35e1ae80e2e5eac46bf3240649d81d68b5cb",
+  "tree": "8c734bb9ec898b9fad32ca1f00654452a2b2d32d",
+  "packet": {
+    "path": "Dreaming-e70fbfe1-QA.zip",
+    "sha256": "ed1ae0a572388e3d747d07c4e11bed81f843067d72ef8ce12f5de45c548b6806"
+  },
+  "requirements": "CORE_A 2026-12-14, paired subset only",
+  "browser": "156.0.8078.79",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "profile": "release",
+  "scope": "Rust + WASM, isolated paired Chromium, synthetic stdio CLI fixtures. No actual model or provider command execution, no native WebView, no timing qualification.",
+  "setup": "Fresh temporary project per recording. Pair before recording; preserve no credential. See tools/qualification/BROWSER.md and docs/core/qualification.md.",
+  "timebase": "Approximate seconds from page creation; not latency.",
+  "rollup": {
+    "chromium-ui": 18,
+    "paired-api": 1,
+    "repeatedFromIndexedRuns": 17,
+    "additionalBehaviors": 2
+  },
+  "earlierCatalogRun": {
+    "revision": "08bb4e36525dcad113cd22ce939dbe59a0df1491",
+    "candidate": "d770377eb764c2036f0e3a2395913a309d201aff",
+    "tree": "cb3ae3d25c75f36fa88d1870b9fb0831fd736b43",
+    "packet": {
+      "path": "Dreaming-d770377e-models.zip",
+      "sha256": "1558a67ad29a390c92df091b0aa944c28454249fae609dd404a7d1c00826439a"
+    },
+    "scope": "Catalog only. All five behaviors repeated below; do not transfer any prior verdict."
+  },
+  "runs": [
+    {
+      "scope": "6.7.5, 6.7.7",
+      "fixtureSha256": "99d19500c5d34831765dc34b624555f5c1fad6b4dec55f53796abb8a7f69b41b",
+      "driverRevision": "9a4d35e1ae80e2e5eac46bf3240649d81d68b5cb",
+      "driver": {
+        "path": "ui/tests/core_journey.py",
+        "sha256": "95a6acf0035c4eaa74ea2d6d8ecc1d6d84b236c348daf14a07b990c82c95fe87"
+      },
+      "report": {
+        "path": "chat/cases.json",
+        "sha256": "fb0383d9939773ddb21b75f6d7c632fd07c9de066d534cb7ffa3b8e7171df335"
+      },
+      "video": {
+        "path": "chat/journey.webm",
+        "sha256": "36857ed2ebec728665af9cbd25b500291ab77f5637c937cce8104fe5369532df"
+      },
+      "playback": {
+        "path": "chat/Dreaming-e70fbfe1-chat.mp4",
+        "sha256": "6ab65bfbb3112c7a08a41a343ba085acf491208af9d9214e1cb95c42d9c664ae"
+      },
+      "cases": [
+        {
+          "id": "chat-approve",
+          "surface": "chromium-ui",
+          "steps": "Send directly and approve one pending command",
+          "expected": "No early answer; approved fixture received accept, then only the matching turn rendered",
+          "actualPointer": "/cases/0/actual",
+          "startSeconds": 0,
+          "endSeconds": 2.97,
+          "verdict": "PASS",
+          "alsoIndexedAt": "9c817ea2.json"
+        },
+        {
+          "id": "chat-decline",
+          "surface": "chromium-ui",
+          "steps": "Continue, decline the second command",
+          "expected": "Fixture received decline, no stale approval; still two distinct answers",
+          "actualPointer": "/cases/1/actual",
+          "startSeconds": 2.97,
+          "endSeconds": 5.97,
+          "verdict": "PASS",
+          "alsoIndexedAt": "9c817ea2.json"
+        },
+        {
+          "id": "chat-continue",
+          "surface": "chromium-ui",
+          "steps": "Switch providers and continue the Claude fixture",
+          "expected": "No Codex draft carried over; two answers, one Claude thread beside Codex",
+          "actualPointer": "/cases/2/actual",
+          "startSeconds": 5.97,
+          "endSeconds": 9.14,
+          "verdict": "PASS",
+          "alsoIndexedAt": "9c817ea2.json"
+        },
+        {
+          "id": "chat-interrupt",
+          "surface": "chromium-ui",
+          "steps": "Return to saved draft; stop an active Codex turn",
+          "expected": "Correct draft; stop acknowledged in UI and host, composer unavailable",
+          "actualPointer": "/cases/3/actual",
+          "startSeconds": 9.14,
+          "endSeconds": 12.44,
+          "verdict": "PASS",
+          "alsoIndexedAt": "9c817ea2.json"
+        },
+        {
+          "id": "chat-loss",
+          "surface": "chromium-ui",
+          "steps": "Disconnect the stdio fixture during send",
+          "expected": "Failure surfaced, no fabricated answer, no continuation",
+          "actualPointer": "/cases/4/actual",
+          "startSeconds": 12.44,
+          "endSeconds": 14.13,
+          "verdict": "PASS",
+          "alsoIndexedAt": "9c817ea2.json"
+        },
+        {
+          "id": "chat-reopen",
+          "surface": "chromium-ui",
+          "steps": "Reload and revisit an unaffected thread",
+          "expected": "Three separate states persisted, two original Claude answers, no replay",
+          "actualPointer": "/cases/5/actual",
+          "startSeconds": 14.13,
+          "endSeconds": 15.51,
+          "verdict": "PASS",
+          "alsoIndexedAt": "9c817ea2.json"
+        },
+        {
+          "id": "chat-revoked",
+          "surface": "chromium-ui",
+          "steps": "Revoke pairing in the browser, then refresh",
+          "expected": "Private chat disappeared and unpaired read returned HTTP 401",
+          "actualPointer": "/cases/6/actual",
+          "startSeconds": 15.51,
+          "endSeconds": 16.56,
+          "verdict": "PASS",
+          "alsoIndexedAt": "9c817ea2.json"
+        }
+      ]
+    },
+    {
+      "scope": "6.7.3, 6.7.7",
+      "fixtureSha256": "99d19500c5d34831765dc34b624555f5c1fad6b4dec55f53796abb8a7f69b41b",
+      "driverRevision": "9a4d35e1ae80e2e5eac46bf3240649d81d68b5cb",
+      "driver": {
+        "path": "ui/tests/preview_permissions.py",
+        "sha256": "882f10f7720138306e6b1623b8d9ff69e867ddf27a1f2abf5c23bfc917e91a2f"
+      },
+      "report": {
+        "path": "profile/cases.json",
+        "sha256": "f37875d3168c4bbfc1102878f315c28d600cff70088fc59342f50b2152dd615c"
+      },
+      "video": {
+        "path": "profile/journey.webm",
+        "sha256": "6222c918856d53d4c59364522ca8bfddc1038b171f6b89537333a4e5e164ffb0"
+      },
+      "playback": {
+        "path": "profile/Dreaming-e70fbfe1-profile.mp4",
+        "sha256": "a7249a0c87419ab855a1c3d416bd6b698a7971d2045a2745697ee89388758629"
+      },
+      "cases": [
+        {
+          "id": "preset-apply",
+          "surface": "chromium-ui",
+          "steps": "Apply the workspace Engineer preset",
+          "expected": "Three specific grants; original instructions, model and effort preserved",
+          "actualPointer": "/cases/0/actual",
+          "startSeconds": 0,
+          "endSeconds": 3.79,
+          "verdict": "PASS",
+          "alsoIndexedAt": "9c817ea2.json"
+        },
+        {
+          "id": "preset-guard",
+          "surface": "chromium-ui",
+          "steps": "Try to replace existing grants with the preset",
+          "expected": "Existing table unchanged; visible warning",
+          "actualPointer": "/cases/1/actual",
+          "startSeconds": 3.79,
+          "endSeconds": 4.86,
+          "verdict": "PASS",
+          "alsoIndexedAt": "9c817ea2.json"
+        },
+        {
+          "id": "preset-reopen",
+          "surface": "chromium-ui",
+          "steps": "Reopen version 1 of the saved profile",
+          "expected": "Instructions, model, effort and role still match; all three grants persisted",
+          "actualPointer": "/cases/2/actual",
+          "startSeconds": 4.86,
+          "endSeconds": 7.13,
+          "verdict": "PASS",
+          "alsoIndexedAt": "9c817ea2.json"
+        },
+        {
+          "id": "preset-no-send",
+          "surface": "chromium-ui",
+          "steps": "Open direct chat in the paired preview",
+          "expected": "No provider send, no thread, no workspace edit option",
+          "actualPointer": "/cases/3/actual",
+          "startSeconds": 7.13,
+          "endSeconds": 8.08,
+          "verdict": "PASS",
+          "alsoIndexedAt": "9c817ea2.json"
+        },
+        {
+          "id": "preview-write-denied",
+          "surface": "paired-api",
+          "steps": "API only: request a workspace turn from paired browser session",
+          "expected": "Missing desktop authority rejected before a turn; UI unchanged",
+          "actualPointer": "/cases/4/actual",
+          "startSeconds": 8.08,
+          "endSeconds": 8.11,
+          "verdict": "PASS",
+          "alsoIndexedAt": "9c817ea2.json"
+        }
+      ]
+    },
+    {
+      "scope": "6.7.3, 6.7.5",
+      "fixtureSha256": "862b7a9d7cd2eb505e5aeee87cd3afc10552095200cd8cbad62a32e4aaf27c9b",
+      "driverRevision": "9a4d35e1ae80e2e5eac46bf3240649d81d68b5cb",
+      "driver": {
+        "path": "ui/tests/catalog_journey.py",
+        "sha256": "38df398ee3d56221dc9801cdf029bff35a1a613b88ef44447a1262698f45780b"
+      },
+      "report": {
+        "path": "models/cases.json",
+        "sha256": "6616e68b6e51a5c1f722ba5136769c13ad406999042cc55e21306eff7693ae1a"
+      },
+      "video": {
+        "path": "models/journey.webm",
+        "sha256": "c1e815c56438d1b8cd428881bc8bbce7e837d60c377bf880fbe3cf5bc901b990"
+      },
+      "playback": {
+        "path": "models/Dreaming-e70fbfe1-models.mp4",
+        "sha256": "4c90384b4c3262734366d88b730dffe897a4c92cca3b5d73d985cd1e7a7036ea"
+      },
+      "cases": [
+        {
+          "id": "catalog-direct",
+          "surface": "chromium-ui",
+          "steps": "Read local models and choose alpha, high",
+          "expected": "Two models, source identified, no silent selection, only supported levels",
+          "actualPointer": "/cases/0/actual",
+          "startSeconds": 0,
+          "endSeconds": 3.1,
+          "verdict": "PASS",
+          "alsoIndexedAt": "08bb4e36:ok/cases.json"
+        },
+        {
+          "id": "catalog-fixed",
+          "surface": "chromium-ui",
+          "steps": "Change to beta in the same draft",
+          "expected": "No explicit effort possible, previous level cleared, draft intact",
+          "actualPointer": "/cases/1/actual",
+          "startSeconds": 3.1,
+          "endSeconds": 4.18,
+          "verdict": "PASS",
+          "alsoIndexedAt": "08bb4e36:ok/cases.json"
+        },
+        {
+          "id": "catalog-profile",
+          "surface": "chromium-ui",
+          "steps": "Request local models in a new Engineer profile",
+          "expected": "Same models and reasoning as direct chat, instructions and grants retained",
+          "actualPointer": "/cases/2/actual",
+          "startSeconds": 4.18,
+          "endSeconds": 6.73,
+          "verdict": "PASS",
+          "alsoIndexedAt": "08bb4e36:ok/cases.json"
+        },
+        {
+          "id": "catalog-profile-reopen",
+          "surface": "chromium-ui",
+          "steps": "Save, reopen, then explicitly refresh",
+          "expected": "Persisted selection unchanged with no implicit CLI lookup or chat send",
+          "actualPointer": "/cases/3/actual",
+          "startSeconds": 6.73,
+          "endSeconds": 9.82,
+          "verdict": "PASS",
+          "alsoIndexedAt": "08bb4e36:ok/cases.json"
+        }
+      ],
+      "catalogCase": "ok"
+    },
+    {
+      "scope": "6.7.3, 6.7.5",
+      "fixtureSha256": "862b7a9d7cd2eb505e5aeee87cd3afc10552095200cd8cbad62a32e4aaf27c9b",
+      "driverRevision": "9a4d35e1ae80e2e5eac46bf3240649d81d68b5cb",
+      "driver": {
+        "path": "ui/tests/catalog_journey.py",
+        "sha256": "38df398ee3d56221dc9801cdf029bff35a1a613b88ef44447a1262698f45780b"
+      },
+      "report": {
+        "path": "empty/cases.json",
+        "sha256": "b30adfe8a35957355a238a9a695c60c5f9558813a03b01ace26e468b97eebcf8"
+      },
+      "video": {
+        "path": "empty/journey.webm",
+        "sha256": "0ff7341cb65f16b3b1f7fcf4cc3ae256fd23d59164f268e2e8e5f41f96ce94a7"
+      },
+      "playback": {
+        "path": "empty/Dreaming-e70fbfe1-empty.mp4",
+        "sha256": "7986bad204937170f40c4ad20036d6cd03b48ad92b6075859eb5bb02a52f80ac"
+      },
+      "cases": [
+        {
+          "id": "catalog-empty",
+          "surface": "chromium-ui",
+          "steps": "Request an empty catalog; choose Enter ID",
+          "expected": "No fallback auto-send; manual entry restores editing with the original draft",
+          "actualPointer": "/cases/0/actual",
+          "startSeconds": 0,
+          "endSeconds": 3.25,
+          "verdict": "PASS",
+          "alsoIndexedAt": "08bb4e36:empty/cases.json"
+        }
+      ],
+      "catalogCase": "empty"
+    },
+    {
+      "scope": "6.7.5, 6.7.7, 16",
+      "fixtureSha256": "6acd5ccdba5dd7df7faf32de81767bafaf8688f176c0a9f411f4217c5edc0558",
+      "driverRevision": "9e6b5177d84317790ea2ae7e273f1406853edf13",
+      "driver": {
+        "path": "ui/tests/recovery_journey.py",
+        "sha256": "4163cfe73555ce810995ff85af1c575b3ed59014c409476369c0f5781cdeb583"
+      },
+      "report": {
+        "path": "recovery/cases.json",
+        "sha256": "ad64d1064e5dfe5fc9cff3b141f1d5490ee4464228d134642cefa14359c677ef"
+      },
+      "video": {
+        "path": "recovery/journey.webm",
+        "sha256": "cc190a5db19cf2ad1b19392c3b3e238c1d6e45cedab60503070acf3499d4ac83"
+      },
+      "playback": {
+        "path": "recovery/Dreaming-e70fbfe1-recovery.mp4",
+        "sha256": "89765bbcebd625ddbec884eb14b950e6b81824e7bed9d8bcefd7747032dde835"
+      },
+      "cases": [
+        {
+          "id": "lost-chat-read",
+          "surface": "chromium-ui",
+          "steps": "Interrupt one compact response from an active conversation",
+          "expected": "One full read restores the exact 20 markers in order; no repeated send",
+          "actualPointer": "/cases/0/actual",
+          "startSeconds": 0,
+          "endSeconds": 3.64,
+          "verdict": "PASS"
+        },
+        {
+          "id": "lost-send-receipt",
+          "surface": "chromium-ui",
+          "steps": "Interrupt an accepted send receipt with background chat active; refresh chats",
+          "expected": "Unconfirmed draft remains until refresh; one beta, no repeated send, exactly three conversations",
+          "actualPointer": "/cases/1/actual",
+          "startSeconds": 3.64,
+          "endSeconds": 8.35,
+          "verdict": "PASS"
+        }
+      ],
+      "providerScript": {
+        "path": "ui/tests/p20_provider.py",
+        "sha256": "dfa36bcffdd1b17ea8ca39dd0faa1aaa3e53815654e7e14125a78d9f69e64081"
+      },
+      "driverAfterEofCleanup": {
+        "path": "ui/tests/recovery_journey.py",
+        "sha256": "d3d699466d162a7e2ed175a5f35e1d4c415084e3bdbd65aaf5d646277f32ebf1"
+      }
+    }
+  ],
+  "uiSetSha256": "36eb65dbc98296db250f8af357bd4859c55f4ddde04ffefa0f26d0ad416680f7",
+  "sharedDrivers": [
+    {
+      "path": "ui/tests/browser.py",
+      "sha256": "69da62f2388f47fb4023437e5cc28a346a94b30e345ad76732e18e1d0f33c57d"
+    },
+    {
+      "path": "ui/tests/core_journey.py",
+      "sha256": "95a6acf0035c4eaa74ea2d6d8ecc1d6d84b236c348daf14a07b990c82c95fe87"
+    }
+  ],
+  "server": "0402130fe67001fa60ff3c9a11039b4401cab6ef893d6a89f7152d83c8272fda",
+  "assets": {
+    "index.html": "7c5e2529e5b778d7e7d845b264f7232379909898684da508d8d07e4c0d6b8d1e",
+    "app.css": "72c474940380976b7e2db28a555c91e3bee353c67f256d81a5b631c13a5e89cd",
+    "boot.js": "164b829decde75610504bb42dea70e84087952ab1addbf64e0e5ec5e18ba40e8",
+    "dreaming_web.js": "92548f0100cdf6f5815d0667c3e12883d9059dddc6c0e665761e7f76c0dcead4",
+    "dreaming_web_bg.wasm": "5e94abf8c23eec8f2d13a6283ce44251163edf39411ede77abf9ab93240371c0"
+  }
+}

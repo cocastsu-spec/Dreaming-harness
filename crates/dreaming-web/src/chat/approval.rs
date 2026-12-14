@@ -17,7 +17,7 @@ fn operation(raw: &str) -> Option<(&str, Value)> {
 // Avoid inserting actual bidirectional control characters into the consent
 // text. Whitespace stays intact, and the original structured request is
 // available for inspection without making the terminal editable.
-fn visible(text: &str) -> String {
+pub(super) fn visible(text: &str) -> String {
     let mut s = String::new();
     for c in text.chars() {
         match c {

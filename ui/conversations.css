@@ -491,7 +491,15 @@
   overflow-wrap: anywhere;
   tab-size: 4;
 }
-.tool[data-kind=diff] code { white-space: pre; }
+.tool[data-kind=diff] code { white-space: pre; outline-offset: -2px; }
+.tool[data-kind=diff] small { display: block; margin: 6px 0 10px; }
+.tool[data-kind=diff] summary { padding-block: 5px; white-space: normal; overflow-wrap: anywhere; }
+.diff-file { border-top: 1px solid var(--line); }
+.diff-file summary { color: var(--text); line-height: 22px; }
+.diff-file summary:hover { background: var(--hover); }
+.diff-file code { margin-bottom: 8px; }
+.tool[data-kind=diff] bdi { font-family: ui-monospace, Consolas, monospace; white-space: pre-wrap; }
+.diff-stat { float: inline-end; margin-inline-start: 12px; font-variant-numeric: tabular-nums; }
 .tool .add { color: var(--positive); }
 .tool .remove { color: var(--danger); }
 .tool .hunk { color: var(--focus); }
@@ -500,9 +508,34 @@
 .run-progress { margin-block: 10px; padding: 8px 12px; border-left: 2px solid var(--focus); font-size: 13px; }
 #chat-list h3 { margin-left: 36px; }
 @media (max-width: 720px) {
+  .tool[data-kind=diff] code { white-space: pre-wrap; }
   header .chat-quick, .shell[data-collapsed=true] header .chat-quick { display: none; }
   .chat-options kbd { display: none; }
   .chat-options kbd + .primary { margin-left: auto; }
   .chat-dock[data-new=true] { margin: 0 auto; }
   .chat-options input { width: 8rem; }
+}
+
+/* Last sent local chat. A single compact row, not another composer. */
+#chat-recent .reopen {
+  display: flex;
+  align-items: center;
+  margin: 0 auto 12px;
+  gap: 8px;
+  max-width: min(100%, 480px);
+  padding: 7px 10px;
+  color: var(--text);
+  font-size: 13px;
+}
+#chat-recent .reopen span, #chat-recent .reopen svg { flex: none; }
+#chat-recent .reopen bdi {
+  color: var(--muted);
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: start;
+}
+@container (width < 400px) {
+  #chat-recent .reopen small { display: none; }
 }
