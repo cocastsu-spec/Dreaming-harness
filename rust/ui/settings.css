@@ -1,110 +1,50 @@
-aside > .title {
+/* The title and view switcher stay in reach as long profile lists scroll. */
+#inspector > .title {
+  flex: none;
   height: 52px;
-  padding: 0 12px;
+  padding: 0 10px 0 16px;
 }
-aside > .title button {
-  font-size: 18px;
+#inspector > .title button,
+#profile-editor > .title button {
+  color: var(--muted);
+  width: 30px;
+  padding: 0;
 }
 .tabs {
-  display: flex;
-  overflow: auto;
+  display: grid;
+  grid-template-columns: 0.8fr 1fr 1.3fr 1fr;
   gap: 2px;
-  padding: 6px;
-  border-bottom: 1px solid var(--line);
-  flex-shrink: 0;
+  flex: none;
+  margin: 0 12px;
+  padding: 3px;
+  background: var(--hover);
+  border-radius: 10px;
 }
 .tabs button {
+  min-width: 0;
   font-size: 12px;
-  padding-inline: 6px;
-  flex-shrink: 0;
+  padding: 4px;
+  min-height: 28px;
+  color: var(--muted);
+  border-radius: 7px;
+}
+.tabs button[aria-pressed="true"] {
+  background: var(--card);
+  box-shadow: var(--shadow);
+  color: var(--text);
+}
+.tabs button:hover:not(:disabled, [aria-pressed="true"]) {
+  background: var(--current);
+  color: var(--text);
 }
 .detail {
   overflow: auto;
-  padding: 16px;
+  overscroll-behavior: contain;
+  padding: 16px 14px;
 }
 .detail h2 {
-  margin-bottom: 10px;
-}
-.detail p {
-  white-space: pre-wrap;
-}
-.detail form,
-.detail details,
-.detail > .meta {
-  margin-top: 16px;
-}
-progress {
-  width: 80px;
-  height: 6px;
-  accent-color: var(--positive);
-}
-.detail select {
-  max-width: 100%;
-  border: 1px solid var(--line);
-}
-
-#profile-editor {
-  inset: 0;
-  padding: 0 20px 20px;
-  width: min(36rem, calc(100% - 24px));
-  max-height: 88dvh;
-  box-shadow: 0 12px 48px #0004;
-}
-#profile-editor::backdrop {
-  background: #0006;
-}
-#profile-editor > .title {
-  position: sticky;
-  top: 0;
-  background: var(--card);
-  padding-block: 12px;
-  z-index: 1;
-}
-#profile-editor form,
-#profile-editor fieldset {
-  gap: 12px;
-}
-#profile-editor label {
-  display: block;
-  font-size: 13px;
-}
-#profile-editor :is(input, textarea, select) {
-  margin-top: 4px;
-}
-#profile-editor input[type="checkbox"] {
-  width: auto;
-}
-#profile-editor select {
-  width: 100%;
-  max-width: 100%;
-  border: 1px solid var(--line);
-}
-#profile-editor fieldset {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  min-width: 0;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-.profile-grid {
-  display: grid;
-  gap: 10px;
-  grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
-}
-.profile-grid label,
-#profile-editor fieldset label {
-  min-width: 0;
-}
-.profile-actions {
-  display: flex;
-  flex-wrap: wrap;
-}
-.profile-actions button {
-  font-size: 12px;
-  padding-inline: 7px;
-}
-#editor-notice {
-  color: var(--warning);
+  font-size: 14px;
+  font-weight: 600;
 }
 .detail article .title strong {
   min-width: 0;
@@ -114,4 +54,260 @@ progress {
 .detail article .title small {
   flex-shrink: 0;
   white-space: nowrap;
+}
+.detail select {
+  max-width: 100%;
+  border: 1px solid var(--line);
+}
+.profiles > .title {
+  flex-wrap: wrap;
+}
+.profiles > .meta {
+  margin-top: 12px;
+}
+button.create-profile,
+.profile-actions button,
+#profile-editor button {
+  font-size: 12px;
+  min-height: 30px;
+  padding: 4px 9px;
+}
+button.create-profile,
+.profile-actions [data-action="profile.edit"],
+#add-grant,
+#add-skill {
+  background: var(--card);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.profile-row {
+  gap: 6px;
+}
+.profile-version {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--line);
+  padding: 0 5px;
+  border-radius: 5px;
+}
+.profile-identity {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.profile-identity span:first-child {
+  padding: 1px 6px;
+  color: var(--muted);
+  font-weight: 500;
+  text-transform: capitalize;
+  background: var(--hover);
+  border-radius: 5px;
+}
+.profile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  margin-top: 3px;
+  gap: 4px;
+}
+.profile-actions:empty {
+  display: none;
+}
+.profile-actions [data-action="profile.archive"],
+#profile-editor [data-action="remove-entry"] {
+  color: var(--danger);
+  margin-left: auto;
+}
+.cockpit-title {
+  margin-bottom: 8px;
+}
+.router-empty {
+  text-align: center;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: min(7vh, 52px) 12px 12px;
+}
+.router-empty .icon {
+  box-sizing: content-box;
+  padding: 10px;
+  background: var(--hover);
+  color: var(--muted);
+  border-radius: 12px;
+  margin-bottom: 6px;
+  width: 20px;
+  height: 20px;
+}
+.router-section details {
+  padding-block: 4px;
+}
+.quota-window {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 5px;
+  padding-top: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.quota-window progress {
+  grid-column: 1 / -1;
+  width: 100%;
+  height: 6px;
+  accent-color: var(--positive);
+}
+
+/* Scroll only the fields. Validation and the two exit actions remain visible. */
+#profile-editor {
+  inset: 0;
+  margin: auto;
+  width: min(620px, calc(100% - 24px));
+  max-height: min(90dvh, 840px);
+  padding: 0;
+  box-shadow: var(--shadow-pop, 0 12px 48px #0004);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#profile-editor[open] {
+  display: flex;
+  flex-direction: column;
+}
+#profile-editor:has(form:is([data-action="profile.archive"], [data-action="profile.duplicate"])) {
+  width: min(440px, calc(100% - 24px));
+}
+#profile-editor::backdrop {
+  background: #0006;
+}
+#profile-editor > .title {
+  flex: none;
+  border-bottom: 1px solid var(--line);
+  padding: 10px 12px 10px 20px;
+}
+#profile-editor form {
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  min-height: 0;
+}
+.editor-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 20px;
+  scroll-padding-block: 12px;
+}
+.editor-body section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding-block: 13px;
+}
+.editor-body section + section {
+  border-top: 1px solid var(--line);
+}
+.editor-body strong + p {
+  margin-top: -3px;
+}
+.profile-grid,
+#profile-editor fieldset {
+  display: grid;
+  gap: 10px 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(158px, 100%), 1fr));
+}
+#profile-editor label {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+  font-size: 12px;
+}
+#profile-editor :is(input, textarea, select) {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  border: 1px solid var(--line);
+  font-size: 13px;
+  padding: 6px 9px;
+  font-weight: 400;
+  background: var(--card);
+}
+#profile-editor :is(input, textarea):user-invalid {
+  border-color: var(--danger);
+}
+#profile-editor .toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  min-height: 26px;
+}
+#profile-editor input[type="checkbox"] {
+  cursor: pointer;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--text);
+}
+#profile-editor fieldset {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+#profile-editor fieldset + fieldset {
+  margin-top: 10px;
+}
+#profile-editor legend {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+#profile-editor .digest,
+#grant-items button {
+  grid-column: 1 / -1;
+}
+#grant-items:empty,
+#skill-items:empty {
+  display: none;
+}
+#add-grant,
+#add-skill {
+  justify-self: start;
+}
+.editor-footer {
+  padding: 12px 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: end;
+  gap: 6px;
+  border-top: 1px solid var(--line);
+}
+#editor-notice {
+  width: 100%;
+  color: var(--warning);
+  font-size: 12px;
+}
+#editor-notice:empty {
+  display: none;
+}
+#profile-editor form[data-action="profile.archive"] .primary {
+  background: var(--danger);
+  color: var(--bg);
+}
+@media (max-width: 480px) {
+  #profile-editor fieldset {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .editor-body,
+  .editor-footer {
+    padding-inline: 14px;
+  }
+  #profile-editor :is(input, textarea, select) {
+    font-size: 16px;
+  }
+}
+@media (max-width: 344px) {
+  .tabs {
+    grid-template-columns: 1fr 1fr;
+  }
 }

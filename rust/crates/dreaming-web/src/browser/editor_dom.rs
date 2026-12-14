@@ -24,6 +24,45 @@ fn checked(root: &Element, selector: &str) -> Option<bool> {
             .checked(),
     )
 }
+// Keep the keyboard in the edited section. The new row precedes the add
+// button in tab order; removing its active control would otherwise focus body.
+pub(super) fn add(action: &str) {
+    let (list, markup) = match action {
+        "add-grant" => ("grant-items", editor::grant(&Value::Null)),
+        "add-skill" => ("skill-items", editor::skill(&Value::Null)),
+        _ => return,
+    };
+    if let Some(items) = element(list) {
+        if items
+            .insert_adjacent_html("beforeend", &markup.into_string())
+            .is_ok()
+        {
+            if let Some(first) = items
+                .last_element_child()
+                .and_then(|row| field(&row, "[data-field]"))
+                .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+            {
+                let _ = first.focus();
+            }
+        }
+    }
+}
+
+pub(super) fn remove(button: &Element) {
+    if let Ok(Some(row)) = button.closest("fieldset") {
+        let Some(list) = row.parent_element() else {
+            return;
+        };
+        let target = match list.id().as_str() {
+            "grant-items" => "add-grant",
+            "skill-items" => "add-skill",
+            _ => return,
+        };
+        row.remove();
+        focus(target);
+    }
+}
+
 fn entries(root: &Element, permission: bool) -> Option<Vec<Value>> {
     let mut child = field(
         root,
