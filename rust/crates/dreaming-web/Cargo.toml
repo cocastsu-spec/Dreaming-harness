@@ -36,6 +36,7 @@ web-sys = { version = "=0.3.107", features = [
   "Location",
   "MessageEvent",
   "Node",
+  "NodeList",
   "Performance",
   "Request",
   "RequestCache",

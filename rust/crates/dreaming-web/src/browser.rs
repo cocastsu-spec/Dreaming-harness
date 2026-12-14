@@ -1,3 +1,4 @@
+mod drawer;
 mod editor_dom;
 mod events;
 mod palette;
@@ -82,6 +83,9 @@ fn draw() {
         el.set_text_content(BUSY.get().then_some("Waiting for the server…"));
     }
     palette::reveal_current();
+    if SESSION.with_borrow(|s| s.inspect) {
+        drawer::sync();
+    }
     mark("dreaming:dom-commit");
 }
 
@@ -391,9 +395,6 @@ fn update_inspector() -> Option<()> {
     let value = if visible { "true" } else { "false" };
     shell.set_attribute("data-inspect", value).ok()?;
     shell.set_attribute("data-nav", "false").ok()?;
-    element("mission-workspace")?
-        .remove_attribute("inert")
-        .ok()?;
     element("toggle-nav")?
         .set_attribute("aria-expanded", "false")
         .ok()?;
@@ -410,7 +411,9 @@ fn update_inspector() -> Option<()> {
         {
             let _ = active.focus();
         }
-    } else {
+    }
+    drawer::sync();
+    if !visible {
         focus("toggle-inspector");
     }
     mark("dreaming:dom-commit");
@@ -641,6 +644,9 @@ pub fn mount() -> Result<(), JsValue> {
             toggle_navigation(false);
             focus("toggle-rail");
         }
+        if SESSION.with_borrow(|s| s.inspect) {
+            drawer::sync();
+        }
     }) as Box<dyn FnMut()>);
     web_sys::window()
         .unwrap_throw()
@@ -650,7 +656,7 @@ pub fn mount() -> Result<(), JsValue> {
         let Some(target) = ev.target().and_then(|e| e.dyn_into::<Element>().ok()) else {
             return;
         };
-        if target.id() == "workspace" && SESSION.with_borrow(|s| s.nav) {
+        if target.id() == "workspace" && (SESSION.with_borrow(|s| s.nav) || drawer::covering()) {
             action("dismiss", None);
             return;
         }
@@ -710,7 +716,10 @@ pub fn mount() -> Result<(), JsValue> {
         let Some(key) = ev.dyn_ref::<KeyboardEvent>() else {
             return;
         };
-        if key.is_composing() || key.repeat() || !SESSION.with_borrow(|s| s.paired) {
+        if key.is_composing()
+            || (key.repeat() && key.key() != "Tab")
+            || !SESSION.with_borrow(|s| s.paired)
+        {
             return;
         }
         if element("mission-search").is_some() {
@@ -722,6 +731,10 @@ pub fn mount() -> Result<(), JsValue> {
                 ev.prevent_default();
                 editor_dom::close();
             }
+            return;
+        }
+        if key.key() == "Tab" && drawer::covering() {
+            drawer::wrap(key);
             return;
         }
         if key.key() == "Tab" && SESSION.with_borrow(|s| s.nav) {
