@@ -2,7 +2,14 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 use tokio::time::Instant;
 
-pub(super) fn configure(cmd: &mut Command, turn: &NativeTurn) {
+const ROUTE: &str = "dreaming_cockpit";
+const KEY: &str = "DREAMING_ROUTED_API_KEY";
+
+pub(super) fn configure(
+    cmd: &mut Command,
+    turn: &NativeTurn,
+    route: Option<&CodexRoute>,
+) -> Result<()> {
     cmd.args([
         "app-server",
         "--listen",
@@ -18,6 +25,25 @@ pub(super) fn configure(cmd: &mut Command, turn: &NativeTurn) {
         "-c",
         "features.multi_agent=false",
     ]);
+    if let Some(route) = route {
+        std::fs::create_dir_all(&route.home)
+            .map_err(|_| "Cockpit runtime directory unavailable.")?;
+        cmd.env("CODEX_HOME", &route.home).env(KEY, &route.bearer);
+        let config = format!(
+            r#"model_providers.{ROUTE}={{ name="Cockpit Tools",base_url={},wire_api="responses",env_key="{KEY}",requires_openai_auth=false,request_max_retries=0,stream_max_retries=0 }}"#,
+            json!(route.base_url)
+        );
+        cmd.args([
+            "-c",
+            &config,
+            "-c",
+            r#"model_provider="dreaming_cockpit""#,
+            "-c",
+            r#"shell_environment_policy.exclude=["DREAMING_ROUTED_API_KEY"]"#,
+            "-c",
+            r#"shell_environment_policy.inherit="none""#,
+        ]);
+    }
     if turn.no_tools {
         cmd.args([
             "-c",
@@ -26,6 +52,7 @@ pub(super) fn configure(cmd: &mut Command, turn: &NativeTurn) {
             "features.unified_exec=false",
         ]);
     }
+    Ok(())
 }
 
 async fn rpc(pipe: &mut Pipe, method: &str, params: Value) -> Result<Value> {
@@ -66,7 +93,12 @@ fn environments_supported(agent: &str) -> bool {
         (Some("0"), Some(177..))
     )
 }
-async fn prepare(t: &NativeTurn, pipe: &mut Pipe, system: Option<&str>) -> Result<(String, Value)> {
+async fn prepare(
+    t: &NativeTurn,
+    pipe: &mut Pipe,
+    system: Option<&str>,
+    route: Option<&CodexRoute>,
+) -> Result<(String, Value)> {
     let init = rpc(
         pipe,
         "initialize",
@@ -79,6 +111,25 @@ async fn prepare(t: &NativeTurn, pipe: &mut Pipe, system: Option<&str>) -> Resul
     }
     pipe.write(json!({"method":"initialized"})).await?;
     let account = rpc(pipe, "account/read", json!({"refreshToken":false})).await?;
+    if let Some(route) = route {
+        let response = rpc(pipe, "config/read", json!({"includeLayers":false})).await?;
+        let config = &response["config"];
+        let provider = &config["model_providers"][ROUTE];
+        let policy = &config["shell_environment_policy"];
+        if account["requiresOpenaiAuth"] != false
+            || config["model_provider"] != ROUTE
+            || provider["base_url"] != route.base_url
+            || provider["env_key"] != KEY
+            || provider["wire_api"] != "responses"
+            || provider["requires_openai_auth"] != false
+            || policy["inherit"] != "none"
+            || !policy["exclude"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|s| s == KEY))
+        {
+            return Err("Codex did not accept the approved Cockpit configuration.".into());
+        }
+    }
     if account["account"].is_null() && account["requiresOpenaiAuth"] != false {
         return Err("Codex is not signed in. Sign in using the configured CLI.".into());
     }
@@ -98,6 +149,9 @@ async fn prepare(t: &NativeTurn, pipe: &mut Pipe, system: Option<&str>) -> Resul
     let policy = if t.no_tools { "never" } else { "untrusted" };
     let mut params = json!({"cwd":t.cwd,"sandbox":mode,"approvalPolicy":policy,
         "approvalsReviewer":"user","model":t.model,"useSearchMcp":false});
+    if route.is_some() {
+        params["modelProvider"] = json!(ROUTE);
+    }
     if let Some(text) = system {
         params["developerInstructions"] = json!(text);
     }
@@ -119,6 +173,7 @@ async fn prepare(t: &NativeTurn, pipe: &mut Pipe, system: Option<&str>) -> Resul
         "readOnly"
     };
     if result["approvalPolicy"] != policy
+        || route.is_some() && result["modelProvider"] != ROUTE
         || result["approvalsReviewer"] != "user"
         || result["sandbox"]["type"] != sandbox
         || result["sandbox"]["networkAccess"] != false
@@ -163,11 +218,12 @@ pub(super) async fn run(
     controls: &mut Receiver<NativeControl>,
     emit: &mut Emit<'_>,
     system: Option<&str>,
+    route: Option<&CodexRoute>,
 ) -> Result<NativeEvent> {
     let (thread, start) = tokio::select! {
         biased;
         _=controls.recv()=>return Ok(NativeEvent::Interrupted),
-        result=timeout(Duration::from_secs(60),prepare(t,pipe,system))=>result.map_err(|_|"Codex initialization timed out.")??,
+        result=timeout(Duration::from_secs(60),prepare(t,pipe,system,route))=>result.map_err(|_|"Codex initialization timed out.")??,
     };
     emit(NativeEvent::Session(thread.clone()))?;
     emit(NativeEvent::Sending)?;

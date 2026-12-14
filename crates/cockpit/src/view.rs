@@ -1,6 +1,8 @@
 //! Workspace projection for the authorized owner. No I/O, provider launch,
 //! credential resolution, scheduling or changes to the active run occur here.
-use crate::{CredentialSlot, Error, Pin, Router, RouterSnapshot, Transport};
+use crate::{
+    CredentialSlot, Error, Execution, Pin, Router, RouterSnapshot, RuntimeModel, Transport,
+};
 use serde::Serialize;
 
 /// Re-resolve from host authority on every read. Never deserialize a browser
@@ -74,6 +76,8 @@ pub struct RouterView {
     #[serde(flatten)]
     snapshot: Option<RouterSnapshot>,
     pin: Option<Pin>,
+    execution: Option<Execution>,
+    launch_error: Option<Error>,
 }
 
 impl ActiveModel<'_> {
@@ -111,7 +115,83 @@ impl RouterView {
             status: ViewStatus::Unconfigured,
             snapshot: None,
             pin: None,
+            execution: None,
+            launch_error: None,
         }
+    }
+
+    /// A host grant and a Responses-capable deployment are both required.
+    /// Unknown or expired pool observations never authorize a turn.
+    pub fn with_codex_grant(mut self, enabled: bool) -> Self {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return self;
+        };
+        let available = (|| {
+            if !enabled || !snapshot.responses {
+                return Err(Error::RuntimeUnavailable);
+            }
+            if let Some(err) = snapshot.catalog.error.or(snapshot.quota.error) {
+                return Err(err);
+            }
+            if snapshot.catalog.stale || snapshot.quota.stale {
+                return Err(Error::Stale);
+            }
+            let quota = snapshot.quota.data.as_ref().ok_or(Error::Stale)?;
+            if quota.available_account_count == Some(0)
+                || [&quota.weekly, &quota.five_hour].iter().any(|w| {
+                    w.remaining_percent == Some(0) && w.capacity_percent.is_some_and(|n| n > 0)
+                })
+            {
+                return Err(Error::QuotaExhausted);
+            }
+            if quota.available_account_count.is_none()
+                || [&quota.weekly, &quota.five_hour]
+                    .iter()
+                    .all(|w| w.remaining_basis_points.is_none())
+            {
+                return Err(Error::Stale);
+            }
+            Ok(Execution::NativeCodex)
+        })();
+        self.execution = available.ok();
+        self.launch_error = available.err();
+        if self.launch_error == Some(Error::QuotaExhausted) {
+            self.status = ViewStatus::QuotaExhausted;
+        }
+        self
+    }
+
+    pub fn codex_pin(
+        &self,
+        instance: &str,
+        model: &str,
+        effort: Option<&str>,
+    ) -> Result<Pin, Error> {
+        let snapshot = self.snapshot.as_ref().ok_or(Error::Unauthorized)?;
+        if self.execution != Some(Execution::NativeCodex) {
+            return Err(self.launch_error.unwrap_or(Error::RuntimeUnavailable));
+        }
+        let capability = RuntimeModel {
+            instance_id: instance,
+            model_id: model,
+            execution: Execution::NativeCodex,
+            reasoning_efforts: &["none", "minimal", "low", "medium", "high", "xhigh"],
+        };
+        let pin = snapshot.pin(model, effort, &capability)?;
+        let entry = snapshot
+            .catalog
+            .data
+            .iter()
+            .flatten()
+            .find(|m| m.id == model)
+            .ok_or(Error::ModelUnavailable)?;
+        if !["completion", "tools"]
+            .iter()
+            .all(|cap| entry.capabilities.iter().any(|c| c == cap))
+        {
+            return Err(Error::RuntimeUnavailable);
+        }
+        Ok(pin)
     }
 
     /// Reads a point-in-time snapshot, never polling while building the workspace.

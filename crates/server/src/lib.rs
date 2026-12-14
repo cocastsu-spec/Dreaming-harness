@@ -218,7 +218,7 @@ fn response<T: serde::Serialize>(
 
 /// The pairing code must go only to the local operator or parent pipe, never
 /// to a URL, durable log, provider transcript or a child process argument.
-pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, String), Error> {
+pub fn application(mut service: Service, dist: &Path, port: u16) -> Result<(Router, String), Error> {
     let mut assets = HashMap::new();
     for (path, mime) in [
         ("/index.html", "text/html; charset=utf-8"),
@@ -248,6 +248,7 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
         )?,
     );
     let code = key()?;
+    service.configure_cockpit()?;
     let host = Host {
         native: native::Chat::new(&service)?,
         worktree_writer: Arc::new(Mutex::new(())),
@@ -273,6 +274,7 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
         .route("/api/v1/profile-options", post(service::options::list))
         .route("/api/v1/worktrees", post(service::options::create))
         .merge(native::routes())
+        .merge(service::router::routes())
         .merge(supervisor::routes())
         .fallback(asset)
         .layer(DefaultBodyLimit::max(128 * 1024))

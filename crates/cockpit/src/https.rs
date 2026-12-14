@@ -31,6 +31,26 @@ fn client_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
 }
 
 impl<S: CredentialStore> Https<S> {
+    /// The stock Cockpit Native Rust service also supports literal loopback HTTP.
+    /// Never resolve names or permit plaintext on another interface.
+    pub fn approved(approved_origin: &str, slot: CredentialSlot, store: S) -> Result<Self, Error> {
+        if let Some(port) = approved_origin.strip_prefix("http://127.0.0.1:") {
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| Error::InvalidConfiguration)?;
+            if port == 0 || approved_origin != format!("http://127.0.0.1:{port}") {
+                return Err(Error::InvalidConfiguration);
+            }
+            return Ok(Self {
+                agent: client_config().https_only(false).build().into(),
+                origin: approved_origin.into(),
+                slot,
+                store,
+            });
+        }
+        Self::new(approved_origin, slot, store)
+    }
+
     /// Bare HTTPS origin including an optional non-zero port. No userinfo, path,
     /// query, fragment, proxy, redirect, or user-selected trust roots.
     pub fn new(approved_origin: &str, slot: CredentialSlot, store: S) -> Result<Self, Error> {

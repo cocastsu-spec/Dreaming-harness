@@ -153,6 +153,31 @@ impl<T: Transport> RouterFeed<T> {
         Ok((writer, RouterReader(channel)))
     }
 
+    /// Require the approved deployment on the first read as well as subsequent ones.
+    pub fn expect_service(&mut self, id: &str) -> Result<(), Error> {
+        if id.trim().is_empty()
+            || self.router.service_id.is_some()
+            || self.router.last_attempt.is_some()
+        {
+            return Err(Error::InvalidConfiguration);
+        }
+        self.router.service_id = Some(id.into());
+        Ok(())
+    }
+
+    /// A paired owner may request an early retry. Coalesce clicks for five seconds.
+    pub fn retry(&mut self) -> Result<Option<u64>, Error> {
+        let now = self.router.transport.channel.lease.now()?;
+        if self
+            .router
+            .last_attempt
+            .is_some_and(|at| now.saturating_sub(at) >= 5)
+        {
+            self.router.cache.refresh_at = None;
+        }
+        self.refresh(None)
+    }
+
     /// Host-only, no scheduling. Call on a blocking worker; only completed
     /// observations are published. At most one upstream pass per refresh interval.
     pub fn refresh(&mut self, active: Option<ActiveModel<'_>>) -> Result<Option<u64>, Error> {

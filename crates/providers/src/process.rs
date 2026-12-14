@@ -2,6 +2,7 @@
 //! directory, tool policy and prior session. Disconnects are never replayed.
 mod claude;
 mod codex;
+pub mod peer;
 mod tree;
 use crate::{
     readiness::{executable, ExecutableStamp},
@@ -20,6 +21,13 @@ use tokio::{
     sync::mpsc::Receiver,
     time::timeout,
 };
+
+/// Ephemeral server-only route. This is never serialized into a thread, transcript or argv.
+pub struct CodexRoute {
+    pub base_url: String,
+    pub bearer: String,
+    pub home: PathBuf,
+}
 
 pub struct NativeTurn {
     pub provider: Provider,
@@ -100,11 +108,30 @@ impl NativeRuntime {
     /// Only an isolated tools-disabled turn may take owner-supplied instructions.
     pub async fn run_scoped(
         &self,
+        turn: NativeTurn,
+        controls: Receiver<NativeControl>,
+        emit: impl FnMut(NativeEvent) -> Result<()> + Send,
+        system: Option<&str>,
+    ) -> Result<()> {
+        self.run_routed(turn, controls, emit, system, None).await
+    }
+
+    pub async fn run_routed(
+        &self,
         mut turn: NativeTurn,
         mut controls: Receiver<NativeControl>,
         mut emit: impl FnMut(NativeEvent) -> Result<()> + Send,
         system: Option<&str>,
+        route: Option<&CodexRoute>,
     ) -> Result<()> {
+        if route.is_some()
+            && (turn.provider != Provider::Codex
+                || turn.model.is_none()
+                || turn.writable
+                || system.is_some())
+        {
+            return Err("Unsupported Cockpit route.".into());
+        }
         if system.is_some_and(|s| {
             !turn.no_tools
                 || turn.resume.is_some()
@@ -186,7 +213,7 @@ impl NativeRuntime {
             command.env(home, value);
         }
         match turn.provider {
-            Provider::Codex => codex::configure(&mut command, &turn),
+            Provider::Codex => codex::configure(&mut command, &turn, route)?,
             Provider::Claude => claude::configure(&mut command, &turn)?,
         }
         // Claude reads private instructions from the isolated working directory.
@@ -234,7 +261,7 @@ impl NativeRuntime {
         let exchange = async {
             match turn.provider {
                 Provider::Codex => {
-                    codex::run(&turn, &mut pipe, &mut controls, &mut emit, system).await
+                    codex::run(&turn, &mut pipe, &mut controls, &mut emit, system, route).await
                 }
                 Provider::Claude => claude::run(&turn, &mut pipe, &mut controls, &mut emit).await,
             }

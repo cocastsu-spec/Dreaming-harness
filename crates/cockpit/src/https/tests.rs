@@ -21,6 +21,16 @@ impl CredentialStore for TestStore {
 #[test]
 fn production_accepts_only_explicit_https_origin_bound_to_a_slot() {
     for invalid in [
+        "http://localhost:123",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:01",
+        "http://127.0.0.1:123/path",
+        "http://127.0.0.1:443@other",
+        "http://10.0.0.1:123",
+    ] {
+        assert!(Https::approved(invalid, SLOT, TestStore(String::new())).is_err());
+    }
+    for invalid in [
         "http://router.invalid",
         "https://user@router.invalid",
         "https://router.invalid/",
@@ -89,12 +99,7 @@ fn serve(replies: Vec<Reply>) -> (Https<TestStore>, thread::JoinHandle<()>) {
             let _ = socket.write_all(payload.as_bytes());
         }
     });
-    let transport = Https {
-        agent: client_config().https_only(false).build().into(),
-        store: TestStore(origin.clone()),
-        origin,
-        slot: SLOT,
-    };
+    let transport = Https::approved(&origin, SLOT, TestStore(origin.clone())).unwrap();
     (transport, worker)
 }
 

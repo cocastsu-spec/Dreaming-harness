@@ -31,6 +31,7 @@ pub(crate) struct Chat {
     cwd: PathBuf,
     scratch: PathBuf,
     runtime: NativeRuntime,
+    peer: Option<dreaming_providers::process::peer::Peer>,
     state: Arc<Mutex<History>>,
 }
 
@@ -62,6 +63,8 @@ struct Thread {
     stopping: bool,
     #[serde(default)]
     supervisor_for: Option<String>,
+    #[serde(default)]
+    cockpit_pin: Option<dreaming_cockpit::Pin>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Message {
@@ -112,6 +115,7 @@ impl Chat {
             cwd: service.path.clone().into(),
             scratch: service.data.clone(),
             runtime: NativeRuntime::from_env(),
+            peer: dreaming_providers::process::peer::Peer::from_env(&service.path, &service.data),
             state: Arc::new(Mutex::new(history)),
         })
     }
@@ -133,10 +137,11 @@ impl Chat {
             .map(|t| {
                 json!({"id":t.id,"provider":t.provider,"title":t.title,
             "turnId":t.turn_id,"status":t.status,"messages":t.messages,"approval":t.approval,
-            "model":t.model,"effort":t.effort,"stopping":t.stopping,"supervisorFor":t.supervisor_for})
+            "model":t.model,"effort":t.effort,"cockpitPin":t.cockpit_pin,"stopping":t.stopping,"supervisorFor":t.supervisor_for})
             })
             .collect::<Vec<_>>();
         json!({"projectId":self.project,"providers":providers,"threads":threads,
+            "externalAvailable":self.peer.as_ref().is_some_and(|peer|peer.available()),
             "supervisors":h.relay.snapshot(h), "inbox":h.relay.inbox()})
     }
 }
@@ -182,6 +187,8 @@ struct SendRequest {
     thread_id: Option<String>,
     provider: Provider,
     prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    router_instance_id: Option<String>,
     model: Option<String>,
     effort: Option<String>,
 }
@@ -294,6 +301,10 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             || t.provider != request.provider
             || t.status != "completed"
             || t.session.is_none()
+            || request
+                .router_instance_id
+                .as_ref()
+                .is_some_and(|id| t.cockpit_pin.as_ref().map(|p| &p.instance_id) != Some(id))
             || request.model.is_some() && request.model != t.model
             || request.effort.is_some() && request.effort != t.effort
         {
@@ -318,7 +329,31 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             effort: request.effort,
             stopping: false,
             supervisor_for: None,
+            cockpit_pin: None,
         },
+    };
+    let instance = t
+        .cockpit_pin
+        .as_ref()
+        .map(|p| &p.instance_id)
+        .or(request.router_instance_id.as_ref());
+    let route = if let Some(instance) = instance {
+        if t.provider != Provider::Codex {
+            return Err(Error::Rejected("Cockpit routing requires Codex."));
+        }
+        let model = t
+            .model
+            .as_deref()
+            .ok_or(Error::Rejected("Choose a Cockpit model."))?;
+        let (pin, route) = host
+            .service
+            .lock()
+            .map_err(|_| Error::Invalid)?
+            .cockpit_launch(instance, model, t.effort.as_deref())?;
+        t.cockpit_pin = Some(pin);
+        Some(route)
+    } else {
+        None
     };
     let turn = NativeTurn {
         provider: t.provider,
@@ -349,7 +384,7 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
         data.selections.remove(&request.request_id);
         return Err(e);
     }
-    launch(host, data, turn, turn_id, None);
+    launch(host, data, turn, turn_id, None, route);
     let mut view = chat.snapshot(data);
     view["selectedThreadId"] = json!(data.threads[0].id);
     Ok(view)
@@ -361,6 +396,7 @@ fn launch(
     turn: NativeTurn,
     turn_id: String,
     system: Option<String>,
+    route: Option<dreaming_providers::process::CodexRoute>,
 ) {
     let (tx, rx) = mpsc::channel(4);
     data.active.insert(turn_id.clone(), tx);
@@ -376,11 +412,12 @@ fn launch(
             let result = worker
                 .native
                 .runtime
-                .run_scoped(
+                .run_routed(
                     turn,
                     rx,
                     |event| observe(&worker, &turn_id, event),
                     system.as_deref(),
+                    route.as_ref(),
                 )
                 .await;
             if let Some(path) = scratch {
@@ -462,7 +499,17 @@ fn observe(host: &Host, turn_id: &str, event: NativeEvent) -> Result<(), String>
     match event {
         NativeEvent::Session(id) => t.session = Some(id),
         NativeEvent::Sending if t.stopping => return Err("Cancelled before send.".into()),
-        NativeEvent::Sending | NativeEvent::Sent | NativeEvent::Started(_) => return Ok(()),
+        NativeEvent::Sending => {
+            if let Some(pin) = &t.cockpit_pin {
+                host.service
+                    .lock()
+                    .map_err(|_| "Host unavailable.")?
+                    .cockpit_launch(&pin.instance_id, &pin.effective, pin.reasoning.as_deref())
+                    .map_err(|_| "Cockpit authorization or quota changed before send.")?;
+            }
+            return Ok(());
+        }
+        NativeEvent::Sent | NativeEvent::Started(_) => return Ok(()),
         NativeEvent::Text(text) | NativeEvent::Tool(text) if text.is_empty() => return Ok(()),
         NativeEvent::Text(text) => {
             t.message("assistant", text);

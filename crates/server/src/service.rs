@@ -11,7 +11,7 @@ use std::path::Path;
 
 pub(crate) mod options;
 mod preflight;
-mod router;
+pub(crate) mod router;
 pub(crate) mod worker;
 pub use preflight::{DiagnosticBinding, DiagnosticCheckout};
 
@@ -54,7 +54,7 @@ pub struct Service {
     runtime: dreaming_providers::process::NativeRuntime,
     scheduler: worker::Scheduler,
     probe: Option<DiagnosticBinding>,
-    router: Option<dreaming_cockpit::RouterReader>,
+    router: Option<router::Installed>,
     pub(crate) id: String,
     pub(crate) path: String,
     pub(crate) data: std::path::PathBuf,

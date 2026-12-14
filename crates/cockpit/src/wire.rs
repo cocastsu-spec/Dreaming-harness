@@ -1,4 +1,4 @@
-//! Cockpit Tools 1.5.10, jlcodes99/cockpit-tools@f600947846f070a0688a635ca5442b7a105b6daf.
+//! Cockpit Tools 1.6.0, jlcodes99/cockpit-tools@95370197197957e9166086689255cfdb30b052f7.
 //! See codex_local_access_{native_catalog,remote_protocol,native_diagnostics}.rs.
 //! Parse allowlisted fields only. Raw responses (including key labels) stay out of projections.
 use crate::{Error, Model, Quota, Usage, Window, MAX_BODY_BYTES};
@@ -10,7 +10,7 @@ pub(super) fn body((status, bytes): (u16, Vec<u8>)) -> Result<Vec<u8>, Error> {
         200 if bytes.len() <= MAX_BODY_BYTES => Ok(bytes),
         401 => Err(Error::Unauthorized),
         403 => Err(Error::Forbidden),
-        404 | 405 => Err(Error::Unsupported),
+        404 | 405 | 501 => Err(Error::Unsupported),
         429 => Err(Error::RateLimited),
         408 | 500..=599 => Err(Error::Offline),
         _ => Err(Error::Incompatible),
@@ -33,6 +33,7 @@ pub(super) struct Connection {
     pub service_id: String,
     pub models: BTreeSet<String>,
     pub usage: bool,
+    pub responses: bool,
 }
 
 pub(super) fn connection(bytes: Vec<u8>) -> Result<Connection, Error> {
@@ -40,6 +41,8 @@ pub(super) fn connection(bytes: Vec<u8>) -> Result<Connection, Error> {
     struct Capabilities {
         #[serde(default)]
         usage: bool,
+        #[serde(default)]
+        responses: bool,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -61,6 +64,7 @@ pub(super) fn connection(bytes: Vec<u8>) -> Result<Connection, Error> {
             service_id: raw.service_id,
             models: raw.models.into_iter().collect(),
             usage: raw.capabilities.usage,
+            responses: raw.capabilities.responses,
         }),
         "disabled" | "service_disabled" => Err(Error::Disabled),
         "token_limit_reached" | "budget_limit_reached" => Err(Error::QuotaExhausted),

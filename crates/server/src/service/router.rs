@@ -2,6 +2,14 @@
 //! while reading the workspace, handling Stop, or applying a command.
 use super::{Error, Service, OWNER};
 use dreaming_cockpit::{RouterReader, RouterView};
+mod deployment;
+pub(crate) use deployment::routes;
+use deployment::Deployment;
+
+pub(super) struct Installed {
+    reader: Option<RouterReader>,
+    deployment: Option<Deployment>,
+}
 
 impl Service {
     pub fn install_router(&mut self, reader: RouterReader) -> Result<(), Error> {
@@ -11,7 +19,10 @@ impl Service {
         reader
             .view(OWNER, &self.id)
             .map_err(|_| Error::Rejected("router grant unavailable"))?;
-        self.router = Some(reader);
+        self.router = Some(Installed {
+            reader: Some(reader),
+            deployment: None,
+        });
         Ok(())
     }
 
@@ -21,9 +32,17 @@ impl Service {
 
     pub(super) fn router_view(&self) -> RouterView {
         match &self.router {
-            Some(reader) => reader
-                .view(OWNER, &self.id)
-                .unwrap_or_else(|_| RouterView::authorization_required()),
+            Some(installed) => installed
+                .reader
+                .as_ref()
+                .and_then(|reader| reader.view(OWNER, &self.id).ok())
+                .map(|v| {
+                    v.with_codex_grant(
+                        installed.deployment.as_ref().is_some_and(|d| d.codex)
+                            && self.runtime.available(dreaming_providers::Provider::Codex),
+                    )
+                })
+                .unwrap_or_else(RouterView::authorization_required),
             None => RouterView::unconfigured(),
         }
     }

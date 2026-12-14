@@ -1,7 +1,7 @@
 //! Read-only Cockpit adapter. Each instance owns its own cache and credential slot.
 //! A catalog answers what the router advertises, never what a native CLI can launch.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
 mod feed;
@@ -183,6 +183,7 @@ pub struct RouterSnapshot {
     pub quota: Observation<Quota>,
     pub usage: Observation<Usage>,
     pub refresh_at: Option<u64>,
+    pub responses: bool,
 }
 
 impl RouterSnapshot {
@@ -202,7 +203,7 @@ impl RouterSnapshot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Execution {
     RouterApi,
@@ -218,7 +219,7 @@ pub struct RuntimeModel<'a> {
     pub reasoning_efforts: &'a [&'a str],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pin {
     pub instance_id: String,
@@ -262,6 +263,7 @@ impl<T: Transport> Router<T> {
                 quota: Observation::unavailable(),
                 usage: Observation::unavailable(),
                 refresh_at: None,
+                responses: false,
             },
         })
     }
@@ -300,6 +302,7 @@ impl<T: Transport> Router<T> {
         if self.service_id.get_or_insert(connection.service_id.clone()) != &connection.service_id {
             return Err(Error::ServiceChanged);
         }
+        self.cache.responses = connection.responses;
         // A transient failure reading /models cannot restore revoked usage access.
         if !connection.usage {
             self.cache.usage.record(now, Err(Error::Unsupported));
@@ -344,15 +347,23 @@ impl<T: Transport> Router<T> {
         effort: Option<&str>,
         capability: &RuntimeModel<'_>,
     ) -> Result<Pin, Error> {
-        let catalog = &self.cache.catalog;
+        self.snapshot(now).pin(model, effort, capability)
+    }
+}
+
+impl RouterSnapshot {
+    fn pin(
+        &self,
+        model: &str,
+        effort: Option<&str>,
+        capability: &RuntimeModel<'_>,
+    ) -> Result<Pin, Error> {
+        let catalog = &self.catalog;
         if let Some(error) = catalog.error {
             return Err(error);
         }
         let observed_at = catalog.observed_at.ok_or(Error::Stale)?;
-        if now
-            .checked_sub(observed_at)
-            .is_none_or(|age| age >= self.ttl)
-        {
+        if catalog.stale {
             return Err(Error::Stale);
         }
         let advertised = catalog
@@ -361,7 +372,7 @@ impl<T: Transport> Router<T> {
             .flatten()
             .find(|item| item.id == model)
             .ok_or(Error::ModelUnavailable)?;
-        if self.cache.instance_id != capability.instance_id || capability.model_id != model {
+        if self.instance_id != capability.instance_id || capability.model_id != model {
             return Err(Error::RuntimeUnavailable);
         }
         if let Some(requested) = effort {
@@ -375,7 +386,7 @@ impl<T: Transport> Router<T> {
             }
         }
         Ok(Pin {
-            instance_id: self.cache.instance_id.clone(),
+            instance_id: self.instance_id.clone(),
             execution: capability.execution,
             requested: model.to_owned(),
             effective: advertised.id.clone(),
