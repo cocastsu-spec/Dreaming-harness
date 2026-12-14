@@ -29,6 +29,10 @@ pub(super) fn check() {
     if button.has_attribute("aria-disabled") {
         return;
     }
+    // Only the next click on this exact report may compare it; release our
+    // reference even on errors. The label has no authority or file data.
+    let previous = result.get_attribute("data-check");
+    let _ = result.remove_attribute("data-check");
     let Some(query) = SESSION
         .with_borrow(chat::changes::query)
         .filter(|_| !BUSY.get())
@@ -40,7 +44,11 @@ pub(super) fn check() {
     let _ = button.set_attribute("aria-disabled", "true");
     result.set_text_content(Some("Checking this project…"));
     spawn_local(async move {
-        let reply = picker::post("/api/v1/chat/changes", &query).await;
+        let mut request = query.clone();
+        if let Some(id) = previous {
+            request["previousCheck"] = serde_json::Value::String(id);
+        }
+        let reply = picker::post("/api/v1/chat/changes", &request).await;
         if let Err(status @ (401 | 403)) = reply {
             return editor_dom::denied(pairing, status);
         }
@@ -59,10 +67,13 @@ pub(super) fn check() {
             now.get_seconds()
         );
         let receipt = reply.as_ref().ok().and_then(|data| {
-            SESSION.with_borrow(|s| chat::changes::receipt(&s.chat, &query, data, &time))
+            SESSION.with_borrow(|s| chat::changes::receipt(&s.chat, &request, data, &time))
         });
         if let Some(html) = receipt {
             result.set_inner_html(&html.into_string());
+            if let Some(id) = reply.as_ref().ok().and_then(|r| r["checkId"].as_str()) {
+                let _ = result.set_attribute("data-check", id);
+            }
         } else {
             result.set_text_content(Some(match reply {
                 Err(409) => "Project or access changed. Refresh and check again when idle.",

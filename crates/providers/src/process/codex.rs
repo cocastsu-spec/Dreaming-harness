@@ -1,5 +1,6 @@
 mod activity;
 pub(super) mod catalog;
+mod command;
 mod diagnostic;
 mod proposals;
 pub(super) mod usage;
@@ -423,13 +424,7 @@ pub(super) async fn run(
             let mut file = None;
             let mut action = p.clone();
             let supported = match method {
-                "item/commandExecution/requestApproval" => {
-                    p["command"].as_str().is_some_and(valid)
-                        && p["cwd"].as_str().is_some_and(valid)
-                        && p["availableDecisions"]
-                            .as_array()
-                            .is_none_or(|v| v.iter().any(|d| d == "accept"))
-                }
+                "item/commandExecution/requestApproval" => command::ordinary(p),
                 "item/fileChange/requestApproval" => {
                     let item = identity(&p["itemId"])?;
                     proposals::invalidate(&mut approval, &item, pipe, emit).await?;
@@ -455,6 +450,8 @@ pub(super) async fn run(
                     .await?;
                 if file.is_some() && !stopping && !t.no_tools {
                     emit(NativeEvent::Tool(proposals::DECLINED.to_owned()))?;
+                } else if !supported && !stopping && !t.no_tools {
+                    emit(NativeEvent::Tool(command::DECLINED.to_owned()))?;
                 }
                 continue;
             }

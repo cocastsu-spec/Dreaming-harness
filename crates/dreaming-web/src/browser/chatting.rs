@@ -63,6 +63,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
     }
     match name {
         "chat.discover" => discover(),
+        "chat.latest" => tail::jump(),
         "chat.changes" => changes::check(),
         "chat.reopen" => {
             let thread = SESSION.with_borrow(|s| s.reopen_id(id.as_deref()));
@@ -155,6 +156,7 @@ pub(super) fn reveal_receipt(event: Event) {
 }
 
 fn bottom() {
+    tail::clear();
     if let Some(feed) = element("feed") {
         feed.set_scroll_top(feed.scroll_height());
     }
@@ -431,6 +433,7 @@ pub(super) fn request(action: &str) {
     };
     if !refresh {
         palette::decisions_changed();
+        tail::clear();
     }
     let sending = action == "chat.send";
     if relay_action {
@@ -498,6 +501,7 @@ pub(super) fn request(action: &str) {
         let mut changed = false;
         let mut replace = false;
         let mut retained = 0;
+        let mut new_content = false;
         let mut relay_changed = relay_action;
         let mut controls = !refresh && !relay_action;
         let mut rail = false;
@@ -592,6 +596,7 @@ pub(super) fn request(action: &str) {
                             .zip(&b.messages)
                             .take_while(|(x, y)| x == y && x.role != "peer")
                             .count();
+                        new_content = chat::arrived(&a.messages, &b.messages, retained);
                     }
                 }
             }
@@ -633,8 +638,7 @@ pub(super) fn request(action: &str) {
         } else {
             if changed {
                 if let (Some(feed), Some(node)) = (element("feed"), element("chat-history")) {
-                    let follow =
-                        feed.scroll_height() - feed.client_height() - feed.scroll_top() < 60;
+                    let follow = tail::near_end(&feed);
                     SESSION.with_borrow(|s| {
                         if retained == 0 || (node.child_element_count() as usize) < retained {
                             node.set_inner_html(&chat::history(&s.chat).into_string());
@@ -673,6 +677,8 @@ pub(super) fn request(action: &str) {
         // or sending into the thread that remains in view.
         if follow_tail {
             bottom();
+        } else if changed || SESSION.with_borrow(|s| s.chat.error.is_some()) {
+            tail::updated(new_content);
         }
         let dirty = DIRTY.replace(false);
         if SESSION.with_borrow(|s| s.chat.error.is_none()) {

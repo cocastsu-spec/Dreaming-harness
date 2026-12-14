@@ -12,6 +12,9 @@ def check(page, origin, case):
     page.locator("#chat-model").fill("")
     usage = page.locator("details.provider-usage")
     status = page.locator(".chat-state .status")
+    notes = page.locator("#chat-history .context-note")
+    change = ("CLI default selected. Codex reported fixture-default at the previous turn start and "
+              "fixture-resumed at this one. These settings do not confirm which model ran.")
     message = page.locator("#message")
 
     def snapshot():
@@ -45,6 +48,7 @@ def check(page, origin, case):
     expect(usage).to_contain_text("Model context window: 16,384")
     expect(usage).to_contain_text("Reported by Codex")
     first = snapshot()
+    expect(notes).to_have_count(0)
     expect(usage.locator(".model-receipt")).to_have_text("Requested: CLI default · At turn start: fixture-default")
     require(first["model"] is None and first["startModel"] == "fixture-default",
             "Requested default mutated into a pinned launch model")
@@ -85,6 +89,25 @@ def check(page, origin, case):
     case("usage-unknown", "Continue, decline, and inspect the malformed telemetry path",
          "New startup model, no previous-turn readout, phantom zero or unrelated report")
 
+    usage.locator("summary").click()
+    expect(notes).to_have_text([change])
+    notes.scroll_into_view_if_needed()
+    visible(notes)
+    require([m["text"] for m in latest["messages"] if m["role"] == "context"] == [change],
+            "Missing or duplicate notice after a confirmed startup change")
+    page.wait_for_timeout(750)
+    case("default-change", "Compare consecutive reported CLI default starts",
+         "Both start settings are disclosed without asserting execution or changing the request")
+
+    pending("deny")
+    page.locator('[data-action="chat.decline"]').click()
+    expect(status).to_have_text("completed")
+    require(snapshot()["startModel"] == "fixture-resumed", "Missing identical default")
+    expect(notes).to_have_text([change])
+    page.wait_for_timeout(500)
+    case("default-unchanged", "Continue again with the same start setting",
+         "One historical change only, no duplicate notice")
+
     pending("no-ack")
     page.locator('[data-action="chat.decline"]').click()
     expect(status).to_have_text("completed")
@@ -93,9 +116,20 @@ def check(page, origin, case):
     current = snapshot()
     require(current["model"] is None and current["startModel"] is None
             and current["usage"]["last"]["totalTokens"] == 127, "Assumed model despite absent acknowledgement")
+    expect(notes).to_have_text([change])
     page.wait_for_timeout(700)
     case("model-unconfirmed", "Review a turn with notifications but no start reply",
          "Unknown launch model, independent matching token report still visible")
+
+    page.reload(wait_until="domcontentloaded")
+    page.locator("#chat-list .row").click()
+    expect(notes).to_have_text([change])
+    notes.scroll_into_view_if_needed()
+    visible(notes)
+    require(snapshot() == current, "Model change receipt drifted on reopen")
+    page.wait_for_timeout(550)
+    case("default-reopen", "Revisit the conversation after a missing acknowledgment",
+         "One historical change survives. The most recent turn still has no reported startup model.")
 
 
 if __name__ == "__main__":

@@ -445,6 +445,19 @@
 #conversation:has(.chat-dock[data-new=true]) .feed { flex: none; overflow: visible; }
 #conversation:has(.chat-dock[data-new=true]) .column { padding-block: 0; }
 .chat-dock { flex: none; margin: 0 auto 18px; }
+#chat-latest {
+  flex: none;
+  margin-top: 4px;
+  padding-inline: 0;
+  color: var(--focus);
+}
+#chat-latest::before, #chat-latest::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+#chat-latest:hover { background: var(--accent-soft); }
 .chat-dock[data-new=true] { margin-bottom: 3vh; }
 .chat-options, .chat-state { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .chat-options #chat-discover, .chat-options #chat-manual {
@@ -512,6 +525,7 @@
 .answer { margin: 18px 0 32px; line-height: 1.65; font-size: 15px; }
 .answer strong, .tool { font-size: 13px; color: var(--muted); }
 .answer p { margin-top: 5px; white-space: pre-wrap; }
+.context-note { display: block; margin: 6px 0; color: var(--muted); line-height: 1.5; overflow-wrap: anywhere; }
 .tool { margin: 10px 0; padding: 8px 0; border-block: 1px solid var(--line); }
 .tool summary { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tool summary strong { color: var(--text); margin-inline-end: 6px; }

@@ -12,6 +12,7 @@ mod recovery;
 mod relay_dom;
 mod skills;
 mod switch;
+mod tail;
 use super::*;
 use std::cell::{Cell, RefCell};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
@@ -781,6 +782,7 @@ pub fn mount() -> Result<(), JsValue> {
     }
     // A mobile drawer cannot keep a wider viewport inert after a resize.
     let resize = Closure::wrap(Box::new(|| {
+        tail::check_position();
         if SESSION.with_borrow(|s| s.nav)
             && web_sys::window()
                 .and_then(|w| w.inner_width().ok())
@@ -820,6 +822,22 @@ pub fn mount() -> Result<(), JsValue> {
         true,
     )?;
     disclose.forget();
+    // Capture the non-bubbling scroll on the current feed, not an older
+    // detached transcript or an independently scrollable command receipt.
+    let scroll = Closure::wrap(Box::new(|ev: Event| {
+        if ev
+            .target()
+            .is_some_and(|e| e.dyn_ref::<Element>().is_some_and(|el| el.id() == "feed"))
+        {
+            tail::check_position();
+        }
+    }) as Box<dyn FnMut(Event)>);
+    document().add_event_listener_with_callback_and_bool(
+        "scroll",
+        scroll.as_ref().unchecked_ref(),
+        true,
+    )?;
+    scroll.forget();
     on("click", |ev| {
         let Some(target) = ev.target().and_then(|e| e.dyn_into::<Element>().ok()) else {
             return;

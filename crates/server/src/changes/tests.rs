@@ -194,3 +194,85 @@ fn valid_packed_refs_are_supported_and_damaged_ones_never_report_clean() {
         );
     }
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn identity_tracks_branch_and_tip_not_working_or_index_edits() {
+    fn host_only<T: Send + Sync + Eq>() {}
+    host_only::<Identity>();
+    let (p, _) = setup();
+    let root = p.path();
+    let original = identity(root).unwrap();
+    fs::write(root.join("price.py"), b"edited").unwrap();
+    assert!(identity(root).unwrap() == original);
+    git(root, &["add", "price.py"]);
+    assert!(identity(root).unwrap() == original);
+
+    git(root, &["switch", "-qc", "other-branch"]);
+    let branch = identity(root).unwrap();
+    assert!(branch != original);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=QA",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "advance",
+        ],
+    );
+    let tip = identity(root).unwrap();
+    assert!(branch != tip);
+
+    let config = root.join(".git/config");
+    let mut bytes = fs::read(&config).unwrap();
+    bytes.extend(b"\n# same inode, changed config\n");
+    fs::write(&config, bytes).unwrap();
+    assert!(identity(root).unwrap() != tip);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn identity_rejects_lexical_reuse_of_metadata_or_linked_root() {
+    use std::os::unix::fs::symlink;
+    let (p, _) = setup();
+    let root = p.path();
+    let git = root.join(".git");
+    for component in ["objects", "refs", "config", "HEAD", ""] {
+        let before = identity(root).unwrap();
+        let path = git.join(component);
+        let moved = root.join(format!("saved-{component}"));
+        fs::rename(&path, &moved).unwrap();
+        if moved.is_dir() {
+            // The directory itself changes, but its entire contents do not.
+            fs::create_dir(&path).unwrap();
+            for child in fs::read_dir(&moved).unwrap() {
+                let child = child.unwrap();
+                fs::rename(child.path(), path.join(child.file_name())).unwrap();
+            }
+        } else {
+            fs::copy(&moved, &path).unwrap();
+        }
+        assert!(identity(root).unwrap() != before, "reused {component}");
+    }
+    let moved = root.join("actual-git");
+    fs::rename(&git, &moved).unwrap();
+    symlink(&moved, &git).unwrap();
+    assert!(identity(root).is_none());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn identity_requires_stable_canonical_metadata_even_for_detached_head() {
+    let (p, _) = setup();
+    let root = p.path();
+    let current = identity(root).unwrap();
+    git(root, &["switch", "--detach", "-q", "HEAD"]);
+    let detached = identity(root).unwrap();
+    assert!(current != detached);
+    assert!(identity(root).unwrap() == detached);
+    fs::write(root.join(".git/HEAD.lock"), b"").unwrap();
+    assert!(identity(root).is_none());
+}

@@ -4,7 +4,10 @@ mod claude;
 mod image;
 pub use image::LocalImage;
 mod codex;
-pub use codex::{catalog::LocalCatalog, usage::TokenUsage};
+pub use codex::{
+    catalog::LocalCatalog,
+    usage::{codex_model_label, TokenUsage},
+};
 pub mod peer;
 mod scratch;
 pub use scratch::with_inspection_directory;

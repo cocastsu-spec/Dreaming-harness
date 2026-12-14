@@ -10,6 +10,64 @@ pub(crate) struct Query {
     project_id: String,
     expected_revision: u64,
     expected_status_scope: String,
+    previous_check: Option<String>,
+}
+
+// One non-persistent observation per host; no file contents or path strings.
+// The random id links a second click to the report still on screen. It never
+// grants read access and is useless after any intervening inspection.
+pub(super) struct Previous {
+    id: String,
+    revision: u64,
+    anchor: crate::changes::Identity,
+    // Host-salted path digest and the two displayed status labels, in order.
+    rows: Option<Vec<(String, String, String)>>,
+}
+
+impl Previous {
+    fn rows(chat: &Chat, data: &Value) -> Option<Vec<(String, String, String)>> {
+        if data["omitted"] != 0 {
+            return None;
+        }
+        data["files"]
+            .as_array()?
+            .iter()
+            .map(|row| {
+                let path = row["path"].as_str()?;
+                Some((
+                    dreaming_slp::sha256(
+                        format!("git-row:{}:{path}", chat.prefix_scope).as_bytes(),
+                    ),
+                    row["index"].as_str()?.to_owned(),
+                    row["worktree"].as_str()?.to_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    fn compare(&self, prior: &Self, reply: &mut Value) {
+        let (Some(new), Some(old)) = (&self.rows, &prior.rows) else {
+            reply["comparisonOmitted"] = json!(true);
+            return;
+        };
+        let mut added = Vec::new();
+        let mut changed = Vec::new();
+        let mut gone = old.len();
+        for (i, row) in new.iter().enumerate() {
+            match old.iter().find(|entry| entry.0 == row.0) {
+                Some(entry) => {
+                    gone -= 1;
+                    if entry != row {
+                        changed.push(i);
+                    }
+                }
+                None => added.push(i),
+            }
+        }
+        reply["comparison"] = json!({
+            "newlyListed": added, "statusChanged": changed, "noLongerListed": gone
+        });
+    }
 }
 
 impl Chat {
@@ -80,23 +138,63 @@ fn checked(
         .worktree_writer
         .try_lock()
         .map_err(|_| Error::Conflict)?;
-    let watch = host.native.changes();
+    let chat = &host.native;
+    let watch = chat.changes();
+    let generation = chat.read_generation.load(Ordering::Relaxed);
     verify(host, &input)?;
+    if input.previous_check.as_deref().is_some_and(|id| {
+        id.len() != 64 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Err(Error::Rejected("Invalid status check."));
+    }
+    let prior = chat
+        .previous_status
+        .lock()
+        .map_err(|_| Error::Conflict)?
+        .take();
+    let anchor = crate::changes::identity(&chat.cwd);
     // Do not hold the service, history, approval or credential lock over I/O.
     // Never turn an unavailable inspection into a clean report. An ordinary
     // unsupported checkout must not retire the desktop's active service.
     let changes = inspect(&host.native.cwd, &host.native.scratch)
         .map_err(|_| Error::Rejected("Status unavailable."))?;
-    verify(host, &input)?;
-    if watch.has_changed().unwrap_or(true) {
+    if anchor != crate::changes::identity(&chat.cwd) {
         return Err(Error::Conflict);
     }
-    Ok(json!({
-        "projectId": input.project_id,
-        "revision": input.expected_revision,
-        "workspaceStatusScope": input.expected_status_scope,
-        "changes":changes,
-    }))
+    verify(host, &input)?;
+    let mut reply = json!({
+        "projectId": input.project_id, "revision": input.expected_revision,
+        "workspaceStatusScope": input.expected_status_scope, "changes":changes,
+    });
+    let current = if let Some(anchor) = anchor {
+        let next = Previous {
+            id: crate::key()?,
+            revision: input.expected_revision,
+            anchor,
+            rows: Previous::rows(chat, &changes),
+        };
+        if let Some(prior) = prior.filter(|prev| {
+            input.previous_check.as_ref() == Some(&prev.id)
+                && prev.revision == next.revision
+                && prev.anchor == next.anchor
+        }) {
+            next.compare(&prior, &mut reply);
+        }
+        reply["checkId"] = json!(next.id);
+        Some(next)
+    } else {
+        None
+    };
+    // No history/service lock is taken inside this section: invalidation
+    // takes those in the other order and erases this single slot.
+    let mut slot = chat.previous_status.lock().map_err(|_| Error::Conflict)?;
+    if generation != chat.read_generation.load(Ordering::Relaxed)
+        || watch.has_changed().unwrap_or(true)
+    {
+        return Err(Error::Conflict);
+    }
+    *slot = current;
+    Ok(reply)
 }
 
 pub(crate) async fn read(
@@ -146,6 +244,7 @@ mod tests {
             project_id: chat.project.clone(),
             expected_revision: *host.revisions.borrow(),
             expected_status_scope: chat.status_scope(&chat.state.lock().unwrap()).unwrap(),
+            previous_check: None,
         };
         (tmp, host, query)
     }
@@ -195,6 +294,7 @@ mod tests {
                 project_id: q.project_id.clone(),
                 expected_revision: q.expected_revision,
                 expected_status_scope: q.expected_status_scope.clone(),
+                previous_check: None,
             },
             |path, data| {
                 assert_eq!(path, host.native.cwd);

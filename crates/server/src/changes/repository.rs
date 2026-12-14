@@ -8,7 +8,7 @@ use std::{
 
 const LIMIT: usize = 8 * 1024 * 1024;
 
-fn plain(path: &Path) -> Option<Option<fs::Metadata>> {
+pub(super) fn plain(path: &Path) -> Option<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(m) => {
             #[cfg(windows)]
@@ -29,7 +29,7 @@ fn plain(path: &Path) -> Option<Option<fs::Metadata>> {
     }
 }
 
-fn file(path: &Path, cap: usize) -> Option<Option<Vec<u8>>> {
+pub(super) fn file(path: &Path, cap: usize) -> Option<Option<Vec<u8>>> {
     let Some(m) = plain(path)? else {
         return Some(None);
     };
@@ -45,7 +45,7 @@ fn file(path: &Path, cap: usize) -> Option<Option<Vec<u8>>> {
     (bytes.len() == m.len() as usize).then_some(Some(bytes))
 }
 
-fn dir(path: &Path) -> Option<()> {
+pub(super) fn dir(path: &Path) -> Option<()> {
     (plain(path)??.is_dir() && path.canonicalize().ok()?.as_path() == path).then_some(())
 }
 
@@ -137,7 +137,7 @@ fn packed(root: &Path, target: Option<&str>) -> Option<Option<Vec<u8>>> {
     Some(result)
 }
 
-fn resolve(root: &Path) -> Option<Option<Vec<u8>>> {
+pub(super) fn resolve(root: &Path) -> Option<Option<Vec<u8>>> {
     let head = file(&root.join("HEAD"), 2048)??;
     let Some(name) = head.strip_prefix(b"ref: ") else {
         packed(root, None)?;

@@ -493,7 +493,15 @@ struct Job {
 }
 impl Job {
     fn launch(self, host: &Host, h: &mut History) {
-        launch(host, h, self.turn, self.id, self.system, None, false)
+        launch(
+            host,
+            h,
+            self.turn,
+            self.id,
+            self.system,
+            None,
+            Reports::Relay,
+        )
     }
 }
 

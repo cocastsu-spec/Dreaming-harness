@@ -85,6 +85,66 @@ fn state(kind: &str) -> Option<&'static str> {
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]
+fn comparison(
+    query: &Value,
+    reply: &Value,
+    omitted: u64,
+    labels: &mut [Option<&'static str>],
+) -> Option<Html> {
+    let valid = |id: &Value| {
+        id.as_str().is_some_and(|s| {
+            s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    };
+    let fresh = &reply["checkId"];
+    let previous = &query["previousCheck"];
+    if (!fresh.is_null() && !valid(fresh)) || (!previous.is_null() && !valid(previous)) {
+        return None;
+    }
+    let diff = &reply["comparison"];
+    if diff.is_null() {
+        return Some(html! {
+            @if omitted > 0 || reply["comparisonOmitted"] == true {
+                small { "Cannot compare: some entries were omitted." }
+            } @else if !previous.is_null() {
+                small { "Previous check no longer applies. Showing current status only." }
+            } @else if valid(fresh) {
+                small { "Check again here to compare file statuses." }
+            }
+        });
+    }
+    if omitted != 0
+        || reply["comparisonOmitted"] == true
+        || !valid(fresh)
+        || !valid(previous)
+        || previous == fresh
+    {
+        return None;
+    }
+    let added = diff["newlyListed"].as_array()?;
+    let changed = diff["statusChanged"].as_array()?;
+    let gone = diff["noLongerListed"].as_u64().filter(|n| *n <= 64)?;
+    if added.len() + changed.len() > labels.len() || labels.len() - added.len() + gone as usize > 64
+    {
+        return None;
+    }
+    for (indices, label) in [(added, "New"), (changed, "Status changed")] {
+        for index in indices {
+            let slot = labels.get_mut(usize::try_from(index.as_u64()?).ok()?)?;
+            if slot.replace(label).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(html! {
+        small {
+            "Since last check: " (added.len()) " newly listed · " (changed.len())
+            " status changed · " (gone) " no longer listed. Contents not compared."
+        }
+    })
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Option<Html> {
     if reply["projectId"] != query["projectId"]
         || reply["revision"] != query["expectedRevision"]
@@ -120,6 +180,8 @@ pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Op
         }
         rows.push((path, state(index)?, state(work)?));
     }
+    let mut labels = vec![None; rows.len()];
+    let comparison = comparison(query, reply, omitted, &mut labels)?;
     // Compare path labels only, never content, authorship or completeness.
     let reported = c.thread().and_then(Thread::reported_names);
     Some(html! {
@@ -131,6 +193,7 @@ pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Op
                 @if omitted > 0 { span.warning { " · " (omitted) " omitted" } }
             }
             small { "Whole project, including changes outside this chat." }
+            (comparison)
             @if !rows.is_empty() {
                 @if let Some(paths) = reported {
                     @let matched = paths.iter().filter(|p| names.contains(**p)).count();
@@ -140,8 +203,15 @@ pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Op
                     table {
                         thead { tr { th scope="col" { "File" } th scope="col" { "Staged" } th scope="col" { "Unstaged" } } }
                         tbody {
-                            @for (path,index,work) in rows {
-                                tr { th scope="row" { bdi dir="ltr" { (path) } } td { (index) } td { (work) } }
+                            @for ((path,index,work),label) in rows.into_iter().zip(labels) {
+                                tr {
+                                    th scope="row" {
+                                        bdi dir="ltr" { (path) }
+                                        @if let Some(label) = label { small { (label) } }
+                                    }
+                                    td { (index) }
+                                    td { (work) }
+                                }
                             }
                         }
                     }
@@ -340,5 +410,44 @@ mod tests {
         let mut data = sample(&q);
         data["changes"]["omitted"] = json!(65537);
         invalid(&data);
+    }
+    #[test]
+    fn compare_explicit_observations_without_attributing_edits_or_claiming_clean() {
+        let s = desktop();
+        let mut q = query(&s).unwrap();
+        q["previousCheck"] = json!("a".repeat(64));
+        let mut data = sample(&q);
+        data["checkId"] = json!("b".repeat(64));
+        let render = |d: &Value| receipt(&s.chat, &q, d, "now").map(Html::into_string);
+        let withheld = render(&data).unwrap();
+        assert!(withheld.contains("Cannot compare") && !withheld.contains("Since last"));
+        data["comparison"] = json!({"newlyListed":[1],"statusChanged":[2],"noLongerListed":1});
+        assert!(render(&data).is_none(), "partial comparison");
+        data["changes"]["omitted"] = json!(0);
+        let html = render(&data).unwrap();
+        assert!(html.contains("Since last check: 1 newly listed · 1 status changed · 1 no longer listed. Contents not compared."));
+        assert!(html.contains("open &lt;img&gt;.rs</bdi><small>New</small>"));
+        assert!(html.contains("other.rs</bdi><small>Status changed</small>"));
+        assert!(
+            !html.contains(&"b".repeat(64)),
+            "no opaque labels in visible receipt"
+        );
+        for value in [
+            json!([1]),
+            json!([2, 2]),
+            json!([3]),
+            json!([null]),
+            json!([-1]),
+            json!([4294967296_u64]),
+        ] {
+            data["comparison"]["statusChanged"] = value;
+            assert!(render(&data).is_none());
+        }
+        data["comparison"] = Value::Null;
+        assert!(render(&data)
+            .unwrap()
+            .contains("Previous check no longer applies"));
+        data["checkId"] = json!("unverified");
+        assert!(render(&data).is_none());
     }
 }

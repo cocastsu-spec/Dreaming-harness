@@ -1,8 +1,19 @@
 //! File-level working-tree observation, never provider attribution or a patch.
 //! Only the desktop handler supplies paths. Use a disposable Git directory:
-//! no project config, hooks, refs, optional locks or index writes in the source.
+//! inspect a bounded selection of local settings but never activate the
+//! owner's config, hooks, external filters, lazy fetch or optional index writes.
+//!
+//! Support regular local SHA-1 checkouts with a real .git directory and a
+//! system Git supporting --no-lazy-fetch. Refuse ambiguous or redirecting
+//! metadata, linked worktrees, submodules and unsupported config. The scan
+//! has bounded inputs and a five-second Git deadline; failure is unknown,
+//! not clean. Show at most 64 relative paths; count omitted rows without
+//! exposing their names. No content diff, authorship or atomicity claim.
+//! Compare only explicit reads under the same grant and repository anchor.
 mod git;
+mod identity;
 mod repository;
+pub(crate) use identity::{identity, Identity};
 #[cfg(test)]
 mod tests;
 

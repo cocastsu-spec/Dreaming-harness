@@ -731,5 +731,63 @@ mod changes_admission {
         }
         assert_eq!(before, fs::read(project.join(".git/index")).unwrap());
         assert_eq!(initial, chat(app).await);
+        // Consecutive explicit checks compare status labels only. A missing
+        // or omitted path must not become a positive claim about its contents.
+        assert!(result["checkId"].as_str().is_some_and(|id| id.len() == 64));
+        assert!(result["comparison"].is_null());
+        let inspect = async |q: &serde_json::Value| {
+            let reply = app.handle(WINDOW, request(q)).await;
+            assert_eq!(reply.status(), 200);
+            serde_json::from_slice::<serde_json::Value>(reply.body()).unwrap()
+        };
+        query["previousCheck"] = result["checkId"].clone();
+        fs::remove_file(project.join(".env")).unwrap();
+        let first = inspect(query).await;
+        assert!(
+            first["comparison"].is_null(),
+            "prior snapshot omitted a path"
+        );
+        assert_ne!(first["checkId"], result["checkId"]);
+        query["previousCheck"] = first["checkId"].clone();
+        fs::remove_file(project.join("mẫu.rs")).unwrap();
+        fs::write(project.join("second.rs"), "first text").unwrap();
+        run(&["add", "demo.rs"]);
+        let second = inspect(query).await;
+        assert_eq!(
+            second["comparison"],
+            json!({
+                "newlyListed":[2],"statusChanged":[1],"noLongerListed":1
+            })
+        );
+        assert!(!second.to_string().contains("mẫu.rs"));
+        query["previousCheck"] = second["checkId"].clone();
+        fs::write(project.join("second.rs"), "other text").unwrap();
+        let third = inspect(query).await;
+        assert_eq!(
+            third["comparison"],
+            json!({
+                "newlyListed":[],"statusChanged":[],"noLongerListed":0
+            })
+        );
+        assert!(inspect(query).await["comparison"].is_null(), "replay");
+        let before_switch = inspect(query).await;
+        query["previousCheck"] = before_switch["checkId"].clone();
+        run(&["checkout", "-b", "other"]);
+        let switched = inspect(query).await;
+        assert!(switched["comparison"].is_null(), "branch changed, same tip");
+        query["previousCheck"] = switched["checkId"].clone();
+        fs::write(project.join(".env"), "private").unwrap();
+        assert!(inspect(query).await["comparison"].is_null(), "new omission");
+        fs::remove_file(project.join(".env")).unwrap();
+        query["previousCheck"] = inspect(query).await["checkId"].clone();
+        assert!(app.set_status_access(false));
+        assert!(app.set_status_access(true));
+        query["expectedStatusScope"] = chat(app).await["workspaceStatusScope"].clone();
+        assert!(
+            inspect(query).await["comparison"].is_null(),
+            "grant changed"
+        );
+        query["previousCheck"] = json!("relative/project.rs");
+        assert_eq!(app.handle(WINDOW, request(query)).await.status(), 422);
     }
 }

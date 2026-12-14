@@ -9,16 +9,26 @@ const SAFE: u64 = (1_u64 << 53) - 1;
 // The thread response supplies the model carried on turn/start. Limit the
 // receipt to a plain launch slug: a path, URL or opaque object isn't a name.
 pub(super) fn start_model(value: &Value) -> Option<String> {
-    let name = value.as_str()?;
-    (name.len() <= 128
-        && name.as_bytes().first()?.is_ascii_alphanumeric()
+    value
+        .as_str()
+        .filter(|s| codex_model_label(s))
+        .map(str::to_owned)
+}
+
+/// True for a displayable Codex startup slug, not a claim of availability.
+/// Apply this to restored history as well as current reports.
+pub fn codex_model_label(name: &str) -> bool {
+    name.len() <= 128
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
         && !["default", "unavailable", "unknown"]
             .iter()
-            .any(|s| name.eq_ignore_ascii_case(s)))
-    .then(|| name.to_owned())
+            .any(|s| name.eq_ignore_ascii_case(s))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

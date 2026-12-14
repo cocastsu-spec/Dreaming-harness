@@ -60,8 +60,19 @@ retained. Without a note, compaction status is unknown.
 Codex editing chat, check the reported command counts separately. An early
 failure can remain in the record even after a successful rerun.
 **Show last failure** jumps to the reported exit code and output.
-**Latest diff** opens a reported patch. Press **Esc** inside either
-target to go back. Missing counts are not proof of success.
+**Latest diff** opens a reported patch. Missing counts are not proof of
+success.
+
+- For eight or more recognized files, choose **Find a file in this diff**.
+  Type part of a path, not a line of code. **Enter** opens the first match,
+  **Shift+Enter** the last. Use **↑** and **↓** to move between matching
+  filenames. With a filter active, **Esc** returns from a file to the
+  search box; press it again to clear the filter.
+- In a completed editing chat with a patch, **Focus review** folds the
+  message box without sending the draft. Permissions remain visible.
+  **Show draft** brings back the text and selection.
+- With no filter active, **Esc** inside a jump target takes you back to
+  the prior reading position and restores the message box.
 
 To check the working copy independently on Windows, no provider is needed:
 

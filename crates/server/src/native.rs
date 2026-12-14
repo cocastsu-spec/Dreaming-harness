@@ -6,6 +6,7 @@ pub(crate) mod profile;
 #[cfg(feature = "desktop")]
 pub(crate) mod project_changes;
 mod relay;
+mod start_note;
 use crate::{service::Service, Host};
 use axum::{
     extract::State,
@@ -23,6 +24,7 @@ pub(crate) use relay::observer;
 pub(crate) use relay::routes as supervisor_routes;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use start_note::Reports;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -48,6 +50,8 @@ pub(crate) struct Chat {
     // and grant boundaries also advance this non-credential generation.
     prefix_scope: String,
     read_generation: Arc<AtomicU64>,
+    #[cfg(feature = "desktop")]
+    previous_status: Arc<Mutex<Option<project_changes::Previous>>>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -163,6 +167,8 @@ impl Chat {
             changes: tokio::sync::watch::channel(()).0,
             prefix_scope: crate::key()?,
             read_generation: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "desktop")]
+            previous_status: Arc::default(),
         })
     }
 
@@ -202,6 +208,9 @@ impl Chat {
         let _ = self
             .read_generation
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+        if let Ok(mut previous) = self.previous_status.lock() {
+            *previous = None;
+        }
     }
 
     #[cfg(feature = "desktop")]
@@ -568,6 +577,7 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
         writable,
         no_tools: false,
     };
+    let reports = Reports::direct(&t);
     t.turn_id = turn_id.clone();
     t.usage = None;
     t.start_model = None;
@@ -589,7 +599,7 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
         data.selections.remove(&request.request_id);
         return Err(e);
     }
-    launch(host, data, turn, turn_id, None, route, true);
+    launch(host, data, turn, turn_id, None, route, reports);
     let mut view = chat.snapshot(data);
     view["selectedThreadId"] = json!(data.threads[0].id);
     Ok(view)
@@ -602,14 +612,14 @@ fn launch(
     turn_id: String,
     system: Option<String>,
     route: Option<dreaming_providers::process::CodexRoute>,
-    direct: bool,
+    reports: Reports,
 ) {
     let (tx, rx) = mpsc::channel(4);
     data.active.insert(turn_id.clone(), tx);
     let worker = host.clone();
     tokio::spawn(async move {
         let emit = |event| {
-            if !direct
+            if matches!(reports, Reports::Relay)
                 && matches!(
                     event,
                     NativeEvent::Usage(_)
@@ -619,7 +629,7 @@ fn launch(
             {
                 return Ok(());
             }
-            observe(&worker, &turn_id, event)
+            observe(&worker, &turn_id, event, &reports)
         };
         let runtime = &worker.native.runtime;
         let result = match (system.as_deref(), route.as_ref()) {
@@ -688,7 +698,12 @@ fn control(
     Ok(host.native.snapshot(data))
 }
 
-fn observe(host: &Host, turn_id: &str, event: NativeEvent) -> Result<(), String> {
+fn observe(
+    host: &Host,
+    turn_id: &str,
+    event: NativeEvent,
+    reports: &Reports,
+) -> Result<(), String> {
     let mut data = host
         .native
         .state
@@ -781,6 +796,11 @@ fn observe(host: &Host, turn_id: &str, event: NativeEvent) -> Result<(), String>
             t.status = "running".into();
         }
         NativeEvent::Completed | NativeEvent::Interrupted => {
+            if success && direct_report {
+                if let Some(note) = reports.change(t) {
+                    t.message("context", note);
+                }
+            }
             t.status = if event == NativeEvent::Completed {
                 "completed"
             } else {

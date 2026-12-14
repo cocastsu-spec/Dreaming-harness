@@ -91,6 +91,16 @@ impl PartialEq for Message {
     }
 }
 
+// The final read can contain an answer or tool *and* an inert context
+// receipt. Inspect the changed suffix, not just the last row. Retention
+// deliberately stops at peer rows, so verify equality again after those.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn arrived(old: &[Message], now: &[Message], retained: usize) -> bool {
+    now.iter().enumerate().skip(retained).any(|(i, message)| {
+        matches!(message.role.as_str(), "assistant" | "tool") && old.get(i) != Some(message)
+    })
+}
+
 #[derive(Deserialize, PartialEq)]
 pub struct Approval {
     pub id: String,
@@ -610,6 +620,12 @@ pub fn conversation(s: &Session, w: &Workspace) -> Html {
             }
         }
         div.dock.chat-dock data-new=(new) {
+            @if chat.thread().is_some_and(|t| t.cockpit_pin.is_none()) {
+                button #chat-latest type="button" data-action="chat.latest" hidden
+                    aria-label="New activity · Jump to latest" aria-controls="feed" {
+                    (icon("M12 4v15m-6-6 6 6 6-6")) "New activity"
+                }
+            }
             div #updates role="status" {}
             p #busy role="status" {}
             p #chat-pending role="status" {
@@ -626,6 +642,30 @@ pub fn conversation(s: &Session, w: &Workspace) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trailing_context_does_not_hide_an_answer_or_count_as_one() {
+        let row = |role: &str, text: &str| Message {
+            role: role.into(),
+            text: text.to_owned().into(),
+        };
+        let mut rows = vec![
+            row("peer", "request"),
+            row("user", "prompt"),
+            row("assistant", "answer"),
+        ];
+        rows.push(row("context", "context compacted"));
+        assert!(arrived(&rows[..2], &rows, 2));
+        assert!(!arrived(&rows[..3], &rows, 3));
+        assert!(!arrived(&rows[..3], &rows, 0));
+        let old = rows.clone();
+        rows[2] = row("assistant", "answer extended");
+        assert!(arrived(&old, &rows, 2));
+        rows.push(row("tool", "command completed"));
+        rows.push(row("context", "model changed"));
+        assert!(arrived(&rows[..4], &rows, 4));
+        assert!(!arrived(&rows[..5], &rows, 5));
+    }
+
     #[test]
     fn routed_chat_never_falls_back_to_a_direct_or_removed_model() {
         let mut c = active();

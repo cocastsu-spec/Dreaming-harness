@@ -30,6 +30,48 @@ const THREAD: &str = "native%3Athread";
 const TURN: &str = "opaque%3Arun";
 const UUID: &str = "72b90ed1-3af8-45c6-9b7a-f14a803ee2aa";
 
+// Transport-only fixture. An approval decision is only checked as JSON;
+// the child never invokes a shell, opens a terminal or runs a command.
+fn command_scope() {
+    let mut ordinary = json!({"threadId":THREAD,"turnId":TURN,"itemId":"row","startedAtMs":34,
+        "command":"Hypothetical action","cwd":env::current_dir().unwrap(),"kind":"command",
+        "approvalId":null,"availableDecisions":["accept","acceptForSession","decline","cancel"]});
+    for (i, variant) in [
+        json!({"kind":"writeStdin","approvalId":UUID}),
+        json!({"kind":"humanCommand"}),
+        json!({"kind":null}),
+        json!({"kind":"unsupported"}),
+        json!({"approvalId":UUID}),
+        json!({"additionalPermissions":{"network":{"enabled":true}}}),
+        json!({"networkApprovalContext":{"protocol":"https","host":"example.invalid"}}),
+        json!({"environmentId":"another"}),
+        json!({"itemId":null}),
+        json!({"availableDecisions":["decline","acceptForSession"]}),
+        json!({"availableDecisions":"accept"}),
+        json!({"extraAuthority":"PRIVATE-UNSUPPORTED"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut p = ordinary.clone();
+        p["itemId"] = json!(format!("unsupported-{i}"));
+        p.as_object_mut()
+            .unwrap()
+            .extend(variant.as_object().unwrap().clone());
+        send(json!({"id":i,"method":"item/commandExecution/requestApproval","params":p}));
+        assert_eq!(receive(), json!({"id":i,"result":{"decision":"decline"}}));
+    }
+    // The offered amendment is a different decision, never sent on Accept once.
+    ordinary["proposedExecpolicyAmendment"] = json!(["hypothetical"]);
+    ordinary["availableDecisions"][1] =
+        json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["hypothetical"]}});
+    send(json!({"id":"single","method":"item/commandExecution/requestApproval","params":ordinary}));
+    assert_eq!(
+        receive(),
+        json!({"id":"single","result":{"decision":"accept"}})
+    );
+}
+
 // Synthetic app-server frames only: neither accepting nor declining edits a file.
 fn challenge_consent(case: &str) {
     let scope = json!({"threadId":THREAD,"turnId":TURN});
@@ -201,6 +243,8 @@ fn codex() {
             bad["params"]["item"]["status"] = json!("failed");
             send(bad);
         }
+    } else if prompt == "command-scope" {
+        command_scope();
     } else if let Some(case) = prompt.as_str().filter(|p| p.starts_with("proposal-")) {
         challenge_consent(case);
     } else if matches!(prompt.as_str(), Some("file-accept" | "file-decline")) {
@@ -325,6 +369,7 @@ async fn main() {
     let cases = [
         (Provider::Codex, "allow", None),
         (Provider::Codex, "deny", Some(THREAD)),
+        (Provider::Codex, "command-scope", None),
         (Provider::Codex, "compact-modern", None),
         (Provider::Codex, "compact-both", None),
         (Provider::Codex, "compact-legacy", Some(THREAD)),
@@ -387,7 +432,7 @@ async fn main() {
                         .unwrap();
                         tx.try_send(NativeControl::Decide {
                             id: id.clone(),
-                            allow: matches!(prompt, "allow" | "file-accept")
+                            allow: matches!(prompt, "allow" | "file-accept" | "command-scope")
                                 || prompt.starts_with("proposal-"),
                         })
                         .unwrap();
@@ -423,6 +468,30 @@ async fn main() {
             "{prompt}"
         );
         match (prompt, resume) {
+            ("command-scope", _) => {
+                assert_eq!(start_models, ["fixture"]);
+                let mut pending = None;
+                let mut approvals = 0;
+                let mut denied = 0;
+                for event in &events {
+                    match event {
+                        NativeEvent::Approval { id, description } => {
+                            assert!(description.contains("Hypothetical action"));
+                            assert!(!description.contains("unsupported"));
+                            assert!(pending.replace(id).is_none());
+                            approvals += 1;
+                        }
+                        NativeEvent::ApprovalResolved(id) => assert_eq!(pending.take(), Some(id)),
+                        NativeEvent::Tool(text) => {
+                            assert!(!text.contains("PRIVATE-") && text.starts_with("Policy\n"));
+                            denied += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(pending.is_none());
+                assert_eq!((approvals, denied), (1, 12));
+            }
             _ if prompt.starts_with("compact-") => {
                 assert_eq!(start_models, ["fixture"]);
                 assert!(!events
