@@ -1196,3 +1196,6 @@ fn stopped_review_is_unresolved_not_implicitly_passed_or_rejected() {
     assert!(!history[0].accepted);
     assert!(history[0].receipt_digests.is_empty());
 }
+
+#[path = "mission/revision.rs"]
+mod revision;

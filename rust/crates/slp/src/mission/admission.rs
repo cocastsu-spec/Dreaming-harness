@@ -239,10 +239,17 @@ impl Mission {
             Revise { task } | Resume { task } => {
                 let t = self.current(task)?;
                 let b = t.assignment.as_ref().ok_or(Error::Denied)?;
+                // Revise must carry a fresh broker observation of the previous
+                // exact artifact. Resume releases a wait on the same attempt.
+                let candidate = if matches!(action, Revise { .. }) {
+                    Some(t.revision_subject(&self.lead)?)
+                } else {
+                    None
+                };
                 obs.dispatch(
                     (&b.actor, &b.manifest, &b.worktree, Role::Engineer),
                     &t.pins,
-                    None,
+                    candidate,
                 )
             }
             RequestReview {

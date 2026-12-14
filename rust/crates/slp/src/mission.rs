@@ -203,6 +203,43 @@ impl Task {
     fn transition(&self, status: TaskStatus) -> Result<(), Error> {
         require(self.status == status, Error::Conflict)
     }
+    /// A revision must still refer to this assignment's disputed handback.
+    /// Recheck the immutable review after restart, not just the projected status.
+    fn revision_subject(&self, lead: &str) -> Result<&Artifact, Error> {
+        require(
+            self.review_rounds() < MAX_REVIEW_ROUNDS as usize,
+            Error::ReviewLimit,
+        )?;
+        self.transition(TaskStatus::RevisionRequired)?;
+        let owner = self.assignment.as_ref().ok_or(Error::Stale)?;
+        let handback = self.artifact.as_ref().ok_or(Error::Stale)?;
+        let review = self.reviews.last().ok_or(Error::Stale)?;
+        require(
+            [
+                &self.assignment_id,
+                &self.attempt_id,
+                &owner.actor,
+                &owner.worktree,
+                &review.reviewer.actor,
+                &review.reviewer.worktree,
+            ]
+            .into_iter()
+            .all(|id| text(id))
+                && owner.actor != lead
+                && owner.manifest.valid()
+                && review.reviewer.manifest.valid()
+                && handback.valid()
+                && review.artifact == *handback
+                && review.attempt_id == self.attempt_id
+                && review.reviewer.actor != lead
+                && review.reviewer.actor != owner.actor
+                && review.reviewer.worktree != owner.worktree
+                && review.interrupted.is_none()
+                && matches!(&review.decision, Some(Verdict::RequestChanges { finding }) if text(finding)),
+            Error::Stale,
+        )?;
+        Ok(handback)
+    }
     fn matches(&self, artifact: &Artifact) -> Result<(), Error> {
         require(self.artifact.as_ref() == Some(artifact), Error::Stale)
     }
@@ -668,12 +705,8 @@ impl Mission {
             Revise { task } => {
                 self.require_lead(actor)?;
                 self.slot()?;
-                let t = self.current(&task)?;
-                require(
-                    t.review_rounds() < MAX_REVIEW_ROUNDS as usize,
-                    Error::ReviewLimit,
-                )?;
-                t.transition(T::RevisionRequired)?;
+                self.current(&task)?.revision_subject(&self.lead)?;
+                require(!self.pending.contains_key(&task), Error::Outstanding)?;
                 let attempt_id = self.key("attempt");
                 let t = self.tasks.get_mut(&task).ok_or(Error::Invalid)?;
                 t.attempt_id = attempt_id;
