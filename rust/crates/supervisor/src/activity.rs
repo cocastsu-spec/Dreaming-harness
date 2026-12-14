@@ -1,7 +1,7 @@
 use super::{valid, ChatKey, Error, Registry, Target};
 use serde::{Deserialize, Serialize};
 
-/// Provider-confirmed facts only. Dereference sourceId via the original scoped
+/// Runtime-confirmed facts only. Dereference sourceId via the original scoped
 /// transcript; don't copy tool output, hidden reasoning or secrets here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -12,6 +12,8 @@ pub enum Activity {
     FileRead,
     FileWrite,
     Task,
+    /// Local SLP lifecycle snapshot. Not a provider transcript or a tool event.
+    MissionStatus,
     Worktree,
     Active,
     Progress,
