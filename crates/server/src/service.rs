@@ -46,13 +46,13 @@ pub(crate) struct ProfileQuery {
 
 pub struct Service {
     revisions: tokio::sync::watch::Sender<u64>,
-    store: Store,
+    pub(crate) store: Store,
     clients: dreaming_providers::NativeClients,
     probe: Option<DiagnosticBinding>,
     router: Option<dreaming_cockpit::RouterReader>,
-    id: String,
-    path: String,
-    data: std::path::PathBuf,
+    pub(crate) id: String,
+    pub(crate) path: String,
+    pub(crate) data: std::path::PathBuf,
 }
 
 fn decision(err: dreaming_slp::Error) -> Error {
@@ -192,6 +192,7 @@ impl Service {
                     })
                     .collect::<Result<_, Error>>()?;
                 Ok(MissionRow {
+                    execution: None,
                     supervisor: Some(supervisor(Some(mission))?),
                     id: mission.id().to_owned(),
                     objective: mission.objective().to_owned(),

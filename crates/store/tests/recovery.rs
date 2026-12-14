@@ -178,3 +178,48 @@ fn local_planning_markers_never_reach_handoff_or_obscure_a_real_claim() {
     }
     assert_eq!(db.outstanding(STREAM).unwrap(), ["real"]);
 }
+
+#[test]
+fn chat_upgrades_v1_in_place_and_preserves_workspace_and_distinct_native_ids() {
+    let p = tempdir().unwrap();
+    let open = || Store::open(p.path(), "p", "owner").unwrap();
+    let mut db = open();
+    begin(&mut db);
+    drop(db);
+    let file = p.path().join("dreaming.sqlite3");
+    let connection = || rusqlite::Connection::open(&file).unwrap();
+    connection().execute_batch("DROP TABLE chat").unwrap();
+    assert!(Store::open(p.path(), "foreign", "owner").is_err());
+    assert!(connection().prepare("SELECT * FROM chat").is_err());
+    let mut db = open();
+    assert!(db.chat_read::<Value>().unwrap().is_null());
+    db.chat_write(&json!({"thread":"run%3A1","state":"sending"}))
+        .unwrap();
+    let state = json!({"threads":["run%3A1","run:1"],"state":"interrupted"});
+    db.chat_write(&state).unwrap();
+    drop(db);
+    let db = open();
+    assert_eq!(db.chat_read::<Value>().unwrap(), state);
+    assert_eq!(db.read::<Value>().unwrap().revision, 1);
+    assert_eq!(db.read::<Value>().unwrap().state["mission"], STREAM);
+    drop(db);
+    connection()
+        .execute_batch("UPDATE chat SET state=x'00'")
+        .unwrap();
+    assert!(open().chat_read::<Value>().is_err());
+}
+
+#[test]
+fn private_skill_files_survive_restart_and_unrelated_files_are_refused() {
+    let p = tempdir().unwrap();
+    let open = || Store::open(p.path(), "p", "owner");
+    drop(open().unwrap());
+    let skills = p.path().join("skills");
+    std::fs::create_dir(&skills).unwrap();
+    let file = skills.join(format!("{}.md", "a".repeat(64)));
+    std::fs::write(&file, "plain text").unwrap();
+    drop(open().unwrap());
+    std::fs::write(skills.join("unrelated.txt"), "untouched").unwrap();
+    assert!(matches!(open(), Err(Error::Invalid)));
+    assert_eq!(std::fs::read(&file).unwrap(), b"plain text");
+}

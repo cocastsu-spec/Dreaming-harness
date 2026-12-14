@@ -109,6 +109,33 @@ impl Store {
             let entry = item?;
             let kind = entry.file_type()?;
             let name = entry.file_name();
+            if name == "skills" && kind.is_dir() {
+                // Only host-provisioned digest files. Reject reparse points,
+                // unrelated folders and links before opening this data root.
+                if entry.path().canonicalize()? != path.canonicalize()?.join("skills") {
+                    return Err(Error::Invalid);
+                }
+                for item in fs::read_dir(entry.path())? {
+                    let skill = item?;
+                    let filename = skill.file_name();
+                    let digest = filename.to_str().and_then(|name| name.strip_suffix(".md"));
+                    if !skill.file_type()?.is_file()
+                        || !digest.is_some_and(|s| {
+                            s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                    {
+                        return Err(Error::Invalid);
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if skill.metadata()?.nlink() != 1 {
+                            return Err(Error::Invalid);
+                        }
+                    }
+                }
+                continue;
+            }
             if !kind.is_file()
                 || !matches!(
                     name.to_str(),
@@ -176,6 +203,14 @@ impl Store {
             }
             _ => return Err(Error::Invalid),
         }
+        // Additive migration for existing v1 projects, after the owner and
+        // project match. Chat has a separate cursor from workspace commands.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS chat (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                state BLOB NOT NULL
+            ) STRICT;",
+        )?;
         tx.execute(
             "UPDATE effects SET state='uncertain' WHERE state='claimed'",
             [],
@@ -186,6 +221,33 @@ impl Store {
 
     pub fn read<T: DeserializeOwned + Default>(&self) -> Result<Snapshot<T>> {
         snapshot(&self.db)
+    }
+
+    /// Private, owner-scoped native sessions. An invalid stored document
+    /// must never silently reset conversation or pending-delivery history.
+    pub fn chat_read<T: DeserializeOwned + Default>(&self) -> Result<T> {
+        let state: Option<Vec<u8>> = self
+            .db
+            .query_row("SELECT state FROM chat WHERE singleton=1", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        match state {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            None => Ok(T::default()),
+        }
+    }
+
+    pub fn chat_write<T: Serialize>(&mut self, state: &T) -> Result<()> {
+        if self.db.execute(
+            "INSERT INTO chat(singleton,state) VALUES(1,?1)
+             ON CONFLICT(singleton) DO UPDATE SET state=excluded.state",
+            [serde_json::to_vec(state)?],
+        )? != 1
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
     }
 
     /// Read-only hint to skip expensive preflight work on replays and stale requests.

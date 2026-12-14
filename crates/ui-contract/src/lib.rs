@@ -77,8 +77,18 @@ pub struct RunProfileView {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct ExecutionRow {
+    pub phase: String,
+    pub error: Option<String>,
+    pub receipt: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct MissionRow {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionRow>,
     pub objective: String,
     pub lead: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +201,8 @@ mod tests {
         let mut m = to_value(MissionRow::default()).unwrap();
         let mut p = to_value(ProfileRow::default()).unwrap();
         assert!(m.get("leadProfile").is_none() && p.get("eligibility").is_none());
+        assert!(m.get("execution").is_none());
+        m["execution"] = json!({"phase":"recovery","error":"Unconfirmed handoff","receipt":null});
         assert!(from_value::<MissionRow>(m.clone())
             .unwrap()
             .lead_profile
