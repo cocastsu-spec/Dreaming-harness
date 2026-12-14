@@ -116,6 +116,15 @@ fn child() {
     assert_eq!(turn["model"], MODEL);
     assert_eq!(turn["effort"], "high");
     send(json!({"id":"turn","result":{"turn":{"id":"controlled-turn"}}}));
+    // Hold the controlled child across a real catalog replacement.
+    fs::write("turn-started", b"ok").unwrap();
+    for _ in 0..600 {
+        if Path::new("finish-turn").is_file() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(Path::new("finish-turn").is_file());
     send(
         json!({"method":"turn/completed","params":{"threadId":"test-session","turn":{"id":"controlled-turn","status":"completed"}}}),
     );
@@ -237,10 +246,28 @@ async fn main() {
     let pin = view["threads"][0]["cockpitPin"].clone();
     assert_eq!(pin["requested"], MODEL);
     assert_eq!(pin["effective"], MODEL);
+    let project_dir = path.join("project");
+    for _ in 0..200 {
+        if project_dir.join("turn-started").is_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(project_dir.join("turn-started").is_file());
     tokio::time::sleep(Duration::from_secs(5)).await;
     let next = refresh().await.0;
     assert_eq!(next["catalog"]["data"][0]["id"], "replacement");
-    let row = c.call("chat", None, 200).await.0["threads"][0].clone();
+    let mut row = c.call("chat", None, 200).await.0["threads"][0].clone();
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["cockpitPin"], pin);
+    fs::write(project_dir.join("finish-turn"), b"ok").unwrap();
+    for _ in 0..200 {
+        row = c.call("chat", None, 200).await.0["threads"][0].clone();
+        if row["status"] != "running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert_eq!(row["status"], "completed");
     assert_eq!(row["cockpitPin"], pin);
     c.call("chat/send",Some(json!({"requestId":"next","projectId":project,"provider":"codex","prompt":"blocked","threadId":id})),422).await;

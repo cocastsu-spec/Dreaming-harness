@@ -76,7 +76,9 @@ pub struct RouterView {
     #[serde(flatten)]
     snapshot: Option<RouterSnapshot>,
     pin: Option<Pin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     execution: Option<Execution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     launch_error: Option<Error>,
 }
 

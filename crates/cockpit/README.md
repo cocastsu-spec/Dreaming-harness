@@ -1,6 +1,6 @@
 # Cockpit Tools integration (D15 / D16)
 
-Both Rust launchers use the same authenticated workspace and chat routes.
+The browser and Tauri desktop use the same authenticated Rust host.
 The default is `unconfigured`. There is no discovery, account import or
 reading of Cockpit data files. The browser cannot install a grant.
 
