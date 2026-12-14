@@ -1,6 +1,7 @@
 //! The editor resolves owner-only choices on demand. Never wait for Git
 //! under the service lock, and recheck the router grant at response time.
 use super::*;
+use crate::native::profile;
 use crate::{response, Host};
 use axum::{
     extract::State,
@@ -16,8 +17,18 @@ use dreaming_slp::checkout::LinkedOptions;
 pub(crate) struct List {
     #[serde(default)]
     discover_local_codex: bool,
+    // Absent is ordinary editor discovery. Explicit null must not silently
+    // fall through to an unrelated Git or CLI operation.
+    #[serde(default, deserialize_with = "desktop_selector")]
+    check_desktop_profile: Option<profile::Selection>,
     project_id: String,
     expected_revision: u64,
+}
+
+fn desktop_selector<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<profile::Selection>, D::Error> {
+    profile::Selection::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -31,8 +42,14 @@ pub(crate) struct Create {
 pub(crate) async fn list(
     State(host): State<Host>,
     headers: HeaderMap,
-    Json(input): Json<List>,
+    Json(mut input): Json<List>,
 ) -> Response {
+    if let Some(selection) = input.check_desktop_profile.take() {
+        if input.discover_local_codex {
+            return crate::problem(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        return desktop(host, headers, input, selection).await;
+    }
     if !input.discover_local_codex {
         return options(host, input, None).await;
     }
@@ -74,11 +91,42 @@ pub(crate) async fn list(
     response(result)
 }
 
+// A check never configures or starts a provider. Resolve saved skills
+// outside the service lock; revision and pairing still gate the reply.
+async fn desktop(
+    host: Host,
+    headers: HeaderMap,
+    input: List,
+    selection: profile::Selection,
+) -> Response {
+    let Ok(permit) = host.option_readers.clone().try_acquire_owned() else {
+        return crate::problem(StatusCode::TOO_MANY_REQUESTS);
+    };
+    let pairing = host.pairing.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (profiles, data, runtime) = {
+            let service = host.service.lock().map_err(|_| Error::Invalid)?;
+            service.match_options(&input)?;
+            (service.chat_profiles()?, service.data.clone(), service.native_runtime())
+        };
+        let report = profile::diagnose(&profiles, &data, &selection, runtime.available(Provider::Codex))?;
+        let service = host.service.lock().map_err(|_| Error::Invalid)?;
+        service.match_options(&input)?;
+        Ok(json!({"projectId":input.project_id,"revision":input.expected_revision,"desktopProfile":report}))
+    }).await;
+    if !pairing.lock().is_ok_and(|p| p.authorized(&headers)) {
+        return crate::problem(StatusCode::UNAUTHORIZED);
+    }
+    response(result)
+}
+
 pub(crate) async fn create(State(host): State<Host>, Json(input): Json<Create>) -> Response {
     options(
         host,
         List {
             discover_local_codex: false,
+            check_desktop_profile: None,
             project_id: input.project_id,
             expected_revision: input.expected_revision,
         },

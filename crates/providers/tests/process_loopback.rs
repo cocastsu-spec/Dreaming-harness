@@ -87,8 +87,12 @@ fn codex() {
         return;
     }
     if !isolated {
+        let mut item = json!({"id":"tool","type":"commandExecution","command":"test",
+            "status":"inProgress","environment":{"key":"PRIVATE-ENV"},"processId":"PRIVATE-PID",
+            "commandActions":[{"type":"unknown","command":"PRIVATE-ACTION"}],
+            "cwd":env::current_dir().unwrap(),"futureField":"PRIVATE-OTHER"});
         send(
-            json!({"method":"item/started","params":{"threadId":THREAD,"turnId":TURN,"item":{"id":"tool","type":"commandExecution","command":"test"}}}),
+            json!({"method":"item/started","params":{"threadId":THREAD,"turnId":TURN,"item":item}}),
         );
         let request = if prompt == "allow" {
             json!(27)
@@ -102,6 +106,19 @@ fn codex() {
         assert_eq!(
             receive(),
             json!({"id":request,"result":{"decision":if prompt=="allow" {"accept"}else{"decline"}}})
+        );
+        item["status"] = json!(if prompt == "allow" {
+            "completed"
+        } else {
+            "declined"
+        });
+        if prompt == "allow" {
+            item["exitCode"] = json!(0);
+            item["durationMs"] = json!(28);
+            item["aggregatedOutput"] = json!("fixture output");
+        }
+        send(
+            json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":TURN,"item":item}}),
         );
     }
     for (id, delta) in [("unrelated", "wrong"), (TURN, "OK "), (TURN, "字")] {
@@ -243,6 +260,35 @@ async fn main() {
             })
             .collect::<String>();
         assert_eq!(text, "OK 字");
+        if matches!(prompt, "allow" | "deny") {
+            let mut items = Vec::new();
+            for event in &events {
+                if let NativeEvent::Tool(raw) = event {
+                    assert!(
+                        !raw.contains("PRIVATE-"),
+                        "native metadata exposed as activity"
+                    );
+                    let (method, json) = raw.split_once(' ').unwrap();
+                    let v: Value = serde_json::from_str(json).unwrap();
+                    assert_eq!(v["type"], "commandExecution");
+                    assert_eq!(v["command"], "test");
+                    assert_eq!(v["cwd"], ".");
+                    assert!(v.get("id").is_none());
+                    items.push((method, v));
+                }
+            }
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].0, "item/started");
+            assert_eq!(items[1].0, "item/completed");
+            if prompt == "allow" {
+                assert_eq!(items[1].1["aggregatedOutput"], "fixture output");
+                assert_eq!(items[1].1["exitCode"], 0);
+                assert_eq!(items[1].1["durationMs"], 28);
+            } else {
+                assert_eq!(items[1].1["status"], "declined");
+                assert!(items[1].1.get("exitCode").is_none());
+            }
+        }
         if provider == Provider::Codex {
             assert_eq!(
                 &events[..3],

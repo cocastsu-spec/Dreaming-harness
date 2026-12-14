@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, path::Path};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Selection {
+pub(crate) struct Selection {
     id: String,
     version: u64,
 }
@@ -60,25 +60,67 @@ fn workspace_grants() -> BTreeSet<Grant> {
 }
 
 pub(crate) fn eligible(p: &Profile) -> bool {
-    p.role == Role::Engineer
-        && p.runtime == "codex"
-        && p.provider_instance == "codex"
-        && p.environment == "project"
-        && p.worktree == "project"
-        && p.mode == Mode::Ask
-        && !p.supervisor_default
-        && p.skills.len() <= 16
-        && p.grants == workspace_grants()
-        && !p.model.is_empty()
-        && p.model.len() <= 256
-        && !p.model.starts_with('-')
-        && !p.model.chars().any(char::is_control)
-        && p.model.trim() == p.model
-        && !p.model.eq_ignore_ascii_case("default")
-        && !p.model.eq_ignore_ascii_case("unavailable")
-        && p.reasoning
-            .as_deref()
-            .is_none_or(|v| matches!(v, "none" | "minimal" | "low" | "medium" | "high" | "xhigh"))
+    check_settings(p).is_ok()
+}
+
+// One policy for the list, the owner's explicit check, and every real send.
+// A mismatch explains the first blocker without expanding any permission.
+fn check_settings(p: &Profile) -> Result<(), Error> {
+    let reason = if p.role != Role::Engineer {
+        "Desktop coding uses an Engineer. Keep this profile for its original role."
+    } else if p.runtime != "codex" || p.provider_instance != "codex" {
+        "Desktop coding needs local Codex with provider instance codex, not a Cockpit route."
+    } else if p.environment != "project" || p.worktree != "project" {
+        "The environment and worktree must both be the open project."
+    } else if p.mode != Mode::Ask {
+        "Use Ask mode for the desktop project grant. It does not ask per command."
+    } else if p.supervisor_default {
+        "Automatic Supervisor attachment is not available in desktop chat."
+    } else if p.skills.len() > 16 {
+        "Desktop coding accepts up to 16 pinned skills."
+    } else if p.grants != workspace_grants() {
+        "Permissions differ from the workspace Engineer preset. Keep narrower permissions on a separate profile."
+    } else if p.model.is_empty()
+        || p.model.len() > 256
+        || p.model.starts_with('-')
+        || p.model.chars().any(char::is_control)
+        || p.model.trim() != p.model
+        || p.model.eq_ignore_ascii_case("default")
+        || p.model.eq_ignore_ascii_case("unavailable")
+    {
+        "Choose an explicit local Codex model in Edit profile."
+    } else if p
+        .reasoning
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "none" | "minimal" | "low" | "medium" | "high" | "xhigh"))
+    {
+        "Choose an available Codex reasoning level or leave it unset."
+    } else {
+        return Ok(());
+    };
+    Err(Error::Rejected(reason))
+}
+
+/// Read through the same pin and skill resolution as a new conversation.
+/// Never serialize the resulting context, manifest, digests or authorities.
+/// Only static, owner-facing rejection messages can leave this boundary.
+pub(crate) fn diagnose(
+    profiles: &ProfileService,
+    data: &Path,
+    selection: &Selection,
+    cli_configured: bool,
+) -> Result<serde_json::Value, Error> {
+    let (id, version) = (&selection.id, selection.version);
+    match prepare(profiles, data, "desktop-check", Some(selection), None) {
+        Ok(prepared) => Ok(serde_json::json!({
+            "id":id,"version":version,"status":"matched","cliConfigured":cli_configured,
+            "loadedSkills":prepared.pin.loaded_skills,"omittedOptional":prepared.pin.omitted_optional
+        })),
+        Err(Error::Rejected(reason)) => Ok(serde_json::json!({
+            "id":id,"version":version,"status":"blocked","reason":reason
+        })),
+        Err(error) => Err(error),
+    }
 }
 
 struct Prepared {
@@ -126,9 +168,7 @@ fn prepare(
         }
         _ => return Err(Error::Invalid),
     };
-    if !eligible(p) {
-        return Err(UNSUPPORTED);
-    }
+    check_settings(p)?;
     let grants = workspace_grants();
     let host = LaunchContext {
         environment: "project".into(),

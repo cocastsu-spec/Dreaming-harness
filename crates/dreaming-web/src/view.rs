@@ -353,6 +353,16 @@ fn profiles(s: &Session, w: &Workspace) -> Html {
                     @if s.allowed("profile.preflight") {
                         (preflight::receipt(p,w.revision))
                     }
+                    @if s.allowed("profile.detail") {
+                        div.desktop-check {
+                            button type="button" data-id=(p.id) data-action="profile.check-desktop"
+                                aria-describedby=(title)
+                                title="Check this saved version against desktop chat settings and installed skills. No CLI or chat starts." {
+                                "Check desktop chat"
+                            }
+                            small role="status" {}
+                        }
+                    }
                     div.profile-actions {
                         @for (name,caption) in [("profile.edit","Edit"),("profile.duplicate","Duplicate"),("profile.archive","Archive")] {
                             @if s.allowed(name) && (name!="profile.edit" || s.allowed("profile.detail")) {

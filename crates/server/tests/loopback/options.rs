@@ -231,3 +231,120 @@ async fn local_catalog_is_opt_in_authenticated_revision_scoped_and_never_a_cockp
     assert!(result.2.get("router").is_none() && result.2.get("worktrees").is_none());
     assert_eq!(request(&app, WS, None, &cookie, HOST, "").await.2, w);
 }
+
+#[tokio::test]
+async fn desktop_check_never_grants_launch_or_leaks_pinned_material() {
+    let (d, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let id = request(&app, WS, None, &cookie, HOST, "").await.2["projectId"].clone();
+    let body = "private test content";
+    let digest = dreaming_slp::sha256(body.as_bytes());
+    let create = json!({"action":"profile.create","requestId":"builder",
+        "projectId":id,"expectedRevision":0,"payload":{"id":"build","name":"Builder","profileVersion":0,
+        "profile":{"role":"engineer","runtime":"codex","provider_instance":"codex","model":"fixture",
+        "reasoning":null,"system_prompt":"Not for diagnostics","mode":"ask","environment":"project","worktree":"project",
+        "supervisor_default":false,"skills":[{"id":"secret-name","version":"1","required":true,"digest":digest},
+        {"id":"optional","version":"1","required":false,"digest":dreaming_slp::sha256(b"optional")}],
+        "grants":[{"capability":"read","resource":"host-readable"},{"capability":"write","resource":"project"},
+        {"capability":"shell","resource":"sandbox"}]}}});
+    let created = post(&app, &cookie, create).await;
+    assert_eq!(created.0, 200);
+    let q = json!({"projectId":id,"expectedRevision":1,"checkDesktopProfile":{"id":"build","version":1}});
+    let check = |body| request(&app, OPTIONS, Some(body), &cookie, HOST, ORIGIN);
+    assert_eq!(
+        request(&app, OPTIONS, Some(q.clone()), "", HOST, ORIGIN)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        request(&app, OPTIONS, Some(q.clone()), &cookie, HOST, "")
+            .await
+            .0,
+        403
+    );
+    for (key, value, expected) in [
+        ("projectId", json!("different"), 409),
+        ("expectedRevision", json!(0), 409),
+        ("discoverLocalCodex", json!(true), 422),
+        ("checkDesktopProfile", json!(null), 422),
+        (
+            "checkDesktopProfile",
+            json!({"id":"build","version":2}),
+            409,
+        ),
+        (
+            "checkDesktopProfile",
+            json!({"id":"build","version":1,"grants":[]}),
+            422,
+        ),
+    ] {
+        let mut altered = q.clone();
+        altered[key] = value;
+        assert_eq!(check(altered).await.0, expected, "{key}");
+    }
+    let mut planning = q.clone();
+    planning["checkDesktopProfile"]["id"] = json!("local-planning");
+    let lead = check(planning).await;
+    assert_eq!(lead.2["desktopProfile"]["status"], "blocked");
+    assert!(lead.2["desktopProfile"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Engineer"));
+    let before = check(q.clone()).await;
+    assert_eq!(before.0, 200);
+    assert_eq!(before.2["desktopProfile"]["status"], "blocked");
+    assert!(before.2["desktopProfile"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("skill unavailable"));
+    let folder = d.path().join("data/skills");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join(format!("{}.md", &digest[7..]));
+    fs::write(&file, body).unwrap();
+    let answer = check(q.clone()).await;
+    assert_eq!(answer.0, 200);
+    assert_eq!(
+        answer.2,
+        json!({"projectId":id,"revision":1,"desktopProfile":{
+            "id":"build","version":1,"status":"matched","cliConfigured":false,
+            "loadedSkills":1,"omittedOptional":1
+        }})
+    );
+    fs::write(&file, "different").unwrap();
+    let changed = check(q.clone()).await;
+    assert_eq!(changed.2["desktopProfile"]["status"], "blocked");
+    assert!(changed.2["desktopProfile"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("SHA-256"));
+    for reply in [before.2, answer.2, changed.2] {
+        for secret in [
+            body,
+            &digest,
+            "secret-name",
+            "Not for diagnostics",
+            "grants",
+            "router",
+            "worktrees",
+            "localCodex",
+        ] {
+            assert!(!reply.to_string().contains(secret), "{secret}");
+        }
+    }
+    let current = request(&app, WS, None, &cookie, HOST, "").await.2;
+    assert_eq!(current["revision"], 1);
+    assert_eq!(current["missions"], json!([]));
+    let chat = request(&app, "/api/v1/chat", None, &cookie, HOST, "")
+        .await
+        .2;
+    assert_eq!(chat["threads"], json!([]));
+    assert_eq!(chat["workspaceWriteAvailable"], false);
+    let archive = json!({"action":"profile.archive","requestId":"archive-builder",
+       "projectId":id,"expectedRevision":1,"payload":{"id":"build","profileVersion":1}});
+    assert_eq!(post(&app, &cookie, archive).await.0, 200);
+    assert_eq!(check(q.clone()).await.0, 409);
+    let mut fresh = q;
+    fresh["expectedRevision"] = json!(2);
+    assert_eq!(check(fresh).await.0, 409);
+}

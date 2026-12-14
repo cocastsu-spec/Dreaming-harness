@@ -73,7 +73,9 @@ impl Scratch {
                 return Err(ISOLATION.into());
             }
         }
-        let mut dir = std::fs::DirBuilder::new();
+        let dir = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let mut dir = dir;
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

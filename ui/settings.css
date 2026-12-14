@@ -119,6 +119,23 @@ button.create-profile,
 .profile-actions:empty {
   display: none;
 }
+.desktop-check button {
+  color: var(--muted);
+  background: transparent;
+  padding: 4px 0;
+  font-size: 12px;
+  min-block-size: 28px;
+}
+.desktop-check button:hover {
+  color: inherit;
+  text-decoration: underline;
+}
+.desktop-check [role=status]:not(:empty) {
+  display: block;
+  margin: 2px 0 6px;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
 .profile-actions [data-action="profile.archive"],
 #profile-editor [data-action="remove-entry"] {
   color: var(--danger);

@@ -234,7 +234,7 @@ impl Commands {
 // The CLI supplies a directory, not a label. Do not expose host paths,
 // follow aliases, or invent project-relative breadcrumbs for ambiguous input.
 // This is display only; it never participates in authorization.
-fn directory<'a>(project: &Path, cwd: &'a Value) -> Option<&'a str> {
+pub(super) fn directory<'a>(project: &Path, cwd: &'a Value) -> Option<&'a str> {
     let raw = cwd.as_str().filter(|s| valid(s))?;
     let path = Path::new(raw);
     let tail = path.strip_prefix(project).ok();

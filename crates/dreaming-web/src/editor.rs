@@ -18,6 +18,77 @@ fn choice(id: &str, values: &[&str], current: &str) -> Html {
     }}
 }
 
+/// An owner-requested diagnostic is a hint about one saved version, never
+/// proof of a live model, an edit grant, or an instruction to start chat.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn desktop_check(query: &Value, data: &Value, desktop: bool) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(
+        tag = "status",
+        rename_all = "snake_case",
+        rename_all_fields = "camelCase",
+        deny_unknown_fields
+    )]
+    enum Status {
+        Blocked {
+            id: String,
+            version: u64,
+            reason: String,
+        },
+        Matched {
+            id: String,
+            version: u64,
+            cli_configured: bool,
+            loaded_skills: u64,
+            omitted_optional: u64,
+        },
+    }
+    if query["projectId"].as_str()? != data["projectId"].as_str()?
+        || query["expectedRevision"].as_u64()? != data["revision"].as_u64()?
+    {
+        return None;
+    }
+    let matches = |id: &str, version| {
+        !id.is_empty() && version > 0 && query["id"] == id && query["profileVersion"] == version
+    };
+    match serde_json::from_value(data["desktopProfile"].clone()).ok()? {
+        Status::Blocked {
+            id,
+            version,
+            reason,
+        } if matches(&id, version)
+            && !reason.trim().is_empty()
+            && reason.len() <= 256
+            && !reason.chars().any(char::is_control) =>
+        {
+            Some(format!(
+                "Not available for desktop chat · v{version}. {reason}"
+            ))
+        }
+        Status::Matched {
+            id,
+            version,
+            cli_configured,
+            loaded_skills,
+            omitted_optional,
+        } if matches(&id, version) && loaded_skills.checked_add(omitted_optional)? <= 16 => {
+            let mut text = format!("Profile v{version} matches. Skills checked: {loaded_skills}.");
+            if omitted_optional != 0 {
+                text.push_str(&format!(" Optional skills skipped: {omitted_optional}."));
+            }
+            text.push_str(if !cli_configured {
+                " Local Codex is not configured on this host."
+            } else if desktop {
+                " Project access, sign-in and model availability were not checked."
+            } else {
+                " Use the desktop app to edit. Access and sign-in were not checked."
+            });
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
@@ -187,6 +258,39 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_status_must_match_project_revision_and_saved_profile() {
+        let query = json!({"projectId":"p","expectedRevision":3,"id":"builder","profileVersion":4});
+        let mut reply = json!({"projectId":"p","revision":3,"desktopProfile":{"id":"builder","version":4,"status":"matched","cliConfigured":true,"loadedSkills":1,"omittedOptional":2}});
+        assert!(desktop_check(&query, &reply, false)
+            .unwrap()
+            .contains("desktop app"));
+        assert!(desktop_check(&query, &reply, true)
+            .unwrap()
+            .contains("Optional skills skipped: 2"));
+        for (k, v) in [
+            ("id", json!("wrong")),
+            ("version", json!(5)),
+            ("status", json!("ready")),
+            ("loadedSkills", json!(16)),
+            ("extraGrant", json!(true)),
+        ] {
+            let mut other = reply.clone();
+            other["desktopProfile"][k] = v;
+            assert!(desktop_check(&query, &other, true).is_none());
+        }
+        reply["desktopProfile"] =
+            json!({"id":"builder","version":4,"status":"blocked","reason":"Permission mismatch"});
+        assert!(desktop_check(&query, &reply, true)
+            .unwrap()
+            .contains("Permission mismatch"));
+        reply["revision"] = json!(2);
+        assert!(desktop_check(&query, &reply, true).is_none());
+        reply["revision"] = json!(3);
+        reply["projectId"] = json!("another");
+        assert!(desktop_check(&query, &reply, true).is_none());
+    }
+
     #[test]
     fn owner_profile_reads_pin_workspace_and_profile_versions() {
         let mut s = Session::default();

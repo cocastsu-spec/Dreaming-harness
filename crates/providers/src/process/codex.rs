@@ -1,3 +1,4 @@
+mod activity;
 pub(super) mod catalog;
 mod diagnostic;
 mod workspace;
@@ -499,6 +500,10 @@ pub(super) async fn run(
                         }
                         if t.writable {
                             emit(NativeEvent::Tool(commands.item(&t.cwd, method, item)?))?;
+                            continue;
+                        }
+                        if kind == "commandExecution" {
+                            emit(NativeEvent::Tool(activity::command(&t.cwd, method, item)))?;
                             continue;
                         }
                         if kind == "fileChange" && method == "item/started" {

@@ -4,6 +4,7 @@ mod editor_dom;
 mod events;
 mod palette;
 mod picker;
+mod profile_check;
 mod recovery;
 mod relay_dom;
 mod switch;
@@ -259,6 +260,7 @@ fn update_start_info() {
     SESSION.with_borrow(|s| {
         if s.start_stale {
             picker::invalidate();
+            profile_check::invalidate();
         }
         // A revision hint may be a revocation. Remove the old sample nodes
         // immediately, using the same rule as full and scoped rerenders. Do
@@ -818,6 +820,8 @@ pub fn mount() -> Result<(), JsValue> {
                 ev.prevent_default();
                 if name == "worktree.create" {
                     picker::create();
+                } else if name == "profile.check-desktop" {
+                    profile_check::start(button);
                 } else if name == "remove-entry" {
                     editor_dom::remove(&button);
                 } else {
