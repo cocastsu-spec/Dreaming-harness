@@ -31,6 +31,10 @@ const APP: u32 = 0x44524d47;
 const SCHEMA: &str = include_str!("schema.sql");
 const DB: &str = "dreaming.sqlite3";
 
+/// Persisted for local planning and cancellation only, never a launch grant.
+/// Keep the historical spelling: existing projects already contain these rows.
+pub const PLANNING_PENDING: &str = "planning.pending";
+
 pub struct Store {
     // Fields drop in declaration order. Close SQLite before releasing ownership.
     db: Connection,
@@ -248,16 +252,18 @@ impl Store {
     /// Keep the owner lock from inspection through the actual nonblocking
     /// handoff; returning a clonable launch token would reopen the Stop race.
     /// A handoff failure remains claimed for explicit reconciliation.
+    /// Exclude local markers in the claim itself: checking in the callback
+    /// would already have turned an inert row into a Stop obligation.
     pub fn dispatch<R>(&mut self, id: &str, handoff: impl FnOnce(Claim) -> R) -> Result<R> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let claim = tx
             .query_row(
-                "UPDATE effects SET state='claimed' WHERE id=?1 AND state='queued'
+                "UPDATE effects SET state='claimed' WHERE id=?1 AND state='queued' AND kind<>?2
                 AND generation=(SELECT generation FROM streams WHERE id=effects.stream)
                 RETURNING stream,generation,kind,payload",
-                [id],
+                params![id, PLANNING_PENDING],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,

@@ -521,3 +521,58 @@ mod cockpit;
 
 #[path = "loopback/revalidate.rs"]
 mod revalidate;
+
+#[tokio::test]
+async fn local_planning_marker_survives_restart_without_a_false_stop_obligation() {
+    let (dir, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let ws = request(&app, WS, None, &cookie, HOST, "").await.2;
+    let start = start(&ws["projectId"]);
+    let (status, _, started) = post(&app, &cookie, start.clone()).await;
+    assert_eq!(status, 200);
+    let mission = &started["missions"][0];
+    assert_eq!(mission["status"], "planning");
+    drop(app);
+
+    // Inspect the actual persisted intent after the service releases ownership.
+    let data = dir.path().join("data");
+    let project = dir.path().join("project");
+    let project_id = ws["projectId"].as_str().unwrap();
+    let mut db = dreaming_store::Store::open(&data, project_id, "local-owner").unwrap();
+    let snapshot = db.read::<Value>().unwrap();
+    let stored = &snapshot.state["missions"][0];
+    assert_eq!(stored["id"], mission["id"]);
+    let intent = stored["pending"][""].as_str().unwrap();
+    let mut callbacks = 0;
+    let claim = db.dispatch(intent, |_| callbacks += 1);
+    let refused = matches!(claim, Err(dreaming_store::Error::Conflict));
+    let outstanding = db.outstanding(mission["id"].as_str().unwrap()).unwrap();
+    assert_eq!(db.read::<Value>().unwrap().revision, snapshot.revision);
+    drop(db);
+
+    let open = || Service::open(&data, &project).unwrap();
+    let (app, token) = application(open(), dir.path(), 39123).unwrap();
+    let cookie = pair(&app, &token).await;
+    assert_eq!(post(&app, &cookie, start).await.2, started);
+    let stop = json!({"action":"stop","requestId":"r2","projectId":project_id,
+        "missionId":mission["id"],"expectedRevision":mission["revision"],
+        "generation":mission["generation"],"payload":{}});
+    let (status, _, stopped) = post(&app, &cookie, stop.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        (
+            callbacks,
+            refused,
+            outstanding.len(),
+            stopped["missions"][0]["status"].as_str()
+        ),
+        (0, true, 0, Some("stopped"))
+    );
+    assert_eq!(stopped["missions"][0]["generation"], 2);
+    assert_eq!(post(&app, &cookie, stop).await.2, stopped);
+    drop(app);
+    assert_eq!(
+        serde_json::to_value(open().view().unwrap()).unwrap(),
+        stopped
+    );
+}

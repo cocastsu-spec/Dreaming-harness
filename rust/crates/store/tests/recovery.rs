@@ -136,3 +136,45 @@ fn rejects_links_to_outside_data() {
     assert!(Store::open(data.path(), "p", "o").is_err());
     assert_eq!(std::fs::read(file).unwrap(), b"private");
 }
+
+#[test]
+fn local_planning_markers_never_reach_handoff_or_obscure_a_real_claim() {
+    let p = tempdir().unwrap();
+    let open = || Store::open(p.path(), "p", "owner").unwrap();
+    let mut db = open();
+    db.mutate::<Value>("owner", "create", &"both", |_, tx| {
+        tx.begin(STREAM)?;
+        let payload = json!({"mission_id":STREAM,"generation":1,"kind":"lead.plan"});
+        // The marker uses the original on-disk spelling, not a new constant.
+        tx.enqueue(STREAM, 1, "marker", "planning.pending", &payload)?;
+        tx.enqueue(STREAM, 1, "real", "lead.plan", &payload)
+    })
+    .unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            db.dispatch("marker", |_| panic!("inert marker reached handoff")),
+            Err(Error::Conflict)
+        ));
+        assert!(db.outstanding(STREAM).unwrap().is_empty());
+        drop(db);
+        db = open();
+    }
+    db.dispatch("real", |claim| {
+        assert_eq!(claim.kind, "lead.plan");
+        assert_eq!(claim.stream, STREAM);
+        assert_eq!(claim.generation, 1);
+    })
+    .unwrap();
+    drop(db);
+    let mut db = open();
+    assert_eq!(db.outstanding(STREAM).unwrap(), ["real"]);
+    db.mutate::<Value>("owner", "stop", &"stop", |_, tx| {
+        assert!(!tx.fence(STREAM, 1)?);
+        Ok(())
+    })
+    .unwrap();
+    for id in ["marker", "real"] {
+        assert!(db.dispatch(id, |_| panic!("fenced")).is_err());
+    }
+    assert_eq!(db.outstanding(STREAM).unwrap(), ["real"]);
+}

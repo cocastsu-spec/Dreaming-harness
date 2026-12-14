@@ -392,7 +392,7 @@ impl Service {
                             mission.id(),
                             item.generation,
                             &item.id,
-                            "planning.pending",
+                            dreaming_store::PLANNING_PENDING,
                             &item.payload,
                         )?;
                         snap.state.missions.push(mission);
