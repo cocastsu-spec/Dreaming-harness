@@ -258,6 +258,7 @@ dependencies = [
  "dreaming-ui-contract",
  "js-sys",
  "maud",
+ "serde",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
