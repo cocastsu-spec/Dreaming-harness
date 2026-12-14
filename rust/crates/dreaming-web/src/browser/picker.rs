@@ -129,10 +129,13 @@ fn load(create: bool) {
             });
             return;
         };
-        let focus_id = document()
-            .active_element()
-            .filter(|e| container.contains(Some(e)))
-            .map(|e| e.id());
+        let focus_id = document().active_element().and_then(|e| {
+            if create && (e.tag_name() == "BODY" || e.id() == "create-worktree") {
+                Some("worktree".to_owned())
+            } else {
+                container.contains(Some(&e)).then(|| e.id())
+            }
+        });
         OPEN.with_borrow_mut(|state| {
             if let Some(c) = state {
                 c.apply(data);
@@ -143,7 +146,15 @@ fn load(create: bool) {
         if let Some(id) = focus_id {
             focus(&id);
         }
-        if create && data["createdWorktree"].as_str().is_none() {
+        if create
+            && !data["createdWorktree"].as_str().is_some_and(|id| {
+                !id.is_empty()
+                    && id != "none"
+                    && data["worktrees"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row["id"] == id))
+            })
+        {
             editor_dom::report(
                 "Worktree creation unconfirmed. Check the project before trying again.",
             );
@@ -189,19 +200,34 @@ pub(super) fn change(target: &Element) {
         if !c.choose(&field, &value) {
             return;
         }
-        if matches!(field.as_str(), "runtime" | "model") {
+        if field == "runtime" {
             if let Some(node) = element("model-options") {
                 node.set_inner_html(&editor_view::model_fields(c).into_string());
             }
         } else if field == "worktree" {
-            if let Some(el) = element("worktree-note") {
-                el.set_text_content(None);
+            note("worktree-note", &c.worktree_note);
+        } else {
+            // Keep the model select and keyboard focus in place. Forcing focus
+            // inside "change" can synchronously dispatch another change when
+            // a previously edited text field blurs.
+            if field == "model" {
+                if let Some(el) =
+                    element("reasoning").and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
+                {
+                    el.set_inner_html(&editor_view::options(&c.reasoning).into_string());
+                    el.set_disabled(editor_view::locked(&c.reasoning));
+                }
             }
+            note("model-note", &c.model_note);
         }
     });
-    if field == "model" {
-        focus("model");
-    }
     enable_save(can_save());
     mark("dreaming:choice-change");
+}
+
+fn note(id: &str, text: &str) {
+    if let Some(node) = element(id).and_then(|e| e.dyn_into::<HtmlElement>().ok()) {
+        node.set_hidden(text.is_empty());
+        node.set_text_content(Some(text));
+    }
 }

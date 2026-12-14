@@ -92,12 +92,22 @@ impl Choices {
                 .insert(0, Item::option("", "Choose a model", true));
         }
         retain(&mut self.model, model);
+        self.set_effort(model, effort);
+    }
+
+    fn set_effort(&mut self, model: &str, effort: &str) {
         let levels = self.efforts.get(model);
         self.reasoning = vec![Item::option("", "Not specified", false)];
         for value in levels.into_iter().flatten() {
             self.reasoning.push(Item::option(value, value, false));
         }
         retain(&mut self.reasoning, effort);
+        self.update_model_note();
+    }
+
+    fn update_model_note(&mut self) {
+        let model = selected(&self.model);
+        let planning = selected(&self.runtime) == "planning";
         self.model_note = if self.loading {
             ""
         } else if self
@@ -111,7 +121,7 @@ impl Choices {
             "No available models in the current Cockpit catalog."
         } else if planning && model != "unavailable" {
             "Request only. Local planning cannot run a model."
-        } else if levels.is_some_and(Vec::is_empty) {
+        } else if self.efforts.get(model).is_some_and(Vec::is_empty) {
             "This model advertises no reasoning levels. Native compatibility is not confirmed."
         } else {
             "Cockpit lists requested models, not native launch permissions."
@@ -138,7 +148,11 @@ impl Choices {
             if id.is_empty() || label.is_empty() {
                 continue;
             }
-            let ready = row["available"] == true;
+            let ready = row["available"] == true
+                && matches!(
+                    (id, text(&row["status"])),
+                    ("planning", "local") | (_, "transport_ready")
+                );
             let mut item = Item::option(id, label, !ready);
             if !ready {
                 item.label.push_str(match text(&row["status"]) {
@@ -151,7 +165,8 @@ impl Choices {
             self.runtime.push(item);
         }
         retain(&mut self.runtime, &runtime);
-        self.runtime_note = "Transport availability does not grant a launch.".into();
+        self.runtime_note =
+            "Available harnesses can connect. Launch permissions are checked separately.".into();
         let router = &snapshot["router"];
         let catalog = &router["catalog"];
         if router["schemaVersion"] == 1
@@ -247,7 +262,8 @@ impl Choices {
                     self.set_model(&model, &effort);
                 }
             }
-            "model" => self.set_model(value, ""),
+            "model" => self.set_effort(value, ""),
+            "reasoning" => self.update_model_note(),
             "worktree" => self.worktree_note.clear(),
             _ => {}
         }
@@ -279,7 +295,7 @@ mod tests {
 
     fn live() -> Value {
         json!({
-            "runtimes":[{"id":"planning","label":"Local planning","available":true},
+            "runtimes":[{"id":"planning","label":"Local planning","available":true,"status":"local"},
                 {"id":"codex","label":"Codex","available":false,"status":"not_approved"},
                 {"id":"claude","label":"Claude","available":true,"status":"transport_ready"}],
             "router":{"instanceId":"router-not-a-provider","schemaVersion":1,"source":"cockpit-tools","status":"partial",
