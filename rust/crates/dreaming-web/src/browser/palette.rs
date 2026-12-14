@@ -99,17 +99,32 @@ fn choose(row: Option<&Element>) {
     if let Some(row) = row {
         let _ = input.set_attribute("aria-activedescendant", &row.id());
         let _ = row.set_attribute("aria-selected", "true");
-        if let Some(list) = element("matches") {
-            reveal_row(&list, row);
-        }
     } else {
         let _ = input.remove_attribute("aria-activedescendant");
     }
 }
 
+// Normalize only the visible comparison text, never the ID or saved objective.
+// Use the WebView's Unicode tables instead of embedding another set in WASM.
+fn search_key(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    js_sys::JsString::from(text)
+        .normalize("NFC")
+        .to_lower_case()
+        .into()
+}
+
 pub(super) fn filter(query: &str) {
-    let query = query.trim().to_lowercase();
-    let mut row = element("matches").and_then(|e| e.first_element_child());
+    let query = search_key(query.trim());
+    let Some(list) = element("matches") else {
+        return;
+    };
+    // Filtering always selects the first visible row. Reset before changing
+    // visibility so we don't have to measure the entire list after each edit.
+    list.set_scroll_top(0);
+    let mut row = list.first_element_child();
     let mut first = None;
     // The menu and its options are always rendered together from this exact
     // readback. Match the projection, not inlined icons, hints or DOM labels.
@@ -118,8 +133,8 @@ pub(super) fn filter(query: &str) {
         for mission in &w.missions {
             let Some(el) = row else { break };
             let show = query.is_empty()
-                || mission.objective.to_lowercase().contains(&query)
-                || mission.status.to_lowercase().contains(&query);
+                || search_key(&mission.objective).contains(&query)
+                || search_key(&mission.status).contains(&query);
             if show {
                 if el.has_attribute("hidden") {
                     let _ = el.remove_attribute("hidden");
@@ -216,6 +231,7 @@ pub(super) fn key(key: &KeyboardEvent) {
         let Some(row) = next else { break };
         if !row.has_attribute("hidden") {
             choose(Some(&row));
+            reveal_row(&list, &row);
             break;
         }
         cursor = row;
