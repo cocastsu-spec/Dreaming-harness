@@ -82,7 +82,8 @@ pub fn tracked(resource: &str) -> Option<&str> {
 fn permitted_text(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     body.len() <= METADATA
-        && !body.contains(['\0', '\r'])
+        && !body.contains('\0')
+        && !body.replace("\r\n", "\n").contains('\r')
         && ![
             "private key-----",
             "authorization: bearer ",
@@ -241,6 +242,8 @@ impl Repository<'_> {
         }
         let repo = git(self.executable, self.root);
         let diff = [
+            "-c",
+            "core.whitespace=cr-at-eol",
             "--literal-pathspecs",
             "diff",
             "--no-ext-diff",
@@ -310,23 +313,24 @@ impl Repository<'_> {
         work.object(head.trim_end(), "commit")
     }
 
-    /// Construct the patch from exact, host-read preimages. No patch header,
-    /// pathspec, ref, commit message or command line is accepted from a turn.
-    pub fn edit(
-        &self,
-        tree: &Tree,
-        expected: &str,
+    /// Preview and execution share the same byte-exact patch encoder.
+    pub fn patch(
         before: &BTreeMap<String, String>,
         edits: &BTreeMap<String, String>,
     ) -> Result<String> {
-        if edits.is_empty() || !oid(expected) {
+        if edits.is_empty() {
             return Err(ReadError::Scope);
         }
-        let work = git(self.executable, &tree.path);
-        git(self.executable, self.root).registered(&work, Some(&tree.branch), expected)?;
         let mut patch = String::new();
         for (path, after) in edits {
             let old = before.get(path).ok_or(ReadError::Scope)?;
+            let normalized;
+            let after = if old.contains("\r\n") && !old.replace("\r\n", "").contains('\n') {
+                normalized = after.replace("\r\n", "\n").replace('\n', "\r\n");
+                &normalized
+            } else {
+                after
+            };
             if tracked(&format!("tracked:{path}")) != Some(path)
                 || !permitted_text(after)
                 || after == old
@@ -341,7 +345,7 @@ impl Repository<'_> {
                 after.lines().count()
             ));
             for (prefix, body) in [('-', old), ('+', after)] {
-                for line in body.lines() {
+                for line in body.split_terminator('\n') {
                     patch.push(prefix);
                     patch.push_str(line);
                     patch.push('\n');
@@ -351,6 +355,24 @@ impl Repository<'_> {
                 }
             }
         }
+        Ok(patch)
+    }
+
+    /// Construct the patch from exact, host-read preimages. No patch header,
+    /// pathspec, ref, commit message or command line is accepted from a turn.
+    pub fn edit(
+        &self,
+        tree: &Tree,
+        expected: &str,
+        before: &BTreeMap<String, String>,
+        edits: &BTreeMap<String, String>,
+    ) -> Result<String> {
+        if edits.is_empty() || !oid(expected) {
+            return Err(ReadError::Scope);
+        }
+        let work = git(self.executable, &tree.path);
+        git(self.executable, self.root).registered(&work, Some(&tree.branch), expected)?;
+        let patch = Self::patch(before, edits)?;
         let digest = sha256(patch.as_bytes());
         let temp = self.data.parent().ok_or(ReadError::Scope)?.join(format!(
             "{}-{}.patch",

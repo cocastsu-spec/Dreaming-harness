@@ -325,3 +325,59 @@ fn detached_review_is_explicit_and_content_filter_configuration_is_refused() {
 
 #[path = "checkout/custody.rs"]
 mod custody;
+
+#[test]
+fn mission_edits_preserve_crlf_without_accepting_lone_carriage_returns() {
+    let repo = Repo::new();
+    repo.commit(&repo.main, "invalid.txt", b"one\rtwo\n");
+    let base = repo.commit(&repo.main, "sample.txt", b"seed\r\nsecond\r\n");
+    let data = repo.root.join("data");
+    fs::create_dir(&data).unwrap();
+    let broker = mission::Repository {
+        root: &repo.main,
+        executable: &repo.git,
+        data: &data,
+    };
+    let allowed = "tracked:sample.txt";
+    assert_eq!(
+        broker.files(&base, ["tracked:invalid.txt"].into_iter()),
+        Err(ReadError::Unsupported)
+    );
+    let before = broker.files(&base, [allowed].into_iter()).unwrap();
+    let tree = broker
+        .tree(&format!("slp-{}", "a".repeat(64)), &base, true)
+        .unwrap();
+    let edits = |body: &str| BTreeMap::from([("sample.txt".to_owned(), body.to_owned())]);
+    assert_eq!(
+        broker.edit(&tree, &base, &before, &edits("wrong\rline\n")),
+        Err(ReadError::Scope)
+    );
+    let head = broker
+        .edit(&tree, &base, &before, &edits("first\nsecond\r\nthird\n"))
+        .unwrap();
+    assert_eq!(
+        repo.raw(&tree.path, &["show", "HEAD:sample.txt"]),
+        b"first\r\nsecond\r\nthird\r\n"
+    );
+    assert_eq!(
+        repo.raw(&repo.main, &["show", "HEAD:sample.txt"]),
+        b"seed\r\nsecond\r\n"
+    );
+    let check = repo
+        .scope(&tree.path, &tree.branch)
+        .capture(&base, &head)
+        .unwrap();
+    let criterion = dreaming_slp::Criterion {
+        id: "one".into(),
+        oracle: allowed.into(),
+        expected: "third".into(),
+    };
+    broker
+        .check(
+            &base,
+            &check.artifact,
+            &criterion,
+            &broker.files(&head, [allowed].into_iter()).unwrap(),
+        )
+        .unwrap();
+}
