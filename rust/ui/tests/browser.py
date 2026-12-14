@@ -279,6 +279,16 @@ def profiles(page, args, failures):
     modal.locator("[data-field=profile-role]").select_option("engineer")
     primary.click()
     expect(copy).to_contain_text("v3")
+    # The provider and model may wrap, but the bounded role must stay legible.
+    viewport = page.viewport_size
+    page.set_viewport_size({"width": 320, "height": 568})
+    assert copy.locator(".profile-identity").evaluate("""el => {
+        const range = document.createRange();
+        range.selectNodeContents(el.firstElementChild);
+        return new Set(Array.from(range.getClientRects(), r => r.top)).size === 1 &&
+               el.scrollWidth <= el.clientWidth;
+    }"""), "Split role badge or clipped model"
+    page.set_viewport_size(viewport)
     if args.preflight:
         expect(copy.locator(".check-log")).to_have_count(0)
         expect(page.locator("#lead-check")).to_have_count(0)

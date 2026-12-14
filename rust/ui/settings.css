@@ -98,6 +98,7 @@ button.create-profile,
   overflow-wrap: anywhere;
 }
 .profile-identity span:first-child {
+  flex: none;
   padding: 1px 6px;
   color: var(--muted);
   font-weight: 500;
