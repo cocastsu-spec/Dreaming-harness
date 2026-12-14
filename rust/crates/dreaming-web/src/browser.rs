@@ -81,6 +81,7 @@ fn draw() {
     if let Some(el) = element("busy") {
         el.set_text_content(BUSY.get().then_some("Waiting for the server…"));
     }
+    palette::reveal_current();
     mark("dreaming:dom-commit");
 }
 
@@ -446,6 +447,10 @@ fn toggle_navigation(desktop: bool) {
     let _ = shell.set_attribute("data-nav", flag(mobile));
     let _ = rail.set_attribute("aria-expanded", flag(!collapsed));
     let _ = nav.set_attribute("aria-expanded", flag(mobile));
+    // A hidden rail has no layout metrics at selection time.
+    if mobile || (desktop && !collapsed) {
+        palette::reveal_current();
+    }
     if !desktop {
         focus(if mobile { "close-nav" } else { "toggle-nav" });
     }
