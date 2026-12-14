@@ -17,6 +17,7 @@ use web_sys::{
 thread_local! {
     static SESSION: RefCell<Session> = RefCell::new(Session::default());
     static SEQUENCE: Cell<u32> = const { Cell::new(0) };
+    static PAIRING: Cell<u32> = const { Cell::new(0) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
     static STOPS: RefCell<PendingStops> = RefCell::new(PendingStops::default());
 }
@@ -46,6 +47,7 @@ fn input_text(id: &str) -> Option<HtmlTextAreaElement> {
 fn draw() {
     picker::clear();
     if !SESSION.with_borrow(|s| s.paired) {
+        PAIRING.set(PAIRING.get().wrapping_add(1));
         STOPS.replace(PendingStops::default());
     }
     let scroll = element("feed").map(|e| e.scroll_top()).unwrap_or_default();

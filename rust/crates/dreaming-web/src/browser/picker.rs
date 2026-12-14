@@ -93,19 +93,15 @@ fn load(create: bool) {
     };
     enable_save(false);
     mark("dreaming:choices-request");
+    let pairing = PAIRING.get();
     spawn_local(async move {
         let reply = post(path, &query).await;
+        if let Err(status @ (401 | 403)) = reply {
+            return editor_dom::denied(pairing, status);
+        }
         // A closed/reopened editor is a new permission snapshot even if it
         // refers to the same profile/version. Never paint into a replacement.
-        if !container.is_connected() {
-            return;
-        }
-        if let Err(status @ (401 | 403)) = reply {
-            SESSION.with_borrow_mut(|s| s.deny_access("refresh", status));
-            draw();
-            return;
-        }
-        if OPEN.with_borrow(Option::is_none) {
+        if !container.is_connected() || OPEN.with_borrow(Option::is_none) {
             return;
         }
         let current = reply.as_ref().ok().filter(|data| {
