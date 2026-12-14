@@ -1,0 +1,59 @@
+nav button {
+  gap: 10px;
+  width: 100%;
+  justify-content: space-between;
+}
+.new {
+  background: var(--card);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  margin-bottom: 4px;
+}
+.rail {
+  flex: 1;
+  overflow-y: auto;
+  padding: 3px;
+}
+nav .path {
+  flex: none;
+  margin: 4px 10px;
+  font-weight: 550;
+}
+.row {
+  justify-content: flex-start;
+  font-weight: 400;
+}
+.row i {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  color: var(--muted);
+  border-radius: 50%;
+}
+#mission-search {
+  inset: 10vh auto auto 50%;
+  margin: 0;
+  transform: translateX(-50%);
+  box-shadow: 0 12px 48px #0004;
+}
+#mission-search::backdrop {
+  background: #0006;
+}
+#matches {
+  position: relative;
+  margin-bottom: 8px;
+  max-height: 48dvh;
+  overflow: auto;
+}
+#matches [aria-selected="true"] {
+  background: var(--current);
+  box-shadow: inset 2px 0 var(--focus);
+}
+#matches button {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  display: block;
+  width: 100%;
+}

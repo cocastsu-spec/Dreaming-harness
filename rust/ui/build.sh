@@ -6,4 +6,6 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/../target}"
 cargo build --manifest-path ../crates/dreaming-web/Cargo.toml --target wasm32-unknown-unknown --release --locked
 mkdir -p dist
 wasm-bindgen "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/dreaming_web.wasm" --target web --no-typescript --out-dir dist
-cp index.html app.css boot.js dist/
+# Keep a single render-blocking stylesheet; no runtime CSS imports.
+cat app.css navigation.css conversations.css settings.css > dist/app.css
+cp index.html boot.js dist/

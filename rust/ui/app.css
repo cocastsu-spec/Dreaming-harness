@@ -219,11 +219,6 @@ nav {
   background: var(--rail);
   border-right: 1px solid var(--line);
 }
-nav button {
-  gap: 10px;
-  width: 100%;
-  justify-content: space-between;
-}
 .logo {
   display: flex;
   align-items: center;
@@ -238,17 +233,6 @@ nav button {
   height: 21px;
   border-radius: 5px;
 }
-.new {
-  background: var(--card);
-  border: 1px solid var(--line);
-  box-shadow: var(--shadow);
-  margin-bottom: 4px;
-}
-.rail {
-  flex: 1;
-  overflow-y: auto;
-  padding: 3px;
-}
 .path,
 .row span {
   white-space: nowrap;
@@ -259,23 +243,6 @@ nav button {
   flex: 1;
   min-width: 0;
   font-size: 13px;
-}
-nav .path {
-  flex: none;
-  margin: 4px 10px;
-  font-weight: 550;
-}
-.row {
-  justify-content: flex-start;
-  font-weight: 400;
-}
-.row i {
-  flex-shrink: 0;
-  width: 6px;
-  height: 6px;
-  background: currentColor;
-  color: var(--muted);
-  border-radius: 50%;
 }
 .shell > main {
   display: flex;
@@ -352,31 +319,7 @@ header button[aria-label] {
 .notice {
   padding: 8px 0;
 }
-.objective {
-  margin: 12px 0;
-  white-space: pre-wrap;
-  font-size: 15px;
-}
-.empty {
-  text-align: center;
-  padding: 10vh 0 20px;
-}
-.empty p {
-  margin-top: 6px;
-  color: var(--muted);
-}
-.empty .mark {
-  width: 44px;
-  height: 44px;
-  margin-bottom: 10px;
-  border-radius: 10px;
-}
-.tasks {
-  padding: 0;
-  list-style: none;
-}
-article,
-.tasks li {
+article {
   padding: 14px 0;
   border-bottom: 1px solid var(--line);
   display: grid;
@@ -386,28 +329,6 @@ code {
   color: var(--muted);
   font-size: 12px;
   white-space: pre-wrap;
-}
-.composer {
-  grid-template-columns: minmax(0, 1fr);
-  padding: 10px;
-  border-radius: 16px;
-  border: 1px solid var(--line);
-  background: var(--card);
-  box-shadow: var(--shadow);
-}
-.composer:focus-within {
-  border-color: var(--muted);
-}
-.composer textarea {
-  display: block;
-  border: 0;
-  padding: 6px;
-  resize: none;
-  outline: 0;
-}
-.composer .primary {
-  flex: none;
-  border-radius: 20px;
 }
 #updates {
   text-align: center;
@@ -430,46 +351,6 @@ aside {
   background: var(--card);
   font-size: 13px;
 }
-aside > .title {
-  height: 52px;
-  padding: 0 12px;
-}
-aside > .title button {
-  font-size: 18px;
-}
-.tabs {
-  display: flex;
-  overflow: auto;
-  gap: 2px;
-  padding: 6px;
-  border-bottom: 1px solid var(--line);
-  flex-shrink: 0;
-}
-.tabs button {
-  font-size: 12px;
-  padding-inline: 6px;
-  flex-shrink: 0;
-}
-.detail {
-  overflow: auto;
-  padding: 16px;
-}
-.detail h2 {
-  margin-bottom: 10px;
-}
-.detail p {
-  white-space: pre-wrap;
-}
-.detail form,
-.detail details,
-.detail > .meta {
-  margin-top: 16px;
-}
-progress {
-  width: 80px;
-  height: 6px;
-  accent-color: var(--positive);
-}
 dialog {
   position: fixed;
   z-index: 5;
@@ -487,32 +368,6 @@ dialog {
 }
 dialog input {
   margin: 8px 0;
-}
-#mission-search {
-  inset: 10vh auto auto 50%;
-  margin: 0;
-  transform: translateX(-50%);
-  box-shadow: 0 12px 48px #0004;
-}
-#mission-search::backdrop {
-  background: #0006;
-}
-#matches {
-  position: relative;
-  margin-bottom: 8px;
-  max-height: 48dvh;
-  overflow: auto;
-}
-#matches [aria-selected="true"] {
-  background: var(--current);
-  box-shadow: inset 2px 0 var(--focus);
-}
-#matches button {
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  overflow: hidden;
-  display: block;
-  width: 100%;
 }
 @media (max-width: 980px) {
   .shell[data-inspect="true"] {
@@ -553,179 +408,8 @@ dialog input {
   .dock {
     width: calc(100% - 20px);
   }
-  .composer {
-    padding: 6px;
-  }
-  .composer select {
-    max-width: calc(100% - 130px);
-  }
   input,
   textarea {
     font-size: 16px;
   }
-}
-.identities {
-  color: var(--muted);
-  font-size: 12px;
-  margin: 8px 0;
-}
-.detail select {
-  max-width: 100%;
-  border: 1px solid var(--line);
-}
-
-#profile-editor {
-  inset: 0;
-  padding: 0 20px 20px;
-  width: min(36rem, calc(100% - 24px));
-  max-height: 88dvh;
-  box-shadow: 0 12px 48px #0004;
-}
-#profile-editor::backdrop {
-  background: #0006;
-}
-#profile-editor > .title {
-  position: sticky;
-  top: 0;
-  background: var(--card);
-  padding-block: 12px;
-  z-index: 1;
-}
-#profile-editor form,
-#profile-editor fieldset {
-  gap: 12px;
-}
-#profile-editor label {
-  display: block;
-  font-size: 13px;
-}
-#profile-editor :is(input, textarea, select) {
-  margin-top: 4px;
-}
-#profile-editor input[type="checkbox"] {
-  width: auto;
-}
-#profile-editor select {
-  width: 100%;
-  max-width: 100%;
-  border: 1px solid var(--line);
-}
-#profile-editor fieldset {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  min-width: 0;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-}
-.profile-grid {
-  display: grid;
-  gap: 10px;
-  grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
-}
-.profile-grid label,
-#profile-editor fieldset label {
-  min-width: 0;
-}
-.profile-actions {
-  display: flex;
-  flex-wrap: wrap;
-}
-.profile-actions button {
-  font-size: 12px;
-  padding-inline: 7px;
-}
-#editor-notice {
-  color: var(--warning);
-}
-.detail article .title strong {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.detail article .title button,
-.detail article .title small {
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-.review-log {
-  margin: 10px 0;
-}
-.review-log > summary {
-  font-size: 13px;
-  font-weight: 600;
-}
-.review-log article {
-  padding-left: 14px;
-  border-left: 2px solid var(--line);
-}
-.finding {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-#start-info {
-  margin: 7px 8px 0;
-  font-size: 12px;
-  line-height: 1.4;
-}
-.lead-pin p {
-  color: var(--text);
-  margin-block: 5px;
-}
-
-.mission-watch {
-  margin-top: 12px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-.mission-watch button {
-  border: 1px solid var(--line);
-  margin-top: 8px;
-}
-.mission-watch .observation {
-  border-left: 2px solid var(--line);
-  padding-left: 10px;
-  font-size: 13px;
-}
-.scope-tabs {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 2px;
-  padding: 3px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  margin: 12px 0;
-}
-.scope-tabs button {
-  font-size: 12px;
-  padding: 4px;
-}
-.scope-title {
-  margin-bottom: 8px;
-  font-weight: 600;
-}
-
-.preflight {
-  margin-top: 5px;
-}
-.preflight button {
-  border: 1px solid var(--line);
-  background: var(--card);
-  flex-shrink: 0;
-}
-.check-log {
-  font-size: 12px;
-  line-height: 1.5;
-  margin-block: 6px;
-  overflow-wrap: anywhere;
-}
-.preflight .check-log {
-  max-height: 22dvh;
-  overflow: auto;
-}
-.check-log summary {
-  color: var(--text);
-}
-.check-log p {
-  margin-top: 4px;
 }
