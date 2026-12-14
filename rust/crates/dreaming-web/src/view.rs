@@ -1,6 +1,17 @@
 use super::*;
 use maud::{html, Html};
 
+/// Decorative line glyph; the enclosing control supplies its accessible label.
+pub(crate) fn icon(d: &str) -> Html {
+    html! {
+        svg.icon aria-hidden="true" focusable="false" width="16" height="16"
+            viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+            stroke-linecap="round" stroke-linejoin="round" {
+            path d=(d) {}
+        }
+    }
+}
+
 fn label(value: &Value) -> &str {
     value.as_str().unwrap_or("Unknown")
 }
@@ -400,7 +411,9 @@ pub fn page(s: &Session) -> Html {
                 header {
                     button.mobile data-action="nav" aria-label="Toggle project list" { "☰" }
                     span.path title=(w.project_path) { (name) }
-                    button data-action="refresh" aria-label="Refresh workspace" { "↻" }
+                    button data-action="refresh" aria-label="Refresh workspace" title="Refresh workspace" {
+                        (icon("M3 10a9 9 0 0 1 15-4l3 3m0-6v6h-6M21 14a9 9 0 0 1-15 4l-3-3m0 6v-6h6"))
+                    }
                     button data-action="supervisor" { "Supervisor" }
                     button #toggle-inspector data-action="inspect" aria-label="Toggle details" aria-expanded=(s.inspect) { "◫" }
                 }
