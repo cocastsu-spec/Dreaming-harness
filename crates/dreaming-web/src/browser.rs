@@ -525,6 +525,27 @@ fn action(name: &str, id: Option<String>) {
     {
         return;
     }
+    if name == "cockpit.refresh" {
+        return chatting::refresh_router();
+    }
+    if name == "cockpit.chat" {
+        SESSION.with_borrow_mut(|s| {
+            if !s.desktop {
+                s.chat.route = s
+                    .data
+                    .as_ref()
+                    .and_then(|w| w.router.as_ref())
+                    .and_then(|r| r["instanceId"].as_str())
+                    .map(str::to_owned);
+                s.chat.model.clear();
+                s.chat.effort.clear();
+                s.chat.provider = "codex".into();
+            }
+        });
+        chatting::action("chat.new", None);
+        focus("chat-model");
+        return;
+    }
     if name.starts_with("chat.") {
         return chatting::action(name, id);
     }

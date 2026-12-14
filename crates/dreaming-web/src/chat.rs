@@ -12,6 +12,12 @@ pub struct Snapshot {
     pub selected_thread_id: Option<String>,
     pub providers: Vec<Provider>,
     pub threads: Vec<Thread>,
+    #[serde(default)]
+    pub supervisors: Vec<Value>,
+    #[serde(default)]
+    pub inbox: Vec<Value>,
+    #[serde(default)]
+    pub external_available: bool,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -27,6 +33,8 @@ pub struct Thread {
     pub id: String,
     pub provider: String,
     pub title: String,
+    pub cockpit_pin: Option<Value>,
+    pub supervisor_for: Option<String>,
     pub turn_id: String,
     pub status: String,
     pub stopping: bool,
@@ -38,8 +46,8 @@ pub struct Thread {
 
 #[derive(Deserialize, PartialEq)]
 pub struct Message {
-    role: String,
-    text: String,
+    pub role: String,
+    pub text: String,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -62,6 +70,7 @@ pub struct Chat {
     pub provider: String,
     pub model: String,
     pub effort: String,
+    pub route: Option<String>,
     pub drafts: BTreeMap<Option<String>, String>,
     pub pending: bool,
     pub error: Option<String>,
@@ -75,7 +84,7 @@ impl Chat {
     pub fn thread(&self) -> Option<&Thread> {
         self.threads()
             .iter()
-            .find(|t| Some(&t.id) == self.selected.as_ref())
+            .find(|t| t.supervisor_for.is_none() && Some(&t.id) == self.selected.as_ref())
     }
     fn provider(&self) -> Option<&Provider> {
         let providers = &self.snapshot.as_ref()?.providers;
@@ -118,6 +127,12 @@ impl Chat {
             if let Some(t) = t {
                 body["threadId"] = json!(t.id);
             } else {
+                if let Some(route) = &self.route {
+                    if self.model.is_empty() || self.provider()?.provider != "codex" {
+                        return None;
+                    }
+                    body["routerInstanceId"] = json!(route);
+                }
                 if !self.model.trim().is_empty() {
                     body["model"] = json!(self.model.trim());
                 }
@@ -159,9 +174,9 @@ fn name(provider: &str) -> &str {
 
 pub fn rail(chat: &Chat) -> Html {
     html! {
-        @if !chat.threads().is_empty() {
+        @if chat.threads().iter().any(|t|t.supervisor_for.is_none()) {
             h3 { "Chats" }
-            @for t in chat.threads() {
+            @for t in chat.threads().iter().filter(|t|t.supervisor_for.is_none()) {
                 button.row data-action="chat.open" data-id=(t.id) aria-current=(chat.open && chat.selected.as_deref()==Some(&t.id))
                     aria-description=(format!("{} · {}",name(&t.provider),t.status)) title=(t.title) {
                     span dir="auto" { (t.title) }
@@ -190,6 +205,60 @@ pub fn history(chat: &Chat) -> Html {
     }
 }
 
+fn route_models(w: &Workspace) -> impl Iterator<Item = &Value> {
+    w.router
+        .iter()
+        .filter(|r| {
+            r["execution"] == "native_codex"
+                && r["launchError"].is_null()
+                && r["catalog"]["stale"] == false
+                && r["quota"]["stale"] == false
+                && r["instanceId"].is_string()
+        })
+        .flat_map(|r| r["catalog"]["data"].as_array().into_iter().flatten())
+        .filter(|m| {
+            m["id"].is_string()
+                && ["completion", "tools"].iter().all(|cap| {
+                    m["capabilities"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == cap))
+                })
+        })
+}
+fn efforts(model: &Value) -> impl Iterator<Item = &str> {
+    model["reasoningEfforts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| {
+            matches!(
+                *id,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+            )
+        })
+}
+pub fn route_valid(chat: &Chat, w: &Workspace) -> bool {
+    let (route, model, effort) = if let Some(t) = chat.thread() {
+        let Some(pin) = &t.cockpit_pin else {
+            return true;
+        };
+        (
+            pin["instanceId"].as_str(),
+            pin["requested"].as_str().unwrap_or_default(),
+            pin["reasoning"].as_str().unwrap_or_default(),
+        )
+    } else {
+        let Some(route) = chat.route.as_deref() else {
+            return true;
+        };
+        (Some(route), chat.model.as_str(), chat.effort.as_str())
+    };
+    route.is_some()
+        && w.router.as_ref().and_then(|r| r["instanceId"].as_str()) == route
+        && route_models(w)
+            .any(|m| m["id"] == model && (effort.is_empty() || efforts(m).any(|e| e == effort)))
+}
 pub fn controls(chat: &Chat, w: &Workspace) -> Html {
     let thread = chat.thread();
     let provider = chat.provider();
@@ -202,6 +271,14 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 span.status data-state=(t.status) role="status" { @if t.stopping {"Stopping…"} @else { (t.status) } }
                 @if t.active() {
                     button.stop data-action="chat.interrupt" disabled[t.stopping || chat.pending] { (icon("M6 6h12v12H6z")) "Stop turn" }
+                }
+            }
+            @if let Some(pin)=&t.cockpit_pin {
+                details.identities {
+                    summary { "Cockpit · Native Codex" }
+                    p { "Requested " code { (pin["requested"].as_str().unwrap_or("Unknown")) } }
+                    p { "Effective " code { (pin["effective"].as_str().unwrap_or("Unknown")) } }
+                    @if let Some(at)=pin["observedAt"].as_u64() { small { "Pinned " (at) " UTC (s)" } }
                 }
             }
             @if let Some(a)=t.approval.as_ref().filter(|_| t.status=="approval" && !t.stopping) {
@@ -221,11 +298,35 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                     @if thread.is_none() {
                         select #chat-provider aria-label="Provider" {
                             @for p in chat.snapshot.iter().flat_map(|d| &d.providers) {
-                                option value=(p.provider) selected[provider==Some(p)] {
+                                option value=(p.provider) selected[chat.route.is_none() && provider==Some(p)] {
                                     (name(&p.provider)) @if !p.available { " · Unavailable" }
                                 }
                             }
+                            @if chat.route.is_some() || route_models(w).next().is_some() {
+                                option value="cockpit" selected[chat.route.is_some()] { "Codex via Cockpit" }
+                            }
                         }
+                        @if chat.route.is_some() {
+                            select #chat-model aria-label="Cockpit model" required {
+                                option value="" disabled selected[chat.model.is_empty()] { "Choose model" }
+                                @if !chat.model.is_empty() && !route_models(w).any(|m|m["id"]==chat.model) {
+                                    option disabled selected { (chat.model) " · Unavailable" }
+                                }
+                                @for m in route_models(w) {
+                                    @let id=m["id"].as_str().unwrap_or_default();
+                                    option value=(id) selected[chat.model==id] {
+                                        @if let Some(label)=m["displayName"].as_str().filter(|label|*label!=id) { (label) " · " }
+                                        (id)
+                                    }
+                                }
+                            }
+                            select #chat-effort aria-label="Reasoning effort" {
+                                option value="" { "Default effort" }
+                                @for level in route_models(w).filter(|m|m["id"]==chat.model).flat_map(efforts) {
+                                    option value=(level) selected[level==chat.effort] { (level) }
+                                }
+                            }
+                        } @else {
                         input #chat-model list="chat-models" maxlength="256" aria-label="Model ID" title="Specify a native model ID or leave blank to use the CLI default" value=(chat.model) placeholder="CLI default" autocomplete="off" spellcheck="false";
                         datalist #chat-models {
                             @for (id, label) in crate::choices::catalog(w.router.as_ref()) {
@@ -236,14 +337,18 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                             option value="" { "Default effort" }
                             @for level in ["low","medium","high"] { option value=(level) selected[chat.effort==level] { (level) } }
                         }
+                        }
                     }
                     kbd aria-hidden="true" { "Ctrl + Enter" }
-                    button.primary aria-label="Send message" title="Send message (Ctrl or ⌘ + Enter)" disabled[!chat.can_send()] {
+                    button.primary aria-label="Send message" title="Send message (Ctrl or ⌘ + Enter)" disabled[!chat.can_send() || !route_valid(chat,w)] {
                         (icon("M12 20V4 M5 11l7-7 7 7"))
                     }
                 }
             }
-            @if let Some(p)=provider {
+            @if !route_valid(chat,w) {
+                small.warning { "Choose a current Cockpit model and supported effort. Existing sessions keep their pinned route." }
+                button data-action="router" { "Check Cockpit" }
+            } @else if let Some(p)=provider {
                 small #provider-note { (p.detail) }
             } @else if chat.error.is_none() {
                 small role="status" { "Checking providers…" }
@@ -283,6 +388,31 @@ pub fn conversation(s: &Session, w: &Workspace) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn routed_chat_never_falls_back_to_a_direct_or_removed_model() {
+        let mut c = active();
+        c.route = Some("pool".into());
+        c.model = "model%3Aβ".into();
+        c.effort = "high".into();
+        let mut w = Workspace {
+            router: Some(
+                json!({"instanceId":"pool","execution":"native_codex","catalog":{"stale":false,"data":[
+            {"id":"model%3Aβ","capabilities":["completion","tools"],"reasoningEfforts":["high"]}]},"quota":{"stale":false}}),
+            ),
+            ..Default::default()
+        };
+        assert!(route_valid(&c, &w));
+        assert_eq!(
+            c.command("p", "chat.send", "Hi", "1").unwrap()["routerInstanceId"],
+            "pool"
+        );
+        c.effort = "xhigh".into();
+        assert!(!route_valid(&c, &w));
+        c.effort.clear();
+        w.router.as_mut().unwrap()["catalog"]["data"] = json!([]);
+        assert!(!route_valid(&c, &w));
+        assert!(controls(&c, &w).into_string().contains("Unavailable"));
+    }
     fn active() -> Chat {
         Chat {open:true, snapshot:Some(serde_json::from_value(json!({
             "projectId":"p","providers":[{"provider":"codex","detail":"Configured","available":true}],

@@ -468,9 +468,21 @@ fn attached_supervisor(s: &Session, p: &Value, in_mission: bool) -> Html {
     }
 }
 
-fn router(w: &Workspace) -> Html {
+pub(crate) fn router(s: &Session, w: &Workspace) -> Html {
     html! {
-        h2.cockpit-title { "Cockpit" }
+        div.title {
+            h2.cockpit-title { "Cockpit" }
+            @if !s.desktop {
+                button data-action="cockpit.refresh" { "Refresh Cockpit" }
+            }
+        }
+        p #router-result role="status" {}
+        @if let Some(reason)=w.router.as_ref().and_then(|r|r["launchError"].as_str()) {
+            p.warning { "Routed chat unavailable · " (reason.replace('_'," ")) }
+        }
+        @if w.router.as_ref().is_some_and(|r|r["execution"]=="native_codex" && r["launchError"].is_null()) && !s.desktop {
+            button data-action="cockpit.chat" { "New Codex chat via Cockpit" }
+        }
         @if let Some(r)=w.router.as_ref().filter(|r|r["status"]!="unconfigured") {
             @if let Some(reported)=r["status"].as_str() {
                 (status(&reported.replace('_'," ")))
@@ -578,7 +590,7 @@ fn panel(s: &Session, w: &Workspace) -> Html {
                 }
                 Panel::Profiles => { (profiles(s,w)) }
                 Panel::Supervisor => { (supervisor(s)) }
-                Panel::Router => { (router(w)) }
+                Panel::Router => { (router(s,w)) }
             }
         }
     }

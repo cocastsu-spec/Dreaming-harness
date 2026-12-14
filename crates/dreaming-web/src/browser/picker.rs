@@ -167,7 +167,7 @@ fn load(create: bool) {
     });
 }
 
-async fn post(path: &str, query: &Value) -> Result<Value, u16> {
+pub(super) async fn post(path: &str, query: &Value) -> Result<Value, u16> {
     let r = fetch(path, Some(query.to_string()))
         .await
         .map_err(|_| 0_u16)?;

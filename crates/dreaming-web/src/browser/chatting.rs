@@ -94,19 +94,46 @@ pub(super) fn change(target: &Element) {
     match el.id().as_str() {
         "chat-provider" => {
             SESSION.with_borrow_mut(|s| {
-                s.chat.provider = el.value();
+                s.chat.route = if el.value() == "cockpit" {
+                    s.data
+                        .as_ref()
+                        .and_then(|w| w.router.as_ref())
+                        .and_then(|r| r["instanceId"].as_str())
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
+                s.chat.provider = if el.value() == "cockpit" {
+                    "codex".into()
+                } else {
+                    el.value()
+                };
                 s.chat.model.clear();
                 s.chat.effort.clear();
             });
             render_controls();
             focus("chat-provider");
         }
-        "chat-effort" => SESSION.with_borrow_mut(|s| s.chat.effort = el.value()),
+        "chat-model" => {
+            SESSION.with_borrow_mut(|s| {
+                s.chat.model = el.value();
+                s.chat.effort.clear();
+            });
+            render_controls();
+            focus("chat-model");
+        }
+        "chat-effort" => {
+            SESSION.with_borrow_mut(|s| s.chat.effort = el.value());
+            if SESSION.with_borrow(|s| s.chat.route.is_some()) {
+                render_controls();
+                focus("chat-effort");
+            }
+        }
         _ => {}
     }
 }
 
-fn render_controls() {
+pub(super) fn render_controls() {
     if let Some(node) = element("chat-controls") {
         SESSION.with_borrow(|s| {
             if let Some(w) = &s.data {
@@ -167,7 +194,11 @@ pub(super) fn request(action: &str) {
     }
     let prompt = input_text("message").map(|e| e.value()).unwrap_or_default();
     let Some((project, selection, body)) = SESSION.with_borrow_mut(|s| {
-        let project = &s.data.as_ref()?.project_id;
+        let w = s.data.as_ref()?;
+        if action == "chat.send" && !chat::route_valid(&s.chat, w) {
+            return None;
+        }
+        let project = &w.project_id;
         if s.desktop || !s.paired || s.chat.pending {
             return None;
         }
@@ -314,5 +345,57 @@ pub(super) fn request(action: &str) {
             schedule();
         }
         mark("dreaming:chat-readback");
+    });
+}
+
+pub(super) fn refresh_router() {
+    let Some(project) = SESSION.with_borrow(|s| {
+        s.data
+            .as_ref()
+            .filter(|_| s.paired && !s.desktop)
+            .map(|w| w.project_id.clone())
+    }) else {
+        return;
+    };
+    let Some(note) = element("router-result") else {
+        return;
+    };
+    if let Ok(Some(button)) = document().query_selector("[data-action='cockpit.refresh']") {
+        let _ = button.set_attribute("disabled", "");
+    }
+    note.set_text_content(Some("Refreshing Cockpit…"));
+    let pairing = PAIRING.get();
+    spawn_local(async move {
+        let reply = picker::post("/api/v1/cockpit/refresh", &json!({"projectId":project})).await;
+        if let Err(status @ (401 | 403)) = reply {
+            return editor_dom::denied(pairing, status);
+        }
+        if PAIRING.get() != pairing || !note.is_connected() {
+            return;
+        }
+        let current = reply
+            .ok()
+            .filter(|r| r["schemaVersion"] == 1 && r["source"] == "cockpit-tools");
+        let success = current.is_some();
+        SESSION.with_borrow_mut(|s| {
+            if let Some(w) = s.data.as_mut().filter(|w| w.project_id == project) {
+                w.router = current;
+            }
+        });
+        if let Some(content) = element("detail-content") {
+            SESSION.with_borrow(|s| {
+                if let Some(w) = &s.data {
+                    content.set_inner_html(&view::router(s, w).into_string());
+                }
+            });
+            if let Some(node) = element("router-result") {
+                node.set_text_content(Some(if success {
+                    "Refreshed"
+                } else {
+                    "Refresh failed. Retry to verify the route."
+                }));
+            }
+            render_controls();
+        }
     });
 }
