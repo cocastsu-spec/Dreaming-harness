@@ -57,8 +57,19 @@ impl Service {
 }
 
 async fn options(host: Host, input: List, create: Option<String>) -> Response {
+    // Bound editor-specific subprocesses even if a reader closes a tab.
+    // The independent explicit checkout writer has its own single slot.
+    let permit = if create.is_none() {
+        let Ok(permit) = host.option_readers.clone().try_acquire_owned() else {
+            return crate::problem(axum::http::StatusCode::TOO_MANY_REQUESTS);
+        };
+        Some(permit)
+    } else {
+        None
+    };
     response(
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let _writer = create
                 .as_ref()
                 .map(|_| host.worktree_writer.try_lock().map_err(|_| Error::Conflict))

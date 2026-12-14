@@ -94,19 +94,23 @@ impl LinkedOptions {
             dir: repository,
             deadline: Instant::now() + Duration::from_secs(12),
         };
-        let mut all = entries(&git)?;
+        // Independent local reads share one deadline. Don't cache discovery
+        // across opens or grant creation based on a previous configuration.
+        let (mut all, safe_config) = std::thread::scope(|scope| -> Result<_> {
+            let config = scope.spawn(|| git.lines(&["config", "--list", "--name-only"]));
+            let rows = entries(&git)?;
+            let names = config.join().map_err(|_| ReadError::Git)??;
+            let safe = !names
+                .lines()
+                .any(|k| k.to_ascii_lowercase().starts_with("filter."));
+            Ok((rows, safe))
+        })?;
         let primary = all
             .first()
             .filter(|t| t.path == repository)
             .ok_or(ReadError::Scope)?;
         let parent = data.parent().ok_or(ReadError::Scope)?;
         let project = repository.to_str().ok_or(ReadError::Scope)?;
-        // No external checkout filters, even if the repository configured
-        // them. Showing a disabled action is preferable to a surprise prompt.
-        let safe_config = !git
-            .lines(&["config", "--list", "--name-only"])?
-            .lines()
-            .any(|k| k.to_ascii_lowercase().starts_with("filter."));
         let mut created = None;
         if let Some(id) = create {
             if id.len() != 36
