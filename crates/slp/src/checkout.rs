@@ -80,6 +80,40 @@ fn canonical(path: &Path) -> Result<PathBuf> {
     fs::canonicalize(path).map_err(|_| ReadError::Scope)
 }
 
+/// Render a host-generated worktree destination for Git. Keep canonical paths
+/// for identity, custody and I/O. Git for Windows misparses verbatim arguments.
+pub fn git_worktree_arg(target: &Path) -> Result<String> {
+    let path = target.to_str().ok_or(ReadError::Scope)?;
+    if !target.is_absolute() || target.file_name().is_none() {
+        return Err(ReadError::Scope);
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let Some(Component::Prefix(prefix)) = target.components().next() else {
+            return Err(ReadError::Scope);
+        };
+        let arg = match prefix.kind() {
+            Prefix::VerbatimDisk(_) => path[4..].to_owned(),
+            Prefix::VerbatimUNC(_, _) => format!(r"\\{}", &path[8..]),
+            Prefix::Disk(_) | Prefix::UNC(_, _) => path.to_owned(),
+            _ => return Err(ReadError::Scope),
+        };
+        // Refuse Win32 normalization that could redirect the write.
+        let parent = target.parent().ok_or(ReadError::Scope)?;
+        let os_path = Path::new(&arg);
+        if arg.ends_with([' ', '.'])
+            || os_path.file_name() != target.file_name()
+            || canonical(os_path.parent().ok_or(ReadError::Scope)?)? != parent
+        {
+            return Err(ReadError::Scope);
+        }
+        Ok(arg)
+    }
+    #[cfg(not(windows))]
+    Ok(path.to_owned())
+}
+
 struct Git<'a> {
     executable: &'a Path,
     dir: &'a Path,

@@ -83,6 +83,16 @@ fn required(s: &str) -> Result<()> {
     Ok(())
 }
 
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let builder = &mut fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
 impl Store {
     /// A dedicated directory, never the existing T3 user-data directory.
     /// The caller must use a trusted private parent. We refuse to adopt arbitrary files.
@@ -90,13 +100,7 @@ impl Store {
         required(project)?;
         required(owner)?;
         if !path.try_exists()? {
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(path)?;
+            create_private_dir(path)?;
         }
         if !path.symlink_metadata()?.is_dir() {
             return Err(Error::Invalid);

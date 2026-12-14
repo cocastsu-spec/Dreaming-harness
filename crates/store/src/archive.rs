@@ -219,13 +219,7 @@ pub fn migrate(
         return Err(Error::Invalid);
     }
     verify(source, digest)?;
-    let mut dir = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        dir.mode(0o700);
-    }
-    dir.create(target)?;
+    crate::create_private_dir(target)?;
     let backup = target.join("original.sqlite3");
     copy_verified(source, &backup, digest)?;
     // WAL-header databases may create sidecars even with READ_ONLY. Give

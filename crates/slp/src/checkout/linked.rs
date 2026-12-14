@@ -152,7 +152,7 @@ impl LinkedOptions {
                         "--no-track",
                         "-b",
                         &branch,
-                        target.to_str().ok_or(ReadError::Scope)?,
+                        &git_worktree_arg(&target)?,
                         &primary.head,
                     ],
                     METADATA,

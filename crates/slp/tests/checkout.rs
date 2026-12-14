@@ -93,7 +93,7 @@ impl Repo {
                 "add",
                 "-qb",
                 name,
-                path.to_str().unwrap(),
+                &git_worktree_arg(&path).unwrap(),
                 &self.base,
             ],
         );
@@ -116,6 +116,35 @@ impl Repo {
             actor: "author",
             intent_id: "i-1",
         }
+    }
+}
+
+#[test]
+fn git_target_preserves_canonical_parent_and_rejects_ambiguous_paths() {
+    let repo = Repo::new();
+    let dest = repo.root.join("linked λ %3A");
+    let arg = git_worktree_arg(&dest).unwrap();
+    let rendered = Path::new(&arg);
+    assert_eq!(
+        rendered.parent().unwrap().canonicalize().unwrap(),
+        repo.root
+    );
+    assert_eq!(rendered.file_name(), dest.file_name());
+    assert_eq!(
+        git_worktree_arg(Path::new("../alternate")),
+        Err(ReadError::Scope)
+    );
+    #[cfg(windows)]
+    {
+        assert!(!arg.starts_with(r"\\?\"));
+        assert_eq!(
+            git_worktree_arg(&repo.root.join("name.")),
+            Err(ReadError::Scope)
+        );
+        assert_eq!(
+            git_worktree_arg(Path::new(r"\\.\C:\device")),
+            Err(ReadError::Scope)
+        );
     }
 }
 
@@ -270,7 +299,7 @@ fn detached_review_is_explicit_and_content_filter_configuration_is_refused() {
             "add",
             "-q",
             "--detach",
-            tree.to_str().unwrap(),
+            &git_worktree_arg(&tree).unwrap(),
             &head,
         ],
     );
