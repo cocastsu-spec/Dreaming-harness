@@ -146,6 +146,18 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
 fn update_start_info() {
     // Never replace the composer or its pending input on a profile change.
     SESSION.with_borrow(|s| {
+        // A revision hint may be a revocation. Remove the old sample nodes
+        // immediately, using the same rule as full and scoped rerenders. Do
+        // not rebuild the editor, overwrite drafts or interrupt scoped Stop.
+        if s.start_stale {
+            if let Some(watch) = element("mission-watch") {
+                let markup = s
+                    .advisor_panel()
+                    .map(|p| observation::section(s, p).into_string())
+                    .unwrap_or_default();
+                watch.set_outer_html(&markup);
+            }
+        }
         if let Some(info) = element("start-info") {
             info.set_inner_html(&view::start_info(s).into_string());
         }
@@ -365,14 +377,22 @@ fn action(name: &str, id: Option<String>) {
                 return submit(name.into(), Some(json!({"token":token.trim()}).to_string()));
             }
         }
-        "profile.preflight" | "start" | "stop" | "supervisor.attach" | "supervisor.ask"
-        | "supervisor.disable" | "supervisor.enable" => {
+        "profile.preflight"
+        | "start"
+        | "stop"
+        | "supervisor.attach"
+        | "supervisor.ask"
+        | "supervisor.disable"
+        | "supervisor.enable"
+        | observation::ACTION => {
             let input = if name == "start" {
                 "objective"
             } else {
                 "question"
             };
-            let text = if name == "profile.preflight" {
+            let text = if name == observation::ACTION {
+                id
+            } else if name == "profile.preflight" {
                 None
             } else if name == "supervisor.attach" {
                 element("adviser")

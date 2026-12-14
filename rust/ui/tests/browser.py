@@ -394,6 +394,9 @@ def second_advisor(page, args, objective, second, primary, first):
     switch_mission(page, second, primary)
     other = attach_mission(page, args, second, "qa-advisor")
     assert len({primary, first, other}) == 3
+    if args.observe_mission:
+        page.get_by_role("button", name="Allow status updates").click()
+        expect(page.locator(".mission-watch .observation")).to_have_count(1)
     expect(page.locator("main .status").first).to_have_text("stopped")
     page.locator('aside [data-action="profiles"]').click()
     row.get_by_text("Archive", exact=True).click()
@@ -558,6 +561,123 @@ def unchanged_refresh(page):
     expect(pin.locator("code")).not_to_be_visible()
 
 
+def watch_mission(page):
+    watch = page.locator(".mission-watch")
+    grant = watch.get_by_role("button", name="Allow status updates")
+    revoke = watch.get_by_role("button", name="Revoke status access")
+    rows = watch.locator("details.observation")
+    expect(rows).to_have_count(0)
+    grant.click()
+    expect(rows).to_have_count(1)
+    expect(rows.first.locator("summary")).to_contain_text("planning")
+    page.get_by_role("button", name="Turn off").click()
+    expect(watch).to_contain_text("Paused")
+    revoke.click()
+    expect(rows).to_have_count(0)
+    expect(grant).to_be_disabled()
+    page.get_by_role("button", name="Turn on").click()
+    grant.click()
+    expect(rows).to_have_count(1)
+    page.get_by_role("button", name="Turn off").click()
+    expect(watch).to_contain_text("Paused")
+    page.locator("#scope-primary").click()
+    expect(watch).to_have_count(0)
+    page.locator("#scope-mission").click()
+    expect(watch).to_contain_text("Paused")
+
+
+def resume_status(page, args):
+    page.locator('header [data-action="supervisor"]').click()
+    page.locator("#scope-mission").click()
+    watch = page.locator(".mission-watch")
+    rows = watch.locator("details.observation")
+    expect(watch).to_contain_text("Paused")
+    expect(rows).to_have_count(1)
+    expect(rows.first.locator("summary")).to_contain_text("planning")
+    page.get_by_role("button", name="Turn on").click()
+    expect(rows).to_have_count(2)
+    expect(rows.last.locator("summary")).to_contain_text("stopped")
+    assert int(rows.last.get_attribute("data-revision")) > int(rows.first.get_attribute("data-revision"))
+    rows.last.locator("summary").click()
+    expect(rows.last).to_contain_text("Source · slp.local")
+    expect(rows.last).to_contain_text("Observed ·")
+    source = rows.last.locator("code").first.inner_text()
+    assert source.startswith("slp/") and source.endswith("/stopped")
+    page.set_viewport_size({"width":390,"height":844})
+    rows.last.scroll_into_view_if_needed()
+    assert page.locator(".detail").evaluate("(e) => e.scrollWidth <= e.clientWidth")
+    page.screenshot(path=args.out / "mission-status-narrow.png")
+    page.set_viewport_size({"width":1440,"height":900})
+    page.locator('aside [data-action="inspect"]').click()
+    return source
+
+
+def check_revoked_status(page, args, objective, primary, failures):
+    """A real cross-tab revoke must remove the previous projection, not just hide it."""
+    watch = page.locator(".mission-watch")
+    rows = watch.locator("details.observation")
+    expect(rows).to_have_count(2)
+    rows.first.locator("summary").click()
+    expect(rows.first.locator("code").first).to_be_visible()
+    sources = [rows.nth(i).locator("code").first.text_content() for i in (0, 1)]
+    assert sources[0].endswith("/planning") and sources[1].endswith("/stopped")
+    expect(page.locator("#updates")).to_have_attribute("data-channel", "connected")
+    peer = page.context.new_page()
+    peer.on("pageerror", lambda exc: failures.append(exc.name))
+    peer.goto(page.url, wait_until="domcontentloaded")
+    expect(peer.locator("nav .row")).to_have_count(2)
+    switch_mission(peer, objective, primary)
+    peer.locator("#scope-mission").click()
+    expect(peer.locator(".mission-watch .observation")).to_have_count(2)
+    requests = []
+    page.on("request", lambda req: requests.append(req.method) if urlparse(req.url).path
+            in ("/api/v1/commands", "/api/v1/workspace") else None)
+
+    def masked():
+        expect(rows).to_have_count(0)
+        expect(watch).to_contain_text("Refresh to confirm status access.")
+        markup = page.locator("#inspector").inner_html()
+        assert "Recording local" not in markup and all(source not in markup for source in sources)
+        expect(watch.locator('[data-id="allow"]')).to_have_count(0)
+
+    page.keyboard.press("Control+k")
+    search = page.locator("#search")
+    search.fill("separate search β")
+    search.evaluate("(el) => { window.originalSearch = el; }")
+    peer.get_by_role("button", name="Revoke status access").click()
+    expect(peer.locator(".mission-watch .observation")).to_have_count(0)
+    expect(page.locator("#updates")).to_have_attribute("data-pending", re.compile("[0-9]+"))
+    masked()
+    expect(search).to_have_value("separate search β")
+    expect(search).to_be_focused()
+    assert search.evaluate("(el) => el === window.originalSearch")
+    page.evaluate("delete window.originalSearch")
+    page.keyboard.press("Escape")
+    page.locator("#scope-primary").click()
+    expect(watch).to_have_count(0)
+    page.locator("#scope-mission").click()
+    masked()
+    assert not requests, "A revision hint must not trigger commands or a readback"
+    watch.scroll_into_view_if_needed()
+    page.screenshot(path=args.out / "mission-status-pending.png")
+    with page.expect_response(lambda r: urlparse(r.url).path == "/api/v1/commands") as reply:
+        watch.get_by_role("button", name="Revoke status access").click()
+    assert reply.value.status == 409
+    expect(page.locator("#notices [role=alert]")).to_contain_text("Refresh before trying again")
+    masked()
+    assert requests == ["POST"]
+    assert refresh_readback(page) == 200
+    expect(rows).to_have_count(0)
+    allow = watch.get_by_role("button", name="Allow status updates")
+    expect(allow).to_be_enabled()
+    assert all(source not in watch.inner_html() for source in sources)
+    allow.click()
+    expect(rows).to_have_count(1)
+    expect(rows.first.locator("code").first).to_have_text(sources[1])
+    assert sources[0] not in watch.inner_html() and requests == ["POST", "GET", "POST"]
+    peer.close()
+
+
 def stop_from_peer(page, state, previous):
     tab, streams, reads, commands = state
     status = tab.locator("#updates")
@@ -688,6 +808,9 @@ def check(args, browser, root):
                 steps.append("unchanged authenticated Refresh retains expanded Lead pin, inspector and keyboard focus")
             first_chat = attach_mission(page, args, objective, "local-supervisor")
             assert first_chat != primary_chat
+            if args.observe_mission:
+                watch_mission(page)
+                steps.append("explicit status access, pause, revoke while paused and regrant; primary stays independent")
             page.locator('aside [data-action="inspect"]').click()
             steps.append("primary and planning Mission use distinct local Supervisor conversations; toggling does not stop the Mission")
         page.keyboard.press("Alt+n")
@@ -702,6 +825,9 @@ def check(args, browser, root):
         else:
             page.locator('button[data-action="stop"]').click()
         expect(page.locator("main .status").first).to_have_text("stopped")
+        if args.observe_mission:
+            stopped_source = resume_status(page, args)
+            steps.append("paused through real Stop; resume records current local status once with source, revision and observation time")
         page.reload(wait_until="domcontentloaded")
         expect(page.locator("main .status").first).to_have_text("stopped")
         expect(page.locator('button[data-action="stop"]')).to_have_count(0)
@@ -772,7 +898,7 @@ def check(args, browser, root):
             steps.append("modal search preserves selection; two persisted missions, arrow wrap and filtered Enter at narrow width")
     page.context.close()
     if args.mission_advisor:
-        page = browser.new_page(viewport={"width":1440,"height":900}, color_scheme="dark")
+        page = browser.new_context(viewport={"width":1440,"height":900}, color_scheme="dark").new_page()
         page.on("pageerror", lambda exc: failures.append(exc.name))
         with service(args, root) as (origin, code):
             connect(page, origin, code)
@@ -782,9 +908,18 @@ def check(args, browser, root):
                 page.locator("#scope-mission").click()
                 expect(page.locator(".scope-title")).to_have_text(mission)
                 assert current_conversation(page, state) == expected
+                if args.observe_mission:
+                    samples = page.locator(".mission-watch .observation")
+                    expect(samples).to_have_count(2 if state == "Enabled" else 0)
+                    if state == "Enabled":
+                        expect(samples.last.locator("code").first).to_have_text(stopped_source)
+                        steps.append("restart preserves recording for one Mission, clears revoked profile status history on the other")
                 if state == "Disabled":
                     expect(page.get_by_role("button", name="Turn on")).to_be_disabled()
             steps.append("fresh browser and second service restart preserve primary and both Mission IDs, distinct controls and profile revocation")
+            if args.observe_mission:
+                check_revoked_status(page, args, objective, primary_chat, failures)
+                steps.append("peer revoke masks status and sources on hint, scope switch and 409; explicit refresh and regrant restore only current status")
             if args.events:
                 # Remove only this throwaway browser's synthetic test session.
                 page.context.clear_cookies()
@@ -802,6 +937,7 @@ def options():
     for key in ("server", "dist", "chromium", "out"):
         parser.add_argument("--" + key, type=lambda s: Path(s).resolve(), required=True)
     parser.add_argument("--preflight", action="store_true", help="Require scoped native Lead diagnostics, not execution")
+    parser.add_argument("--observe-mission", action="store_true", help="Require explicit local Mission lifecycle opt-in")
     parser.add_argument("--events", action="store_true", help="Require live events and draft-safe two-tab readback")
     parser.add_argument("--mission-advisor", action="store_true", help="Require primary + two Mission Supervisor scopes")
     parser.add_argument("--eligibility", action="store_true", help="Require paired eligibility and Lead pins")
@@ -814,6 +950,8 @@ def options():
     args = parser.parse_args()
     if args.mission_advisor and not (args.profiles and args.advisor and args.keyboard):
         parser.error("--mission-advisor requires --profiles --advisor --keyboard")
+    if args.observe_mission and not args.events:
+        parser.error("--observe-mission requires --events")
     if args.preflight and not args.events:
         parser.error("--preflight requires --events")
     if args.events and not (args.eligibility and args.mission_advisor):
@@ -832,7 +970,7 @@ def main():
                                     args=["--disable-background-networking"], env=isolated(root))
         try:
             steps = check(args, browser, root)
-            record = {"requirements": ["D02", "D19", "D22"] + (["D03"] if args.eligibility else []) + (["D10"] if args.mission_advisor else []), "spec": "2026-12-13",
+            record = {"requirements": ["D02", "D19", "D22"] + (["D03"] if args.eligibility else []) + (["D10"] if args.mission_advisor else []) + (["D11"] if args.observe_mission else []), "spec": "2026-12-13",
                       "candidate": args.revision, "profile": args.profile, "os": platform.platform(),
                       "browser": browser.version, "serverSha256": digest(args.server),
                       "wasmSha256": digest(args.dist / "dreaming_web_bg.wasm"),
