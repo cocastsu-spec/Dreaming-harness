@@ -1,0 +1,450 @@
+//! Authenticated, project-local chat. Persist a single-use intent before
+//! launching a process. Only translate operator decisions against live turns.
+use crate::{service::Service, Host};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use dreaming_providers::{
+    process::{NativeControl, NativeEvent, NativeRuntime, NativeTurn},
+    Provider,
+};
+use dreaming_store::Error;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::mpsc;
+
+#[derive(Clone)]
+pub(crate) struct Chat {
+    project: String,
+    cwd: PathBuf,
+    runtime: NativeRuntime,
+    state: Arc<Mutex<History>>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct History {
+    threads: Vec<Thread>,
+    receipts: HashMap<String, String>,
+    #[serde(skip)]
+    active: HashMap<String, mpsc::Sender<NativeControl>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Thread {
+    id: String,
+    provider: Provider,
+    title: String,
+    turn_id: String,
+    status: String,
+    messages: Vec<Message>,
+    approval: Option<Approval>,
+    session: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    stopping: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Message {
+    role: String,
+    text: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Approval {
+    id: String,
+    description: String,
+}
+
+impl Thread {
+    fn message(&mut self, role: &str, text: String) {
+        if role == "assistant" {
+            if let Some(last) = self.messages.last_mut().filter(|m| m.role == role) {
+                last.text.push_str(&text);
+                return;
+            }
+        }
+        self.messages.push(Message {
+            role: role.into(),
+            text,
+        });
+    }
+    fn fail(&mut self, why: String) {
+        self.status = "failed".into();
+        self.approval = None;
+        self.stopping = false;
+        self.message("system", why);
+    }
+}
+
+impl Chat {
+    pub(crate) fn new(service: &Service) -> Result<Self, Error> {
+        let mut history: History = service.store.chat_read()?;
+        for t in &mut history.threads {
+            if matches!(t.status.as_str(), "running" | "approval") {
+                t.fail("Host restarted during delivery. The turn was not replayed. Start a new conversation.".into());
+            }
+        }
+        Ok(Self {
+            project: service.id.clone(),
+            cwd: service.path.clone().into(),
+            runtime: NativeRuntime::from_env(),
+            state: Arc::new(Mutex::new(history)),
+        })
+    }
+
+    fn snapshot(&self, h: &History) -> Value {
+        let providers=[Provider::Codex,Provider::Claude].map(|provider|{
+            let available=self.runtime.available(provider);
+            let detail=match (provider,available) {
+                (Provider::Codex,false)=>"Configure DREAMING_CODEX_BIN with an absolute native executable path.",
+                (Provider::Claude,false)=>"Configure DREAMING_CLAUDE_BIN with an absolute native executable path.",
+                (Provider::Codex,true)=>"Configured. CLI login checked on send. Read-only sandbox with individual approvals.",
+                (Provider::Claude,true)=>"Configured. Claude Code restricted chat with tools disabled. CLI login checked on send.",
+            };
+            json!({"provider":provider,"available":available,"detail":detail})
+        });
+        let threads = h
+            .threads
+            .iter()
+            .map(|t| {
+                json!({"id":t.id,"provider":t.provider,"title":t.title,
+            "turnId":t.turn_id,"status":t.status,"messages":t.messages,"approval":t.approval,
+            "model":t.model,"effort":t.effort,"stopping":t.stopping})
+            })
+            .collect::<Vec<_>>();
+        json!({"projectId":self.project,"providers":providers,"threads":threads})
+    }
+}
+
+pub(crate) fn routes() -> Router<Host> {
+    Router::new()
+        .route("/api/v1/chat", get(read))
+        .route("/api/v1/chat/send", post(send))
+        .route("/api/v1/chat/approval", post(approve))
+        .route("/api/v1/chat/interrupt", post(interrupt))
+}
+
+type ResultView = Result<Value, Error>;
+async fn run(
+    host: Host,
+    f: impl FnOnce(&Host, &mut History) -> ResultView + Send + 'static,
+) -> Response {
+    let result = tokio::task::spawn_blocking(move || {
+        let mut data = host.native.state.lock().map_err(|_| Error::Invalid)?;
+        f(&host, &mut data)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(Error::Rejected(text))) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error":text})),
+        )
+            .into_response(),
+        Ok(Err(Error::Conflict)) => crate::problem(StatusCode::CONFLICT),
+        _ => crate::problem(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+async fn read(State(host): State<Host>) -> Response {
+    run(host, |h, data| Ok(h.native.snapshot(data))).await
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SendRequest {
+    request_id: String,
+    project_id: String,
+    thread_id: Option<String>,
+    provider: Provider,
+    prompt: String,
+    model: Option<String>,
+    effort: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Interrupt {
+    project_id: String,
+    thread_id: String,
+    turn_id: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Decide {
+    project_id: String,
+    thread_id: String,
+    turn_id: String,
+    id: String,
+    allow: bool,
+}
+
+async fn send(State(host): State<Host>, Json(req): Json<SendRequest>) -> Response {
+    run(host, move |h, data| start(h, data, req)).await
+}
+async fn approve(State(host): State<Host>, Json(req): Json<Decide>) -> Response {
+    run(host, move |h, data| {
+        control(
+            h,
+            data,
+            Interrupt {
+                project_id: req.project_id,
+                thread_id: req.thread_id,
+                turn_id: req.turn_id,
+            },
+            Some((req.id, req.allow)),
+        )
+    })
+    .await
+}
+async fn interrupt(State(host): State<Host>, Json(req): Json<Interrupt>) -> Response {
+    run(host, move |h, data| control(h, data, req, None)).await
+}
+
+fn persist(host: &Host, data: &History) -> Result<(), Error> {
+    host.service
+        .lock()
+        .map_err(|_| Error::Invalid)?
+        .store
+        .chat_write(data)
+}
+
+fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
+    let chat = &host.native;
+    if request.project_id != chat.project {
+        return Err(Error::Conflict);
+    }
+    if request.request_id.trim().is_empty()
+        || request.request_id.len() > 128
+        || request.request_id.chars().any(char::is_control)
+        || request.prompt.trim().is_empty()
+        || request.prompt.len() > 64 * 1024
+        || request.prompt.contains('\0')
+        || request.model.as_ref().is_some_and(|v| {
+            v.is_empty()
+                || v.len() > 256
+                || v.starts_with('-')
+                || v.trim() != v
+                || v.chars().any(char::is_control)
+        })
+        || request.effort.as_deref().is_some_and(|v| {
+            !matches!(
+                v,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            )
+        })
+    {
+        return Err(Error::Rejected(
+            "Invalid prompt, model, effort or request ID.",
+        ));
+    }
+    let digest = dreaming_slp::sha256(&serde_json::to_vec(&request)?);
+    if let Some(prior) = data.receipts.get(&request.request_id) {
+        if prior == &digest {
+            return Ok(chat.snapshot(data));
+        }
+        return Err(Error::Conflict);
+    }
+    if !chat.runtime.available(request.provider) {
+        return Err(Error::Rejected(match request.provider {
+            Provider::Codex=>"Codex unavailable. Set DREAMING_CODEX_BIN to a trusted native executable and restart the host.",
+            Provider::Claude=>"Claude unavailable. Set DREAMING_CLAUDE_BIN to a trusted native executable and restart the host.",
+        }));
+    }
+    if data.active.len() >= 4
+        || data.receipts.len() >= 10_000
+        || data.threads.len() >= 256 && request.thread_id.is_none()
+    {
+        return Err(Error::Rejected("Chat capacity reached."));
+    }
+    let turn_id = crate::key()?;
+    let prior = if let Some(id) = &request.thread_id {
+        let index = data
+            .threads
+            .iter()
+            .position(|t| &t.id == id)
+            .ok_or(Error::Conflict)?;
+        let t = &data.threads[index];
+        if t.provider != request.provider
+            || t.status != "completed"
+            || t.session.is_none()
+            || request.model.is_some() && request.model != t.model
+            || request.effort.is_some() && request.effort != t.effort
+        {
+            return Err(Error::Conflict);
+        }
+        Some((index, t.clone()))
+    } else {
+        None
+    };
+    let mut t = match &prior {
+        Some((_, t)) => t.clone(),
+        None => Thread {
+            id: crate::key()?,
+            provider: request.provider,
+            title: request.prompt.trim().chars().take(72).collect(),
+            turn_id: String::new(),
+            status: String::new(),
+            messages: vec![],
+            approval: None,
+            session: None,
+            model: request.model,
+            effort: request.effort,
+            stopping: false,
+        },
+    };
+    let turn = NativeTurn {
+        provider: t.provider,
+        cwd: chat.cwd.clone(),
+        prompt: request.prompt.clone(),
+        resume: t.session.clone(),
+        model: t.model.clone(),
+        effort: t.effort.clone(),
+        writable: false,
+        no_tools: false,
+    };
+    t.turn_id = turn_id.clone();
+    t.status = "running".into();
+    t.message("user", request.prompt);
+    if let Some((index, _)) = &prior {
+        data.threads.remove(*index);
+    }
+    data.threads.insert(0, t);
+    data.receipts.insert(request.request_id.clone(), digest);
+    if let Err(e) = persist(host, data) {
+        data.threads.remove(0);
+        if let Some((index, t)) = prior {
+            data.threads.insert(index, t);
+        }
+        data.receipts.remove(&request.request_id);
+        return Err(e);
+    }
+    let (tx, rx) = mpsc::channel(4);
+    data.active.insert(turn_id.clone(), tx);
+    let worker = host.clone();
+    tokio::spawn(async move {
+        let result = worker
+            .native
+            .runtime
+            .run(turn, rx, |event| observe(&worker, &turn_id, event))
+            .await;
+        if let Err(reason) = result {
+            if let Ok(mut h) = worker.native.state.lock() {
+                if let Some(t) = h.threads.iter_mut().find(|t| t.turn_id == turn_id) {
+                    t.fail(reason);
+                    h.active.remove(&turn_id);
+                    let _ = persist(&worker, &h);
+                }
+            }
+        }
+    });
+    Ok(chat.snapshot(data))
+}
+
+fn control(
+    host: &Host,
+    data: &mut History,
+    req: Interrupt,
+    decision: Option<(String, bool)>,
+) -> ResultView {
+    if req.project_id != host.native.project {
+        return Err(Error::Conflict);
+    }
+    let sender = data.active.get(&req.turn_id).ok_or(Error::Conflict)?;
+    let slot = sender.try_reserve().map_err(|_| Error::Conflict)?;
+    let i = data
+        .threads
+        .iter()
+        .position(|t| t.id == req.thread_id && t.turn_id == req.turn_id && !t.stopping)
+        .ok_or(Error::Conflict)?;
+    let t = &mut data.threads[i];
+    let prior = t.clone();
+    let op = if let Some((id, allow)) = decision {
+        if !t.approval.as_ref().is_some_and(|a| a.id == id) {
+            return Err(Error::Conflict);
+        }
+        t.message(
+            "system",
+            format!(
+                "{} request {id}",
+                if allow { "Approved" } else { "Declined" }
+            ),
+        );
+        NativeControl::Decide { id, allow }
+    } else {
+        t.stopping = true;
+        t.message("system", "Interrupt requested.".into());
+        NativeControl::Interrupt
+    };
+    t.approval = None;
+    t.status = "running".into();
+    if let Err(e) = persist(host, data) {
+        data.threads[i] = prior;
+        return Err(e);
+    }
+    slot.send(op);
+    Ok(host.native.snapshot(data))
+}
+
+fn observe(host: &Host, turn_id: &str, event: NativeEvent) -> Result<(), String> {
+    let mut data = host
+        .native
+        .state
+        .lock()
+        .map_err(|_| "Chat state unavailable.")?;
+    let t = data
+        .threads
+        .iter_mut()
+        .find(|t| t.turn_id == turn_id)
+        .ok_or("Stale native turn.")?;
+    let mut terminal = false;
+    match event {
+        NativeEvent::Session(id) => t.session = Some(id),
+        NativeEvent::Sending if t.stopping => return Err("Cancelled before send.".into()),
+        NativeEvent::Sending | NativeEvent::Sent | NativeEvent::Started(_) => return Ok(()),
+        NativeEvent::Text(text) | NativeEvent::Tool(text) if text.is_empty() => return Ok(()),
+        NativeEvent::Text(text) => {
+            t.message("assistant", text);
+            return Ok(());
+        }
+        NativeEvent::Tool(text) => {
+            t.message("tool", text);
+            return Ok(());
+        }
+        NativeEvent::Approval { id, description } if !t.stopping => {
+            t.status = "approval".into();
+            t.message("tool", description.clone());
+            t.approval = Some(Approval { id, description });
+        }
+        NativeEvent::Approval { .. } => return Ok(()),
+        NativeEvent::ApprovalResolved(id) => {
+            if !t.approval.as_ref().is_some_and(|a| a.id == id) {
+                return Ok(());
+            }
+            t.approval = None;
+            t.status = "running".into();
+        }
+        NativeEvent::Completed | NativeEvent::Interrupted => {
+            t.status = if event == NativeEvent::Completed {
+                "completed"
+            } else {
+                "interrupted"
+            }
+            .into();
+            t.stopping = false;
+            t.approval = None;
+            terminal = true;
+        }
+    }
+    if terminal {
+        data.active.remove(turn_id);
+    }
+    persist(host, &data).map_err(|_| "Chat persistence failed. Delivery is uncertain.".to_owned())
+}

@@ -1,6 +1,7 @@
 //! A single-origin browser and desktop host. Local, non-default, no tunnel.
 mod assets;
 mod events;
+mod native;
 pub mod service;
 mod supervisor;
 
@@ -31,6 +32,7 @@ const SESSION_TTL: Duration = Duration::from_secs(28800);
 
 #[derive(Clone)]
 struct Host {
+    native: native::Chat,
     worktree_writer: Arc<Mutex<()>>,
     option_readers: Arc<tokio::sync::Semaphore>,
     revisions: tokio::sync::watch::Receiver<u64>,
@@ -246,6 +248,7 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
     );
     let code = key()?;
     let host = Host {
+        native: native::Chat::new(&service)?,
         worktree_writer: Arc::new(Mutex::new(())),
         option_readers: Arc::new(tokio::sync::Semaphore::new(4)),
         revisions: service.subscribe(),
@@ -267,6 +270,7 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
         .route("/api/v1/profile-detail", post(profile))
         .route("/api/v1/profile-options", post(service::options::list))
         .route("/api/v1/worktrees", post(service::options::create))
+        .merge(native::routes())
         .fallback(asset)
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn_with_state(host.clone(), guard))
