@@ -5,6 +5,7 @@ use super::*;
 thread_local! {
     static REQUEST: Cell<u32> = const { Cell::new(0) };
     static LOADING: Cell<bool> = const { Cell::new(false) };
+    static DIRTY: Cell<bool> = const { Cell::new(false) };
     static TIMER: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -12,7 +13,22 @@ pub(super) fn sync() {
     if !SESSION.with_borrow(|s| s.paired) {
         REQUEST.set(REQUEST.get().wrapping_add(1));
         LOADING.set(false);
+        DIRTY.set(false);
     } else if SESSION.with_borrow(|s| s.chat.snapshot.is_none() && s.chat.error.is_none()) {
+        request("chat.refresh");
+    }
+}
+
+// The stream is an invalidation, not authority. Read only after the
+// subscription opens, then collapse hints arriving during a command or
+// snapshot into one trailing read. Never replay a command or clear its error.
+pub(super) fn invalidated() {
+    if !SESSION.with_borrow(|s| s.paired && !s.desktop && s.chat.error.is_none()) {
+        return;
+    }
+    if LOADING.get() {
+        DIRTY.set(true);
+    } else {
         request("chat.refresh");
     }
 }
@@ -337,6 +353,7 @@ pub(super) fn request(action: &str) {
                 SESSION.with_borrow(|s| node.set_inner_html(&chat::rail(&s.chat).into_string()));
             }
         }
+        let mut follow_tail = false;
         if replace {
             if let Some(node) = element("conversation") {
                 SESSION.with_borrow(|s| {
@@ -348,7 +365,7 @@ pub(super) fn request(action: &str) {
                     }
                 });
                 events::sync(false);
-                bottom();
+                follow_tail = true;
             }
         } else {
             if changed {
@@ -358,9 +375,8 @@ pub(super) fn request(action: &str) {
                     SESSION.with_borrow(|s| {
                         node.set_inner_html(&chat::history(&s.chat).into_string())
                     });
-                    if follow || sending {
-                        bottom();
-                    }
+                    follow_tail = follow
+                        || (sending && SESSION.with_borrow(|s| s.chat.selected == selection));
                 }
             }
             if controls {
@@ -371,7 +387,17 @@ pub(super) fn request(action: &str) {
         if relay_changed || replace || SESSION.with_borrow(|s| s.chat.error.is_some()) {
             relay_dom::update(&action, relay_scope.as_deref(), configure);
         }
+        // Completing a turn restores the composer and shrinks the feed.
+        // Follow only after that resize, and only if already near the tail
+        // or sending into the thread that remains in view.
+        if follow_tail {
+            bottom();
+        }
+        let dirty = DIRTY.replace(false);
         if SESSION.with_borrow(|s| s.chat.error.is_none()) {
+            if dirty {
+                invalidated();
+            }
             schedule();
         }
         mark("dreaming:chat-readback");

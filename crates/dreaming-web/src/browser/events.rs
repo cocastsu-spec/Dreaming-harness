@@ -52,6 +52,10 @@ fn watch(project: String) -> Option<Watch> {
         let Some(text) = event.data().as_string() else {
             return;
         };
+        if text == "chat" {
+            chatting::invalidated();
+            return;
+        }
         if SESSION.with_borrow_mut(|s| s.hint(&id, &event.last_event_id(), &text)) {
             render_status();
             update_start_info();
@@ -74,7 +78,11 @@ fn watch(project: String) -> Option<Watch> {
             return;
         }
         render_status();
-        if conn.ready_state() == EventSource::CLOSED {
+        if conn.ready_state() == EventSource::OPEN {
+            // Covers a start/finish between the initial GET and subscribe,
+            // including an idle tab that missed the entire turn offline.
+            chatting::invalidated();
+        } else if conn.ready_state() == EventSource::CLOSED {
             spawn_local(check_access(conn.clone()));
         }
     }) as Box<dyn FnMut(Event)>);

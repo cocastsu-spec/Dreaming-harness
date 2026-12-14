@@ -33,6 +33,9 @@ pub(crate) struct Chat {
     runtime: NativeRuntime,
     peer: Option<dreaming_providers::process::peer::Peer>,
     state: Arc<Mutex<History>>,
+    // Coalescing, host-local invalidations only. A hint is not a transcript,
+    // a grant, or proof a streaming delta has been persisted.
+    changes: tokio::sync::watch::Sender<()>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -117,7 +120,12 @@ impl Chat {
             runtime: NativeRuntime::from_env(),
             peer: dreaming_providers::process::peer::Peer::from_env(&service.path, &service.data),
             state: Arc::new(Mutex::new(history)),
+            changes: tokio::sync::watch::channel(()).0,
         })
+    }
+
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     fn snapshot(&self, h: &History) -> Value {
@@ -236,7 +244,9 @@ fn persist(host: &Host, data: &History) -> Result<(), Error> {
         .lock()
         .map_err(|_| Error::Invalid)?
         .store
-        .chat_write(data)
+        .chat_write(data)?;
+    host.native.changes.send_replace(());
+    Ok(())
 }
 
 fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
@@ -513,10 +523,12 @@ fn observe(host: &Host, turn_id: &str, event: NativeEvent) -> Result<(), String>
         NativeEvent::Text(text) | NativeEvent::Tool(text) if text.is_empty() => return Ok(()),
         NativeEvent::Text(text) => {
             t.message("assistant", text);
+            host.native.changes.send_replace(());
             return Ok(());
         }
         NativeEvent::Tool(text) => {
             t.message("tool", text);
+            host.native.changes.send_replace(());
             return Ok(());
         }
         NativeEvent::Approval { id, description } if !t.stopping => {
