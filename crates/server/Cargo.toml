@@ -14,7 +14,7 @@ subtle = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 dreaming-slp = { path = "../slp" }
 dreaming-providers = { path = "../providers" }
-dreaming-cockpit = { path = "../cockpit" }
+dreaming-cockpit = { path = "../cockpit", features = ["https"] }
 dreaming-supervisor = { path = "../supervisor" }
 dreaming-store = { path = "../store" }
 dreaming-ui-contract = { path = "../ui-contract" }
@@ -22,3 +22,7 @@ dreaming-ui-contract = { path = "../ui-contract" }
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+
+[[test]]
+name = "supervisor_loopback"
+harness = false
