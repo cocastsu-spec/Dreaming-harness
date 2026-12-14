@@ -32,6 +32,7 @@ const SESSION_TTL: Duration = Duration::from_secs(28800);
 #[derive(Clone)]
 struct Host {
     worktree_writer: Arc<Mutex<()>>,
+    option_readers: Arc<tokio::sync::Semaphore>,
     revisions: tokio::sync::watch::Receiver<u64>,
     subscribers: Arc<tokio::sync::Semaphore>,
     service: Arc<Mutex<Service>>,
@@ -246,6 +247,7 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
     let code = key()?;
     let host = Host {
         worktree_writer: Arc::new(Mutex::new(())),
+        option_readers: Arc::new(tokio::sync::Semaphore::new(4)),
         revisions: service.subscribe(),
         subscribers: Arc::new(tokio::sync::Semaphore::new(events::MAX_STREAMS)),
         service: Arc::new(Mutex::new(service)),
