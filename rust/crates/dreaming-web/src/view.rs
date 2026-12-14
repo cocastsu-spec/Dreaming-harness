@@ -22,7 +22,15 @@ pub(crate) fn notice(s: &Session) -> Html {
     html! {
         @if let Some(n) = &s.notice { p.warning role="alert" { (n) } }
         @if let Some(n) = s.data.as_ref().and_then(|w| w.notice.as_ref()) {
-            p.notice role="status" { (n) }
+            details.runtime-note {
+                summary {
+                    @if s.mission().and_then(|m|m.lead_profile.as_ref()).is_some_and(|pin| pin.runtime=="planning") {
+                        "Local planning only · "
+                    }
+                    "Provider availability"
+                }
+                p.notice { (n) }
+            }
         }
     }
 }
@@ -62,7 +70,10 @@ fn profile_select(s: &Session, w: &Workspace) -> Html {
                 option disabled selected { "No Lead profile" }
             }
             @for p in w.profiles.iter().filter(|p|p.role.eq_ignore_ascii_case("lead")) {
-                option value=(p.id) selected[s.profile.as_deref()==Some(&p.id)] { (p.name) " · " (p.model) }
+                option value=(p.id) selected[s.profile.as_deref()==Some(&p.id)] {
+                    (p.name)
+                    @if !p.model.is_empty() && !(p.model=="unavailable" && eligible(p)) { " · " (p.model) }
+                }
             }
         }
     }
@@ -71,8 +82,10 @@ pub(crate) fn start_info(s: &Session) -> Html {
     html! {
         @if let Some(row) = s.current_profile() {
             @if let Some(e) = &row.eligibility {
-                p.meta { "Requested · v" (row.version) " · " (e.runtime) " · " (row.permission_mode)
-                    " · Permissions: " (e.requested_grants) " · Skills: " (e.requested_skills) }
+                p.meta.requested {
+                    span { "Requested · v" (row.version) " · " (e.runtime) " · " (row.permission_mode) }
+                    " " span { "Permissions: " (e.requested_grants) " · Skills: " (e.requested_skills) }
+                }
             }
         }
         @match s.start_profile() {
@@ -104,7 +117,7 @@ fn reviews(label: &str, rows: &[dreaming_ui_contract::ReviewRow]) -> Html {
             details.review-log {
                 summary { (label) " · " (rows.len()) }
                 @for row in rows {
-                    article {
+                    article.review {
                         div.title { strong { "Round " (row.round) " · " (row.reviewer) }
                            (status(&row.decision))
                         }
@@ -140,39 +153,104 @@ fn reviews(label: &str, rows: &[dreaming_ui_contract::ReviewRow]) -> Html {
 fn track(s: &Session) -> Html {
     html! {
         @if let Some(m) = s.mission() {
-            div.title { h2 { "Mission" } (status(&m.status)) }
-            p.objective { (m.objective) }
-            div.meta { "Generation " (m.generation) " · Revision " (m.revision) }
-            details.identities { summary { "Mission identifiers" }
-                p { "Mission " code { (m.id) } }
-                p { "Lead " code { (m.lead) } }
-            }
-            (lead_pin(m))
-            (reviews("Staging reviews",&m.reviews))
-            @if m.tasks.is_empty() {
-                div.empty {
-                    @if m.status=="stopped" { p { "Stopped before any tasks were created." } }
-                    @else { p { "No tasks yet" } small { "Tasks appear after a verified plan is received." } }
+            section.mission-thread aria-label="Mission record" {
+                p.objective dir="auto" { (m.objective) }
+                div.title.run-heading {
+                    h2 { (icon("M3 5h18v14H3z M7 10l2 2-2 2 M12 14h4")) "Mission" }
+                    (status(&m.status))
                 }
-            }
-            ol.tasks {
-                @for task in &m.tasks {
-                    li {
-                        div.title { strong { (task.title) } (status(&task.status)) }
-                        div.meta { (task.id) " · " (task.owner.as_deref().unwrap_or("Unassigned")) }
-                        @if let Some(path) = &task.worktree { code { (path) } }
-                        @if let Some(sha) = &task.candidate { p { "Candidate " code { (sha) } } }
-                        @if let Some(n) = task.review_rounds { small { "Review " (n) " / 6" } }
-                        (reviews("Task reviews",&task.reviews))
+                div.meta { "Generation " (m.generation) " · Revision " (m.revision) }
+                details.identities { summary { "Mission identifiers" }
+                    p { "Mission " code { (m.id) } }
+                    p { "Lead " code { (m.lead) } }
+                }
+                (lead_pin(m))
+                (reviews("Staging reviews",&m.reviews))
+                @if m.tasks.is_empty() {
+                    div.plan-note {
+                        (icon("M4 5h2v2H4z M10 6h10 M4 11h2v2H4z M10 12h10 M4 17h2v2H4z M10 18h10"))
+                        @if m.status=="stopped" {
+                            p { "Stopped before any tasks were created." }
+                        } @else {
+                            div { p { "No tasks yet" } small { "Tasks appear after a verified plan is received." } }
+                        }
+                    }
+                } @else {
+                    ol.tasks aria-label="Tasks" {
+                        @for task in &m.tasks {
+                            li {
+                                div.title { strong { (task.title) } (status(&task.status)) }
+                                div.meta { (task.id) " · " (task.owner.as_deref().unwrap_or("Unassigned")) }
+                                @if let Some(path) = &task.worktree { code { (path) } }
+                                @if let Some(sha) = &task.candidate { p { "Candidate " code { (sha) } } }
+                                @if let Some(n) = task.review_rounds { small { "Review " (n) " / 6" } }
+                                (reviews("Task reviews",&task.reviews))
+                            }
+                        }
                     }
                 }
             }
         } @else {
-            div.empty { img.mark alt="" src="/brand.png"; h1 { "New mission" }
-                p { "What would you like the team to accomplish?" } }
+            section.mission-thread {
+                h2 { "Tasks" }
+                p.meta { "Start a mission to see its tasks and reviews here." }
+            }
         }
     }
 }
+
+fn dock(s: &Session, w: &Workspace, mission: Option<&MissionRow>) -> Html {
+    html! {
+        div.dock {
+            div #updates role="status" aria-live="polite" {}
+            @if let Some(row)=mission {
+                div.title.run-controls {
+                    small { "Version " (row.revision) }
+                    @if s.allowed("stop") && !matches!(row.status.as_str(),"completed"|"stopped"|"stopping") {
+                        button.stop data-action="stop" { (icon("M6 6h12v12H6z")) "Stop mission" }
+                    }
+                }
+            } @else {
+                form.composer data-action="start" {
+                    textarea #objective rows="3" required aria-label="Mission objective" placeholder="Describe the change you want your Lead to plan…" {}
+                    div.title {
+                        label.lead-choice for="lead" {
+                            (icon("M5 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2 M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0"))
+                            (profile_select(s,w))
+                        }
+                        kbd { "Ctrl Enter" }
+                        button.primary disabled[s.start_profile().is_err()] aria-describedby="start-info"
+                            title="Start mission (Ctrl or ⌘ + Enter)" aria-label="Start mission" aria-keyshortcuts="Control+Enter Meta+Enter" {
+                            span { "Start mission" }
+                            (icon("M12 20V4 M5 11l7-7 7 7"))
+                        }
+                    }
+                }
+                div #start-info role="status" { (start_info(s)) }
+            }
+            p #busy role="status" aria-live="polite" {}
+        }
+    }
+}
+
+pub(crate) fn conversation(s: &Session, w: &Workspace) -> Html {
+    let m = s.mission();
+    html! {
+        div.feed #feed tabindex="-1" role="region" aria-label="Mission" data-draft=(m.is_none()) {
+            div.column {
+                @if m.is_none() {
+                    @let name = w.project_path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(&w.project_id);
+                    h1.draft-head { "What should we build in " bdi title=(name) { (name) } "?" }
+                    (dock(s,w,None))
+                }
+                div #notices { (notice(s)) }
+                @if m.is_some() { (track(s)) }
+            }
+        }
+        @if m.is_some() { (dock(s,w,m)) }
+    }
+}
+
 fn profiles(s: &Session, w: &Workspace) -> Html {
     html! {
         div.title {
@@ -208,54 +286,84 @@ fn profiles(s: &Session, w: &Workspace) -> Html {
 }
 fn supervisor(s: &Session) -> Html {
     html! {
-        h2 { "Supervisor" }
-        @let in_mission = s.supervisor_mission.is_some();
-        @let bound = s.mission().filter(|m|s.supervisor_mission.as_ref()==Some(&m.id));
-        div.scope-tabs role="group" aria-label="Supervisor scope" {
-            button #scope-primary data-action="scope-primary" aria-pressed=(!in_mission) { "Primary chat" }
-            button #scope-mission data-action="scope-mission" aria-pressed=(bound.is_some()) disabled[s.mission().is_none()] { "Current mission" }
-        }
-        @if let Some(m)=bound {
-            p.scope-title { (m.objective) }
-            details.identities { summary { "Mission identifier" } code { (m.id) } }
-        }
-        @if let Some(p) = s.advisor_panel() {
-            @if p["localOnly"]==true { p.meta { "Local attachment only. No live observation of agents. No messages or model execution." } }
-            @if p["attached"] == false {
-                p.meta { "Source chat · " (label(&p["threadId"])) }
-                p { @if in_mission { "No Supervisor attached to this mission." } @else { "No Supervisor attached to the primary chat." } }
-                @if s.allowed("supervisor.attach") {
-                    form data-action="supervisor.attach" {
-                        label for="adviser" { "Supervisor profile" }
-                        select #adviser required {
-                            @for row in s.supervisor_profiles() {
-                                option value=(row.id) { (row.name) " · v" (row.version) }
+        section.advisor aria-label="Supervisor settings" {
+            h2 { "Supervisor" }
+            @let in_mission = s.supervisor_mission.is_some();
+            @let bound = s.mission().filter(|m|s.supervisor_mission.as_ref()==Some(&m.id));
+            div.scope-tabs role="group" aria-label="Supervisor scope" {
+                button #scope-primary data-action="scope-primary" aria-pressed=(!in_mission) { "Primary chat" }
+                button #scope-mission data-action="scope-mission" aria-pressed=(bound.is_some()) disabled[s.mission().is_none()] { "Current mission" }
+            }
+            @if let Some(m)=bound {
+                div.scope-context {
+                    p.scope-title dir="auto" { (m.objective) }
+                    details.identities { summary { "Mission identifier" } code { (m.id) } }
+                }
+            }
+            @if let Some(p) = s.advisor_panel() {
+                @if p["localOnly"]==true {
+                    p.meta.local-limit { "Local attachment only. No live observation of agents. No messages or model execution." }
+                }
+                @if p["attached"] == false {
+                    p { @if in_mission { "No Supervisor attached to this mission." } @else { "No Supervisor attached to the primary chat." } }
+                    @if s.allowed("supervisor.attach") {
+                        form data-action="supervisor.attach" {
+                            label for="adviser" { "Supervisor profile" }
+                            @let empty = s.supervisor_profiles().next().is_none();
+                            select #adviser required disabled[empty] {
+                                @if empty { option { "No eligible profiles" } }
+                                @for row in s.supervisor_profiles() {
+                                    option value=(row.id) { (row.name) " · v" (row.version) }
+                                }
                             }
+                            button.primary disabled[empty] { "Attach Supervisor" }
                         }
-                        button.primary disabled[s.supervisor_profiles().next().is_none()] { "Attach Supervisor" }
                     }
+                    details.identities { summary { "Source chat" } code { (label(&p["threadId"])) } }
+                } @else {
+                    (attached_supervisor(s,p,in_mission))
                 }
             } @else {
-            @let active = p["enabled"].as_bool() == Some(true);
-            @let action = if active { "supervisor.disable" } else { "supervisor.enable" };
-            article {
-                div.title { strong { (label(&p["conversationId"])) } button data-action=(action) disabled[!s.allowed(action)||(!active && (p["profileAvailable"]!=true || p["pendingCancellation"].as_u64()!=Some(0)))] { @if active { "Turn off" } @else { "Turn on" } } }
-                p.meta { "Source chat · " (label(&p["threadId"])) }
-                p { (label(&p["profile"]["profileId"])) @if let Some(v)=p["profile"]["profileVersion"].as_u64(){ " · v" (v) } " · " @if active { "Enabled" } @else { "Disabled" } }
-                @if p["profileAvailable"]==false { p.warning { "The pinned profile is no longer available." } }
-                @if !in_mission && p["localOnly"]!=true && !s.allowed("supervisor.ask") { small { "Private chat is not available on this runtime." } }
-                @if p["pendingCancellation"].as_u64().unwrap_or(0)>0 { p.notice { "Waiting for cancellation" } }
-                @if p["localOnly"]!=true {
+                p.warning { "This Supervisor scope is unavailable. Refresh or select a chat." }
+            }
+        }
+    }
+}
+
+fn attached_supervisor(s: &Session, p: &Value, in_mission: bool) -> Html {
+    html! {
+        @let active = p["enabled"].as_bool() == Some(true);
+        @let action = if active { "supervisor.disable" } else { "supervisor.enable" };
+        @let can_resume = p["profileAvailable"]==true && p["pendingCancellation"].as_u64()==Some(0);
+        article.supervisor-pin {
+            div.title {
+                div {
+                    p { (label(&p["profile"]["profileId"])) @if let Some(v)=p["profile"]["profileVersion"].as_u64(){ " · v" (v) } }
+                    small.advisor-state data-enabled=(active) { @if active { "Enabled" } @else { "Disabled" } }
+                }
+                button data-action=(action) disabled[!s.allowed(action)||(!active && !can_resume)] {
+                    @if active { "Turn off" } @else { "Turn on" }
+                }
+            }
+            details.identities {
+                summary { "Conversation identifiers" }
+                div.title { strong { (label(&p["conversationId"])) } }
+                p { "Source chat · " (label(&p["threadId"])) }
+            }
+            @if p["profileAvailable"]==false { p.warning { "The pinned profile is no longer available." } }
+            @if !in_mission && p["localOnly"]!=true && !s.allowed("supervisor.ask") { small { "Private chat is not available on this runtime." } }
+            @if p["pendingCancellation"].as_u64().unwrap_or(0)>0 { p.notice { "Waiting for cancellation" } }
+            @if p["localOnly"]!=true {
                 @for grant in p["grants"].as_array().into_iter().flatten() {
                     p { (label(&grant["target"]["agentId"])) " · "
                         @if grant["observe"] == true { "Observe " }
                         @if grant["send"] == true { "Send" }
                     }
                 }
-                }
             }
-            (observation::section(s,p))
-            @if p["localOnly"]!=true {
+        }
+        (observation::section(s,p))
+        @if p["localOnly"]!=true {
             details {
                 summary { "Activity" }
                 @for event in p["observations"].as_array().into_iter().flatten() {
@@ -267,20 +375,17 @@ fn supervisor(s: &Session) -> Html {
                 article { small { (label(&entry["author"])) " · " (label(&entry["state"])) }
                     p { (label(&entry["text"])) } }
             }
+        }
+        @if s.private_binding().is_some() {
+            form data-action="supervisor.ask" {
+                label for="question" { "Private question" }
+                textarea #question required rows="3" placeholder="Ask the Supervisor…" {}
+                button.primary { "Send" }
             }
-            @if s.private_binding().is_some() {
-                form data-action="supervisor.ask" {
-                    label for="question" { "Private question" }
-                    textarea #question required rows="3" placeholder="Ask the Supervisor…" {}
-                    button.primary { "Send" }
-                }
-            }
-            }
-        } @else {
-            p.warning { "This Supervisor scope is unavailable. Refresh or select a chat." }
         }
     }
 }
+
 fn router(w: &Workspace) -> Html {
     html! {
         h2 { "Cockpit" }
@@ -388,7 +493,6 @@ pub fn page(s: &Session) -> Html {
     let Some(w) = &s.data else {
         return connect(s);
     };
-    let m = s.mission();
     let name = w
         .project_path
         .rsplit(['/', '\\'])
@@ -446,33 +550,7 @@ pub fn page(s: &Session) -> Html {
                         (icon("M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM15 4V20"))
                     }
                 }
-                div.feed #feed tabindex="-1" aria-label="Mission" {
-                    div.column {
-                        div #notices { (notice(s)) }
-                        (track(s))
-                    }
-                }
-                div.dock {
-                    div #updates role="status" aria-live="polite" {}
-                    @if let Some(row)=m {
-                        div.title {
-                            small { "Version " (row.revision) }
-                            @if s.allowed("stop") && !matches!(row.status.as_str(),"completed"|"stopped"|"stopping") {
-                                button.stop data-action="stop" { "■ Stop mission" }
-                            }
-                        }
-                    } @else {
-                        form.composer data-action="start" {
-                            textarea #objective rows="3" required aria-label="Mission objective" placeholder="Describe the objective for your Lead…" {}
-                            div.title {
-                                (profile_select(s,w))
-                                button.primary disabled[s.start_profile().is_err()] aria-describedby="start-info" { "Start mission ↑" }
-                            }
-                        }
-                        div #start-info role="status" { (start_info(s)) }
-                    }
-                    p #busy role="status" aria-live="polite" {}
-                }
+                div #conversation { (conversation(s,w)) }
             }
             (inspector(s,w))
             @if s.menu { (palette(w)) }
