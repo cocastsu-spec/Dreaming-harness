@@ -1,0 +1,233 @@
+//! Preload just the open editor's authorized choices, not every workspace
+//! readback. Switching a model never fetches, recreates the dialog or touches
+//! user-written instructions, permissions and skills.
+use super::*;
+use crate::{choices::Choices, editor_view};
+
+thread_local! {
+    static OPEN: RefCell<Option<Choices>> = const {RefCell::new(None)};
+}
+
+pub(super) fn clear() {
+    OPEN.replace(None);
+}
+
+pub(super) fn open(profile: &Value) {
+    OPEN.replace(Some(Choices::loading(profile)));
+    load(false);
+}
+
+pub(super) fn can_save() -> bool {
+    OPEN.with_borrow(|state| {
+        state.as_ref().is_none_or(|c| {
+            !c.loading
+                && !c.create_pending
+                && c.model.iter().any(|m| m.selected && !m.id.is_empty())
+        })
+    })
+}
+
+fn enable_save(enabled: bool) {
+    if let Ok(Some(button)) = document().query_selector("#profile-editor button[type=submit]") {
+        if enabled {
+            let _ = button.remove_attribute("disabled");
+        } else {
+            let _ = button.set_attribute("disabled", "");
+        }
+    }
+}
+
+pub(super) fn invalidate() {
+    if OPEN.take().is_some() {
+        if let Some(container) = element("launch-options") {
+            container.set_text_content(None);
+        }
+        enable_save(false);
+        editor_dom::report(
+            "Workspace changed. Reopen this profile after refreshing the workspace.",
+        );
+    }
+}
+
+pub(super) fn create() {
+    if BUSY.get()
+        || !OPEN.with_borrow(|p| {
+            p.as_ref()
+                .is_some_and(|c| c.can_create && !c.create_pending)
+        })
+    {
+        return;
+    }
+    load(true);
+}
+
+fn load(create: bool) {
+    let Some(container) = element("launch-options") else {
+        return;
+    };
+    let Some(mut query) = SESSION.with_borrow(|s| {
+        let w = s.data.as_ref()?;
+        (s.paired && !s.start_stale)
+            .then(|| json!({"projectId":w.project_id,"expectedRevision":w.revision}))
+    }) else {
+        return invalidate();
+    };
+    let path = if create {
+        let Ok(crypto) = web_sys::window().unwrap_throw().crypto() else {
+            return;
+        };
+        query["requestId"] = json!(crypto.random_uuid());
+        OPEN.with_borrow_mut(|state| {
+            if let Some(c) = state {
+                c.create_pending = true;
+                container.set_inner_html(&editor_view::launch_fields(c).into_string());
+            }
+        });
+        // Don't let a late creation result replace a subsequent selection.
+        if let Some(tree) = element("worktree") {
+            let _ = tree.set_attribute("disabled", "");
+        }
+        "/api/v1/worktrees"
+    } else {
+        "/api/v1/profile-options"
+    };
+    enable_save(false);
+    mark("dreaming:choices-request");
+    spawn_local(async move {
+        let reply = post(path, &query).await;
+        // A closed/reopened editor is a new permission snapshot even if it
+        // refers to the same profile/version. Never paint into a replacement.
+        if !container.is_connected() {
+            return;
+        }
+        if let Err(status @ (401 | 403)) = reply {
+            SESSION.with_borrow_mut(|s| s.deny_access("refresh", status));
+            draw();
+            return;
+        }
+        if OPEN.with_borrow(Option::is_none) {
+            return;
+        }
+        let current = reply.as_ref().ok().filter(|data| {
+            data["projectId"] == query["projectId"]
+                && data["revision"] == query["expectedRevision"]
+                && data["runtimes"].is_array()
+                && data["worktrees"].is_array()
+        });
+        let Some(data) = current else {
+            if matches!(reply, Err(409)) {
+                SESSION.with_borrow_mut(|s| s.start_stale = true);
+                update_start_info();
+            } else {
+                OPEN.take();
+                container.set_text_content(None);
+            }
+            editor_dom::report(if create {
+                "Worktree creation unconfirmed. Check the project before trying again."
+            } else {
+                "Could not load current options. Refresh the workspace and reopen this profile."
+            });
+            return;
+        };
+        let focus_id = document().active_element().and_then(|e| {
+            if create && (e.tag_name() == "BODY" || e.id() == "create-worktree") {
+                Some("worktree".to_owned())
+            } else {
+                container.contains(Some(&e)).then(|| e.id())
+            }
+        });
+        OPEN.with_borrow_mut(|state| {
+            if let Some(c) = state {
+                c.apply(data);
+                container.set_inner_html(&editor_view::launch_fields(c).into_string());
+            }
+        });
+        enable_save(can_save());
+        if let Some(id) = focus_id {
+            focus(&id);
+        }
+        if create
+            && !data["createdWorktree"].as_str().is_some_and(|id| {
+                !id.is_empty()
+                    && id != "none"
+                    && data["worktrees"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row["id"] == id))
+            })
+        {
+            editor_dom::report(
+                "Worktree creation unconfirmed. Check the project before trying again.",
+            );
+        }
+        mark("dreaming:choices-dom");
+    });
+}
+
+async fn post(path: &str, query: &Value) -> Result<Value, u16> {
+    let r = fetch(path, Some(query.to_string()))
+        .await
+        .map_err(|_| 0_u16)?;
+    if !r.ok() {
+        return Err(r.status());
+    }
+    let p = r.text().map_err(|_| 0_u16)?;
+    let body = JsFuture::from(p)
+        .await
+        .map_err(|_| 0_u16)?
+        .as_string()
+        .ok_or(0_u16)?;
+    serde_json::from_str(&body).map_err(|_| 0_u16)
+}
+
+pub(super) fn change(target: &Element) {
+    let (field, value) = if let Some(el) = target
+        .dyn_ref::<HtmlInputElement>()
+        .filter(|e| e.name() == "runtime" && e.checked())
+    {
+        ("runtime".to_owned(), el.value())
+    } else if let Some(el) = target
+        .dyn_ref::<HtmlSelectElement>()
+        .filter(|e| matches!(e.id().as_str(), "model" | "reasoning" | "worktree"))
+    {
+        (el.id(), el.value())
+    } else {
+        return;
+    };
+    OPEN.with_borrow_mut(|state| {
+        let Some(c) = state else {
+            return;
+        };
+        if !c.choose(&field, &value) {
+            return;
+        }
+        if field == "runtime" {
+            if let Some(node) = element("model-options") {
+                node.set_inner_html(&editor_view::model_fields(c).into_string());
+            }
+        } else if field == "worktree" {
+            note("worktree-note", &c.worktree_note);
+        } else {
+            // Keep the model select and keyboard focus in place. Forcing focus
+            // inside "change" can synchronously dispatch another change when
+            // a previously edited text field blurs.
+            if field == "model" {
+                if let Some(el) =
+                    element("reasoning").and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
+                {
+                    el.set_inner_html(&editor_view::options(&c.reasoning).into_string());
+                    el.set_disabled(editor_view::locked(&c.reasoning));
+                }
+            }
+            note("model-note", &c.model_note);
+        }
+    });
+    enable_save(can_save());
+    mark("dreaming:choice-change");
+}
+
+fn note(id: &str, text: &str) {
+    if let Some(node) = element(id).and_then(|e| e.dyn_into::<HtmlElement>().ok()) {
+        node.set_hidden(text.is_empty());
+        node.set_text_content(Some(text));
+    }
+}

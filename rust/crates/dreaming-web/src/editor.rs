@@ -54,16 +54,10 @@ pub fn skill(row: &Value) -> Html {
 }
 
 fn launch_fields(p: &Value) -> Html {
+    let c = choices::Choices::loading(p);
     html! {
-        section {
-            strong { "Model and workspace" }
-            p.meta { "Enter IDs, not credentials. Saving a model does not connect a provider." }
-            div.profile-grid {
-                @for (key,caption) in [("provider_instance","Provider instance"),("runtime","Runtime"),("model","Exact model ID"),("reasoning","Reasoning (optional)"),("environment","Environment"),("worktree","Worktree")] {
-                    label { (caption) input id=(key) required[key!="reasoning"] spellcheck="false" value=(text(&p[key])); }
-                }
-            }
-        }
+        div #launch-options { (editor_view::launch_fields(&c)) }
+        (editor_view::fixed_fields(&c))
         section {
             strong { "Permissions" }
             p.meta { "These are requests. The runtime must enforce each resource grant before launch." }

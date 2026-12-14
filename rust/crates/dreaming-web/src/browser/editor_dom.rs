@@ -115,7 +115,7 @@ fn collect(action: &str) -> Option<(String, Value)> {
             "role":value(&root,"[data-field=profile-role]")?,
             "mode":value(&root,"[data-field=profile-mode]")?,
             "provider_instance":value(&root,"#provider_instance")?,
-            "runtime":value(&root,"#runtime")?,
+            "runtime":value(&root,"input[name=runtime]:checked")?,
             "model":value(&root,"#model")?,
             "reasoning":(!reasoning.is_empty()).then_some(reasoning),
             "environment":value(&root,"#environment")?,
@@ -130,7 +130,7 @@ fn collect(action: &str) -> Option<(String, Value)> {
 }
 
 pub(super) fn save(action: &str) {
-    if BUSY.get() {
+    if BUSY.get() || !picker::can_save() {
         return;
     }
     let Some((id, fields)) = collect(action) else {
@@ -155,6 +155,7 @@ pub(super) fn report(message: &str) {
     }
 }
 pub(super) fn close() {
+    picker::clear();
     if let Some(dialog) = element("profile-editor") {
         if let Some(modal) = dialog.dyn_ref::<HtmlDialogElement>() {
             modal.close();
@@ -175,7 +176,9 @@ pub(super) fn show(action: &str, row: &ProfileRow, details: &Value) {
         if let Some(el) =
             element("profile-editor").and_then(|e| e.dyn_into::<HtmlDialogElement>().ok())
         {
-            let _ = el.show_modal();
+            if el.show_modal().is_ok() && matches!(action, "profile.create" | "profile.edit") {
+                picker::open(details);
+            }
         }
     }
 }
