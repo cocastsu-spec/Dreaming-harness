@@ -19,7 +19,6 @@ pub struct Change {
 }
 
 impl Scope {
-    #[cfg(windows)]
     pub fn project(&self) -> &Path {
         &self.project
     }
@@ -321,9 +320,11 @@ mod tests {
         let app = Controller::new(root.clone());
         page(&app).await;
         assert_eq!(chat(&app).await["providers"][0]["available"], false);
-        assert!(!fs::read_to_string(file(&root, &target, Provider::Codex))
-            .unwrap()
-            .contains("công cụ"));
+        assert!(
+            !fs::read_to_string(file(&root, target.project(), Provider::Codex))
+                .unwrap()
+                .contains("công cụ")
+        );
     }
     #[tokio::test]
     async fn refuse_untrusted_files_late_changes_and_non_native_commands() {
@@ -428,6 +429,8 @@ mod tests {
         assert_eq!(after["threads"], before["threads"]);
         assert_eq!(after["workspaceWriteAvailable"], false);
         assert!(after["workspaceStatusScope"].is_null());
+        assert!(!app.allow_edits(&target, true));
+        assert_eq!(chat(&app).await["workspaceWriteAvailable"], false);
         let next = app
             .provider_scope()
             .unwrap()

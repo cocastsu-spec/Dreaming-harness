@@ -39,6 +39,8 @@ pub struct Session {
     pub ready: bool,
     pub menu: bool,
     pub(crate) waiting_only: bool,
+    // A presentation hint only: never store unsaved private text in the picker.
+    pub(crate) offer_starters: bool,
     /// The mobile overlay never changes the desktop sidebar preference.
     pub nav: bool,
     pub collapsed: bool,

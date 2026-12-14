@@ -514,6 +514,7 @@
 #chat-profile-result:empty, #chat-profile-result:empty + #chat-profile-details { display: none; }
 .request-recovery { display: grid; gap: 8px; padding-block: 8px; }
 .request-recovery small { color: var(--muted); line-height: 1.4; }
+#draft-recipient { min-width: 0; overflow-wrap: anywhere; }
 .request-recovery .run-controls { flex-wrap: wrap; justify-content: flex-end; }
 .request-recovery [data-action="chat.reuse"] { color: var(--focus); }
 #chat-catalog-note, #provider-note { display: block; margin: 8px 6px 0; }
@@ -557,6 +558,17 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   tab-size: 4;
+}
+#failure-origin { margin-block-start: 8px; }
+#failure-origin strong { font-size: 12px; font-weight: 500; }
+#failure-origin samp {
+  display: block;
+  margin-block-start: 3px;
+  overflow: auto;
+  max-height: 4.5em;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .tool[data-kind=diff] code { white-space: pre; outline-offset: -2px; }
 .tool[data-kind=diff] small { display: block; margin: 6px 0 10px; }

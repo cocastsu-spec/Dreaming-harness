@@ -615,6 +615,7 @@ fn action(name: &str, id: Option<String>) {
         "palette" => return palette::toggle(false),
         "palette.waiting" => return palette::toggle(true),
         "palette.chat" => return palette::open_chat(id),
+        "palette.start" => return palette::start(id),
         "close-editor" => return editor_dom::close(),
         "add-grant" | "add-skill" => return editor_dom::add(name),
         "skill.list" => return skills::list(),

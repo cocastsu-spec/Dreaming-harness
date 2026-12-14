@@ -174,6 +174,10 @@ impl Chat {
         true
     }
 
+    pub(super) fn held_new(&self) -> bool {
+        self.held.drafts.contains_key(&None)
+    }
+
     /// A failed/interrupted turn cannot be continued. Keep a real, empty
     /// unsent-only editor as the target of an explicit restore in that case.
     pub(super) fn unsent_text(&self, w: &Workspace) -> Option<&str> {
@@ -385,5 +389,30 @@ mod tests {
             assert_eq!(fresh.chat.selected.as_deref(), Some("a"));
             assert!(!fresh.chat.drafts.contains_key(&None));
         }
+    }
+    #[test]
+    fn held_new_chat_remains_occupied_during_terminal_recovery() {
+        let mut s = original();
+        let mut snap = view();
+        snap.threads[0].provider = "claude".into();
+        snap.threads[0].status = "failed".into();
+        s.chat.replace_snapshot(snap);
+        let mut after = blank();
+        let mut replacement = view();
+        replacement.threads[0].provider = "claude".into();
+        replacement.threads[0].status = "failed".into();
+        assert!(Held::capture(&s)
+            .unwrap()
+            .restore(&mut after, w(), replacement));
+        let c = &mut after.chat;
+        c.selected = Some("a".into());
+        assert!(c.recover_held(&w(), true));
+        assert!(!c.copy_to_new(&w(), Some("a")));
+        assert!(c.held_new());
+        c.selected = None;
+        assert!(c.recover_held(&w(), false));
+        c.selected = Some("a".into());
+        assert!(c.copy_to_new(&w(), Some("a")));
+        assert_eq!(c.drafts[&None], "unsent direct");
     }
 }

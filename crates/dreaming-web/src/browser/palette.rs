@@ -2,11 +2,50 @@
 use super::*;
 use web_sys::HtmlDialogElement;
 
+// Private questions and mission objectives live in the open editor. Do
+// not offer a switch that could destroy one. Normal chat drafts have
+// their own per-conversation preservation and selection restoration.
+fn can_navigate() -> bool {
+    !BUSY.get()
+        && !["question", "objective"]
+            .iter()
+            .any(|id| input_text(id).is_some_and(|e| !e.value().is_empty()))
+}
+
+pub(super) fn start(id: Option<String>) {
+    let Some(name) = id else { return };
+    if !can_navigate()
+        || !SESSION.with_borrow(|s| {
+            s.menu
+                && s.data
+                    .as_ref()
+                    .is_some_and(|w| view::starters(s, w).any(|entry| entry == name))
+        })
+    {
+        return;
+    }
+    toggle(false);
+    if SESSION.with_borrow(|s| s.nav) {
+        toggle_navigation(false);
+    }
+    // A second New chat while drafting should focus, not reset the
+    // chosen profile, access mode, model or text selection.
+    if name == "chat.new" && SESSION.with_borrow(|s| s.chat.open && s.chat.selected.is_none()) {
+        if drawer::covering() {
+            action("dismiss", None);
+        }
+        focus("message");
+    } else {
+        action(&name, None);
+    }
+}
+
 pub(super) fn toggle(waiting: bool) {
     if let Some(dialog) = element("mission-search") {
         SESSION.with_borrow_mut(|s| {
             s.menu = false;
             s.waiting_only = false;
+            s.offer_starters = false;
         });
         if let Some(el) = dialog.dyn_ref::<HtmlDialogElement>() {
             el.close();
@@ -47,6 +86,10 @@ pub(super) fn toggle(waiting: bool) {
                 return None;
             }
             s.waiting_only = waiting;
+            s.offer_starters = !waiting
+                && w.missions.is_empty()
+                && view::visible_chats(s, w).next().is_none()
+                && can_navigate();
             Some(view::palette(s, w).into_string())
         });
         if let (Some(root), Some(markup)) = (element("workspace"), markup) {
@@ -106,6 +149,7 @@ pub(super) fn activate() {
             SESSION.with_borrow_mut(|s| {
                 s.menu = false;
                 s.waiting_only = false;
+                s.offer_starters = false;
             });
         }
     }
@@ -122,6 +166,7 @@ fn choose(row: Option<&Element>) {
         let _ = prev.set_attribute("aria-selected", "false");
     }
     if let Some(row) = row {
+        let _ = input.remove_attribute("data-action-retired");
         let _ = input.set_attribute("aria-activedescendant", &row.id());
         let _ = row.set_attribute("aria-selected", "true");
         if let Some(list) = element("matches") {
@@ -205,6 +250,17 @@ pub(super) fn refresh() {
             if let Some(title) = element("palette-title") {
                 title.set_text_content(Some(view::palette_title(s, w)));
             }
+            if !s.waiting_only {
+                let actions = view::starters(s, w).next().is_some();
+                if let Some(hint) = element("palette-hint") {
+                    hint.set_text_content((!actions).then_some("Title or status"));
+                }
+                input.set_placeholder(if actions {
+                    "Find an action…"
+                } else {
+                    "Find a chat or mission…"
+                });
+            }
             if let Some(note) = element("no-matches") {
                 note.set_text_content(Some(view::empty_palette(
                     s,
@@ -251,13 +307,31 @@ fn apply(query: &str, keep: Option<(String, String)>, live: bool) {
     }
     // Never move Enter to a different pending request after a resolution
     // in another window. A new query or explicit arrow chooses again.
-    let lost = live && !matched && first.is_some() && SESSION.with_borrow(|s| s.waiting_only);
+    let waiting = SESSION.with_borrow(|s| s.waiting_only);
+    // If another tab replaces the first-run actions with real threads,
+    // keep Enter inert until the user chooses from the new results.
+    let was_action = keep
+        .as_ref()
+        .is_some_and(|(kind, _)| kind == "palette.start");
+    let retired = element("search").is_some_and(|el| {
+        if !live {
+            let _ = el.remove_attribute("data-action-retired");
+        } else if was_action && !matched {
+            let _ = el.set_attribute("data-action-retired", "");
+        }
+        el.has_attribute("data-action-retired")
+    });
+    let lost = live && !matched && first.is_some() && (waiting || retired);
     if lost {
         first = None;
     }
     if let Some(note) = element("no-matches") {
         if lost {
-            note.set_text_content(Some("Choose a chat to review."));
+            note.set_text_content(Some(if waiting {
+                "Choose a chat to review."
+            } else {
+                "Choose a result to open."
+            }));
         } else if element("matches").is_some_and(|list| list.first_element_child().is_some()) {
             note.set_text_content(Some("No matches."));
         }
@@ -333,7 +407,7 @@ pub(super) fn key(key: &KeyboardEvent) {
     };
     if name == "Enter" {
         if let Some((name, id)) = identity(&active) {
-            if matches!(name.as_str(), "mission" | "palette.chat") {
+            if matches!(name.as_str(), "mission" | "palette.chat" | "palette.start") {
                 action(&name, Some(id));
             }
         }

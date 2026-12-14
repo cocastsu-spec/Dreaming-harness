@@ -115,13 +115,24 @@ pub(super) fn action(name: &str, id: Option<String>) {
             render_controls();
             focus("chat-model");
         }
-        "chat.new" | "chat.open" | "chat.recover" => {
+        "chat.recover" => {
+            remember_selection();
+            if SESSION.with_borrow_mut(|s| {
+                !s.start_stale
+                    && s.pending_revision.is_none()
+                    && s.data
+                        .as_ref()
+                        .is_some_and(|w| s.chat.copy_to_new(w, id.as_deref()))
+            }) {
+                action("chat.new", None);
+            } else if let Some(note) = element("draft-recipient") {
+                note.set_text_content(Some("The draft or destination changed. Refresh the workspace and review before copying."));
+            }
+        }
+        "chat.new" | "chat.open" => {
             insert::clear();
             let reuse = name == "chat.open" && SESSION.with_borrow(switch::retain_chat_shell);
             remember_selection();
-            if name == "chat.recover" && !SESSION.with_borrow_mut(|s| s.chat.copy_to_new()) {
-                return;
-            }
             SESSION.with_borrow_mut(|s| {
                 if s.chat.local.pending.is_some() {
                     s.chat.local =
@@ -201,6 +212,10 @@ pub(super) fn input(target: &Element) {
         SESSION.with_borrow_mut(|s| {
             s.chat.draft_positions.remove(&s.chat.selected);
             s.chat.drafts.insert(s.chat.selected.clone(), e.value());
+            if let Some(button) = element("copy-draft") {
+                let enabled = s.data.as_ref().is_some_and(|w| s.chat.can_recover(w));
+                let _ = button.toggle_attribute_with_force("disabled", !enabled);
+            }
             if let Some(button) = element("insert-held") {
                 if !s.chat.pending && s.chat.error.is_none() && e.value().is_empty() {
                     let _ = button.remove_attribute("disabled");
@@ -313,6 +328,7 @@ fn render_recent() {
 
 pub(super) fn render_controls() {
     insert::clear();
+    patch::clear_origin();
     render_recent();
     if let Some(node) = element("chat-controls") {
         let active = document()

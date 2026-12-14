@@ -74,6 +74,7 @@ struct Target {
 
 impl Target {
     fn restore(&self) {
+        clear_origin();
         if self.button.has_attribute(FOLDED) {
             let _ = self.row.remove_attribute("open");
             let _ = self.button.remove_attribute(FOLDED);
@@ -166,6 +167,14 @@ pub(super) fn escape() -> bool {
     false
 }
 
+// The extra label exists only for the explicit jump. Keep one direct
+// child per history row and never derive markup or a target from output.
+pub(super) fn clear_origin() {
+    if let Some(origin) = element("failure-origin") {
+        origin.remove();
+    }
+}
+
 pub(super) fn toggle(kind: Destination, id: Option<&str>) {
     let Some(target) = kind.target() else {
         return;
@@ -195,6 +204,12 @@ pub(super) fn toggle(kind: Destination, id: Option<&str>) {
     if !target.row.has_attribute("open") {
         let _ = target.button.set_attribute(FOLDED, "");
         let _ = target.row.set_attribute("open", "");
+    }
+    if kind == Failure {
+        let origin = SESSION.with_borrow(|s| s.chat.thread()?.failure_origin());
+        if let Some(html) = origin {
+            let _ = summary.insert_adjacent_html("afterend", &html.into_string());
+        }
     }
     target.button.set_text_content(Some("Back · Esc"));
     let _ = summary.focus();

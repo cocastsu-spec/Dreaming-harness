@@ -60,6 +60,9 @@ retained. Without a note, compaction status is unknown.
 Codex editing chat, check the reported command counts separately. An early
 failure can remain in the record even after a successful rerun.
 **Show last failure** jumps to the reported exit code and output.
+When one short, single-line command in this turn matches the failed
+command number, Dreaming shows its text beside the result. Reading it
+does not run it again.
 **Latest diff** opens a reported patch. Missing counts are not proof of
 success.
 

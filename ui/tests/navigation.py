@@ -38,10 +38,17 @@ def exercise(p, out):
     active = matches.locator('[aria-selected="true"]')
     expect(rows).to_have_count(0)
     expect(rail.locator("p")).to_be_visible()
+    for _ in range(150):
+        if p.evaluate("performance.getEntriesByName('dreaming:chat-readback').length"):
+            break
+        p.wait_for_timeout(20)
+    else:
+        raise AssertionError("First chat read did not finish")
     nav.locator('[data-action="palette"]').click()
     expect(search).to_be_focused()
-    expect(p.locator("#no-matches")).to_have_text("No missions yet.")
-    assert search.get_attribute("aria-activedescendant") is None
+    expect(p.locator("#no-matches")).not_to_be_visible()
+    expect(active).to_have_attribute("title", "New chat")
+    assert search.get_attribute("aria-activedescendant") == active.get_attribute("id")
     p.locator('[aria-label="Close search"]').click()
     expect(nav.locator('[data-action="palette"]')).to_be_focused()
     # Keep both core actions accessible without reopening the desktop rail.
@@ -51,7 +58,7 @@ def exercise(p, out):
     quick = p.locator('header [data-action="palette"]')
     quick.click()
     expect(search).to_be_focused()
-    expect(p.locator("#mission-search")).to_have_accessible_name("Missions")
+    expect(p.locator("#mission-search")).to_have_accessible_name("Actions")
     p.keyboard.press("Escape")
     expect(quick).to_be_focused()
     # A menu opened on a desktop can lose its launcher when the WebView

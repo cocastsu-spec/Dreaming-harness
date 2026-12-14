@@ -5,7 +5,7 @@ Build cargo test -p dreaming-server --features desktop --test embedded_chat
 then run as for core_journey.py. Set DREAMING_DIFF_CASE=navigate for a long
 transcript and the jump / return journey, pending for a held send,
 outcomes for reported results, wide for a 43-path keyboard search,
-or focus for narrow transcript review. No direct store writes or mocked HTTP.
+focus for narrow transcript review or cause for a failed command. No direct store writes or mocked HTTP.
 """
 import hashlib
 import json
@@ -268,6 +268,78 @@ def outcomes(page, origin, case):
          writes=len(writes))
 
 
+def failed_command(page, origin, case):
+    """Do not use the nearest start, the nearest result, or command-like output."""
+    page.goto(origin, wait_until="domcontentloaded")
+    row = page.locator("#chat-list .row")
+    expect(row).to_have_count(1)
+    row.click()
+    feed = page.locator("#feed")
+    jump = page.locator("#chat-failure")
+    source = page.locator("#failure-origin")
+    result = page.locator("#chat-history [data-kind=result]").nth(1)
+    expect(result.locator("summary")).to_contain_text("#1 · failed")
+    expect(page.locator("#command-report")).to_contain_text("37 succeeded")
+    expect(source).to_have_count(0)
+    page.set_viewport_size({"width": 340, "height": 650})
+    page.wait_for_timeout(350)
+    writes = []
+    page.on("request", lambda r: writes.append(r.method) if r.method != "GET" else None)
+    top = feed.evaluate("f => f.scrollTop")
+    jump.focus()
+    page.keyboard.press("Enter")
+    expect(result.locator("summary")).to_be_focused()
+    expect(source.locator("strong")).to_have_text("Reported command #1")
+    expect(source.locator("samp")).to_have_text("cargo test -- '<mark>β</mark>'")
+    expect(source.locator("mark,button,a")).to_have_count(0)
+    expect(source).to_be_in_viewport(ratio=0.98)
+    expect(result.locator("code")).to_contain_text("fixture error")
+    expect(result.locator("code")).to_be_in_viewport(ratio=0.98)
+    page.wait_for_timeout(750)
+    page.keyboard.press("Tab")
+    expect(source.locator("samp")).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(source).to_have_count(0)
+    expect(jump).to_be_focused()
+    require(abs(feed.evaluate("f => f.scrollTop") - top) <= 1, "Reader position lost")
+    require(not writes, "Reading a command submitted a request")
+    case("command-interleaved", "Open #1's failure after #2 starts, prints a lookalike header and finishes",
+         "Only #1's command as inert text, exit and output visible at 340px; Esc restores the reader",
+         writes=len(writes), width=340)
+    page.set_viewport_size({"width": 1370, "height": 900})
+    page.keyboard.press("Alt+c")
+    page.locator("#chat-model").fill("fixture")
+    page.locator("#message").fill("Independent draft β")
+    held = []
+    url = "**/api/v1/chat/send"
+    page.route(url, lambda r: held.append(r))
+    with page.expect_request(url):
+        page.keyboard.press("Control+Enter")
+    try:
+        row.click()
+        expect(page.locator("#chat-pending")).to_have_text("Waiting for confirmation…")
+        jump.click()
+        expect(source.locator("samp")).to_have_text("cargo test -- '<mark>β</mark>'")
+        page.wait_for_timeout(550)
+        page.locator("#chat-patch").click()
+        expect(source).to_have_count(0)
+        jump.click()
+        expect(source).to_have_count(1)
+        page.keyboard.press("Alt+c")
+        expect(source).to_have_count(0)
+        expect(page.locator("#message")).to_have_value("Independent draft β")
+    finally:
+        for request in held:
+            request.abort()
+    expect(page.locator("#chat-error")).to_contain_text("No confirmation")
+    expect(page.locator("#message")).to_have_value("Independent draft β")
+    page.wait_for_timeout(550)
+    require(len(held) == 1 and writes == ["POST"], "Command repeated or additional request made")
+    case("command-origin-pending", "Hold a separate send; open a failure, a patch, and return to the draft",
+         "The temporary reference retires on both transitions, no retry, original draft unchanged",
+         heldAndAborted=len(held))
+
+
 def wide(page, origin, case):
     # The path picker deliberately adds a keyboard stop before file 1;
     # C4-v2 takes five Tabs from the patch summary to unit00, not four.
@@ -481,11 +553,13 @@ def main():
     require(re.fullmatch("[0-9a-f]{40}", args.revision), "Use a full revision")
     scenario = os.environ.get("DREAMING_DIFF_CASE", "paths")
     runs = {"paths": exercise, "navigate": navigate, "pending": pending, "outcomes": outcomes, "wide": wide,
-            "focus": focus_review}
+            "focus": focus_review, "cause": failed_command}
     require(scenario in runs, "Unknown diff scenario")
     mode = "--review-long-diff" if scenario in ("navigate", "outcomes", "focus") else "--review-diff"
     if scenario == "wide":
         mode = "--review-wide-diff"
+    if scenario == "cause":
+        mode = "--review-interleaved"
     fixture = Path(os.environ["DREAMING_HISTORY_FIXTURE"]).resolve(strict=True)
     require(fixture.stem.startswith("embedded_chat-"), "Use cargo's embedded_chat test executable")
     report = dict(scenario=scenario, candidate=args.revision, profile=args.profile, platform=platform.platform(),
@@ -506,7 +580,7 @@ def main():
                                      args=["--disable-background-networking"], env=isolated(root))
         report["browser"] = browser.version
         try:
-            with service(args, root, process_fixture=fixture if scenario == "pending" else None) as (origin, token):
+            with service(args, root, process_fixture=fixture if scenario in ("pending", "cause") else None) as (origin, token):
                 record(args, browser, origin, token, root, report, runs[scenario])
             report["complete"] = True
         finally:

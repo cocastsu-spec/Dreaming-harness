@@ -64,11 +64,11 @@ impl Controller {
 
     // Only the native menu calls these; a request body never chooses
     // the target. Re-check after the modal confirmation.
-    pub fn edit_target(&self) -> Option<PathBuf> {
+    pub fn edit_target(&self) -> Option<Scope> {
         self.owner.try_read().ok()?.as_ref()?.edit_target()
     }
 
-    pub fn allow_edits(&self, target: &std::path::Path, enabled: bool) -> bool {
+    pub fn allow_edits(&self, target: &Scope, enabled: bool) -> bool {
         self.owner.try_read().is_ok_and(|owner| {
             owner
                 .as_ref()
@@ -333,10 +333,10 @@ mod tests {
         let app = Controller::new(root.clone());
         assert_eq!(app.dispatch(WINDOW, page()).await.status(), 200);
         assert!(app.edit_target().is_none());
-        assert!(!app.allow_edits(&root.join("Workspace"), true));
+        assert!(!app.allow_edits(&app.provider_scope().unwrap(), true));
         assert!(app.select(Some(a.clone())));
         let target = app.edit_target().unwrap();
-        assert_eq!(target, a.canonicalize().unwrap());
+        assert_eq!(target.project(), a.canonicalize().unwrap());
         assert!(!can_edit(&app).await);
         assert!(app.allow_edits(&target, true));
         assert!(can_edit(&app).await);
@@ -345,11 +345,17 @@ mod tests {
         assert!(!can_edit(&app).await);
         assert!(app.select(Some(a)));
         assert!(!can_edit(&app).await);
-        assert!(app.allow_edits(&target, true));
+        // A dialog opened for the first service is stale after a round trip.
+        assert!(!app.allow_edits(&target, true));
+        assert!(!can_edit(&app).await);
+        assert!(app.allow_edits(&app.edit_target().unwrap(), true));
+        assert!(!app.allow_edits(&target, false));
+        assert!(can_edit(&app).await);
         drop(app);
         let app = Controller::new(root);
         assert_eq!(app.dispatch(WINDOW, page()).await.status(), 200);
-        assert_eq!(app.edit_target().unwrap(), target);
+        assert_eq!(app.edit_target().unwrap().project(), target.project());
+        assert!(!app.allow_edits(&target, true));
         assert!(!can_edit(&app).await);
     }
 

@@ -88,18 +88,29 @@ fn picker(hwnd: HWND, choice: Pick) -> windows::core::Result<PathBuf> {
 }
 
 impl Controller {
-    fn edit_access(&self, hwnd: HWND, enable: bool) {
-        let Some(path) = self.edit_target() else {
+    fn edit_access(&self, window: &tauri::Window, enable: bool) {
+        let Ok(hwnd) = window.hwnd() else { return };
+        let same_owner = || {
+            window.label() == WINDOW
+                && window
+                    .get_webview_window(WINDOW)
+                    .and_then(|view| view.hwnd().ok())
+                    == Some(hwnd)
+        };
+        if !same_owner() {
+            return;
+        }
+        let Some(target) = self.edit_target() else {
             // SAFETY: static NUL-terminated strings and live parent window.
             unsafe {
-                MessageBoxW(Some(hwnd), w!("Open a trusted project folder first (Ctrl+O). The private local workspace cannot grant edit access."), w!("Dreaming"), MB_ICONERROR | MB_OK);
+                MessageBoxW(Some(hwnd), w!("Open a trusted project folder first (Ctrl+O). The private workspace or an unverified folder cannot grant edit access."), w!("Dreaming"), MB_ICONERROR | MB_OK);
             }
             return;
         };
         if enable {
             let message = HSTRING::from(format!(
                 "Allow Codex to edit this project?\n\n{}\n\nOnly enable for trusted code. Workspace turns can run sandboxed commands, create, modify or delete project files, and read files accessible to your account. Context can be sent to the provider. No command network access or sandbox escalation.\n\nChoose workspace edits in chat for each coding conversation. Access ends on project change or restart.",
-                path.display()
+                target.project().display()
             ));
             // SAFETY: the scoped HSTRING lives through the synchronous dialog.
             if unsafe {
@@ -114,7 +125,12 @@ impl Controller {
                 return;
             }
         }
-        if !self.allow_edits(&path, enable) {
+        // A modal dialog may pump messages. Do not apply a reply to a
+        // different window, or to a new service at the same path.
+        if !same_owner() {
+            return;
+        }
+        if !self.allow_edits(&target, enable) {
             // SAFETY: static NUL-terminated strings and live parent window.
             unsafe {
                 MessageBoxW(Some(hwnd), w!("Access was not changed. Finish or interrupt live turns, verify the folder and try again."), w!("Dreaming"), MB_ICONERROR | MB_OK);
@@ -521,9 +537,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
                 if matches!(event.id().as_ref(), "allow-edits" | "disable-edits") {
-                    if let Ok(hwnd) = window.hwnd() {
-                        controller.edit_access(hwnd, event.id().as_ref() == "allow-edits");
-                    }
+                    controller.edit_access(window, event.id().as_ref() == "allow-edits");
                     return;
                 }
                 if !matches!(event.id().as_ref(), "choose" | "home") {

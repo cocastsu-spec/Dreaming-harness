@@ -34,7 +34,10 @@ impl Chat {
     }
 
     fn draft_free(&self) -> bool {
-        !self.pending && self.retry.is_none() && self.drafts.get(&None).is_none_or(String::is_empty)
+        !self.pending
+            && !self.held_new()
+            && self.retry.is_none()
+            && self.drafts.get(&None).is_none_or(String::is_empty)
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
@@ -70,7 +73,7 @@ pub(super) fn terminal(chat: &Chat) -> Html {
     html! {
         @if let Some((thread,_)) = chat.source_request() {
             section.request-recovery aria-label="Recover last request" {
-                @if chat.drafts.get(&None).is_some_and(|s|!s.is_empty()) {
+                @if chat.held_new() || chat.drafts.get(&None).is_some_and(|s|!s.is_empty()) {
                     small { "New chat already has a draft. Save or clear it before copying this request." }
                 } @else if chat.retry.is_some() || chat.pending {
                     small { "Waiting for delivery confirmation. Check chat history before retrying." }

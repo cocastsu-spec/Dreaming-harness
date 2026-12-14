@@ -46,6 +46,7 @@ const PROMPT: &str = "Audit the fixture";
 const SKILL: &str = "Give a verifiable answer";
 const LONG: &str = "Review the synthetic tool output first";
 const WIDE: &str = "Review the wide synthetic tool output first";
+const INTERLEAVED: &str = "Review interleaved command history first";
 const SESSION: &str = "opaque-fixture-session";
 
 // Same 43-section, 24,829-byte payload as the C4 reader pilot. Nothing
@@ -132,16 +133,30 @@ fn fixture() {
         assert_eq!(stop["params"]["threadId"], SESSION);
         "interrupted"
     } else {
+        let interleaved = prompt.ends_with(INTERLEAVED);
         for method in ["item/started", "item/completed"] {
             send(
                 json!({"method":method,"params":{"threadId":SESSION,"turnId":"work",
-                "item":{"type":"commandExecution","id":"private-native-item","command":"check fixture",
+                "item":{"type":"commandExecution","id":"private-native-item",
+                    "command":if interleaved {"cargo test -- '<mark>β</mark>'"} else {"check fixture"},
                     "status":if method=="item/started" {"inProgress"} else {"failed"},
                     "exitCode":1,"durationMs":32,"cwd":cwd,"aggregatedOutput":"fixture error",
                     "environment":{"private-key":"private-value"}}}}),
             );
+            if interleaved && method == "item/started" {
+                // A different command starts and finishes before #1 fails.
+                // Its output even includes a lookalike header for #1.
+                for event in ["item/started", "item/completed"] {
+                    send(
+                        json!({"method":event,"params":{"threadId":SESSION,"turnId":"work",
+                        "item":{"type":"commandExecution","id":"neighbor","command":"cargo fmt --check",
+                            "cwd":cwd,"status":if event=="item/started" {"inProgress"} else {"completed"},
+                            "exitCode":0,"aggregatedOutput":"Command\n#1 · not the command\ncwd: ."}}}),
+                    );
+                }
+            }
         }
-        if prompt.ends_with(LONG) || prompt.ends_with(WIDE) {
+        if prompt.ends_with(LONG) || prompt.ends_with(WIDE) || interleaved {
             // Distinct scripted items (not chunks, which may be coalesced)
             // give a reader several screens of stable history to return to.
             for n in 1..=36 {
@@ -265,6 +280,7 @@ async fn main() {
     let initial = match review.as_deref() {
         Some("--review-long-diff") => LONG,
         Some("--review-wide-diff") => WIDE,
+        Some("--review-interleaved") => INTERLEAVED,
         _ => "first",
     };
     let mut req = json!({"requestId":"one","projectId":id,"provider":"codex","mode":"workspace-write",
@@ -283,7 +299,11 @@ async fn main() {
         .iter()
         .any(|m| m["text"] == format!("Diff\n{}", patch(initial == WIDE))));
     for expected in [
-        "Command\n#1 · check fixture\ncwd: .",
+        if initial == INTERLEAVED {
+            "Command\n#1 · cargo test -- '<mark>β</mark>'\ncwd: ."
+        } else {
+            "Command\n#1 · check fixture\ncwd: ."
+        },
         "Result\n#1 · failed · exit 1 · 32 ms\ncwd: .\nfixture error",
     ] {
         assert!(thread["messages"]
@@ -327,7 +347,9 @@ async fn main() {
     // No path, patch, credentials or CLI arguments are accepted as input.
     if matches!(
         review.as_deref(),
-        Some("--review-diff" | "--review-long-diff" | "--review-wide-diff")
+        Some(
+            "--review-diff" | "--review-long-diff" | "--review-wide-diff" | "--review-interleaved"
+        )
     ) {
         drop(app);
         println!("{}", json!({"review":tmp.keep()}));

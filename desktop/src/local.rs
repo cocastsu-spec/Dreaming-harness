@@ -257,36 +257,32 @@ impl Desktop {
         Ok(())
     }
 
-    pub fn edit_target(&self) -> Option<PathBuf> {
-        let state = self.active.try_read().ok()?;
-        let selected = state.as_ref()?;
-        if selected.path.starts_with(&self.root) || selected.host.is_none() {
-            return None;
-        }
-        Some(selected.path.clone())
+    pub fn edit_target(&self) -> Option<provider::Scope> {
+        self.project_target()
     }
 
-    pub fn allow_edits(&self, target: &Path, enabled: bool) -> bool {
-        let Ok(state) = self.active.try_read() else {
-            return false;
-        };
-        let Some(selected) = state.as_ref() else {
-            return false;
-        };
-        !target.starts_with(&self.root)
-            && target == selected.path
-            && selected
-                .host
-                .as_ref()
-                .is_some_and(|host| host.set_project_edits(enabled))
+    pub fn allow_edits(&self, dialog: &provider::Scope, enabled: bool) -> bool {
+        self.with_project_target(dialog, |host| host.set_project_edits(enabled))
     }
 
     pub fn status_target(&self) -> Option<provider::Scope> {
+        self.project_target()
+    }
+
+    pub fn allow_status(&self, dialog: provider::Scope, enabled: bool) -> bool {
+        self.with_project_target(&dialog, |host| host.set_status_access(enabled))
+    }
+
+    fn project_target(&self) -> Option<provider::Scope> {
         self.provider_scope()
             .filter(|s| !s.project.starts_with(&self.root) && provider::displayable(&s.project))
     }
 
-    pub fn allow_status(&self, dialog: provider::Scope, enabled: bool) -> bool {
+    fn with_project_target(
+        &self,
+        dialog: &provider::Scope,
+        apply: impl FnOnce(&Embedded) -> bool,
+    ) -> bool {
         // A confirmation can outlive an entire switch away and back. Match
         // the exact service, not just the folder spelling or current window.
         let Ok(state) = self.active.try_read() else {
@@ -299,9 +295,10 @@ impl Desktop {
             && provider::displayable(&dialog.project)
             && dialog.root == self.root
             && dialog.project == selected.path
-            && selected.host.as_ref().is_some_and(|host| {
-                dialog.instance.ptr_eq(&Arc::downgrade(host)) && host.set_status_access(enabled)
-            })
+            && selected
+                .host
+                .as_ref()
+                .is_some_and(|host| dialog.instance.ptr_eq(&Arc::downgrade(host)) && apply(host))
     }
 
     fn retire(&self, failed: &Arc<Embedded>) {

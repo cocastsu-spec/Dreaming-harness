@@ -10,6 +10,7 @@ mod outcomes;
 mod prefix;
 mod receipt;
 pub(crate) mod recent;
+mod recover;
 mod reuse;
 mod usage;
 use super::*;
@@ -186,35 +187,6 @@ impl Chat {
             self.invalidate_local();
         }
         self.snapshot.replace(snapshot)
-    }
-
-    /// No provider action, cross-thread overwrite or implicit retry. Terminal
-    /// turns keep the original editable draft available until access ends.
-    fn can_recover(&self) -> bool {
-        self.open
-            && !self.pending
-            && self
-                .thread()
-                .is_some_and(|t| !t.active() && t.status != "completed")
-            && self
-                .drafts
-                .get(&self.selected)
-                .is_some_and(|v| !v.is_empty())
-            && self.drafts.get(&None).is_none_or(String::is_empty)
-    }
-
-    #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn copy_to_new(&mut self) -> bool {
-        if !self.can_recover() {
-            return false;
-        }
-        self.drafts
-            .insert(None, self.drafts[&self.selected].clone());
-        self.draft_positions.remove(&None);
-        if let Some(position) = self.draft_positions.get(&self.selected).cloned() {
-            self.draft_positions.insert(None, position);
-        }
-        true
     }
 
     pub fn title(&self) -> &str {
@@ -599,12 +571,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 }
                 textarea #message rows="3" maxlength="65536" aria-label="Unsent message" aria-describedby="chat-draft-note" { "\n" (draft) }
                 @if !thread.is_some_and(Thread::active) {
-                    div.title.run-controls {
-                        @if chat.drafts.get(&None).is_some_and(|v| !v.is_empty()) {
-                            small { "New chat already has a draft. Copy this text manually or clear the other draft first." }
-                        }
-                        button type="button" data-action="chat.recover" disabled[!chat.can_recover()] { "Copy to new chat" }
-                    }
+                    (recover::view(chat,w))
                 }
             }
         } @else if !thread.is_some_and(Thread::active) {
@@ -1145,8 +1112,9 @@ mod tests {
         c.drafts.insert(c.selected.clone(), "edited <draft>".into());
         c.draft_positions
             .insert(c.selected.clone(), (1, 5, "backward".into()));
-        assert!(!c.copy_to_new());
+        assert!(!c.copy_to_new(&w, Some("t%3Aβ")));
         assert!(controls(&c, &w).into_string().contains("Not queued"));
+        c.snapshot.as_mut().unwrap().threads[0].approval = None;
         for status in ["interrupted", "failed"] {
             c.snapshot.as_mut().unwrap().threads[0].status = status.into();
             assert!(c.command(&w, "chat.send", "edited", "no").is_none());
@@ -1154,10 +1122,10 @@ mod tests {
             assert!(pane.contains("edited &lt;draft&gt;") && pane.contains("Copy to new chat"));
             assert!(!pane.contains("data-action=\"chat.send\""));
             c.drafts.insert(None, "separate draft".into());
-            assert!(!c.copy_to_new());
+            assert!(!c.copy_to_new(&w, Some("t%3Aβ")));
             assert_eq!(c.drafts[&None], "separate draft");
             c.drafts.remove(&None);
-            assert!(c.copy_to_new());
+            assert!(c.copy_to_new(&w, Some("t%3Aβ")));
             assert_eq!(c.drafts[&None], "edited <draft>");
             assert_eq!(c.draft_positions[&None], (1, 5, "backward".into()));
         }

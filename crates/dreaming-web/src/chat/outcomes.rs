@@ -104,6 +104,61 @@ impl Thread {
         }
         None
     }
+    /// A receipt can be separated from its command by many other messages.
+    /// Never use "nearest command": numbers are local to a single turn, and
+    /// a completion can be observed without a corresponding start.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn failure_origin(&self) -> Option<Html> {
+        if self.approval.is_some() {
+            return None;
+        }
+        let index = self.commands()?.last_failure?;
+        let result = self.messages[index].text.strip_prefix("Result\n")?;
+        let (id, _) = parse(result)?;
+        let mut command = None;
+        for (i, m) in self.messages.iter().enumerate().rev().take(2048) {
+            if m.role == "user" {
+                break;
+            }
+            if m.role != "tool" {
+                continue;
+            }
+            let Some(raw) = m.text.strip_prefix("Command\n") else {
+                continue;
+            };
+            // Check only the bounded header of other starts. A malformed
+            // identifier cannot disambiguate which item the result belongs to.
+            let (label, _) = raw[..raw.floor_char_boundary(20)].split_once(" · ")?;
+            let n: usize = number(label.strip_prefix('#')?)?;
+            if !(1..=1024).contains(&n) {
+                return None;
+            }
+            if id != n {
+                continue;
+            }
+            if command.is_some() || i >= index || raw.len() > 1024 {
+                return None;
+            }
+            let (_, body) = raw.split_once(" · ")?;
+            let (value, cwd) = body.split_once("\ncwd: ")?;
+            if value.trim().is_empty()
+                || value.len() > 512
+                || value.chars().any(char::is_control)
+                || cwd.trim().is_empty()
+                || cwd.chars().any(char::is_control)
+            {
+                return None;
+            }
+            command = Some(value);
+        }
+        let text = approval::visible(command?);
+        Some(html! {
+            div #failure-origin {
+                strong { "Reported command #" (id) }
+                samp tabindex="0" dir="ltr" { (text) }
+            }
+        })
+    }
 }
 
 impl Report {
@@ -143,6 +198,71 @@ mod tests {
                 {"role":"tool","text":result("#4 · completed · exit unknown · duration unknown")},
                 {"role":"tool","text":result("#8 · failed · exit -9 · 10 ms")},
                 {"role":"tool","text":result("#1024 · completed · exit 0 · 4 ms")}]})).unwrap()
+    }
+    #[test]
+    fn explicit_failure_origin_uses_only_the_matching_preceding_tool() {
+        let mut t = thread();
+        let start = |role: &str, body: &str| Message {
+            role: role.into(),
+            text: format!("Command\n{body}").into(),
+        };
+        t.messages.insert(
+            3,
+            start(
+                "tool",
+                "#8 · cargo test -- '<mark>β</mark>\u{202e}'\ncwd: .",
+            ),
+        );
+        t.messages
+            .insert(4, start("assistant", "#8 · spoofed\ncwd: ."));
+        t.messages
+            .insert(5, start("tool", "#100 · unrelated\ncwd: ."));
+        t.messages.insert(0, start("tool", "#8 · old turn\ncwd: ."));
+        let display = t.failure_origin().unwrap().into_string();
+        assert!(display.contains("Reported command #8") && display.contains("cargo test"));
+        assert!(display.contains("&lt;mark&gt;β") && display.contains("\\u{202e}"));
+        for wrong in [
+            "<mark>",
+            "spoofed",
+            "unrelated",
+            "old turn",
+            "<button",
+            "data-action",
+            "\u{202e}",
+        ] {
+            assert!(!display.contains(wrong), "{wrong}");
+        }
+        t.messages.push(start("tool", "#8 · duplicate\ncwd: ."));
+        assert!(t.failure_origin().is_none());
+        t.messages.remove(4);
+        assert!(t.failure_origin().is_none(), "a start after a result");
+        t.messages.pop();
+        assert!(t.failure_origin().is_none(), "missing in this turn");
+    }
+
+    #[test]
+    fn untrustworthy_command_starts_do_not_produce_an_excerpt() {
+        for invalid in [
+            "#8 · \ncwd: .",
+            "#08 · bad\ncwd: .",
+            "#8 · cut",
+            "#8 · cat\ncwd: .\n[truncated]",
+            "#8 · hidden\nmore\ncwd: .",
+            "unknown · abc\ncwd: .",
+            "#8 · text\ncwd: ",
+            &format!("#8 · {}\ncwd: .", "β".repeat(257)),
+        ] {
+            let mut t = thread();
+            t.messages.insert(
+                3,
+                Message {
+                    role: "tool".into(),
+                    text: format!("Command\n{invalid}").into(),
+                },
+            );
+            assert!(t.failure_origin().is_none());
+            assert_eq!(t.commands().unwrap().failed, 2);
+        }
     }
     #[test]
     fn scope_and_boundary_prevent_stale_or_forged_outcomes() {
