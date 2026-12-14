@@ -1,0 +1,290 @@
+//! Private transport for one app-owned WebView2. Not a network handler:
+//! never expose the bridge through a listener or a general IPC command.
+//! Only the native process owns the Router and the grant for its database.
+use super::*;
+use axum::{
+    body::{to_bytes, Body},
+    http::{Request, Response as Reply},
+};
+use tokio::sync::{RwLock, RwLockWriteGuard};
+use tower::ServiceExt;
+
+pub const ORIGIN: &str = "https://dreaming.localhost";
+const HOST: &str = "dreaming.localhost";
+pub const WINDOW: &str = "dreaming";
+const MARKER: &str = "x-dreaming-view";
+
+pub struct Embedded {
+    app: Router,
+    grant: Arc<Mutex<Pairing>>,
+    rotation: RwLock<()>,
+}
+
+fn denied(status: StatusCode) -> Reply<Vec<u8>> {
+    let mut reply = Reply::new(Vec::new());
+    *reply.status_mut() = status;
+    reply
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    reply
+}
+
+// The marker is NOT a credential. Same-origin fetch can set it, but forms,
+// links, image tags etc. cannot. No OPTIONS or CORS route is registered.
+// Wry translates the WebView2 HTTPS URL back to this precise custom URI.
+fn permits(label: &str, req: &Request<Vec<u8>>) -> bool {
+    let uri = req.uri();
+    let h = req.headers();
+    if label != WINDOW
+        || uri.scheme_str() != Some("dreaming")
+        || uri.authority().map(|a| a.as_str()) != Some("localhost")
+        || uri.query().is_some()
+        || h.contains_key(header::COOKIE)
+        || h.contains_key(header::AUTHORIZATION)
+        || h.contains_key(header::PROXY_AUTHORIZATION)
+        || (h.contains_key(header::HOST) && unique(h, header::HOST) != Some(HOST))
+        || (h.contains_key(header::ORIGIN) && unique(h, header::ORIGIN) != Some(ORIGIN))
+    {
+        return false;
+    }
+    let post = req.method() == Method::POST;
+    if !post && (req.method() != Method::GET || !req.body().is_empty()) {
+        return false;
+    }
+    if !post
+        && matches!(
+            uri.path(),
+            "/" | "/app.css"
+                | "/boot.js"
+                | "/brand.png"
+                | "/dreaming_web.js"
+                | "/dreaming_web_bg.wasm"
+        )
+    {
+        return true;
+    }
+    let from_app = unique(h, HeaderName::from_static(MARKER)) == Some("workspace")
+        && (!h.contains_key("sec-fetch-site")
+            || unique(h, HeaderName::from_static("sec-fetch-site")) == Some("same-origin"));
+    from_app
+        && if post {
+            matches!(
+                uri.path(),
+                "/api/v1/commands"
+                    | "/api/v1/profile-detail"
+                    | "/api/v1/profile-options"
+                    | "/api/v1/worktrees"
+            ) && unique(h, header::CONTENT_TYPE) == Some("application/json")
+                && unique(h, header::ORIGIN) == Some(ORIGIN)
+        } else {
+            uri.path() == "/api/v1/workspace"
+        }
+}
+
+impl Embedded {
+    /// UI bytes must be trusted build-time assets: index, boot, CSS, JS, WASM.
+    pub fn new(service: Service, assets: [&'static [u8]; 5]) -> Result<Self, Error> {
+        let host = host(service, HOST.into(), ORIGIN.into(), None, |i, _| {
+            Ok(Bytes::from_static(assets[i]))
+        })?;
+        Ok(Self {
+            grant: host.pairing.clone(),
+            rotation: RwLock::new(()),
+            app: router(host, false),
+        })
+    }
+
+    /// Only a valid native navigation can start or retry a private workspace.
+    pub fn opens(label: &str, req: &Request<Vec<u8>>) -> bool {
+        req.uri().path() == "/" && permits(label, req)
+    }
+
+    /// Recovery is never initiated by a command or a profile/worktree POST.
+    pub fn reads_workspace(label: &str, req: &Request<Vec<u8>>) -> bool {
+        req.uri().path() == "/api/v1/workspace" && permits(label, req)
+    }
+
+    // Native ownership replaces the operator code. Keep the ordinary session
+    // guard intact. Rotate BEFORE dispatch, never replay a write. In-flight
+    // requests share a read lease so rotation cannot race their guard check.
+    fn fresh(&self) -> Option<bool> {
+        let p = self.grant.lock().ok()?;
+        Some(p.session.is_some() && p.issued.elapsed() < SESSION_TTL - Duration::from_secs(60))
+    }
+
+    async fn credential(&self) -> Option<(tokio::sync::RwLockReadGuard<'_, ()>, HeaderValue)> {
+        let mut lease = self.rotation.read().await;
+        if !self.fresh()? {
+            drop(lease);
+            let exclusive = self.rotation.write().await;
+            if !self.fresh()? {
+                let mut p = self.grant.lock().ok()?;
+                p.session = Some(key().ok()?);
+                p.issued = Instant::now();
+            }
+            lease = RwLockWriteGuard::downgrade(exclusive);
+        }
+        let p = self.grant.lock().ok()?;
+        let mut value =
+            HeaderValue::from_str(&format!("dreaming_session={}", p.session.as_ref()?)).ok()?;
+        value.set_sensitive(true);
+        Some((lease, value))
+    }
+
+    pub async fn handle(&self, label: &str, req: Request<Vec<u8>>) -> Reply<Vec<u8>> {
+        if !permits(label, &req) {
+            return denied(StatusCode::FORBIDDEN);
+        }
+        if req.body().len() > 128 * 1024 {
+            return denied(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        // Rebuild from the allowlist. No caller cookies, headers, query,
+        // address, extension or relative redirect can select another service.
+        let path = req.uri().path();
+        let mut inner = Request::builder()
+            .method(req.method())
+            .uri(path)
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN);
+        let _lease;
+        if path.starts_with("/api/") {
+            let Some((lease, cookie)) = self.credential().await else {
+                return denied(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            _lease = lease;
+            inner = inner.header(header::COOKIE, cookie);
+            if req.method() == Method::POST {
+                inner = inner.header(header::CONTENT_TYPE, "application/json");
+            }
+        }
+        let Ok(inner) = inner.body(Body::from(req.into_body())) else {
+            return denied(StatusCode::BAD_REQUEST);
+        };
+        let Ok(response) = self.app.clone().oneshot(inner).await;
+        let (mut parts, body) = response.into_parts();
+        if parts.headers.contains_key(header::SET_COOKIE) || parts.status.is_redirection() {
+            return denied(StatusCode::FORBIDDEN);
+        }
+        parts
+            .headers
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        let Ok(bytes) = to_bytes(body, 32 * 1024 * 1024).await else {
+            return denied(StatusCode::INTERNAL_SERVER_ERROR);
+        };
+        Reply::from_parts(parts, bytes.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const READ: &str = "dreaming://localhost/api/v1/workspace";
+
+    fn fixture() -> (tempfile::TempDir, Embedded) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let service = Service::open(&dir.path().join("data"), &project).unwrap();
+        (dir, Embedded::new(service, [b"static"; 5]).unwrap())
+    }
+
+    fn view() -> Request<Vec<u8>> {
+        Request::get(READ)
+            .header(MARKER, "workspace")
+            .body(Vec::new())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_the_confined_webview_can_use_the_private_adapter() {
+        let (_dir, host) = fixture();
+        assert!(host.grant.lock().unwrap().code.is_none());
+        assert_eq!(host.handle("other", view()).await.status(), 403);
+        let mut no_marker = view();
+        no_marker.headers_mut().remove(MARKER);
+        assert_eq!(host.handle(WINDOW, no_marker).await.status(), 403);
+        for uri in [
+            "https://dreaming.localhost/api/v1/workspace",
+            "dreaming://localhost:80/api/v1/workspace",
+            "dreaming://other.invalid/api/v1/workspace",
+            "dreaming://localhost/api/v1/workspace?extra",
+            "dreaming://localhost/api/v1/events",
+            "dreaming://localhost/api/v1/pair",
+        ] {
+            let mut req = view();
+            *req.uri_mut() = uri.parse().unwrap();
+            assert_eq!(host.handle(WINDOW, req).await.status(), 403);
+        }
+        for (k, v) in [
+            ("cookie", "other=value"),
+            ("authorization", "Basic"),
+            ("origin", "http://127.0.0.1"),
+            ("host", "localhost"),
+            ("sec-fetch-site", "same-site"),
+            (MARKER, "workspace"),
+        ] {
+            let mut req = view();
+            req.headers_mut().append(k, HeaderValue::from_static(v));
+            assert_eq!(host.handle(WINDOW, req).await.status(), 403);
+        }
+        for (path, origin, size, status) in [
+            ("pair", ORIGIN, 2, 403),
+            ("commands", "null", 2, 403),
+            ("commands", ORIGIN, 128 * 1024 + 1, 413),
+        ] {
+            let req = Request::post(format!("dreaming://localhost/api/v1/{path}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, origin)
+                .header(MARKER, "workspace")
+                .body(vec![0; size])
+                .unwrap();
+            assert_eq!(host.handle(WINDOW, req).await.status(), status);
+        }
+        assert!(host.grant.lock().unwrap().session.is_none());
+        // Headers alone confer no authority, even on the private router.
+        let inner = Request::get("/api/v1/workspace")
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN)
+            .header(MARKER, "workspace")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(host.app.clone().oneshot(inner).await.unwrap().status(), 401);
+    }
+
+    #[tokio::test]
+    async fn expiry_rotates_single_flight_without_leaking_the_session() {
+        let (_dir, host) = fixture();
+        let first = host.handle(WINDOW, view()).await;
+        let previous = {
+            let mut p = host.grant.lock().unwrap();
+            p.issued -= SESSION_TTL;
+            p.session.clone().unwrap()
+        };
+        let (a, b) = tokio::join!(host.handle(WINDOW, view()), host.handle(WINDOW, view()));
+        let grant = host.grant.lock().unwrap();
+        let current = grant.session.as_ref().unwrap();
+        assert!(current != &previous);
+        for reply in [&first, &a, &b] {
+            assert_eq!(reply.status(), 200);
+            assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+            assert!(!reply.headers().contains_key(header::SET_COOKIE));
+            assert!(!reply
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+            for secret in [&previous, current] {
+                assert!(!reply
+                    .body()
+                    .windows(secret.len())
+                    .any(|w| w == secret.as_bytes()));
+            }
+            assert_eq!(reply.body(), first.body());
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("dreaming_session={previous}").parse().unwrap(),
+        );
+        assert!(!grant.authorized(&headers));
+    }
+}

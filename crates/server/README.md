@@ -4,6 +4,9 @@ The [standalone host](../../README.md) creates local planning requests;
 it does **not** start a model. No remote endpoint, account, conversation
 history or quota source is implied by a successful launch.
 
+The [Windows desktop app](../../desktop/README.md) embeds this service behind a
+private protocol. The following standalone commands are for **browser mode only**.
+
 1. In the Rust workspace use stable Rust with wasm32-unknown-unknown, and
    wasm-bindgen-cli 0.2.130 on PATH. Run `sh ui/build.sh` then
    `cargo build --locked -p dreaming-server`.

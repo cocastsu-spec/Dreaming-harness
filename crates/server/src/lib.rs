@@ -1,5 +1,7 @@
 //! A single-origin browser and desktop host. Local, non-default, no tunnel.
 mod assets;
+#[cfg(feature = "desktop")]
+pub mod embedded;
 mod events;
 pub mod service;
 mod supervisor;
@@ -39,6 +41,7 @@ struct Host {
     pairing: Arc<Mutex<Pairing>>,
     assets: Arc<HashMap<&'static str, assets::Asset>>,
     authority: String,
+    origin: String,
 }
 
 struct Pairing {
@@ -105,12 +108,11 @@ fn problem(code: StatusCode) -> Response {
 async fn guard(State(host): State<Host>, req: axum::extract::Request, next: Next) -> Response {
     let headers = req.headers();
     let post = req.method() == Method::POST;
-    let origin = format!("http://{}", host.authority);
     let path = req.uri().path();
     let revalidate = matches!(*req.method(), Method::GET | Method::HEAD) && assets::eligible(path);
     let mut response = if unique(headers, header::HOST) != Some(host.authority.as_str())
         || (post || headers.contains_key(header::ORIGIN))
-            && unique(headers, header::ORIGIN) != Some(origin.as_str())
+            && unique(headers, header::ORIGIN) != Some(host.origin.as_str())
         || req.uri().authority().is_some()
         || req.uri().query().is_some()
     {
@@ -216,23 +218,48 @@ fn response<T: serde::Serialize>(
 /// The pairing code must go only to the local operator or parent pipe, never
 /// to a URL, durable log, provider transcript or a child process argument.
 pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, String), Error> {
+    let code = key()?;
+    let authority = format!("127.0.0.1:{port}");
+    let host = host(
+        service,
+        authority.clone(),
+        format!("http://{authority}"),
+        Some(code.clone()),
+        |_, path| {
+            let file = dist.join(&path[1..]);
+            let meta = file.symlink_metadata()?;
+            if !meta.is_file() || meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
+                return Err(Error::Invalid);
+            }
+            Ok(Bytes::from(fs::read(file)?))
+        },
+    )?;
+    Ok((router(host, true), code))
+}
+
+fn host(
+    service: Service,
+    authority: String,
+    origin: String,
+    code: Option<String>,
+    load: impl Fn(usize, &'static str) -> Result<Bytes, Error>,
+) -> Result<Host, Error> {
     let mut assets = HashMap::new();
-    for (path, mime) in [
+    for (index, (path, mime)) in [
         ("/index.html", "text/html; charset=utf-8"),
         ("/boot.js", "text/javascript; charset=utf-8"),
         ("/app.css", "text/css; charset=utf-8"),
         ("/dreaming_web.js", "text/javascript; charset=utf-8"),
         ("/dreaming_web_bg.wasm", "application/wasm"),
-    ] {
-        let file = dist.join(&path[1..]);
-        let meta = file.symlink_metadata()?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bytes = load(index, path)?;
+        if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
             return Err(Error::Invalid);
         }
-        assets.insert(
-            path,
-            assets::Asset::new(path, mime, Bytes::from(fs::read(file)?))?,
-        );
+        assets.insert(path, assets::Asset::new(path, mime, bytes)?);
     }
     assets.insert(
         "/brand.png",
@@ -244,25 +271,31 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
             )),
         )?,
     );
-    let code = key()?;
-    let host = Host {
+    Ok(Host {
         worktree_writer: Arc::new(Mutex::new(())),
         option_readers: Arc::new(tokio::sync::Semaphore::new(4)),
         revisions: service.subscribe(),
         subscribers: Arc::new(tokio::sync::Semaphore::new(events::MAX_STREAMS)),
         service: Arc::new(Mutex::new(service)),
-        authority: format!("127.0.0.1:{port}"),
+        authority,
+        origin,
         assets: Arc::new(assets),
         pairing: Arc::new(Mutex::new(Pairing {
-            code: Some(code.clone()),
+            code,
             session: None,
             issued: Instant::now(),
         })),
-    };
-    let app = Router::new()
-        .route("/api/v1/pair", post(pair))
-        .route("/api/v1/workspace", get(read))
-        .route("/api/v1/events", get(events::events))
+    })
+}
+
+fn router(host: Host, browser: bool) -> Router {
+    let mut app = Router::new();
+    if browser {
+        app = app
+            .route("/api/v1/pair", post(pair))
+            .route("/api/v1/events", get(events::events));
+    }
+    app.route("/api/v1/workspace", get(read))
         .route("/api/v1/commands", post(write))
         .route("/api/v1/profile-detail", post(profile))
         .route("/api/v1/profile-options", post(service::options::list))
@@ -270,6 +303,5 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
         .fallback(asset)
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn_with_state(host.clone(), guard))
-        .with_state(host);
-    Ok((app, code))
+        .with_state(host)
 }

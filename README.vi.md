@@ -1,6 +1,6 @@
 # Dreaming Harness
 
-[English](README.md) · [Windows](#windows) · [Linux](#linux) · [Kết nối](#connect) · [Ứng dụng desktop tùy chọn](desktop/README.md)
+[English](README.md) · [Windows](#windows) · [Linux](#linux) · [Kết nối](#connect) · [Ứng dụng Windows](desktop/README.md)
 
 Dreaming dùng máy chủ Rust và giao diện Rust/WebAssembly để lập kế hoạch cho dự án Git trên máy bạn. Bạn có thể chọn hồ sơ Lead, tạo nhiệm vụ, xem trạng thái và dừng nhiệm vụ. Máy chủ độc lập này **chưa chạy mô hình AI thật**. Chọn mô hình, runtime hay worktree không đồng nghĩa với cấp quyền thực thi.
 
@@ -16,6 +16,8 @@ cd Dreaming-harness
 ```
 
 ## Windows
+
+**Đã có bản Windows?** Giải nén toàn bộ thư mục, giữ tệp DLL đi kèm cạnh **Dreaming.exe** rồi nhấp đúp vào ứng dụng. Máy cần có WebView2. Không cần mở terminal hay nhập mã. Chọn **Project → Open project folder…** để đổi thư mục. Khi mở lại, Dreaming khôi phục dự án vừa dùng. Xem [hướng dẫn desktop](desktop/README.md).
 
 Mở **Developer PowerShell** với [MSVC C++ Build Tools](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup), Windows SDK và Rust stable bản MSVC. Chạy trên trình duyệt **không cần WSL** và không phải biên dịch Tauri. Đây là hướng dẫn biên dịch từ mã nguồn, chưa phải kết quả kiểm thử trên Windows hay WebView2.
 
@@ -38,7 +40,9 @@ $Styles = 'app','navigation','conversations','settings' | ForEach-Object {
 [IO.File]::WriteAllText((Join-Path (Resolve-Path .\ui\dist).Path 'app.css'), ($Styles -join ''), [Text.UTF8Encoding]::new($false))
 ```
 
-Chạy máy chủ với một dự án mẫu mới trong chính cửa sổ đó, rồi [kết nối](#connect).
+**Desktop:** tiếp tục [biên dịch ứng dụng](desktop/README.md#build-from-source) và bỏ qua các bước dành cho trình duyệt.
+
+**Chỉ dành cho trình duyệt:** chạy máy chủ với một dự án mẫu mới trong chính cửa sổ đó, rồi [kết nối](#connect).
 
 ```powershell
 $Demo = Join-Path $env:LOCALAPPDATA ("Dreaming-demo-" + [guid]::NewGuid())

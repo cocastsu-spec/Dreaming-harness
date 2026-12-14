@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+desktop = ["dep:tower"]
+
 [dependencies]
+tower = { version = "0.5", features = ["util"], optional = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"

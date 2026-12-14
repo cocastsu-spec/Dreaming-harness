@@ -1,68 +1,37 @@
-# Dreaming Windows WebView client
+# Dreaming for Windows
 
-This is an **unbundled Windows Tauri 2 client**, not an installer.
-It connects to the same Rust service and WASM UI as the browser. One server owns the data and project; the
-desktop never opens the database. No shell, filesystem or arbitrary IPC
-permissions are registered. Only a numeric loopback port is accepted.
-The server remains independently managed when the client closes.
+With Microsoft Edge WebView2 Runtime installed, extract the **entire** trusted build into a private folder and double-click **Dreaming.exe**. Keep any supplied WebView2Loader.dll beside it. No terminal, server setup, port, pairing code or browser sign-in is needed. This is a portable app, not an installer.
 
-## Build on Windows
+- The first window opens a local workspace. Select **Local planning**, enter an objective and press **Ctrl+Enter**. Wait for **Planning** before using **Stop mission**.
+- Choose **Project → Open project folder…** (**Ctrl+O**) to switch to a trusted local folder. The switch discards unsaved drafts after confirmation. A Git project with a commit is needed for linked worktrees; opening the folder does not initialize Git.
+- Close the app and reopen it. The last successfully opened project and its saved missions return. **Project → Local workspace** returns to the first workspace. If a project is missing, restore its folder and select **Try again** or select another folder. If another copy holds the data, close it first.
+- Local planning is not model execution. Browser pairing, remote access and provider authorization are separate. No public URL is created.
 
-Install Visual Studio C++ Build Tools with a Windows SDK, WebView2 Runtime
-and stable Rust MSVC as described by
-[Tauri](https://v2.tauri.app/start/prerequisites/). Use a trusted checkout
-with both Cargo lockfiles. First run the [Windows build commands](../README.md#windows)
-for the server and browser UI. Do not pair a browser before testing desktop.
-Then, in Developer PowerShell from the repository root, run:
+## Build from source
+
+Use Windows with [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) including MSVC C++ Build Tools, a Windows SDK, WebView2 and Rust stable MSVC. In a fresh, trusted checkout follow the first [Windows build block](../README.md#windows) to generate the UI assets. Do not start the separate browser server. Then run from the repository root:
 
 ```powershell
-cargo test --locked --manifest-path desktop/Cargo.toml
-cargo build --locked --release --manifest-path desktop/Cargo.toml
+cargo test --locked --manifest-path .\desktop\Cargo.toml
+if ($LASTEXITCODE) { throw 'Desktop tests failed' }
+cargo build --locked --release --manifest-path .\desktop\Cargo.toml --bin Dreaming
+if ($LASTEXITCODE) { throw 'Desktop build failed' }
 ```
 
-These are default Cargo output paths. Adjust them if CARGO_TARGET_DIR is
-set. The independent desktop workspace avoids linking WebView dependencies
-into the server or WASM. The app icon is the existing
-`assets/dreaming-slp/dreaming-slp.ico`.
+With default Cargo paths, open `desktop\target\release\Dreaming.exe`. Never point a build at untrusted or stale UI output: the executable embeds the five files from `ui/dist` and the project icon. Rebuild the UI before each desktop build. The desktop workspace has a separate lockfile. The build is unsigned unless a distributor signs it independently.
 
-## Local launch and smoke
+## Storage and trust boundary
 
-In a private terminal, not a CI job, supply a fresh data root and a test
-project. Keep both outside the checkout, separate from each other and
-from any existing application data. Use the trusted built UI directory.
+The local shell owns the embedded Rust service. The private root is normally `%LOCALAPPDATA%\dev.dreaming.slp\Desktop`. It holds a process lease, the default Workspace folder, an atomically replaced last-project path and a separate SQLite store per canonical project path. It never reads an old browser or T3 database automatically. Do not share this directory. Close Dreaming before backing it up. No model or shell permission follows from opening a folder.
 
-```powershell
-$Root = Join-Path $env:LOCALAPPDATA ("Dreaming-" + [guid]::NewGuid())
-$Project = Join-Path $Root "Sample project β"
-New-Item -Type Directory -Path $Project -Force | Out-Null
-git init -q "$Project"
-if ($LASTEXITCODE) { throw 'Git init failed' }
-& .\target\release\dreaming-server.exe (Join-Path $Root "Private") "$Project" (Resolve-Path .\ui\dist).Path
-```
+The shell only accepts a single app-owned WebView label and one local document. On Windows, Wry maps the private protocol to the virtual origin `https://dreaming.localhost` **inside the WebView**. There is no DNS service to visit, server port or background daemon. The native adapter dispatches allowed assets and requests directly to the in-process router. It does not register a login endpoint, an event stream or a general-purpose renderer command. The native menu owns project selection.
 
-The service displays its ephemeral URL and single-use pairing code. Keep
-the terminal private: do not record its output, pass the code as an argument
-or paste it into chat. In another terminal from the same checkout:
+The request marker and origin are not credentials. The shell holds the private session, rotates it before expiry under a shared lock and attaches it internally only to an admitted API request. The normal authorization guard and project/revision checks still run. The UI never receives the session or replays writes to recover. Closing the process ends the grant; reopening creates a new one. Browser mode keeps its own one-use code and authenticated event stream.
 
-```powershell
-$Port = Read-Host "Enter only the port printed by your Dreaming server"
-& .\desktop\target\release\dreaming-desktop.exe $Port
-```
+## Recovery
 
-Verify the address came from your own service. Use the pairing code only
-in the Connect form. Check the test project name, Profiles, Ctrl+K, Alt+N,
-start a local planning mission and stop it. Check the status remains stopped
-after restarting the server against the same data and reconnecting with a
-fresh code. Close the client, stop your server with Ctrl+C in its terminal
-and verify it exited. The WebView uses an ephemeral session; pair a single
-client per startup. Reopening a closed session may require a new server
-launch and a new code. Do not run the browser and WebView simultaneously
-with the same code.
+A failed service is retired in the app process. A trusted workspace read can reopen the same project and database. The native renderer retries interrupted reads after 300 ms and 1 s, then stops. If a command reply is lost, it performs one read to reconcile the visible state, never replays the write, and leaves the action unconfirmed. Access denials are not retried. An unavailable folder requires an explicit retry or project selection. A full process exit requires reopening Dreaming.
 
-## Evidence boundary
+## Validation boundary
 
-Capture the commit, rustc and SDK versions, WebView2 runtime, build output
-and test verdict on Windows. A compile check on Linux targeting Windows
-does not test the Windows linker, executable startup, input, WebView2,
-process cleanup or interactions with native providers. Browser results
-are separate evidence. No public remote access is enabled by this shell.
+A Windows release check must exercise the actual executable on a Windows machine: first launch, start and stop, folder selection including Unicode, close and reopen, expiry, unavailable-project retry, duplicate launch and exit. Record the Windows build and WebView2 version. Linux controller tests, Chromium tests and a linked Windows binary are not evidence of a Windows/WebView2 run.

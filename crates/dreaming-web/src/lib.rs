@@ -22,6 +22,8 @@ pub enum Panel {
 
 #[derive(Default)]
 pub struct Session {
+    /// Presentation and transport selection only. Never grants workspace access.
+    desktop: bool,
     pub data: Option<Workspace>,
     pub selected: Option<String>,
     pub profile: Option<String>,
@@ -96,13 +98,14 @@ fn eligible(profile: &ProfileRow) -> bool {
 }
 impl Session {
     pub fn deny_access(&mut self, action: &str, status: u16) {
-        if status == 401 || matches!(action, "refresh" | "pair") {
+        if self.desktop || status == 401 || matches!(action, "refresh" | "pair") {
             *self = Self {
+                desktop: self.desktop,
                 ready: true,
                 ..Default::default()
             };
         }
-        if status == 403 {
+        if status == 403 && !self.desktop {
             self.notice =
                 Some("Access denied. Check the pairing code or workspace permissions.".into());
         }
@@ -726,6 +729,26 @@ mod tests {
         assert!(page.contains("Stale"));
         assert!(!page.contains("150.00%"));
     }
+    #[test]
+    fn desktop_recovery_never_grants_access_or_requests_a_browser_code() {
+        let mut s = Session {
+            desktop: true,
+            ..Default::default()
+        };
+        assert!(!s.paired && !s.allowed("start"));
+        assert!(s.render().contains("Checking workspace"));
+        for (action, status) in [("refresh", 401), ("refresh", 403), ("stop", 403)] {
+            assert!(s.receive(state().data.unwrap()));
+            assert!(s.allowed("stop"));
+            s.inspect = true;
+            s.deny_access(action, status);
+            assert!(s.data.is_none() && !s.paired && !s.inspect && !s.allowed("stop"));
+            let page = s.render();
+            assert!(page.contains("local workspace") && page.contains("data-action=\"refresh\""));
+            assert!(!page.contains("pair") && !page.contains("token") && !page.contains("Dự án"));
+        }
+    }
+
     #[test]
     fn readback_denial_clears_cached_authority_and_private_views() {
         for (action, status) in [("refresh", 403), ("pair", 403), ("stop", 401)] {

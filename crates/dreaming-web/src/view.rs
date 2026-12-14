@@ -55,6 +55,13 @@ fn connect(s: &Session) -> Html {
                 div.logo { img.mark alt="" src="/brand.png"; "Dreaming" }
                 @if !s.ready {
                     p role="status" { "Checking workspace…" }
+                } @else if s.desktop {
+                    div {
+                        h1 { "Workspace unavailable" }
+                        p role="alert" { "Dreaming couldn’t open your local workspace. If this continues, close and reopen the app." }
+                    }
+                    button.primary type="button" data-action="refresh" { "Try again" }
+                    div #busy role="status" {}
                 } @else {
                     @if !s.paired {
                         div {
