@@ -391,6 +391,9 @@ fn update_inspector() -> Option<()> {
     let value = if visible { "true" } else { "false" };
     shell.set_attribute("data-inspect", value).ok()?;
     shell.set_attribute("data-nav", "false").ok()?;
+    element("mission-workspace")?
+        .remove_attribute("inert")
+        .ok()?;
     element("toggle-nav")?
         .set_attribute("aria-expanded", "false")
         .ok()?;
@@ -447,6 +450,18 @@ fn toggle_navigation(desktop: bool) {
     let _ = shell.set_attribute("data-nav", flag(mobile));
     let _ = rail.set_attribute("aria-expanded", flag(!collapsed));
     let _ = nav.set_attribute("aria-expanded", flag(mobile));
+    // Keep keyboard and pointer events out of the dimmed workspace. The
+    // command palette is a sibling dialog, so shortcuts still work.
+    for background in ["mission-workspace", "inspector"]
+        .into_iter()
+        .filter_map(element)
+    {
+        if mobile {
+            let _ = background.set_attribute("inert", "");
+        } else {
+            let _ = background.remove_attribute("inert");
+        }
+    }
     // A hidden rail has no layout metrics at selection time.
     if mobile || (desktop && !collapsed) {
         palette::reveal_current();
@@ -615,10 +630,30 @@ fn on(event: &str, cb: impl FnMut(Event) + 'static) -> Result<(), JsValue> {
 #[wasm_bindgen(start)]
 pub fn mount() -> Result<(), JsValue> {
     mark("dreaming:wasm-ready");
+    // A mobile drawer cannot keep a wider viewport inert after a resize.
+    let resize = Closure::wrap(Box::new(|| {
+        if SESSION.with_borrow(|s| s.nav)
+            && web_sys::window()
+                .and_then(|w| w.inner_width().ok())
+                .and_then(|n| n.as_f64())
+                .is_some_and(|width| width > 720.0)
+        {
+            toggle_navigation(false);
+            focus("toggle-rail");
+        }
+    }) as Box<dyn FnMut()>);
+    web_sys::window()
+        .unwrap_throw()
+        .add_event_listener_with_callback("resize", resize.as_ref().unchecked_ref())?;
+    resize.forget();
     on("click", |ev| {
         let Some(target) = ev.target().and_then(|e| e.dyn_into::<Element>().ok()) else {
             return;
         };
+        if target.id() == "workspace" && SESSION.with_borrow(|s| s.nav) {
+            action("dismiss", None);
+            return;
+        }
         if let Ok(Some(button)) = target.closest("button[data-action]") {
             if let Some(name) = button.get_attribute("data-action") {
                 ev.prevent_default();
@@ -688,6 +723,19 @@ pub fn mount() -> Result<(), JsValue> {
                 editor_dom::close();
             }
             return;
+        }
+        if key.key() == "Tab" && SESSION.with_borrow(|s| s.nav) {
+            if let Some(active) = document().active_element() {
+                if !key.shift_key()
+                    && active.get_attribute("data-action").as_deref() == Some("router")
+                {
+                    key.prevent_default();
+                    focus("close-nav");
+                } else if key.shift_key() && active.id() == "close-nav" {
+                    key.prevent_default();
+                    focus("nav-cockpit");
+                }
+            }
         }
         let name = match key.key().as_str() {
             "k" | "K" if key.meta_key() || key.ctrl_key() => "palette",

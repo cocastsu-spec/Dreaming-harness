@@ -506,7 +506,7 @@ fn panel(s: &Session, w: &Workspace) -> Html {
 pub(crate) fn inspector(s: &Session, w: &Workspace) -> Html {
     html! {
         @if s.inspect {
-            aside #inspector aria-label="Details" {
+            aside #inspector aria-label="Details" inert[s.nav] {
                 div.title {
                     strong { "Details" }
                     button data-action="inspect" aria-label="Close details" title="Close details (Esc)" {
@@ -573,13 +573,13 @@ pub fn page(s: &Session) -> Html {
                         (icon("M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4 21v-1a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v1"))
                         "Profiles"
                     }
-                    button data-action="router" {
+                    button #nav-cockpit data-action="router" {
                         (icon("M3 17a10 10 0 1 1 18 0M12 14l5-5M3 17h18M10 17a2 2 0 1 1 4 0"))
                         "Cockpit"
                     }
                 }
             }
-            main {
+            main #mission-workspace inert[s.nav] {
                 header {
                     button.desktop #toggle-rail data-action="rail" aria-label="Toggle project sidebar"
                         title="Toggle project sidebar" aria-controls="project-nav" aria-expanded=(!s.collapsed) {
