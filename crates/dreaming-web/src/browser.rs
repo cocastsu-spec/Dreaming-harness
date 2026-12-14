@@ -181,10 +181,10 @@ async fn send(
                 .chat
                 .snapshot
                 .as_ref()
-                .and_then(chat::Snapshot::prefix_key);
+                .and_then(chat::Snapshot::prefix_request);
             request
                 .headers()
-                .set("x-dreaming-chat-prefix", key.unwrap_or("v1"))
+                .set("x-dreaming-chat-prefix", key.as_deref().unwrap_or("v1"))
         })?;
     }
     if body.is_some() {

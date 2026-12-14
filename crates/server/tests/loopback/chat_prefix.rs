@@ -62,7 +62,13 @@ async fn only_an_authenticated_matching_instance_can_compact_chat_history() {
     delta.as_object_mut().unwrap().remove("messagePrefix");
     delta["threads"][0]["messages"] = legacy["threads"][0]["messages"].clone();
     assert_eq!(delta, legacy);
+    let tail = format!("v2:0:{key}");
+    read(&app, &tail, "", ORIGIN, 401).await;
+    read(&app, &tail, &cookie, "https://other.invalid", 403).await;
     assert_eq!(post(&app, &cookie, start(&ws["projectId"])).await.0, 200);
+    let after_hint = read(&app, &tail, &cookie, ORIGIN, 200).await;
+    assert_eq!(after_hint["messagePrefix"]["reused"], false);
+    assert_eq!(after_hint["threads"], legacy["threads"]);
     let revised = read(&app, &key, &cookie, ORIGIN, 200).await;
     assert_eq!(revised["messagePrefix"]["reused"], false);
     assert_eq!(revised["threads"], legacy["threads"]);
@@ -77,6 +83,9 @@ async fn only_an_authenticated_matching_instance_can_compact_chat_history() {
     let (app, token) = open();
     read(&app, &key, &cookie, ORIGIN, 401).await;
     let new = pair(&app, &token).await;
+    read(&app, &tail, &cookie, ORIGIN, 401).await;
+    let replacement = read(&app, &tail, &new, ORIGIN, 200).await;
+    assert_eq!(replacement["messagePrefix"]["reused"], false);
     let after = read(&app, &key, &new, ORIGIN, 200).await;
     assert_ne!(after["messagePrefix"]["id"], key);
     assert_eq!(after["messagePrefix"]["reused"], false);

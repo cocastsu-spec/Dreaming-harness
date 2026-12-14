@@ -1,6 +1,7 @@
 mod activity;
 pub(super) mod catalog;
 mod diagnostic;
+mod proposals;
 pub(super) mod usage;
 mod workspace;
 use super::*;
@@ -246,6 +247,8 @@ async fn prepare(
 struct Approval {
     id: String,
     request: Value,
+    file: Option<String>,
+    queued_allow: bool,
 }
 
 pub(super) async fn run(
@@ -286,7 +289,7 @@ pub(super) async fn run(
     let mut approval = None::<Approval>;
     let mut used = HashSet::new();
     let mut streamed = HashSet::new();
-    let mut changes = HashMap::<String, Value>::new();
+    let mut proposals = proposals::Proposals::default();
     // Each diff replaces the entire previous snapshot. Persist only the last,
     // not a quadratic series of duplicate patches.
     let mut diff = None;
@@ -302,7 +305,13 @@ pub(super) async fn run(
             control=controls.recv(),if !stopping=> {
                 match control {
                     Some(NativeControl::Decide{id,allow})=>{
-                        if approval.as_ref().is_some_and(|a|a.id==id) {
+                        if let Some(a) = approval.as_mut().filter(|a|a.id==id) {
+                            // Give already available provider notifications a
+                            // chance to withdraw a file proposal before accept.
+                            if allow && a.file.is_some() {
+                                a.queued_allow=true;
+                                continue;
+                            }
                             let a=approval.take().ok_or(INVALID)?;
                             pipe.write(json!({"id":a.request,"result":{"decision":if allow{"accept"}else{"decline"}}})).await?;
                             emit(NativeEvent::ApprovalResolved(id))?;
@@ -320,6 +329,18 @@ pub(super) async fn run(
             },
             _=tokio::time::sleep_until(deadline)=>return Err(if stopping {"Native interrupt unconfirmed. The local process was closed."}else{"Codex response timed out."}.into()),
             v=pipe.read()=>v?,
+            // Lower priority than Stop, timeout and incoming notifications.
+            // A partially received line cannot be assumed unrelated.
+            _=std::future::ready(()),if !stopping && pipe.partial.is_empty()
+                && approval.as_ref().is_some_and(|a|a.queued_allow) => {
+                if !pipe.partial.is_empty() {
+                    continue;
+                }
+                let a=approval.take().ok_or(INVALID)?;
+                pipe.write(json!({"id":a.request,"result":{"decision":"accept"}})).await?;
+                emit(NativeEvent::ApprovalResolved(a.id))?;
+                continue;
+            },
         };
         let method = frame["method"].as_str().unwrap_or("");
         let p = &frame["params"];
@@ -396,6 +417,7 @@ pub(super) async fn run(
                 )))?;
                 continue;
             }
+            let mut file = None;
             let mut action = p.clone();
             let supported = match method {
                 "item/commandExecution/requestApproval" => {
@@ -406,12 +428,13 @@ pub(super) async fn run(
                             .is_none_or(|v| v.iter().any(|d| d == "accept"))
                 }
                 "item/fileChange/requestApproval" => {
-                    action["changes"] = changes
-                        .get(&identity(&p["itemId"])?)
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    action["changes"].as_array().is_some_and(|v| !v.is_empty())
-                        && p["grantRoot"].is_null()
+                    let item = identity(&p["itemId"])?;
+                    proposals::invalidate(&mut approval, &item, pipe, emit).await?;
+                    let proof = proposals.claim(&item);
+                    file = Some(item);
+                    let complete = proof.is_some();
+                    action["changes"] = proof.unwrap_or(Value::Null);
+                    complete && proposals::one_request(p)
                 }
                 _ => {
                     pipe.write(json!({"id":request,"error":{"code":-32601,"message":"Unsupported native action"}})).await?;
@@ -423,10 +446,13 @@ pub(super) async fn run(
                 || t.no_tools
                 || approval.is_some()
                 || !supported
-                || description.len() > 32_768
+                || description.len() > proposals::LIMIT
             {
                 pipe.write(json!({"id":request,"result":{"decision":"decline"}}))
                     .await?;
+                if file.is_some() && !stopping && !t.no_tools {
+                    emit(NativeEvent::Tool(proposals::DECLINED.to_owned()))?;
+                }
                 continue;
             }
             let id = random_id()?;
@@ -434,7 +460,12 @@ pub(super) async fn run(
                 id: id.clone(),
                 description,
             })?;
-            approval = Some(Approval { id, request });
+            approval = Some(Approval {
+                id,
+                request,
+                file,
+                queued_allow: false,
+            });
             continue;
         }
         if p["threadId"] != thread {
@@ -498,10 +529,20 @@ pub(super) async fn run(
                     p["delta"].as_str().ok_or(INVALID)?.into(),
                 ))?;
             }
+            "item/fileChange/patchUpdated" if !t.writable && !t.no_tools => {
+                let item = identity(&p["itemId"])?;
+                proposals.observe(&item, None);
+                proposals::invalidate(&mut approval, &item, pipe, emit).await?;
+            }
             "item/started" | "item/completed" => {
                 let item = &p["item"];
                 let kind = item["type"].as_str().ok_or(INVALID)?;
                 let item_id = identity(&item["id"])?;
+                if kind != "fileChange" && proposals.known(&item_id) {
+                    // Reusing a file identity for a different kind is also ambiguous.
+                    proposals.observe(&item_id, None);
+                    proposals::invalidate(&mut approval, &item_id, pipe, emit).await?;
+                }
                 // In write mode, an unfamiliar item could be an action the
                 // host cannot authorize or explain. Ignore known passive
                 // transcript records only, never unknown tool or hook kinds.
@@ -545,9 +586,8 @@ pub(super) async fn run(
                             continue;
                         }
                         if kind == "fileChange" {
-                            if method == "item/started" {
-                                changes.insert(item_id, item["changes"].clone());
-                            }
+                            proposals.observe(&item_id, (method == "item/started").then_some(item));
+                            proposals::invalidate(&mut approval, &item_id, pipe, emit).await?;
                             emit(NativeEvent::Tool(activity::files(&t.cwd, method, item)))?;
                             continue;
                         }

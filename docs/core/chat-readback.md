@@ -35,6 +35,25 @@ transitions can cause a full read. The host always sends current controls,
 approval, grants, provider state and inbox. Existing session, origin, host
 and no-store checks are unchanged. No data is added to event hints.
 
+An updated client that already displays a running direct assistant tail
+may opt in with `v2:<slot>:<id>`. Only the first eligible tail in the
+current ordered snapshot is nominated; the slot is a canonical decimal
+u16, not a provider identifier or an omit count. The host checks the
+ordinary digest first. If the named turn has completed, it can also
+compare the same history excluding exactly its last assistant message.
+The second comparison still includes every other settled byte, the turn,
+ordered threads, authorization scope and revision. There is no lookup
+cache, no loop over possible predecessors, and no incremental text splice.
+A match sends the whole final answer and current metadata, plus `advance`
+with the previous digest and slot. The new digest and counts include
+the completed answer. Older readers receive the original full transition.
+
+The renderer verifies that single-slot transition against its own prior
+view. Other slots keep their admitted counts. Stopped, interrupted,
+approval, Supervisor and Cockpit tails cannot advance this way.
+Coalesced changes that alter the stable base fall back to a full read;
+a lost response never advances the renderer’s cursor.
+
 The client reuses the original immutable text allocation while comparing
 a settled prefix to a new view; only the active tail is replaced. Releasing
 the view releases those references. This is not an out-of-session cache.

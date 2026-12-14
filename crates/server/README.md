@@ -1,8 +1,17 @@
 # Local Dreaming host
 
-The [standalone host](../../README.md) creates local planning requests;
-it does **not** start a model. No remote endpoint, account, conversation
-history or quota source is implied by a successful launch.
+Starting the [standalone host](../../README.md) does not by itself start a
+model. Local planning and [direct chat](../../docs/core/a3-direct.md) are
+separate. An authorized local browser can request a direct turn using a
+configured native provider. The host reads absolute executable paths from
+`DREAMING_CODEX_BIN` and `DREAMING_CLAUDE_BIN` at service creation. Use
+only trusted CLIs outside the project. A configured executable does not
+prove a valid sign-in, available quota or a successful turn.
+
+Pairing authorizes access to this service, not a provider login. A direct
+send can contact the configured provider and may include project context.
+Browser pairing cannot grant workspace-edit mode or use the private desktop
+Git status route. See the [provider policy](../providers/README.md).
 
 The [Windows desktop app](../../desktop/README.md) embeds this service behind a
 private protocol. The following standalone commands are for **browser mode only**.
@@ -19,9 +28,9 @@ private protocol. The following standalone commands are for **browser mode only*
    one-use pairing code. Never log, share or put this code in a URL. Open the
    URL and paste the code into the pairing field within ten minutes. The
    session lasts up to eight hours, ends at server restart, and does not
-   authorize any provider, remote device or shell command. Use a trusted host
+   sign in to a provider or pair a remote device. Use a trusted host
    and browser profile; do not run untrusted localhost servers alongside it.
-4. Select Local planning, enter the objective and start. Wait for the server
+4. Select New mission, choose Local planning, enter the objective and start. Wait for the server
    to show Planning, then Stop. Stop cancels unclaimed planning intents
    atomically. Exit the owning process with Ctrl+C and relaunch with the same
    paths to confirm history and generations survive a fresh pairing.
@@ -37,8 +46,11 @@ Revision hints: GET /api/v1/events is a same-origin, owner-authenticated
 EventSource for this local workspace. The first data event always contains
 the latest committed revision as decimal text; its id is the same number.
 A successful new command publishes only after commit. There are no events
-for retries or failed commands. Slow tabs coalesce; reconnect reads current,
-not a replay log. Never infer status, grants, model activity or success from
+for retries or failed commands on that revision channel. The same stream
+can send a separate `chat` hint without an event ID. It carries no message
+body and does not advance the workspace revision. Read the authenticated
+chat snapshot for the current state. Slow tabs coalesce; reconnect reads
+current state, not a replay log. Never infer status, grants, model activity or success from
 a hint. Refresh the authorized workspace to learn what changed.
 
 There are four stream slots per host, independent of command admission. Extra

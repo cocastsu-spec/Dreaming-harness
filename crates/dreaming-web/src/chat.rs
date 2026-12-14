@@ -6,6 +6,7 @@ mod diff;
 mod local;
 mod outcomes;
 mod prefix;
+mod receipt;
 pub(crate) mod recent;
 mod reuse;
 mod usage;
@@ -476,7 +477,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                     button.stop data-action="chat.interrupt" disabled[t.stopping || chat.pending] { (icon("M6 6h12v12H6z")) "Stop turn" }
                 }
             }
-            (access::receipt(t))
+            (receipt::view(chat, w, t))
             (usage::view(t))
             @if let Some(pin)=&t.cockpit_pin {
                 details.identities {

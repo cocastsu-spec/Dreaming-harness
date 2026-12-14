@@ -2,7 +2,16 @@
 
 [English](README.md) · [Windows](#windows) · [Linux](#linux) · [Kết nối](#connect) · [Ứng dụng Windows](desktop/README.md)
 
-Dreaming dùng máy chủ Rust và giao diện Rust/WebAssembly để lập kế hoạch cho dự án Git trên máy bạn. Bạn có thể chọn hồ sơ Lead, tạo nhiệm vụ, xem trạng thái và dừng nhiệm vụ. Máy chủ độc lập này **chưa chạy mô hình AI thật**. Chọn mô hình, runtime hay worktree không đồng nghĩa với cấp quyền thực thi.
+Dreaming là ứng dụng lập trình viết bằng Rust với giao diện Rust/WebAssembly. Chọn **New chat** (Alt+C) để làm việc trực tiếp với Codex hoặc Claude Code đã cấu hình, không cần tạo Mission hay bật SLP. **New mission** (Alt+N) dành cho quy trình khác. Chế độ **Local planning** trong đó chỉ lưu mục tiêu, không gọi mô hình.
+
+### Bắt đầu trong ứng dụng Windows
+
+1. Mở **Dreaming.exe**, bấm **Ctrl+O** và chọn thư mục dự án tin cậy. Dịch vụ chạy ngay trong ứng dụng. Bỏ qua phần ghép nối trình duyệt bên dưới.
+2. **Chưa có tài khoản AI?** Với một dự án Git thông thường, chọn **Project → Allow local status…**, xác nhận thư mục, mở **New chat** và bấm **Check Git changes**. Thao tác này chỉ cho phép đọc trạng thái Git, không cấp quyền sửa. [Giới hạn và cách thu hồi](desktop/README.md#check-local-changes-without-granting-project-edits).
+3. **Muốn trò chuyện?** Đăng nhập riêng trong CLI. Vào **Providers**, chọn tệp thực thi tin cậy nằm ngoài dự án. Trong **New chat**, kiểm tra đúng người nhận trước khi gửi. **Local models** lấy danh sách từ Codex CLI, không đảm bảo tài khoản có quyền dùng hay còn hạn mức.
+4. **Muốn Codex sửa tệp?** Đọc [phạm vi quyền](docs/core/a3-direct.md#read-edit-and-decide) trước. Chỉ ứng dụng desktop mới cho phép cấp quyền này. Khi đã được cấp quyền sửa, Codex có thể chạy lệnh, sửa hoặc xóa tệp mà không hỏi lại từng lệnh. Nên dùng dự án thử, đối chiếu thay đổi Git thật và kết quả kiểm thử với bản vá do CLI báo.
+
+Việc chạy trên Windows/WebView2 và lập trình bằng mô hình thật vẫn cần kiểm chứng riêng. Biên dịch được ứng dụng, kết nối được CLI hay nhận phản hồi xong chưa có nghĩa là mã đã qua kiểm thử.
 
 Đây là dự án không chính thức phát triển từ mã nguồn T3 Code. Dự án không trực thuộc, không được bảo trợ và không do T3 Tools, Inc. bảo trì.
 
@@ -79,9 +88,9 @@ git -C "$demo/Sample project" -c user.name="Local test" -c user.email="test@exam
 
 1. Giữ riêng cửa sổ terminal của máy chủ. Mở địa chỉ `url` vừa in ra trên trình duyệt **cùng máy**. Địa chỉ dùng `127.0.0.1` và cổng tạm thời. Không mở trực tiếp `ui/dist/index.html`.
 2. Trong vòng 10 phút, dán giá trị `token` vào ô **Pairing code** rồi chọn **Connect**. Mã chỉ dùng một lần. Không đưa mã vào URL, ảnh chụp màn hình, nhật ký hay tin nhắn.
-3. Chọn **Local planning**, nhập mục tiêu và bấm **Ctrl+Enter**. Chờ trạng thái **Planning** rồi chọn **Stop mission**. Bấm **Ctrl+K** để tìm lại nhiệm vụ hoặc **Alt+N** để tạo bản nháp mới.
+3. Chọn **New mission**, sau đó **Local planning**, nhập mục tiêu và bấm **Ctrl+Enter**. Chờ trạng thái **Planning** rồi chọn **Stop mission**. Bấm **Ctrl+K** để tìm lại nhiệm vụ hoặc **Alt+N** để tạo bản nháp mới.
 
-Dự án mẫu có một commit trống để bạn thử tạo worktree. Tên và email mẫu chỉ áp dụng cho commit đó. **Create worktree** tạo ngay nhánh và thư mục làm việc mới. Hủy chỉnh sửa hồ sơ không hoàn tác thao tác này. Nếu danh mục Cockpit trống thì không có mô hình để chọn.
+Dự án mẫu có một commit trống để bạn thử tạo worktree. Tên và email mẫu chỉ áp dụng cho commit đó. **Create worktree** tạo ngay nhánh và thư mục làm việc mới. Hủy chỉnh sửa hồ sơ không hoàn tác thao tác này. Danh mục Cockpit trống không cung cấp gợi ý mô hình. Bạn vẫn có thể dùng **Local models** với Codex CLI đã cấu hình.
 
 Bấm **Ctrl+C** để dừng máy chủ. Để giữ lịch sử, chỉ chạy lại **lệnh khởi động cuối cùng** trong cùng cửa sổ terminal và ghép nối bằng mã mới. Với dự án của bạn, hãy truyền lần lượt đường dẫn tuyệt đối đến thư mục dữ liệu riêng, thư mục dự án và thư mục giao diện đã biên dịch. Đặt dữ liệu bên ngoài dự án, tách biệt với dữ liệu của ứng dụng khác. Máy chủ không cung cấp URL công khai.
 

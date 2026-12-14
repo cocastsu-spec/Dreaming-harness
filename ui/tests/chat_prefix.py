@@ -125,29 +125,68 @@ def main():
             verify(answers.first.inner_text() == first and answers.last.inner_text() == last,
                    "Original or streamed answer was lost, repeated, or reordered")
             sizes = []
+            completed = []
+            cursor = None
             for response in list(responses):
                 doc = response.json()
                 if doc["messagePrefix"]["reused"] and doc["threads"][0]["status"] == "running":
-                    verify(response.request.headers[header] == doc["messagePrefix"]["id"], "Wrong base")
+                    cursor = doc["messagePrefix"]["id"]
+                    verify(response.request.headers[header] in (cursor, "v2:0:" + cursor), "Wrong base")
                     tail = doc["threads"][0]["messages"]
                     if tail:
                         verify(len(tail) == 1 and tail[0]["role"] == "assistant" and
                                last.startswith(tail[0]["text"]), "Not a complete replacement tail")
                         sizes.append(len(response.body()))
+                if doc["threads"][0]["status"] == "completed" and doc["messagePrefix"].get("advance"):
+                    advance = doc["messagePrefix"]["advance"]
+                    verify(advance["slot"] == 0 and response.request.headers[header] == "v2:0:" + advance["from"],
+                           "Terminal transition not requested by the renderer")
+                    verify(doc["messagePrefix"]["counts"] == [5] and doc["messagePrefix"]["reused"] and
+                           [m["text"] for m in doc["threads"][0]["messages"]] == [last],
+                           "Expected only the whole final answer, not old transcript rows")
+                    completed.append(len(response.body()))
             verify(sizes and max(sizes) < len(first), "No compact live reads by the WASM client")
+            verify(completed and max(completed) < len(first), "Terminal read resent the settled transcript")
+            # The old key only suppresses the previously accepted rows when
+            # the reader explicitly advertises a running assistant tail.
+            plain_response = context.request.get(endpoint, headers={header: cursor})
+            plain = plain_response.json()
+            verify(not plain["messagePrefix"]["reused"] and plain["threads"][0]["messages"][-1]["text"] == last,
+                   "An old client received a transition it cannot restore")
+            promoted_response = context.request.get(endpoint, headers={header: "v2:0:" + cursor})
+            promoted = promoted_response.json()
+            plain_bytes, promoted_bytes = len(plain_response.body()), len(promoted_response.body())
+            verify(promoted_bytes * 5 < plain_bytes and max(completed) * 5 < plain_bytes,
+                   "Final delta did not remove at least 80% of the old terminal response")
+            verify(promoted["messagePrefix"]["advance"]["from"] == cursor and
+                   promoted["messagePrefix"]["id"] == plain["messagePrefix"]["id"], "Wrong terminal cursor")
+            verify(promoted["threads"][0]["messages"] == plain["threads"][0]["messages"][-1:],
+                   "Final assistant reply differs from the ordinary read")
+            promoted["threads"][0]["messages"] = plain["threads"][0]["messages"][:-1] + promoted["threads"][0]["messages"]
+            promoted.pop("messagePrefix")
+            verify(promoted == context.request.get(endpoint).json(),
+                   "Restoring final answer did not match the entire authenticated read")
+            upgraded = context.request.get(endpoint, headers={header: plain["messagePrefix"]["id"]}).json()
+            verify(upgraded["messagePrefix"]["reused"] and upgraded["threads"][0]["messages"] == [],
+                   "Terminal cursor did not cover the complete answer")
             fresh = context.request.get(endpoint, headers=reuse).json()
             verify(not fresh["messagePrefix"]["reused"] and
                    fresh["threads"][0]["messages"][-1]["text"] == last, "Old turn was reused")
             interrupted_reads(page, context, endpoint, first, last)
             context.clear_cookies()
             verify(context.request.get(endpoint, headers=reuse).status == 401, "Validator authorized")
+            unauth = context.request.get(endpoint, headers={header: "v2:0:" + cursor})
+            verify(unauth.status == 401 and b'"threads"' not in unauth.body() and b'"messagePrefix"' not in unauth.body(),
+                   "Completion cursor disclosed a private view after pairing loss")
             verify(not errors, "Unexpected page errors")
             report = {"candidate": args.revision, "profile": args.profile, "browser": browser.version,
                       "serverSha256": digest(args.server), "wasmSha256": digest(args.dist / "dreaming_web_bg.wasm"),
                       "fixtureSha256": digest(fixture), "nativeModel": False, "compactLiveReads": len(sizes),
-                      "largestCompactBytes": max(sizes),
+                      "largestCompactBytes": max(sizes), "largestTerminalBytes": max(completed),
+                      "sameCompletedTurnBytes": {"v1": plain_bytes, "v2": promoted_bytes},
                       "passed": ["legacy read", "settled prefix reuse", "full ordered answers",
-                                 "WASM requested compact tails", "stale turn sent in full",
+                                 "WASM requested compact tails", "terminal answer delta",
+                                 "old client full and new cursor complete", "stale turn sent in full",
                                  "aborted compact response", "late GET after newer turn", "cookie revoked"]}
             (args.out / "cases.json").write_text(json.dumps(report, indent=2) + "\n")
         browser.close()

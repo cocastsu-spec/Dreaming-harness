@@ -2,7 +2,7 @@
 
 With Microsoft Edge WebView2 Runtime installed, extract the **entire** trusted build into a private folder and double-click **Dreaming.exe**. Keep any supplied WebView2Loader.dll beside it. No terminal, server setup, port, pairing code or browser sign-in is needed. This is a portable app, not an installer.
 
-- The first window opens a local workspace. Select **Local planning**, enter an objective and press **Ctrl+Enter**. Wait for **Planning** before using **Stop mission**.
+- The first window opens a local workspace. For a provider-free planning check, choose **New mission** (Alt+N), select **Local planning**, enter an objective and press **Ctrl+Enter**. Wait for **Planning** before using **Stop mission**.
 - Choose **Project → Open project folder…** (**Ctrl+O**) to switch to a trusted local folder. The switch discards unsaved drafts after confirmation. A Git project with a commit is needed for linked worktrees; opening the folder does not initialize Git.
 - Close the app and reopen it. The last successfully opened project and its saved missions return. **Project → Local workspace** returns to the first workspace. If a project is missing, restore its folder and select **Try again** or select another folder. If another copy holds the data, close it first.
 - Local planning is not model execution. Browser pairing, remote access and provider authorization are separate. No public URL is created.

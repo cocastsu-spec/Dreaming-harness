@@ -221,32 +221,9 @@ pub(super) fn access(chat: &Chat, w: &Workspace) -> Html {
                 }
                 @if chat.profile_pin().is_some() && chat.pinned(w).is_none() {
                     small.warning {
-                        @if t.is_some() { "This chat keeps its earlier profile version. Start a new chat for current settings." }
+                        @if t.is_some() { "This chat keeps its pinned profile. Start a new chat to choose current settings." }
                         @else { "Profile changed. Choose a current version before sending." }
                     }
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn receipt(t: &Thread) -> Html {
-    html! {
-        @if let Some(pin)=&t.profile {
-            details.identities {
-                summary { (pin["name"].as_str().unwrap_or("Coding profile")) " · v" (pin["version"].as_u64().unwrap_or_default()) }
-                p { "Profile " code { (pin["id"].as_str().unwrap_or("Unknown")) } }
-                p { "Context " @if pin["sent"]==true { "sent to the CLI" } @else { "not confirmed" } }
-                @if let (Some(loaded), Some(omitted)) = (pin["loadedSkills"].as_u64(), pin["omittedOptional"].as_u64()) {
-                    p { "Skills prepared: " (loaded) " · Optional omitted: " (omitted) }
-                }
-                @for (key,label) in [("requested","Requested"), ("effective","Effective")] {
-                    @if let Some(grants) = pin[key].as_array() {
-                        p { (label) " grants " code { (json!(grants)) } }
-                    }
-                }
-                @if let Some(digest)=pin["manifestDigest"].as_str() {
-                    p { "Manifest digest " code { (digest) } }
                 }
             }
         }

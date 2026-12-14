@@ -2,7 +2,16 @@
 
 [Tiếng Việt](README.vi.md) · [Windows](#windows) · [Linux](#linux) · [First run](#connect) · [Desktop app](desktop/README.md)
 
-Dreaming runs a local Rust service and a Rust/WebAssembly interface for planning missions in a Git project. Choose a Lead profile, start a mission, inspect its state and stop it. The standalone host **does not run a live model**. Selecting a model, a runtime or a worktree is not permission to execute.
+Dreaming is a Rust coding workspace with a Rust/WebAssembly interface. Use **New chat** (Alt+C) to work directly with a configured Codex or Claude Code CLI, without a Mission or SLP. **New mission** (Alt+N) is a separate workflow. Its **Local planning** option saves an objective without calling a model.
+
+### First steps in the Windows app
+
+1. Open **Dreaming.exe** and press **Ctrl+O** to choose a trusted project. The desktop embeds its own service. Skip the browser pairing steps below.
+2. **No provider yet?** In an ordinary Git checkout, choose **Project → Allow local status…**. Confirm the folder, choose **New chat**, then **Check Git changes**. This is an explicit local read. It grants no editing access. [Limits and revocation](desktop/README.md#check-local-changes-without-granting-project-edits).
+3. **Want to chat?** Sign in to your CLI separately. Use **Providers** to choose a trusted executable outside the project. In **New chat**, check the recipient before sending. **Local models** queries the configured Codex CLI. A listing does not guarantee access or quota.
+4. **Want Codex to edit?** Read the [permission boundary](docs/core/a3-direct.md#read-edit-and-decide) first. Only the desktop can grant workspace edits. An editing turn can run commands and modify or delete files without per-command approval. Use a test checkout, then compare the actual Git changes and test results with the reported diff.
+
+Windows/WebView2 execution and live-model coding remain separate qualification steps. A cross-built executable, a connected CLI and a completed turn are not evidence that your code passes its tests.
 
 This is an unofficial project derived from T3 Code. It is not affiliated with, endorsed by or maintained by T3 Tools, Inc.
 
@@ -79,9 +88,9 @@ git -C "$demo/Sample project" -c user.name="Local test" -c user.email="test@exam
 
 1. Keep the server terminal private and open the printed `url` on the **same computer**. It points to `127.0.0.1` on a temporary port. Do not open `ui/dist/index.html` directly.
 2. Within ten minutes, paste the printed `token` into **Pairing code** and choose **Connect**. The code works once. Never put it in a URL, screenshot, log or chat.
-3. Choose **Local planning**, enter an objective and press **Ctrl+Enter**. Wait for **Planning**, then choose **Stop mission**. Use **Ctrl+K** to reopen it or **Alt+N** to start a new draft.
+3. Choose **New mission**, then **Local planning**, enter an objective and press **Ctrl+Enter**. Wait for **Planning**, then choose **Stop mission**. Use **Ctrl+K** to reopen it or **Alt+N** to start a new draft.
 
-The demo includes one empty Git commit so you can try worktree creation. The sample identity applies only to that commit. **Create worktree** immediately creates a branch and checkout; canceling profile edits does not undo it. An empty Cockpit catalog does not supply model choices.
+The demo includes one empty Git commit so you can try worktree creation. The sample identity applies only to that commit. **Create worktree** immediately creates a branch and checkout; canceling profile edits does not undo it. An empty Cockpit catalog does not supply model choices. You can still use **Local models** with a configured Codex CLI.
 
 Stop the server with **Ctrl+C**. To keep history, repeat **only the last launch command** in the same shell and pair again. For your own project, pass an absolute, dedicated data path, the absolute project directory and the trusted UI directory, in that order. Keep data outside the project and separate from any existing application data. The host does not expose a public URL.
 

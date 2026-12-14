@@ -30,6 +30,77 @@ const THREAD: &str = "native%3Athread";
 const TURN: &str = "opaque%3Arun";
 const UUID: &str = "72b90ed1-3af8-45c6-9b7a-f14a803ee2aa";
 
+// Synthetic app-server frames only: neither accepting nor declining edits a file.
+fn challenge_consent(case: &str) {
+    let scope = json!({"threadId":THREAD,"turnId":TURN});
+    let event = |method: &str, item: &str| {
+        let mut p = scope.clone();
+        p["item"] = json!({"type":"fileChange","id":item,
+            "status":if method=="item/started" {"inProgress"} else {"declined"},
+            "changes":[{"kind":{"type":"update"},"path":"note.md","diff":"-old\n+original"}]});
+        json!({"method":method,"params":p})
+    };
+    let request = |id: &str, item: &str| {
+        json!({"id":id,"method":"item/fileChange/requestApproval",
+        "params":{"threadId":THREAD,"turnId":TURN,"itemId":item,"startedAtMs":3}})
+    };
+    let start = event("item/started", "file");
+    let end = event("item/completed", "file");
+    let mut update = json!({"method":"item/fileChange/patchUpdated",
+        "params":{"threadId":THREAD,"turnId":TURN,"itemId":"file",
+            "changes":[{"kind":{"type":"update"},"path":"note.md","diff":"-old\n+different"}]}});
+    let stale = request("first", "file");
+    let mut frames = vec![start.clone()];
+    match case {
+        "proposal-ended" => frames.extend([end, stale]),
+        "proposal-duplicate" => frames.extend([start, stale]),
+        "proposal-changed" => frames.extend([update, stale]),
+        "proposal-early" => frames = vec![update, start, stale],
+        "proposal-queued-change" => frames.extend([stale, update]),
+        "proposal-queued-kind" => {
+            let mut ambiguous = end.clone();
+            ambiguous["params"]["item"] = json!({"type":"reasoning","id":"file"});
+            frames.extend([stale, ambiguous]);
+        }
+        "proposal-extended" => {
+            let mut unsupported = stale.clone();
+            unsupported["params"]["unexpected"] = json!("PRIVATE-FUTURE");
+            frames.push(unsupported);
+        }
+        "proposal-queued-end" => frames.extend([stale, end]),
+        "proposal-queued-duplicate" => frames.extend([stale, start]),
+        "proposal-foreign" => {
+            update["params"]["turnId"] = json!("other");
+            frames.extend([update, stale]);
+        }
+        "proposal-single-use" => frames.push(stale),
+        _ => panic!("unsupported fixture"),
+    }
+    // One pipe write: the pending-click test queues an affirmative decision
+    // immediately, while the update is already in the provider stream.
+    let batch = frames.iter().map(|v| format!("{v}\n")).collect::<String>();
+    assert!(batch.len() < 4096);
+    io::stdout().lock().write_all(batch.as_bytes()).unwrap();
+    let allowed = matches!(case, "proposal-foreign" | "proposal-single-use");
+    assert_eq!(
+        receive(),
+        json!({"id":"first","result":{"decision":if allowed{"accept"}else{"decline"}}})
+    );
+    send(request("retry", "file"));
+    assert_eq!(
+        receive(),
+        json!({"id":"retry","result":{"decision":"decline"}})
+    );
+    // No stale click or duplicate request can authorize another item.
+    send(event("item/started", "new"));
+    send(request("fresh", "new"));
+    assert_eq!(
+        receive(),
+        json!({"id":"fresh","result":{"decision":"accept"}})
+    );
+    send(event("item/completed", "new"));
+}
+
 fn codex() {
     assert!(env::var_os("DREAMING_PRIVATE_TEST_TOKEN").is_none());
     respond(
@@ -102,7 +173,9 @@ fn codex() {
         );
         return;
     }
-    if matches!(prompt.as_str(), Some("file-accept" | "file-decline")) {
+    if let Some(case) = prompt.as_str().filter(|p| p.starts_with("proposal-")) {
+        challenge_consent(case);
+    } else if matches!(prompt.as_str(), Some("file-accept" | "file-decline")) {
         let mut item = json!({"id":"change","type":"fileChange","status":"inProgress",
             "changes":[{"path":"src/before β.rs","kind":{"type":"update","move_path":"src/after.rs"},
                 "diff":"-old text\n+new text"}],
@@ -221,9 +294,20 @@ async fn main() {
         env::set_var(name, env::current_exe().unwrap());
     }
     let runtime = NativeRuntime::from_env();
-    for (provider, prompt, resume) in [
+    let cases = [
         (Provider::Codex, "allow", None),
         (Provider::Codex, "deny", Some(THREAD)),
+        (Provider::Codex, "proposal-ended", None),
+        (Provider::Codex, "proposal-extended", None),
+        (Provider::Codex, "proposal-queued-kind", None),
+        (Provider::Codex, "proposal-duplicate", None),
+        (Provider::Codex, "proposal-changed", None),
+        (Provider::Codex, "proposal-early", None),
+        (Provider::Codex, "proposal-queued-change", None),
+        (Provider::Codex, "proposal-queued-end", None),
+        (Provider::Codex, "proposal-queued-duplicate", None),
+        (Provider::Codex, "proposal-foreign", None),
+        (Provider::Codex, "proposal-single-use", None),
         (Provider::Codex, "file-accept", None),
         (Provider::Codex, "file-decline", Some(THREAD)),
         (Provider::Codex, "default", None),
@@ -240,7 +324,8 @@ async fn main() {
         (Provider::Claude, "initial", None),
         (Provider::Claude, "continue", Some(UUID)),
         (Provider::Claude, "invalid", Some("../session.json")),
-    ] {
+    ];
+    for (provider, prompt, resume) in cases {
         let (tx, rx) = mpsc::channel(4);
         let turn = NativeTurn {
             provider,
@@ -269,7 +354,8 @@ async fn main() {
                         .unwrap();
                         tx.try_send(NativeControl::Decide {
                             id: id.clone(),
-                            allow: matches!(prompt, "allow" | "file-accept"),
+                            allow: matches!(prompt, "allow" | "file-accept")
+                                || prompt.starts_with("proposal-"),
                         })
                         .unwrap();
                     }
@@ -292,6 +378,34 @@ async fn main() {
             })
             .collect();
         match (prompt, resume) {
+            _ if prompt.starts_with("proposal-") => {
+                assert_eq!(start_models, ["fixture"]);
+                let mut prompts = Vec::new();
+                let mut resolved = Vec::new();
+                for e in &events {
+                    match e {
+                        NativeEvent::Approval { id, description } => {
+                            assert!(
+                                description.contains("+original")
+                                    && !description.contains("+different")
+                            );
+                            prompts.push(id);
+                        }
+                        NativeEvent::ApprovalResolved(id) => resolved.push(id),
+                        _ => {}
+                    }
+                }
+                let first_visible = prompt.starts_with("proposal-queued-")
+                    || matches!(prompt, "proposal-foreign" | "proposal-single-use");
+                assert_eq!(prompts.len(), 1 + usize::from(first_visible), "{prompt}");
+                assert_eq!(resolved, prompts, "{prompt}");
+                if first_visible {
+                    assert_ne!(prompts[0], prompts[1]);
+                }
+                assert!(!events
+                    .iter()
+                    .any(|e| matches!(e,NativeEvent::Tool(t) if t.contains("PRIVATE-FUTURE"))));
+            }
             ("allow" | "deny" | "file-accept" | "file-decline", _) => {
                 assert_eq!(start_models, ["fixture"])
             }
@@ -425,5 +539,5 @@ async fn main() {
         }
     }
     fs::remove_dir(cwd).unwrap();
-    println!("9 isolated process scenarios passed");
+    println!("{} isolated process scenarios passed", cases.len());
 }
