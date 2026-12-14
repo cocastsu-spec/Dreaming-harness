@@ -58,6 +58,18 @@ async fn same_revision_reads_observe_revocation_and_never_replay_a_catalog_after
     assert_eq!(granted["revision"], initial["revision"]);
     assert_eq!(granted["router"]["catalog"]["data"][0]["id"], "scoped%3Aβ");
     assert!(!granted.to_string().contains("not-for-client"));
+    let choices = |revision: &Value| json!({"projectId":project,"expectedRevision":revision});
+    let current = request(
+        &app,
+        "/api/v1/profile-options",
+        Some(choices(&granted["revision"])),
+        &cookie,
+        HOST,
+        ORIGIN,
+    )
+    .await;
+    assert_eq!(current.0, 200);
+    assert_eq!(current.2["router"], granted["router"]);
     let original = start(&granted["projectId"]);
     let recorded = post(&app, &cookie, original.clone()).await;
     assert_eq!(recorded.0, 200);
@@ -71,6 +83,17 @@ async fn same_revision_reads_observe_revocation_and_never_replay_a_catalog_after
     assert_eq!(revoked["router"]["status"], "authorization_required");
     assert!(revoked["router"].get("catalog").is_none());
     assert_eq!(revoked["capabilities"], initial["capabilities"]);
+    let denied = request(
+        &app,
+        "/api/v1/profile-options",
+        Some(choices(&revoked["revision"])),
+        &cookie,
+        HOST,
+        ORIGIN,
+    )
+    .await;
+    assert_eq!(denied.0, 200);
+    assert_eq!(denied.2["router"], revoked["router"]);
     let forged = json!({"action":"router.refresh","requestId":"forged","projectId":project,
         "expectedRevision":revoked["revision"],"payload":{"instanceId":"fixture"}});
     assert_eq!(post(&app, &cookie, forged).await.0, 422);

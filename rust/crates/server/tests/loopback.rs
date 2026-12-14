@@ -583,3 +583,6 @@ async fn local_planning_marker_survives_restart_without_a_false_stop_obligation(
         stopped
     );
 }
+
+#[path = "loopback/options.rs"]
+mod options;

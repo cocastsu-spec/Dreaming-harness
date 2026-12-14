@@ -31,6 +31,7 @@ const SESSION_TTL: Duration = Duration::from_secs(28800);
 
 #[derive(Clone)]
 struct Host {
+    worktree_writer: Arc<Mutex<()>>,
     revisions: tokio::sync::watch::Receiver<u64>,
     subscribers: Arc<tokio::sync::Semaphore>,
     service: Arc<Mutex<Service>>,
@@ -192,12 +193,18 @@ async fn respond<T: serde::Serialize + Send + 'static>(
     host: Host,
     handler: impl FnOnce(&mut Service) -> Result<T, Error> + Send + 'static,
 ) -> Response {
-    match tokio::task::spawn_blocking(move || {
-        let mut service = host.service.lock().map_err(|_| Error::Invalid)?;
-        handler(&mut service)
-    })
-    .await
-    {
+    response(
+        tokio::task::spawn_blocking(move || {
+            let mut service = host.service.lock().map_err(|_| Error::Invalid)?;
+            handler(&mut service)
+        })
+        .await,
+    )
+}
+fn response<T: serde::Serialize>(
+    result: Result<Result<T, Error>, tokio::task::JoinError>,
+) -> Response {
+    match result {
         Ok(Ok(view)) => Json(view).into_response(),
         Ok(Err(Error::Conflict)) => problem(StatusCode::CONFLICT),
         Ok(Err(Error::Rejected(_))) => problem(StatusCode::UNPROCESSABLE_ENTITY),
@@ -238,6 +245,7 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
     );
     let code = key()?;
     let host = Host {
+        worktree_writer: Arc::new(Mutex::new(())),
         revisions: service.subscribe(),
         subscribers: Arc::new(tokio::sync::Semaphore::new(events::MAX_STREAMS)),
         service: Arc::new(Mutex::new(service)),
@@ -255,6 +263,8 @@ pub fn application(service: Service, dist: &Path, port: u16) -> Result<(Router, 
         .route("/api/v1/events", get(events::events))
         .route("/api/v1/commands", post(write))
         .route("/api/v1/profile-detail", post(profile))
+        .route("/api/v1/profile-options", post(service::options::list))
+        .route("/api/v1/worktrees", post(service::options::create))
         .fallback(asset)
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn_with_state(host.clone(), guard))
