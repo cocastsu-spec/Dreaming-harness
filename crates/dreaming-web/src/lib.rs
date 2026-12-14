@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 #[cfg(target_arch = "wasm32")]
 mod browser;
+pub mod chat;
 mod choices;
 pub mod editor;
 mod editor_view;
@@ -22,6 +23,7 @@ pub enum Panel {
 
 #[derive(Default)]
 pub struct Session {
+    pub chat: chat::Chat,
     pub data: Option<Workspace>,
     pub selected: Option<String>,
     pub profile: Option<String>,
@@ -85,14 +87,16 @@ impl PendingStops {
     }
 }
 
-// This version knows how to explain only the server's local planning mode.
-// New execution modes require an explicit contract; unknown != eligible.
+// Only known execution modes with owner-approved server eligibility can start.
 fn eligible(profile: &ProfileRow) -> bool {
     profile.role.eq_ignore_ascii_case("lead")
-        && profile
-            .eligibility
-            .as_ref()
-            .is_some_and(|e| e.can_start && e.reason == "planning_only" && e.runtime == "planning")
+        && profile.eligibility.as_ref().is_some_and(|e| {
+            e.can_start
+                && matches!(
+                    (e.reason.as_str(), e.runtime.as_str()),
+                    ("planning_only", "planning") | ("native_ready", "codex")
+                )
+        })
 }
 impl Session {
     pub fn deny_access(&mut self, action: &str, status: u16) {
@@ -234,6 +238,9 @@ impl Session {
     }
 
     pub fn mission(&self) -> Option<&MissionRow> {
+        if self.chat.open {
+            return None;
+        }
         let id = self.selected.as_ref()?;
         self.data.as_ref()?.missions.iter().find(|m| &m.id == id)
     }

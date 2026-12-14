@@ -5,6 +5,7 @@ use super::*;
 
 pub(super) fn eligible(s: &Session, action: &str) -> bool {
     s.paired
+        && !s.chat.open
         && (action == "mission" || (s.selected.is_some() && !s.drafting && !s.menu))
         && !s.nav
         && !s.inspect

@@ -456,3 +456,6 @@ button.create-profile,
     color: GrayText;
   }
 }
+
+.team-help { margin-top: 8px; padding: 10px; background: var(--subtle); border-radius: 8px; font-size: 12px; }
+.team-help p { color: var(--muted); margin-top: 5px; }

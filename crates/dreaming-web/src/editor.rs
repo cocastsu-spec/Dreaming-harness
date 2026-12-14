@@ -69,7 +69,7 @@ fn launch_fields(p: &Value) -> Html {
         }
         section {
             strong { "Skills" }
-            p.meta { "Pin each skill to a version and digest. Missing required skills block launch." }
+            p.meta { "Install each pinned skill under skills/<digest>.md in the server data directory. Use the 64 hex digits as the filename. Missing required skills block launch." }
             div #skill-items {
                 @for row in p["skills"].as_array().into_iter().flatten() { (skill(row)) }
             }

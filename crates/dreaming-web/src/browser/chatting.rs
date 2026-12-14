@@ -1,0 +1,315 @@
+//! Chat readbacks have their own sequence. A delayed poll may never replace a
+//! newer approval or draft and chat traffic must not serialize Mission Stop.
+use super::*;
+
+thread_local! {
+    static REQUEST: Cell<u32> = const { Cell::new(0) };
+    static LOADING: Cell<bool> = const { Cell::new(false) };
+    static TIMER: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn sync() {
+    if !SESSION.with_borrow(|s| s.paired) {
+        REQUEST.set(REQUEST.get().wrapping_add(1));
+        LOADING.set(false);
+    } else if SESSION.with_borrow(|s| s.chat.snapshot.is_none() && s.chat.error.is_none()) {
+        request("chat.refresh");
+    }
+}
+
+fn schedule() {
+    if !SESSION.with_borrow(|s| s.chat.threads().iter().any(chat::Thread::active))
+        || TIMER.replace(true)
+    {
+        return;
+    }
+    let tick = Closure::once_into_js(|| {
+        TIMER.set(false);
+        if SESSION.with_borrow(|s| s.paired && s.chat.threads().iter().any(chat::Thread::active)) {
+            request("chat.refresh");
+        }
+    });
+    let _ = web_sys::window()
+        .unwrap_throw()
+        .set_timeout_with_callback_and_timeout_and_arguments_0(tick.unchecked_ref(), 300);
+}
+
+pub(super) fn action(name: &str, id: Option<String>) {
+    match name {
+        "chat.new" | "chat.open" => {
+            SESSION.with_borrow_mut(|s| {
+                s.chat.open = true;
+                s.chat.selected = id;
+                s.selected = None;
+                s.supervisor_mission = None;
+                s.nav = false;
+                s.menu = false;
+                if overlays_main() {
+                    s.inspect = false;
+                }
+            });
+            if let Some(e) = input_text("question") {
+                e.set_value("");
+            }
+            draw();
+            bottom();
+            focus(if element("message").is_some() {
+                "message"
+            } else {
+                "feed"
+            });
+            request("chat.refresh");
+        }
+        _ => request(name),
+    }
+}
+
+fn bottom() {
+    if let Some(feed) = element("feed") {
+        feed.set_scroll_top(feed.scroll_height());
+    }
+}
+
+pub(super) fn input(target: &Element) {
+    if target.id() == "message" {
+        let Some(e) = target.dyn_ref::<HtmlTextAreaElement>() else {
+            return;
+        };
+        SESSION.with_borrow_mut(|s| {
+            s.chat.drafts.insert(s.chat.selected.clone(), e.value());
+        });
+    } else if target.id() == "chat-model" {
+        if let Some(e) = target.dyn_ref::<HtmlInputElement>() {
+            SESSION.with_borrow_mut(|s| s.chat.model = e.value());
+        }
+    }
+}
+pub(super) fn change(target: &Element) {
+    let Some(el) = target.dyn_ref::<HtmlSelectElement>() else {
+        return;
+    };
+    match el.id().as_str() {
+        "chat-provider" => {
+            SESSION.with_borrow_mut(|s| {
+                s.chat.provider = el.value();
+                s.chat.model.clear();
+                s.chat.effort.clear();
+            });
+            render_controls();
+            focus("chat-provider");
+        }
+        "chat-effort" => SESSION.with_borrow_mut(|s| s.chat.effort = el.value()),
+        _ => {}
+    }
+}
+
+fn render_controls() {
+    if let Some(node) = element("chat-controls") {
+        SESSION.with_borrow(|s| {
+            if let Some(w) = &s.data {
+                node.set_inner_html(&chat::controls(&s.chat, w).into_string());
+            }
+        });
+    }
+}
+
+fn error(message: Option<&str>) {
+    if let Some(node) = element("chat-error") {
+        node.set_text_content(message);
+        if message.is_some() {
+            let _ = node.insert_adjacent_html(
+                "beforeend",
+                r#" <button data-action="chat.refresh">Refresh chats</button>"#,
+            );
+        }
+    }
+}
+
+async fn exchange(path: &str, body: Option<String>) -> Result<chat::Snapshot, (u16, String)> {
+    let unconfirmed = || {
+        (
+            0,
+            "No confirmation. Refresh chats before resending. The same draft keeps its request ID."
+                .into(),
+        )
+    };
+    let deadline = MissionDeadline::arm().map_err(|_| unconfirmed())?;
+    let r = send(path, body, Some(&deadline))
+        .await
+        .map_err(|_| unconfirmed())?;
+    let status = r.status();
+    let text = JsFuture::from(r.text().map_err(|_| unconfirmed())?)
+        .await
+        .map_err(|_| unconfirmed())?
+        .as_string()
+        .ok_or_else(unconfirmed)?;
+    if !r.ok() {
+        let message = match status {
+            409 => "The turn changed. Refresh chats to see the current session.".to_owned(),
+            422 => serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "This provider request was rejected.".into()),
+            _ => format!("Chat unavailable (HTTP {status})."),
+        };
+        return Err((status, message));
+    }
+    serde_json::from_str(&text).map_err(|_| unconfirmed())
+}
+
+pub(super) fn request(action: &str) {
+    let refresh = action == "chat.refresh";
+    if refresh && LOADING.get() {
+        return;
+    }
+    let prompt = input_text("message").map(|e| e.value()).unwrap_or_default();
+    let Some((project, selection, body)) = SESSION.with_borrow_mut(|s| {
+        let project = &s.data.as_ref()?.project_id;
+        if !s.paired || s.chat.pending {
+            return None;
+        }
+        let body = if refresh {
+            None
+        } else {
+            let uuid = web_sys::window()?.crypto().ok()?.random_uuid();
+            let body = s.chat.command(project, action, &prompt, &uuid)?;
+            s.chat.pending = true;
+            Some(body.to_string())
+        };
+        Some((project.clone(), s.chat.selected.clone(), body))
+    }) else {
+        return;
+    };
+    let path = match action {
+        "chat.send" => "/api/v1/chat/send",
+        "chat.allow" | "chat.decline" => "/api/v1/chat/approval",
+        "chat.interrupt" => "/api/v1/chat/interrupt",
+        _ => "/api/v1/chat",
+    };
+    let sending = action == "chat.send";
+    if !refresh {
+        render_controls();
+        error(Some(if sending {
+            "Sending…"
+        } else {
+            "Waiting for the provider…"
+        }));
+    }
+    let sequence = REQUEST.get().wrapping_add(1);
+    REQUEST.set(sequence);
+    LOADING.set(true);
+    let pairing = PAIRING.get();
+    spawn_local(async move {
+        let reply = exchange(path, body).await;
+        if let Err((status @ (401 | 403), _)) = reply {
+            return editor_dom::denied(pairing, status);
+        }
+        if REQUEST.get() != sequence || PAIRING.get() != pairing {
+            return;
+        }
+        LOADING.set(false);
+        let mut changed = false;
+        let mut replace = false;
+        let mut controls = !refresh;
+        let mut rail = false;
+        SESSION.with_borrow_mut(|s| {
+            let c = &mut s.chat;
+            c.pending = false;
+            let snapshot = match reply {
+                Ok(data) if data.project_id == project => data,
+                Err((_, reason)) => {
+                    c.error = Some(reason);
+                    return;
+                }
+                _ => {
+                    c.error = Some(
+                        "Chat history belongs to another project. Reload to reconnect.".into(),
+                    );
+                    return;
+                }
+            };
+            c.error = None;
+            if sending {
+                c.retry = None;
+                if c.drafts.get(&selection) == Some(&prompt) {
+                    c.drafts.remove(&selection);
+                }
+                if c.open && c.selected == selection {
+                    let target = snapshot
+                        .selected_thread_id
+                        .clone()
+                        .or_else(|| selection.clone())
+                        .or_else(|| snapshot.threads.first().map(|t| t.id.clone()));
+                    if c.selected != target {
+                        c.selected = target;
+                        replace = true;
+                    }
+                }
+            }
+            let old = c.snapshot.replace(snapshot);
+            let prev = old.as_ref().and_then(|v| {
+                v.threads
+                    .iter()
+                    .find(|t| Some(&t.id) == c.selected.as_ref())
+            });
+            let now = c.thread();
+            let signature = |t: &chat::Thread| {
+                (
+                    t.id.clone(),
+                    t.status.clone(),
+                    t.stopping,
+                    t.approval.as_ref().map(|x| x.id.clone()),
+                )
+            };
+            controls |= prev.map(signature) != now.map(signature)
+                || old.as_ref().map(|v| &v.providers) != c.snapshot.as_ref().map(|v| &v.providers);
+            changed = prev != now;
+            rail = old.as_ref().is_none_or(|d| {
+                !d.threads
+                    .iter()
+                    .map(signature)
+                    .eq(c.threads().iter().map(signature))
+            });
+        });
+        if rail {
+            if let Some(node) = element("chat-list") {
+                SESSION.with_borrow(|s| node.set_inner_html(&chat::rail(&s.chat).into_string()));
+            }
+        }
+        if replace {
+            if let Some(node) = element("conversation") {
+                SESSION.with_borrow(|s| {
+                    if let Some(w) = &s.data {
+                        node.set_inner_html(&chat::conversation(s, w).into_string());
+                    }
+                    if let Some(title) = element("mission-title") {
+                        title.set_text_content(Some(s.chat.title()));
+                    }
+                });
+                events::sync(false);
+                bottom();
+            }
+        } else {
+            if changed {
+                if let (Some(feed), Some(node)) = (element("feed"), element("chat-history")) {
+                    let follow =
+                        feed.scroll_height() - feed.client_height() - feed.scroll_top() < 60;
+                    SESSION.with_borrow(|s| {
+                        node.set_inner_html(&chat::history(&s.chat).into_string())
+                    });
+                    if follow || sending {
+                        bottom();
+                    }
+                }
+            }
+            if controls {
+                render_controls();
+            }
+            SESSION.with_borrow(|s| error(s.chat.error.as_deref()));
+        }
+        if SESSION.with_borrow(|s| s.chat.error.is_none()) {
+            schedule();
+        }
+        mark("dreaming:chat-readback");
+    });
+}

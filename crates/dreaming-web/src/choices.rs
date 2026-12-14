@@ -51,12 +51,19 @@ pub(crate) struct Choices {
     pub model_note: String,
     pub worktree_note: String,
     pub can_create: bool,
+    pub cli_configured: bool,
     pub create_pending: bool,
     pub loading: bool,
     efforts: BTreeMap<String, Vec<String>>,
 }
 
 impl Choices {
+    pub fn native(&self) -> bool {
+        self.cli_configured && selected(&self.runtime) == "codex"
+    }
+    pub fn model_id(&self) -> &str {
+        selected(&self.model)
+    }
     pub fn loading(p: &Value) -> Self {
         let mut c = Self {
             provider_instance: text(&p["provider_instance"]).into(),
@@ -98,6 +105,11 @@ impl Choices {
     fn set_effort(&mut self, model: &str, effort: &str) {
         let levels = self.efforts.get(model);
         self.reasoning = vec![Item::option("", "Not specified", false)];
+        if self.native() && levels.is_none_or(Vec::is_empty) {
+            for level in ["low", "medium", "high"] {
+                self.reasoning.push(Item::option(level, level, false));
+            }
+        }
         for value in levels.into_iter().flatten() {
             self.reasoning.push(Item::option(value, value, false));
         }
@@ -143,6 +155,16 @@ impl Choices {
         self.model.clear();
         self.efforts.clear();
         self.worktree = vec![Item::option("none", "No worktree", false)];
+        self.cli_configured = rows(&snapshot["runtimes"]).iter().any(|r| {
+            r["id"] == "codex" && r["status"] == "cli_configured" && r["available"] == true
+        });
+        if self.cli_configured {
+            self.worktree.push(Item::option(
+                "mission",
+                "Isolated worktree per mission role",
+                false,
+            ));
+        }
         for row in rows(&snapshot["runtimes"]) {
             let (id, label) = (text(&row["id"]), text(&row["label"]));
             if id.is_empty() || label.is_empty() {
@@ -151,7 +173,7 @@ impl Choices {
             let ready = row["available"] == true
                 && matches!(
                     (id, text(&row["status"])),
-                    ("planning", "local") | (_, "transport_ready")
+                    ("planning", "local") | (_, "transport_ready") | ("codex", "cli_configured")
                 );
             let mut item = Item::option(id, label, !ready);
             if !ready {
@@ -255,6 +277,13 @@ impl Choices {
 
     #[cfg(any(target_arch = "wasm32", test))]
     pub fn choose(&mut self, field: &str, value: &str) -> bool {
+        if field == "model"
+            && self.native()
+            && !self.model.iter().any(|i| i.id == value && !i.disabled)
+        {
+            self.set_model(value, "");
+            return true;
+        }
         let list = match field {
             "runtime" => &mut self.runtime,
             "model" => &mut self.model,
@@ -270,6 +299,13 @@ impl Choices {
         }
         match field {
             "runtime" => {
+                if self.cli_configured && matches!(selected(&self.worktree), "none" | "mission") {
+                    let tree = if self.native() { "mission" } else { "none" };
+                    for row in &mut self.worktree {
+                        row.selected = row.id == tree;
+                    }
+                    self.update_worktree_note(false);
+                }
                 let model = selected(&self.model).to_owned();
                 let effort = selected(&self.reasoning).to_owned();
                 if model == "unavailable" || model.is_empty() {
@@ -294,14 +330,29 @@ impl Choices {
     }
 }
 
+// Only current Cockpit observations are choices. The CLI validates model compatibility.
+pub(crate) fn catalog(router: Option<&Value>) -> impl Iterator<Item = (&str, &str)> {
+    router
+        .into_iter()
+        .filter(|r| {
+            r["schemaVersion"] == 1
+                && r["source"] == "cockpit-tools"
+                && matches!(text(&r["status"]), "available" | "partial")
+                && r["catalog"]["stale"] == false
+                && r["catalog"].get("error").is_some_and(Value::is_null)
+        })
+        .flat_map(|r| rows(&r["catalog"]["data"]))
+        .filter_map(|row| {
+            let id = text(&row["id"]);
+            (usable(id) && id != "unavailable").then(|| (id, text(&row["displayName"])))
+        })
+}
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
-#[cfg(any(target_arch = "wasm32", test))]
 fn rows(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
-#[cfg(any(target_arch = "wasm32", test))]
 fn usable(s: &str) -> bool {
     !s.trim().is_empty() && !s.chars().any(char::is_control)
 }

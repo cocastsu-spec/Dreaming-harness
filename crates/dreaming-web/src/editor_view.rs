@@ -47,10 +47,23 @@ pub(crate) fn model_fields(c: &Choices) -> Html {
     html! {
         div.profile-grid.model-options {
             @let note = "model-note";
-            (picker("model", "Cockpit model", &c.model, note))
+            @if c.native() {
+                label { "Native model ID"
+                    input #model list="profile-models" value=(c.model_id()) maxlength="256" required autocomplete="off" spellcheck="false" placeholder="Exact model ID";
+                    datalist #profile-models { (options(&c.model)) }
+                }
+            } @else { (picker("model", "Cockpit model", &c.model, note)) }
             (picker("reasoning", "Reasoning", &c.reasoning, note))
         }
-        p.meta #model-note role="status" hidden[c.model_note.is_empty()] { (c.model_note) }
+        @if c.native() {
+            p.meta #model-note { "Enter an exact Codex model ID or choose a suggestion from Cockpit. The CLI checks support on launch." }
+            details.team-help open {
+                summary { "Set up a Codex team" }
+                p { "Use one Lead, one Engineer and one Reviewer. Choose the mission worktree and the project environment for all three." }
+                p { "Give each role the same Read permissions, one tracked file per row, for example " code { "tracked:src/lib.rs" } ". Add matching Write permissions for the Engineer. Choose Ask or Full access for writes." }
+                p { "Shell, tools, network permissions and automatic Supervisor attachment are unavailable for this team." }
+            }
+        } @else { p.meta #model-note role="status" hidden[c.model_note.is_empty()] { (c.model_note) } }
     }
 }
 

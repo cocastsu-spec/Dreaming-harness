@@ -31,13 +31,17 @@ def isolated(home):
 
 
 @contextlib.contextmanager
-def service(args, root):
+def service(args, root, *, process_fixture=None, terminal=None):
     data, project = root / "data", root / "Dreaming demo β"
     project.mkdir(exist_ok=True)
     assets = root / "assets"
     if not assets.exists():
         shutil.copytree(args.dist, assets)
     env = isolated(root)
+    if process_fixture:
+        env.update(DREAMING_CODEX_BIN=str(process_fixture), DREAMING_CLAUDE_BIN=str(process_fixture))
+    if terminal:
+        env.update(DREAMING_TERMINAL_BIN=str(terminal))
     if not (project / ".git").is_dir():
         subprocess.run(["git", "init", "-q", str(project)], check=True, env=env)
     proc = subprocess.Popen([str(args.server), str(data), str(project), str(assets)],

@@ -420,3 +420,38 @@
   border-left: 2px solid var(--line);
   padding-left: 10px;
 }
+
+/* Native provider conversations share T3's transcript lane and anchored composer. */
+#conversation:has(.chat-dock[data-new=true]) { justify-content: center; overflow-y: auto; }
+#conversation:has(.chat-dock[data-new=true]) .feed { flex: none; overflow: visible; }
+#conversation:has(.chat-dock[data-new=true]) .column { padding-block: 0; }
+.chat-dock { flex: none; margin: 0 auto 18px; }
+.chat-dock[data-new=true] { margin-bottom: 3vh; }
+.chat-options, .chat-state { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.chat-options input { width: 9rem; font-size: 13px; padding: 5px 7px; background: var(--subtle); border: 0; }
+.chat-options .primary { border-radius: 50%; width: 34px; height: 34px; padding: 0; margin-left: auto; }
+.chat-options kbd + .primary { margin-left: 3px; }
+.chat-state { padding: 8px 0; color: var(--muted); font-size: 13px; }
+.chat-state strong { color: var(--text); }
+.chat-state span { text-transform: capitalize; }
+.chat-state .status { margin-left: auto; }
+:is(.row i, .status)[data-state=approval] { color: var(--warning); }
+#provider-note { display: block; margin: 8px 6px 0; }
+#chat-error:not(:empty), .approval { padding: 8px 12px; font-size: 13px; border-left: 2px solid var(--warning); margin: 6px 0 12px; }
+#chat-error button { color: var(--focus); }
+.approval pre { max-height: 26vh; overflow: auto; white-space: pre-wrap; }
+.approval strong { color: var(--warning); }
+.answer { margin: 18px 0 32px; line-height: 1.65; font-size: 15px; }
+.answer strong, .tool { font-size: 13px; color: var(--muted); }
+.answer p { margin-top: 5px; white-space: pre-wrap; }
+.tool { margin: 10px 0; padding: 8px 0; border-block: 1px solid var(--line); }
+.tool code { display: block; padding: 8px 0; }
+.run-progress { margin-block: 10px; padding: 8px 12px; border-left: 2px solid var(--focus); font-size: 13px; }
+#chat-list h3 { margin-left: 36px; }
+@media (max-width: 720px) {
+  header .chat-quick, .shell[data-collapsed=true] header .chat-quick { display: none; }
+  .chat-options kbd { display: none; }
+  .chat-options kbd + .primary { margin-left: auto; }
+  .chat-dock[data-new=true] { margin: 0 auto; }
+  .chat-options input { width: 8rem; }
+}

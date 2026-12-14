@@ -1,3 +1,4 @@
+mod chatting;
 mod drawer;
 mod editor_dom;
 mod events;
@@ -68,6 +69,7 @@ fn draw() {
     SESSION.with_borrow(|s| root.set_inner_html(&s.render()));
     palette::activate();
     events::sync(false);
+    chatting::sync();
     if let Some(el) = element("feed") {
         el.set_scroll_top(scroll);
     }
@@ -240,7 +242,9 @@ fn update_start_info() {
         if let Some(info) = element("start-info") {
             info.set_inner_html(&view::start_info(s).into_string());
         }
-        if let Ok(Some(button)) = document().query_selector(".composer button.primary") {
+        if let Ok(Some(button)) =
+            document().query_selector("form[data-action=start] button.primary")
+        {
             if s.start_profile().is_ok() {
                 let _ = button.remove_attribute("disabled");
             } else {
@@ -335,6 +339,7 @@ fn submit(action: String, body: Option<String>) {
                         if editing { s.drafting=true; }
                         if let Some(id) = started {
                             s.drafting=false;
+                            s.chat.open=false;
                             s.supervisor_mission=None;
                             s.selected=Some(id);
                         }
@@ -384,6 +389,7 @@ fn submit(action: String, body: Option<String>) {
         }
         if refreshed {
             events::sync(true);
+            chatting::request("chat.refresh");
         }
         mark("dreaming:readback-dom");
     });
@@ -496,6 +502,9 @@ fn action(name: &str, id: Option<String>) {
     {
         return;
     }
+    if name.starts_with("chat.") {
+        return chatting::action(name, id);
+    }
     let binding = SESSION.with_borrow(Session::private_binding);
     let switch_only =
         matches!(name, "mission" | "new") && SESSION.with_borrow(|s| switch::eligible(s, name));
@@ -575,6 +584,7 @@ fn action(name: &str, id: Option<String>) {
                 }
             }
             "mission" | "new" => {
+                s.chat.open = false;
                 s.supervisor_mission = None;
                 s.selected = id;
                 s.drafting = name == "new";
@@ -712,6 +722,7 @@ pub fn mount() -> Result<(), JsValue> {
     on("change", |ev| {
         if let Some(target) = ev.target().and_then(|el| el.dyn_into::<Element>().ok()) {
             picker::change(&target);
+            chatting::change(&target);
         }
         if let Some(el) = ev
             .target()
@@ -723,6 +734,9 @@ pub fn mount() -> Result<(), JsValue> {
         }
     })?;
     on("input", |ev| {
+        if let Some(target) = ev.target().and_then(|e| e.dyn_into::<Element>().ok()) {
+            chatting::input(&target);
+        }
         if let Some(prompt) = ev
             .target()
             .and_then(|e| e.dyn_into::<HtmlTextAreaElement>().ok())
@@ -780,6 +794,15 @@ pub fn mount() -> Result<(), JsValue> {
         let name = match key.key().as_str() {
             "k" | "K" if key.meta_key() || key.ctrl_key() => "palette",
             "n" | "N" if key.alt_key() => "new",
+            "c" | "C" if key.alt_key() => "chat.new",
+            "Enter"
+                if (key.meta_key() || key.ctrl_key())
+                    && document()
+                        .active_element()
+                        .is_some_and(|e| e.id() == "message") =>
+            {
+                "chat.send"
+            }
             "Escape" => "dismiss",
             "Enter"
                 if (key.meta_key() || key.ctrl_key())

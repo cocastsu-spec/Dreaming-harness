@@ -22,7 +22,7 @@ pub(super) fn can_save() -> bool {
         state.as_ref().is_none_or(|c| {
             !c.loading
                 && !c.create_pending
-                && c.model.iter().any(|m| m.selected && !m.id.is_empty())
+                && (c.native() || c.model.iter().any(|m| m.selected && !m.id.is_empty()))
         })
     })
 }
@@ -114,6 +114,14 @@ fn load(create: bool) {
             if matches!(reply, Err(409)) {
                 SESSION.with_borrow_mut(|s| s.start_stale = true);
                 update_start_info();
+            } else if create {
+                OPEN.with_borrow_mut(|state| {
+                    if let Some(c) = state {
+                        c.create_pending = false;
+                        container.set_inner_html(&editor_view::launch_fields(c).into_string());
+                    }
+                });
+                enable_save(can_save());
             } else {
                 OPEN.take();
                 container.set_text_content(None);
@@ -182,6 +190,11 @@ pub(super) fn change(target: &Element) {
     {
         ("runtime".to_owned(), el.value())
     } else if let Some(el) = target
+        .dyn_ref::<HtmlInputElement>()
+        .filter(|e| e.id() == "model")
+    {
+        (el.id(), el.value())
+    } else if let Some(el) = target
         .dyn_ref::<HtmlSelectElement>()
         .filter(|e| matches!(e.id().as_str(), "model" | "reasoning" | "worktree"))
     {
@@ -197,6 +210,20 @@ pub(super) fn change(target: &Element) {
             return;
         }
         if field == "runtime" {
+            if let Some(input) =
+                element("provider_instance").and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+            {
+                if matches!(input.value().as_str(), "local" | "codex") && c.cli_configured {
+                    input.set_value(if c.native() { "codex" } else { "local" });
+                }
+            }
+            if let Some(el) =
+                element("worktree").and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
+            {
+                el.set_inner_html(&editor_view::options(&c.worktree).into_string());
+                el.set_disabled(editor_view::locked(&c.worktree));
+                note("worktree-note", &c.worktree_note);
+            }
             if let Some(node) = element("model-options") {
                 node.set_inner_html(&editor_view::model_fields(c).into_string());
             }
@@ -214,7 +241,9 @@ pub(super) fn change(target: &Element) {
                     el.set_disabled(editor_view::locked(&c.reasoning));
                 }
             }
-            note("model-note", &c.model_note);
+            if !c.native() {
+                note("model-note", &c.model_note);
+            }
         }
     });
     enable_save(can_save());

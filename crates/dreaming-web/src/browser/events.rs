@@ -55,6 +55,17 @@ fn watch(project: String) -> Option<Watch> {
         if SESSION.with_borrow_mut(|s| s.hint(&id, &event.last_event_id(), &text)) {
             render_status();
             update_start_info();
+            // Native execution changes the selected Mission asynchronously. Refresh
+            // only its visible readback. Never replace an open editor or draft.
+            if !BUSY.get()
+                && element("profile-editor").is_none()
+                && element("mission-search").is_none()
+                && SESSION.with_borrow(|s| {
+                    s.mission().is_some_and(|m| m.execution.is_some()) && !s.nav && !s.inspect
+                })
+            {
+                submit("refresh".into(), None);
+            }
         }
     }) as Box<dyn FnMut(MessageEvent)>);
     let conn = source.clone();

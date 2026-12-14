@@ -104,9 +104,16 @@ pub(crate) fn start_info(s: &Session) -> Html {
             }
         }
         @match s.start_profile() {
+            Ok(p) if p.eligibility.as_ref().is_some_and(|e| e.runtime=="codex") => {
+                small { "Codex team · The Lead, Engineer and Reviewer will run in mission worktrees." }
+            }
             Ok(_) => { small { "Local planning only. No provider, tool grants or prompt delivery." } }
             Err(reason) => {
-                small.warning role=[(s.notice.as_deref()==Some(reason)).then_some("alert")] { (reason) }
+                small.warning role=[(s.notice.as_deref()==Some(reason)).then_some("alert")] {
+                    @if let Some(e)=s.current_profile().and_then(|p|p.eligibility.as_ref()).filter(|e| !e.can_start && !e.reason.contains('_') && e.reason.contains(' ')) {
+                        (e.reason)
+                    } @else { (reason) }
+                }
             }
         }
         (preflight::controls(s))
@@ -176,6 +183,15 @@ fn track(s: &Session) -> Html {
                     h2 { (icon("M3 5h18v14H3z M7 10l2 2-2 2 M12 14h4")) "Mission" }
                     (status(&m.status))
                 }
+                @if let Some(run)=&m.execution {
+                    div.run-progress {
+                        strong { (run.phase.replace(['.', '_'], " · ")) }
+                        @if let Some(reason)=&run.error { p.warning role="alert" { (reason) } }
+                        @if let Some(receipt)=&run.receipt {
+                            details.identities { summary { "Execution receipt" } code { (receipt) } }
+                        }
+                    }
+                }
                 (reviews("Staging reviews",&m.reviews))
                 @if m.tasks.is_empty() {
                     div.plan-note {
@@ -183,7 +199,11 @@ fn track(s: &Session) -> Html {
                         @if m.status=="stopped" {
                             p { "Stopped before any tasks were created." }
                         } @else {
-                            div { p { "No tasks yet" } small { "Tasks appear after a verified plan is received." } }
+                            div { p { "No tasks yet" }
+                                @if m.lead_profile.as_ref().is_some_and(|pin|pin.runtime=="planning") {
+                                    small { "Local planning saves the objective. Choose a configured Codex team on a new mission for automatic execution." }
+                                } @else if m.execution.is_none() { small { "No dispatch confirmed. Refresh to check the Lead." } }
+                            }
                         }
                     }
                 } @else {
@@ -253,6 +273,9 @@ fn dock(s: &Session, w: &Workspace, mission: Option<&MissionRow>) -> Html {
 }
 
 pub(crate) fn conversation(s: &Session, w: &Workspace) -> Html {
+    if s.chat.open {
+        return chat::conversation(s, w);
+    }
     let m = s.mission();
     html! {
         div.feed #feed tabindex="-1" role="region" aria-label="Mission" data-draft=(m.is_none()) {
@@ -303,7 +326,8 @@ fn profiles(s: &Session, w: &Workspace) -> Html {
                         }
                     }
                     @if p.role.eq_ignore_ascii_case("lead") {
-                        @if eligible(p) { small.status { "Local planning only" } }
+                        @if eligible(p) && p.eligibility.as_ref().is_some_and(|e| e.runtime=="codex") { small.status data-state="accepted" { "Ready for native execution" } }
+                        @else if eligible(p) { small.status { "Local planning only" } }
                         @else { small.status data-state="blocked" { "Start unavailable" } }
                     }
                     @if s.allowed("profile.preflight") {
@@ -515,7 +539,23 @@ fn panel(s: &Session, w: &Workspace) -> Html {
         }
         div.detail #detail-content {
             @match s.panel {
-                Panel::Tasks => { (track(s)) }
+                Panel::Tasks => {
+                    @if let Some(m)=s.mission() {
+                        section.mission-thread {
+                            h2 { "Team and worktrees" }
+                            article { strong { "Lead" } code { (m.lead) } (lead_pin(m)) }
+                            @for task in &m.tasks {
+                                article {
+                                    strong { (task.owner.as_deref().unwrap_or("Unassigned")) }
+                                    p { (task.title) } (status(&task.status))
+                                    @if let Some(path)=&task.worktree { code { (path) } }
+                                    @for review in &task.reviews { small { (review.reviewer) " · round " (review.round) " · " (review.decision) } }
+                                }
+                            }
+                            @if m.tasks.is_empty() { p.meta { "No tasks assigned." } }
+                        }
+                    } @else { (track(s)) }
+                }
                 Panel::Profiles => { (profiles(s,w)) }
                 Panel::Supervisor => { (supervisor(s)) }
                 Panel::Router => { (router(w)) }
@@ -558,6 +598,10 @@ pub fn page(s: &Session) -> Html {
                         (icon("M6 6l12 12M18 6 6 18"))
                     }
                 }
+                button.new data-action="chat.new" aria-keyshortcuts="Alt+C" {
+                    (icon("M21 11a8 8 0 0 1-8 8H8l-5 3 1.3-5A8.5 8.5 0 1 1 21 11ZM8 11h8M8 8h5"))
+                    "New chat" kbd aria-hidden="true" { "Alt C" }
+                }
                 button.new data-action="new" aria-keyshortcuts="Alt+N" {
                     (icon(NEW_ICON))
                     "New mission" kbd aria-hidden="true" { "Alt N" }
@@ -574,12 +618,13 @@ pub fn page(s: &Session) -> Html {
                         (icon("m6 9 6 6 6-6"))
                     }
                     div.rail #mission-list {
+                        div #chat-list { (chat::rail(&s.chat)) }
                         @if w.missions.is_empty() {
                             p.meta { "No missions yet" }
                         }
                         @for (i, row) in w.missions.iter().enumerate() {
                             button.row id=(format!("mission-row-{i}")) data-action="mission" data-id=(row.id)
-                                aria-current=(s.selected.as_ref()==Some(&row.id))
+                                aria-current=(!s.chat.open && s.selected.as_ref()==Some(&row.id))
                                 aria-description=(row.status) title=(row.objective) {
                                 i data-state=(row.status) aria-hidden="true" {}
                                 span dir="auto" { (row.objective) }
@@ -612,8 +657,11 @@ pub fn page(s: &Session) -> Html {
                         span.path #project-title title=(w.project_path) dir="auto" { (name) }
                         span.crumb-divider aria-hidden="true" { (icon("m9 6 6 6-6 6")) }
                         strong.path #mission-title dir="auto" {
-                            (s.mission().map_or("New mission", |row| row.objective.as_str()))
+                            @if s.chat.open { (s.chat.title()) } @else { (s.mission().map_or("New mission", |row| row.objective.as_str())) }
                         }
+                    }
+                    button.quick.chat-quick data-action="chat.new" aria-label="New chat" title="New chat (Alt+C)" {
+                        (icon("M21 11a8 8 0 0 1-8 8H8l-5 3 1.3-5A8.5 8.5 0 1 1 21 11ZM8 11h8M8 8h5"))
                     }
                     button.quick data-action="new" aria-label="New mission" title="New mission (Alt+N)" {
                         (icon(NEW_ICON))
