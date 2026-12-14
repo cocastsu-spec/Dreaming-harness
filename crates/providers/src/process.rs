@@ -314,6 +314,19 @@ impl NativeRuntime {
     }
 }
 
+// The owner can commit Stop while the Session or Sending callback holds its
+// lock. Consume that fence before writing a byte, even if authorization failed.
+// Only the post-reap path emits Interrupted. A partial write stays uncertain.
+fn ready_to_send(controls: &mut Receiver<NativeControl>, emit: &mut Emit<'_>) -> Result<bool> {
+    let decision = emit(NativeEvent::Sending);
+    match controls.try_recv() {
+        Ok(NativeControl::Interrupt)
+        | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => Ok(false),
+        Ok(NativeControl::Decide { .. }) => Err(INVALID.into()),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => decision.map(|_| true),
+    }
+}
+
 async fn reap(child: &mut tokio::process::Child) -> Result<()> {
     let _ = child.start_kill();
     timeout(Duration::from_secs(5), child.wait())

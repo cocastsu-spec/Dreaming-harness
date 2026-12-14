@@ -51,7 +51,9 @@ pub(super) async fn run(
     ) {
         return Ok(NativeEvent::Interrupted);
     }
-    emit(NativeEvent::Sending)?;
+    if !ready_to_send(controls, emit)? {
+        return Ok(NativeEvent::Interrupted);
+    }
     pipe.write(
         json!({"type":"user","session_id":t.resume.as_deref().unwrap_or(""),
         "parent_tool_use_id":null,"message":{"role":"user","content":t.prompt}}),

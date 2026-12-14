@@ -234,7 +234,9 @@ pub(super) async fn run(
             .ok_or(INVALID)?
             .push(json!({"type":"text","text":note}));
     }
-    emit(NativeEvent::Sending)?;
+    if !ready_to_send(controls, emit)? {
+        return Ok(NativeEvent::Interrupted);
+    }
     pipe.write(json!({"method":"turn/start","id":"turn","params":start}))
         .await?;
     emit(NativeEvent::Sent)?;

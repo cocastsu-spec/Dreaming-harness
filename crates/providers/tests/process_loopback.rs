@@ -160,6 +160,7 @@ async fn main() {
         (Provider::Codex, "isolated", None),
         (Provider::Codex, "disconnect", None),
         (Provider::Codex, "interrupt", None),
+        (Provider::Codex, "cancel-at-send", None),
         (Provider::Claude, "initial", None),
         (Provider::Claude, "continue", Some(UUID)),
         (Provider::Claude, "invalid", Some("../session.json")),
@@ -179,6 +180,10 @@ async fn main() {
         let result = tokio::time::timeout(
             Duration::from_secs(12),
             runtime.run(turn, rx, |event| {
+                if prompt == "cancel-at-send" && event == NativeEvent::Sending {
+                    tx.try_send(NativeControl::Interrupt).unwrap();
+                    return Err("Cancelled before send.".into());
+                }
                 match &event {
                     NativeEvent::Approval { id, .. } => {
                         tx.try_send(NativeControl::Decide {
@@ -212,6 +217,16 @@ async fn main() {
             continue;
         }
         result.unwrap();
+        if prompt == "cancel-at-send" {
+            assert_eq!(
+                events,
+                vec![
+                    NativeEvent::Session(THREAD.into()),
+                    NativeEvent::Interrupted
+                ]
+            );
+            continue;
+        }
         if prompt == "interrupt" {
             assert_eq!(events.last(), Some(&NativeEvent::Interrupted));
             continue;
@@ -240,5 +255,5 @@ async fn main() {
         }
     }
     fs::remove_dir(cwd).unwrap();
-    println!("8 isolated process scenarios passed");
+    println!("9 isolated process scenarios passed");
 }
