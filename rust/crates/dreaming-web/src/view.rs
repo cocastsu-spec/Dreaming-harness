@@ -18,9 +18,22 @@ fn label(value: &Value) -> &str {
 fn status(s: &str) -> Html {
     html! { span.status data-state=(s) { (s) } }
 }
+// A disabled Start can still be attempted by keyboard. Announce the exact
+// field error once at the Lead selector, never in both live regions. A server
+// refusal or an unconfirmed command is a separate, persistent notice.
+pub(crate) fn inline_start_alert(s: &Session) -> bool {
+    s.notice.is_some()
+        && s.data.is_some()
+        && s.mission().is_none()
+        && s.start_profile()
+            .is_err_and(|why| s.notice.as_deref() == Some(why))
+}
+
 pub(crate) fn notice(s: &Session) -> Html {
     html! {
-        @if let Some(n) = &s.notice { p.warning role="alert" { (n) } }
+        @if let Some(n) = s.notice.as_ref().filter(|_| !inline_start_alert(s)) {
+            p.warning role="alert" { (n) }
+        }
         @if let Some(n) = s.data.as_ref().and_then(|w| w.notice.as_ref()) {
             details.runtime-note {
                 summary {
@@ -90,7 +103,9 @@ pub(crate) fn start_info(s: &Session) -> Html {
         }
         @match s.start_profile() {
             Ok(_) => { small { "Local planning only. No provider, tool grants or prompt delivery." } }
-            Err(reason) => { small.warning { (reason) } }
+            Err(reason) => {
+                small.warning role=[(s.notice.as_deref()==Some(reason)).then_some("alert")] { (reason) }
+            }
         }
         (preflight::controls(s))
     }
