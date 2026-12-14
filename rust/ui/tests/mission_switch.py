@@ -41,6 +41,22 @@ def verify(page):
     assert not commands
     assert page.evaluate("""() => ['handler', 'dom-commit'].every(k =>
         performance.getEntriesByName('dreaming:' + k).length === 1)""")
+    # Local changes keep the project list and keyboard focus intact even
+    # when crossing the draft boundary or choosing a search result.
+    page.locator("nav [data-action=new]").click()
+    expect(page.locator("nav .row[aria-current=true]")).to_have_count(0)
+    expect(page.locator("#objective")).to_be_focused()
+    expect(page.locator("#mission-title")).to_have_text("New mission")
+    assert page.evaluate("original.every(el => el.isConnected)"), "Rebuilt the rail for New"
+    page.keyboard.press("Control+k")
+    page.locator("#search").fill(names[0])
+    page.keyboard.press("Enter")
+    expect(page.locator("#mission-search, #objective")).to_have_count(0)
+    expect(page.locator("main .objective")).to_have_text(names[0])
+    expect(page.locator("nav .row[aria-current=true]")).to_have_attribute("title", names[0])
+    expect(page.locator("#feed")).to_be_focused()
+    assert page.evaluate("original.every(el => el.isConnected)"), "Rebuilt the rail on Enter"
+    assert not commands
     # The full path must still work from a modal when the project is folded.
     page.locator("details.project summary").click()
     page.locator("nav [data-action=palette]").click()

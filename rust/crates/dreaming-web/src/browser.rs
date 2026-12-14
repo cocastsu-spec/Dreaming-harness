@@ -492,7 +492,8 @@ fn action(name: &str, id: Option<String>) {
         return;
     }
     let binding = SESSION.with_borrow(Session::private_binding);
-    let switch_only = name == "mission" && SESSION.with_borrow(switch::eligible);
+    let switch_only =
+        matches!(name, "mission" | "new") && SESSION.with_borrow(|s| switch::eligible(s, name));
     let panel_only = SESSION.with_borrow(|s| {
         !s.menu
             && (matches!(
