@@ -540,3 +540,91 @@ fn denied_pin_stays_hidden_through_offline_until_reauthorized() {
     assert_eq!(restored["pin"]["effective"], ID);
     assert_eq!(restored["catalog"]["data"][0]["id"], "new");
 }
+
+fn live_grant() -> ReadGrant<'static> {
+    ReadGrant {
+        expires_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 120,
+        ..read_grant()
+    }
+}
+
+#[test]
+fn feed_is_owner_only_and_does_not_create_a_native_capability() {
+    assert!(matches!(
+        RouterFeed::bind(&read_grant(), 60, Replay::default()),
+        Err(Error::Unauthorized)
+    ));
+    let now = live_grant().expires_at - 120;
+    let mut replay = Replay::default();
+    replay.pass(ID, now);
+    let grant = live_grant();
+    let (mut writer, reader) = RouterFeed::bind(&grant, 60, replay).unwrap();
+    assert!(matches!(
+        reader.view("other", grant.project_id),
+        Err(Error::Forbidden)
+    ));
+    assert!(matches!(
+        reader.view(grant.owner_id, "other"),
+        Err(Error::Forbidden)
+    ));
+    let view =
+        || serde_json::to_value(reader.view(grant.owner_id, grant.project_id).unwrap()).unwrap();
+    assert_eq!(view()["status"], "pending");
+    let next = writer.refresh(None).unwrap();
+    assert_eq!(view()["status"], "available");
+    assert!(view()["pin"].is_null());
+    let pin = writer.pin(ID, Some("high"), &codex()).unwrap();
+    assert_eq!(writer.refresh(Some(active(&pin))).unwrap(), next);
+    let data = view();
+    assert_eq!(data["pin"]["requested"], ID);
+    assert_eq!(data["pin"]["effective"], ID);
+    assert_eq!(
+        data["quota"]["data"]["weekly"]["remainingBasisPoints"],
+        7500
+    );
+    assert_eq!(data["usage"]["data"]["totalTokens"], 175);
+    assert!(!data.to_string().contains("private"));
+    let foreign = ActiveModel {
+        owner_id: "other",
+        ..active(&pin)
+    };
+    assert_eq!(writer.refresh(Some(foreign)), Err(Error::Forbidden));
+    assert!(matches!(
+        reader.view(grant.owner_id, grant.project_id),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(writer.pin(ID, None, &codex()), Err(Error::Unauthorized));
+}
+
+#[test]
+fn revoking_a_reader_during_a_refresh_fences_the_next_request_and_publication() {
+    use std::{sync::mpsc, thread, time::Duration};
+    struct Pause(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl Transport for Pause {
+        fn get(&mut self, _: CredentialSlot, resource: Resource) -> Result<(u16, Vec<u8>), Error> {
+            assert_eq!(resource, Resource::Connection);
+            self.0.send(()).unwrap();
+            self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok((200, connection(ID).to_string().into_bytes()))
+        }
+    }
+    let (sent, arrived) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let grant = live_grant();
+    let (mut writer, reader) = RouterFeed::bind(&grant, 60, Pause(sent, wait)).unwrap();
+    let job = thread::spawn(move || writer.refresh(None));
+    arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Workspace reads do not wait on the blocked transport.
+    let projected = reader.view(grant.owner_id, grant.project_id).unwrap();
+    assert_eq!(
+        serde_json::to_value(projected).unwrap()["status"],
+        "pending"
+    );
+    drop(reader);
+    resume.send(()).unwrap();
+    assert_eq!(job.join().unwrap(), Err(Error::Unauthorized));
+}

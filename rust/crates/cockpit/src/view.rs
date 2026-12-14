@@ -65,7 +65,7 @@ impl ViewStatus {
 
 /// Versioned Cockpit projection for Workspace.router. Only an admitted view
 /// carries data. The source is a protocol identifier, not proof of a live service.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RouterView {
     schema_version: u8,
@@ -76,7 +76,34 @@ pub struct RouterView {
     pin: Option<Pin>,
 }
 
+impl ActiveModel<'_> {
+    pub(crate) fn matches(
+        &self,
+        owner: &str,
+        project: &str,
+        instance: &str,
+        slot: CredentialSlot,
+    ) -> bool {
+        self.owner_id == owner
+            && self.project_id == project
+            && self.slot == slot
+            && self.pin.instance_id == instance
+    }
+}
 impl RouterView {
+    pub fn authorization_required() -> Self {
+        Self {
+            status: ViewStatus::AuthorizationRequired,
+            ..Self::unconfigured()
+        }
+    }
+    pub(crate) fn age(&mut self, now: u64, ttl: u64) {
+        if let Some(snapshot) = self.snapshot.as_mut() {
+            snapshot.age(now, ttl);
+            self.status = ViewStatus::from_snapshot(snapshot);
+        }
+    }
+
     pub fn unconfigured() -> Self {
         Self {
             schema_version: 1,
@@ -105,12 +132,9 @@ impl RouterView {
             || grant.slot != router.slot
             || grant.instance_id != router.cache.instance_id
             || grant.expires_at <= now
-            || active.as_ref().is_some_and(|run| {
-                run.owner_id != caller
-                    || run.project_id != project
-                    || run.slot != router.slot
-                    || run.pin.instance_id != grant.instance_id
-            })
+            || active
+                .as_ref()
+                .is_some_and(|run| !run.matches(caller, project, grant.instance_id, router.slot))
         {
             return Err(Error::Forbidden);
         }
