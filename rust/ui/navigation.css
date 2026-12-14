@@ -1,0 +1,258 @@
+/* ec6317f6: SidebarProjectFolderHeader, SidebarThreadRow, SidebarChrome.
+   A single local project scopes the mission rail; no synthetic workspaces. */
+#project-nav {
+  overflow-y: auto;
+}
+#project-nav .logo {
+  flex: none;
+  font-size: 14px;
+  padding-inline: 10px 2px;
+}
+#project-nav .mark {
+  width: 20px;
+  height: 20px;
+}
+#close-nav {
+  margin-left: auto;
+  padding: 7px;
+}
+#project-nav :is(.new, .find, summary, .row) {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  gap: 10px;
+  min-height: 30px;
+  padding: 5px 10px;
+  border-radius: var(--radius, 8px);
+  font-size: 13px;
+  line-height: 20px;
+}
+#project-nav button:not(.row),
+#project-nav h3 {
+  flex: none;
+}
+#project-nav .icon,
+#mission-search .icon {
+  flex: none;
+  color: var(--muted);
+}
+#project-nav .new {
+  margin-block: 2px;
+}
+#project-nav .new .icon {
+  color: var(--text);
+}
+#project-nav kbd,
+#mission-search kbd {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--muted);
+}
+#project-nav kbd {
+  margin-left: auto;
+}
+#project-nav h3 {
+  font-size: 12px;
+  margin: 20px 10px 3px;
+}
+.project {
+  flex: 1;
+  min-height: 68px;
+  display: flex;
+  flex-direction: column;
+}
+.project::details-content {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.project summary {
+  list-style: none;
+  user-select: none;
+  font-size: 13px;
+  font-weight: 500;
+}
+.project summary::-webkit-details-marker {
+  display: none;
+}
+.project summary:hover {
+  background: var(--hover);
+}
+.project summary .icon:last-child {
+  width: 13px;
+}
+.project:not([open]) summary .icon:last-child {
+  transform: rotate(-90deg);
+}
+.project .count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.rail {
+  position: relative;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 2px 0;
+}
+.rail .meta {
+  margin: 3px 10px 2px 36px;
+  text-wrap: pretty;
+}
+#project-nav .rail .row {
+  padding-left: 15px;
+  gap: 14px;
+  font-weight: 400;
+}
+.rail .row:focus-visible,
+#matches button:focus-visible {
+  outline-offset: -2px;
+}
+#project-nav .rail .row[aria-current="true"] {
+  background: var(--current);
+  font-weight: 500;
+}
+.row i {
+  flex: 0 0 7px;
+  height: 7px;
+  color: var(--muted);
+  background: currentColor;
+  border-radius: 50%;
+}
+.rail .row i[data-state="stopped"] {
+  border-radius: 2px;
+  border: 1.5px solid currentColor;
+  background: none;
+}
+.rail .row i:is([data-state="blocked"], [data-state="failed"]) {
+  border-radius: 1px;
+  transform: rotate(45deg);
+}
+.rail-tools {
+  display: flex;
+  gap: 2px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  margin-top: 8px;
+}
+#project-nav .rail-tools button {
+  flex: 1;
+  gap: 8px;
+  padding-inline: 5px;
+}
+/* Dialog uses the same compact rows and keyboard hints as the sidebar. */
+#mission-search {
+  inset: 12dvh auto auto 50%;
+  margin: 0;
+  transform: translateX(-50%);
+  padding: 0;
+  width: min(36rem, calc(100% - 24px));
+  box-shadow: var(--shadow-pop, 0 12px 48px #0004);
+}
+#mission-search[open] {
+  display: flex;
+  flex-direction: column;
+}
+#mission-search::backdrop {
+  background: #0005;
+}
+.search-bar,
+.search-help {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+}
+.search-bar {
+  border-bottom: 1px solid var(--line);
+}
+.search-bar button,
+#mission-search kbd {
+  color: var(--muted);
+  font-size: 11px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  line-height: 16px;
+  padding: 1px 5px;
+}
+.search-bar button {
+  flex: none;
+  white-space: nowrap;
+  min-height: 26px;
+  padding-inline: 7px;
+}
+#search {
+  background: transparent;
+  min-width: 0;
+  margin: 0;
+  padding: 5px 2px;
+  border: 0;
+}
+#search:focus {
+  outline: none;
+}
+.search-bar:focus-within {
+  border-color: var(--focus);
+}
+#palette-title {
+  margin: 9px 16px 4px;
+}
+#matches {
+  position: relative;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-inline: 6px;
+  margin-bottom: 6px;
+}
+#matches button {
+  width: 100%;
+  gap: 12px;
+  min-height: 34px;
+  font-weight: 400;
+}
+#matches button[aria-selected="true"] {
+  background: var(--current);
+  box-shadow: inset 2px 0 var(--focus);
+}
+#matches span {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+#matches small::after {
+  content: attr(data-state);
+  text-transform: capitalize;
+}
+#no-matches {
+  margin: 1rem auto 2rem;
+}
+.search-help {
+  font-size: 12px;
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+  background: var(--rail);
+  gap: 5px;
+}
+#mission-search kbd:not(:first-child) {
+  margin-left: 8px;
+}
+@media (max-width: 720px) {
+  #project-nav :is(.new, .find, summary, .row),
+  #project-nav .rail-tools button,
+  #close-nav,
+  #matches button {
+    min-height: 40px;
+  }
+  #mission-search {
+    top: 5dvh;
+  }
+  .search-help {
+    display: none;
+  }
+}

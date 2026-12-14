@@ -2159,6 +2159,19 @@ it("routes Human messages by stable recipient and catches up after a remote chan
   await expect
     .element(screen.getByText(/Prepare assignment|Plan task graph/))
     .not.toBeInTheDocument();
+  vi.mocked(readWorkspaceMission).mockResolvedValue({ status: "unavailable" });
+  await act(() => window.dispatchEvent(new Event("focus")));
+  await expect.element(screen.getByText(/Last confirmed Mission state/)).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Stop Mission", exact: true }))
+    .toBeVisible();
+  await expect.element(recipient).not.toBeInTheDocument();
+  vi.mocked(readWorkspaceMission).mockResolvedValue({ status: "denied" });
+  await act(() => window.dispatchEvent(new Event("focus")));
+  await expect.element(screen.getByText(/Last confirmed Mission state/)).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByRole("button", { name: "Stop Mission", exact: true }))
+    .not.toBeInTheDocument();
 });
 
 it("offers a scoped Stop in STOPPING only if the current recovery allows it", async () => {

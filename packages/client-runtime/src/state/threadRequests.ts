@@ -492,7 +492,9 @@ export function makeThreadRequestsResolvedAnnouncer(
 }
 
 export function derivePendingThreadRequests(
-  projection: Pick<ThreadStructure, "runtimeRequests" | "turnItems">,
+  projection: Pick<ThreadStructure, "runtimeRequests" | "turnItems"> & {
+    readonly runs?: ReadonlyArray<Pick<ThreadStructure["runs"][number], "id" | "status">>;
+  },
 ): PendingThreadRequests {
   const approvals: ThreadPendingApproval[] = [];
   const userInputs: ThreadPendingUserInput[] = [];
@@ -526,6 +528,16 @@ export function derivePendingThreadRequests(
     const item = projection.turnItems.findLast(
       (candidate) => candidate.type === "approval_request" && candidate.requestId === request.id,
     );
+    // The provider may expire an approval after its owning run has already stopped.
+    if (
+      item?.runId &&
+      projection.runs?.some(
+        (run) =>
+          run.id === item.runId &&
+          ["completed", "interrupted", "cancelled", "failed", "rolled_back"].includes(run.status),
+      )
+    )
+      continue;
     approvals.push({
       requestId: request.id,
       requestKind: request.kind,

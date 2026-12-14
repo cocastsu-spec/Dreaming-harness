@@ -555,8 +555,10 @@ export function createEnvironmentThreadDetailAtoms<E>(
     ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-worktree:${key}`)),
   );
   const pendingRequestsAtomFamily = Atom.family((key: string) => {
-    let previous: Pick<OrchestrationV2ThreadProjection, "runtimeRequests" | "turnItems"> | null =
-      null;
+    let previous: Pick<
+      OrchestrationV2ThreadProjection,
+      "runtimeRequests" | "turnItems" | "runs"
+    > | null = null;
     let value: PendingThreadRequests | null = null;
     return Atom.make((get) => {
       const projection = Option.getOrNull(get(threadStateValueAtomFamily(key)).data);
@@ -580,9 +582,10 @@ export function createEnvironmentThreadDetailAtoms<E>(
       if (
         previous === null ||
         !arrayElementsEqual(previous.runtimeRequests, runtimeRequests) ||
+        (runtimeRequests.length > 0 && !arrayElementsEqual(previous.runs, projection.runs)) ||
         !arrayElementsEqual(previous.turnItems, turnItems)
       ) {
-        previous = { runtimeRequests, turnItems };
+        previous = { runtimeRequests, turnItems, runs: projection.runs };
         value = derivePendingThreadRequests(previous);
       }
       return value;

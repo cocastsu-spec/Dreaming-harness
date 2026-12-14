@@ -9,6 +9,7 @@ import {
   NodeId,
   ProviderSessionId,
   RuntimeRequestId,
+  RunId,
   TurnItemId,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
@@ -142,14 +143,18 @@ describe("a push hooks approval", () => {
     files: [".husky/pre-push"],
     commands: [{ name: "checks", command: "pnpm run checks" }],
   };
-  const pending = (item: { readonly pushHooks: typeof pushHooks } | { readonly appName: string }) =>
+  const pending = (
+    item: { readonly pushHooks: typeof pushHooks } | { readonly appName: string },
+    status: "running" | "interrupted" = "running",
+  ) =>
     derivePendingThreadRequests({
+      runs: [{ id: RunId.make("approval-run"), status }],
       runtimeRequests: [{ ...projection.runtimeRequests[0]!, kind: "mcp-elicitation" }],
       turnItems: [
         {
           id: TurnItemId.make("push-hooks-approval-item"),
           threadId: v2Projection.thread.id,
-          runId: null,
+          runId: RunId.make("approval-run"),
           nodeId,
           providerThreadId: null,
           providerTurnId: null,
@@ -169,6 +174,11 @@ describe("a push hooks approval", () => {
         },
       ],
     }).approvals[0]!;
+
+  it("removes the approval as soon as its own run is interrupted", () => {
+    expect(pending({ pushHooks }, "running")).toBeDefined();
+    expect(pending({ pushHooks }, "interrupted")).toBeUndefined();
+  });
 
   it("carries what T3 Code names and no app, and another server's request its app", () => {
     const own = pending({ pushHooks });

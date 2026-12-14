@@ -1,0 +1,446 @@
+//! Shared domain host. The HTTP layer never deserializes an actor, grant,
+//! provider receipt, reviewer verdict or quiescence acknowledgement.
+use dreaming_slp::{sha256, Action, Mission, Principal, ProfileService, ReviewLine, Status};
+use dreaming_store::{Error, Snapshot, Store};
+use dreaming_ui_contract::{
+    Command, Eligibility, MissionRow, ProfileRow, ReviewRow, RunProfileView, TaskRow, Workspace,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
+
+mod preflight;
+mod router;
+pub use preflight::{DiagnosticBinding, DiagnosticCheckout};
+
+const OWNER: &str = "local-owner";
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Project {
+    profiles: ProfileService,
+    #[serde(default)]
+    advisor: crate::supervisor::Advisor,
+    #[serde(default)]
+    checks: preflight::Checks,
+    missions: Vec<Mission>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Start {
+    objective: String,
+    profile_id: String,
+    profile_version: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProfileQuery {
+    pub project_id: String,
+    pub expected_revision: u64,
+    pub id: String,
+    pub profile_version: u64,
+}
+
+pub struct Service {
+    revisions: tokio::sync::watch::Sender<u64>,
+    store: Store,
+    clients: dreaming_providers::NativeClients,
+    probe: Option<DiagnosticBinding>,
+    router: Option<dreaming_cockpit::RouterReader>,
+    id: String,
+    path: String,
+}
+
+fn decision(err: dreaming_slp::Error) -> Error {
+    use dreaming_slp::Error::{Conflict, Duplicate, Stale};
+    match err {
+        Conflict | Stale | Duplicate => Error::Conflict,
+        _ => Error::Rejected("invalid or unavailable action"),
+    }
+}
+
+fn label(status: impl Serialize) -> Result<String, Error> {
+    match serde_json::to_value(status)? {
+        Value::String(s) => Ok(s),
+        _ => Err(Error::Invalid),
+    }
+}
+
+/// Project only the fields already authorized for the paired project owner.
+/// Verdict and acceptance come from different transitions in the domain.
+fn review_row(line: ReviewLine<'_>) -> Result<ReviewRow, Error> {
+    Ok(ReviewRow {
+        round: line.round,
+        reviewer: line.reviewer.into(),
+        attempt_id: line.attempt_id.into(),
+        commit: line.commit.into(),
+        digest: line.digest.into(),
+        decision: label(line.decision)?,
+        finding: line.finding.map(Into::into),
+        reason: line.reason.map(label).transpose()?,
+        receipt_digests: line.receipt_digests.into_iter().map(Into::into).collect(),
+        accepted: line.accepted,
+    })
+}
+
+impl Service {
+    pub fn open(root: &Path, project: &Path) -> Result<Self, Error> {
+        let canonical = project.canonicalize()?;
+        if !canonical.is_dir() {
+            return Err(Error::Invalid);
+        }
+        let data = if root.try_exists()? {
+            root.canonicalize()?
+        } else {
+            let parent = root.parent().ok_or(Error::Invalid)?;
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            parent
+                .canonicalize()?
+                .join(root.file_name().ok_or(Error::Invalid)?)
+        };
+        if data.starts_with(&canonical) || canonical.starts_with(&data) {
+            return Err(Error::Invalid);
+        }
+        let path = canonical.to_str().ok_or(Error::Invalid)?.to_owned();
+        let id = sha256(path.as_bytes());
+        let store = Store::open(root, &id, OWNER)?;
+        let service = Self {
+            revisions: tokio::sync::watch::Sender::new(0),
+            store,
+            id,
+            path,
+            clients: dreaming_providers::NativeClients::default(),
+            probe: None,
+            router: None,
+        };
+        service.revisions.send_replace(service.view()?.revision);
+        Ok(service)
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.revisions.subscribe()
+    }
+
+    pub fn view(&self) -> Result<Workspace, Error> {
+        let snapshot = self.store.read::<Project>()?;
+        let profiles = snapshot
+            .state
+            .profiles
+            .rows()
+            .into_iter()
+            .map(|p| {
+                let status = snapshot.state.profiles.eligibility(&p.id, p.version);
+                ProfileRow {
+                    preflight: snapshot.state.checks.row(&p.id, p.version),
+                    eligibility: Some(Eligibility {
+                        can_start: status.can_start,
+                        reason: status.reason,
+                        runtime: status.runtime,
+                        requested_grants: status.requested_grants,
+                        requested_skills: status.requested_skills,
+                    }),
+                    id: p.id,
+                    name: p.name,
+                    version: p.version,
+                    role: p.role,
+                    provider: p.provider,
+                    model: p.model,
+                    permission_mode: p.permission_mode,
+                }
+            })
+            .collect();
+        let missions = snapshot
+            .state
+            .missions
+            .iter()
+            .rev()
+            .map(|mission| {
+                let tasks = mission
+                    .tasks()
+                    .iter()
+                    .map(|(id, t)| {
+                        Ok(TaskRow {
+                            id: id.clone(),
+                            title: t.spec.objective.clone(),
+                            status: label(t.status)?,
+                            owner: t.engineer().map(Into::into),
+                            worktree: t.worktree().map(Into::into),
+                            review_rounds: Some(
+                                t.review_rounds().try_into().map_err(|_| Error::Invalid)?,
+                            ),
+                            reviews: t
+                                .review_history()
+                                .into_iter()
+                                .map(review_row)
+                                .collect::<Result<_, _>>()?,
+                            candidate: t.artifact.as_ref().map(|p| p.commit.clone()),
+                        })
+                    })
+                    .collect::<Result<_, Error>>()?;
+                Ok(MissionRow {
+                    supervisor: Some(snapshot.state.advisor.workspace(
+                        OWNER,
+                        &self.id,
+                        &snapshot.state.profiles,
+                        Some(mission),
+                    )?),
+                    id: mission.id().to_owned(),
+                    objective: mission.objective().to_owned(),
+                    lead: mission.lead().to_owned(),
+                    // Resolve the actual stored pin, even when an owner archived
+                    // that profile. Missing metadata must not suppress Stop.
+                    lead_profile: snapshot.state.profiles.lead_view(mission).map(|pin| {
+                        RunProfileView {
+                            profile_id: pin.profile_id,
+                            profile_version: pin.profile_version,
+                            manifest_digest: pin.manifest_digest,
+                            runtime: pin.runtime,
+                            provider: pin.provider,
+                            model: pin.model,
+                            permission_mode: pin.permission_mode,
+                            current: pin.current,
+                        }
+                    }),
+                    status: label(mission.status())?,
+                    generation: mission.generation(),
+                    revision: mission.revision(),
+                    reviews: mission
+                        .integration_history()
+                        .into_iter()
+                        .map(review_row)
+                        .collect::<Result<_, _>>()?,
+                    tasks,
+                })
+            })
+            .collect::<Result<_, Error>>()?;
+        Ok(Workspace {
+            project_id: self.id.clone(),
+            project_path: self.path.clone(),
+            revision: snapshot.revision,
+            profiles,
+            missions,
+            capabilities: [
+                "start",
+                "stop",
+                "profile.create",
+                "profile.detail",
+                "profile.preflight",
+                "supervisor.attach",
+                "supervisor.enable",
+                "supervisor.disable",
+                "supervisor.observeMission",
+                "profile.edit",
+                "profile.archive",
+                "profile.duplicate",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+            notice: Some(self.clients.planning_notice()),
+            router: Some(serde_json::to_value(self.router_view())?),
+            supervisor: Some(snapshot.state.advisor.workspace(
+                OWNER,
+                &self.id,
+                &snapshot.state.profiles,
+                None,
+            )?),
+        })
+    }
+
+    /// Owner-only: key the read to both versions so a delayed editor response
+    /// cannot substitute an archived or newly edited profile.
+    pub(crate) fn profile(&self, query: ProfileQuery) -> Result<dreaming_slp::Profile, Error> {
+        if query.project_id != self.id {
+            return Err(Error::Rejected("wrong project"));
+        }
+        let snapshot = self.store.read::<Project>()?;
+        if snapshot.revision != query.expected_revision {
+            return Err(Error::Conflict);
+        }
+        snapshot
+            .state
+            .profiles
+            .detail(&query.id, query.profile_version)
+            .cloned()
+            .map_err(decision)
+    }
+
+    pub fn command(&mut self, cmd: Command) -> Result<Workspace, Error> {
+        if cmd.project_id != self.id {
+            return Err(Error::Rejected("wrong project"));
+        }
+        // A host may hold a single approved diagnostic checkout. Any Git
+        // observation happens before the SQLite write lock; ordinary commands
+        // (especially Stop) and the default unbound host never run Git here.
+        let inspected = self.inspect_checkout(&cmd)?;
+        let committed = self.store.mutate(
+            OWNER,
+            &cmd.request_id,
+            &cmd,
+            |snap: &mut Snapshot<Project>, tx| {
+                let expected = cmd.expected_revision.ok_or(Error::Conflict)?;
+                if cmd.action == "stop" {
+                    let mission = snap
+                        .state
+                        .missions
+                        .iter_mut()
+                        .find(|m| Some(m.id()) == cmd.mission_id.as_deref())
+                        .ok_or(Error::Conflict)?;
+                    let old = mission.generation();
+                    if cmd.generation != Some(old)
+                        || cmd.payload != json!({})
+                        || mission.revision() != expected
+                    {
+                        return Err(Error::Conflict);
+                    }
+
+                    let interrupts = mission
+                        .apply_as(Principal::Operator, expected, Action::Stop)
+                        .map_err(decision)?;
+                    if tx.fence(mission.id(), old)? {
+                        // There is no launched or uncertain process; cancelled queue
+                        // entries cannot be claimed after the same transaction commits.
+                        let ack = Action::Quiesced {
+                            generation: mission.generation(),
+                            stopped_intents: mission.pending().values().cloned().collect(),
+                        };
+                        mission
+                            .apply_as(Principal::Reconciler, mission.revision(), ack)
+                            .map_err(decision)?;
+                    } else {
+                        for item in interrupts {
+                            tx.enqueue(
+                                mission.id(),
+                                item.generation,
+                                &item.id,
+                                &item.kind,
+                                &item.payload,
+                            )?;
+                        }
+                    }
+                    // The owner may observe only their explicitly authorized
+                    // Mission's committed lifecycle state. No intermediate
+                    // transition, synthetic agent or second transaction.
+                    snap.state.advisor.mission_changed(
+                        OWNER,
+                        &self.id,
+                        &snap.state.profiles,
+                        mission,
+                    );
+                    return Ok(());
+                }
+                if cmd.action.starts_with("supervisor.") {
+                    if expected != snap.revision {
+                        return Err(Error::Conflict);
+                    }
+                    // The paired workspace owns all of its missions. Resolve here
+                    // in the same CAS transaction, never from the payload thread.
+                    // A missing requested mission is not the primary chat.
+                    let mission = cmd
+                        .mission_id
+                        .as_deref()
+                        .map(|id| {
+                            snap.state
+                                .missions
+                                .iter()
+                                .find(|m| m.id() == id)
+                                .ok_or(Error::Rejected("unknown Supervisor scope"))
+                        })
+                        .transpose()?;
+                    return snap.state.advisor.execute(
+                        OWNER,
+                        &self.id,
+                        &snap.state.profiles,
+                        mission,
+                        &cmd,
+                    );
+                }
+                if expected != snap.revision || cmd.mission_id.is_some() || cmd.generation.is_some()
+                {
+                    return Err(Error::Conflict);
+                }
+                match cmd.action.as_str() {
+                    "start" => {
+                        let body: Start = serde_json::from_value(cmd.payload.clone())
+                            .map_err(|_| Error::Rejected("invalid objective or profile"))?;
+                        let manifest = snap
+                            .state
+                            .profiles
+                            .pin(&body.profile_id, body.profile_version)
+                            .map_err(decision)?;
+                        let id = sha256(&serde_json::to_vec(&(&cmd.project_id, &cmd.request_id))?);
+                        let lead = format!("lead:{id}");
+                        let mut mission =
+                            Mission::new(id, body.objective, lead, 1).map_err(decision)?;
+                        tx.begin(mission.id())?;
+                        let plan = mission
+                            .apply_as(Principal::Operator, 0, Action::Start { manifest })
+                            .map_err(decision)?;
+                        if mission.status() != Status::Planning || plan.len() != 1 {
+                            return Err(Error::Invalid);
+                        }
+                        let item = &plan[0];
+                        // The planning profile carries no launch grant. Never hand this
+                        // queue to a native dispatcher, including after reconfiguration.
+                        tx.enqueue(
+                            mission.id(),
+                            item.generation,
+                            &item.id,
+                            dreaming_store::PLANNING_PENDING,
+                            &item.payload,
+                        )?;
+                        snap.state.missions.push(mission);
+                    }
+                    "profile.preflight" => {
+                        preflight::record(
+                            snap,
+                            &self.id,
+                            cmd.payload.clone(),
+                            self.probe.as_ref(),
+                            inspected,
+                            &self.clients,
+                        )?;
+                    }
+                    action if action.starts_with("profile.") => {
+                        snap.state
+                            .profiles
+                            .apply(action, cmd.payload.clone())
+                            .map_err(decision)?;
+                        // Revoke affected profile pins on every chat atomically.
+                        // Unrelated chats keep their own generation and identity.
+                        let state = &mut snap.state;
+                        state.checks.retain_current(&state.profiles);
+                        state
+                            .advisor
+                            .narrow(OWNER, &self.id, &state.profiles, None)?;
+                        for mission in &state.missions {
+                            state.advisor.narrow(
+                                OWNER,
+                                &self.id,
+                                &state.profiles,
+                                Some(mission),
+                            )?;
+                        }
+                    }
+                    _ => return Err(Error::Rejected("unavailable action")),
+                }
+                Ok(())
+            },
+        )?;
+        // Signal from the durable commit receipt, not from the request.
+        // Duplicates and rolled-back commands must not wake other clients.
+        if let dreaming_store::Replay::New(revision) = committed {
+            self.revisions.send_replace(revision);
+        }
+        self.view()
+    }
+}
+
+#[cfg(test)]
+mod review_tests;

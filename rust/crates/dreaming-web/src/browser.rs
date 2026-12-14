@@ -1,0 +1,790 @@
+mod drawer;
+mod editor_dom;
+mod events;
+mod palette;
+mod switch;
+use super::*;
+use std::cell::{Cell, RefCell};
+use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
+use wasm_bindgen_futures::{spawn_local, JsFuture};
+use web_sys::{
+    AbortController, AbortSignal, Element, Event, HtmlElement, HtmlInputElement, HtmlSelectElement,
+    HtmlTextAreaElement, KeyboardEvent, Request, RequestCache, RequestCredentials, RequestInit,
+    RequestMode, RequestRedirect, Response,
+};
+
+thread_local! {
+    static SESSION: RefCell<Session> = RefCell::new(Session::default());
+    static SEQUENCE: Cell<u32> = const { Cell::new(0) };
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+    static STOPS: RefCell<PendingStops> = RefCell::new(PendingStops::default());
+}
+
+fn document() -> web_sys::Document {
+    web_sys::window().unwrap_throw().document().unwrap_throw()
+}
+fn element(id: &str) -> Option<Element> {
+    document().get_element_by_id(id)
+}
+fn focus(id: &str) {
+    if let Some(el) = element(id).and_then(|e| e.dyn_into::<HtmlElement>().ok()) {
+        let _ = el.focus();
+    }
+}
+fn mark(name: &str) {
+    if let Some(perf) = web_sys::window().and_then(|w| w.performance()) {
+        // Only the most recent local action is queried. Bound these two hot
+        // marks without changing the service's cumulative readback sequence.
+        if matches!(name, "dreaming:handler" | "dreaming:dom-commit") {
+            perf.clear_marks_with_mark_name(name);
+        }
+        let _ = perf.mark(name);
+    }
+}
+fn input_text(id: &str) -> Option<HtmlTextAreaElement> {
+    element(id).and_then(|e| e.dyn_into::<HtmlTextAreaElement>().ok())
+}
+fn draw() {
+    if !SESSION.with_borrow(|s| s.paired) {
+        STOPS.replace(PendingStops::default());
+    }
+    let scroll = element("feed").map(|e| e.scroll_top()).unwrap_or_default();
+    let draft = input_text("objective").map(|e| {
+        let focused = document()
+            .active_element()
+            .is_some_and(|el| el.id() == "objective");
+        (
+            e.value(),
+            e.selection_start().ok().flatten(),
+            e.selection_end().ok().flatten(),
+            e.selection_direction().ok().flatten(),
+            focused,
+        )
+    });
+    let question = input_text("question").map(|e| e.value());
+    let root = element("app").unwrap_throw();
+    SESSION.with_borrow(|s| root.set_inner_html(&s.render()));
+    palette::activate();
+    events::sync(false);
+    if let Some(el) = element("feed") {
+        el.set_scroll_top(scroll);
+    }
+    if let (Some(el), Some((value, start, end, dir, focused))) = (input_text("objective"), draft) {
+        el.set_value(&value);
+        if focused && element("mission-search").is_none() {
+            focus("objective");
+        }
+        if let (Some(first), Some(last)) = (start, end) {
+            let _ = el.set_selection_range_with_direction(
+                first,
+                last,
+                dir.as_deref().unwrap_or("none"),
+            );
+        }
+    }
+    if let (Some(el), Some(value)) = (input_text("question"), question) {
+        el.set_value(&value);
+    }
+    if let Some(el) = element("busy") {
+        el.set_text_content(BUSY.get().then_some("Waiting for the server…"));
+    }
+    palette::reveal_current();
+    if SESSION.with_borrow(|s| s.inspect) {
+        drawer::sync();
+    }
+    mark("dreaming:dom-commit");
+}
+
+// Limit only the browser's wait, not the server operation. Hold this guard
+// until the response body settles. Drop disarms early completions, including
+// superseded Starts and Stops, without cancelling any other request.
+struct MissionDeadline {
+    signal: AbortSignal,
+    timer: i32,
+    _abort: Closure<dyn FnMut()>,
+}
+
+impl MissionDeadline {
+    fn arm() -> Result<Self, JsValue> {
+        let controller = AbortController::new()?;
+        let signal = controller.signal();
+        let abort = Closure::wrap(Box::new(move || controller.abort()) as Box<dyn FnMut()>);
+        let timer = web_sys::window()
+            .unwrap_throw()
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                abort.as_ref().unchecked_ref(),
+                10_000,
+            )?;
+        Ok(Self {
+            signal,
+            timer,
+            _abort: abort,
+        })
+    }
+}
+
+impl Drop for MissionDeadline {
+    fn drop(&mut self) {
+        if let Some(window) = web_sys::window() {
+            window.clear_timeout_with_handle(self.timer);
+        }
+    }
+}
+
+async fn fetch(path: &str, body: Option<String>) -> Result<Response, JsValue> {
+    send(path, body, None).await
+}
+
+async fn send(
+    path: &str,
+    body: Option<String>,
+    deadline: Option<&MissionDeadline>,
+) -> Result<Response, JsValue> {
+    let init = RequestInit::new();
+    if let Some(deadline) = deadline {
+        init.set_signal(Some(&deadline.signal));
+    }
+    init.set_credentials(RequestCredentials::SameOrigin);
+    init.set_cache(RequestCache::NoStore);
+    init.set_mode(RequestMode::SameOrigin);
+    init.set_redirect(RequestRedirect::Error);
+    if let Some(text) = body.as_deref() {
+        init.set_method("POST");
+        init.set_body_opt_str(Some(text));
+    }
+    let request = Request::new_with_str_and_init(path, &init)?;
+    if body.is_some() {
+        request.headers().set("Content-Type", "application/json")?;
+    }
+    let result = JsFuture::from(
+        web_sys::window()
+            .unwrap_throw()
+            .fetch_with_request(&request),
+    )
+    .await?;
+    result.dyn_into()
+}
+
+enum Failure {
+    Denied(u16),
+    OutOfDate,
+    Rejected,
+    Invalid,
+    Unconfirmed,
+}
+
+async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failure> {
+    let deadline = matches!(action, "start" | "stop")
+        .then(MissionDeadline::arm)
+        .transpose()
+        .map_err(|_| Failure::Unconfirmed)?;
+    let response = match action {
+        "refresh" => fetch("/api/v1/workspace", None).await,
+        "pair" => {
+            let p = fetch("/api/v1/pair", body)
+                .await
+                .map_err(|_| Failure::Unconfirmed)?;
+            if !p.ok() {
+                return Err(Failure::Denied(403));
+            }
+            fetch("/api/v1/workspace", None).await
+        }
+        _ => send("/api/v1/commands", body, deadline.as_ref()).await,
+    }
+    .map_err(|_| Failure::Unconfirmed)?;
+    match response.status() {
+        status @ (401 | 403) => Err(Failure::Denied(status)),
+        409 => Err(Failure::OutOfDate),
+        422 => Err(Failure::Rejected),
+        200 => {
+            // A 200 header alone cannot confirm Start or Stop.
+            let unreadable = |_| {
+                if deadline.is_some() {
+                    Failure::Unconfirmed
+                } else {
+                    Failure::Invalid
+                }
+            };
+            let promise = response.text().map_err(unreadable)?;
+            let text = JsFuture::from(promise)
+                .await
+                .map_err(unreadable)?
+                .as_string()
+                .ok_or(Failure::Invalid)?;
+            serde_json::from_str(&text).map_err(|_| Failure::Invalid)
+        }
+        _ => Err(Failure::Unconfirmed),
+    }
+}
+
+fn update_start_info() {
+    // Never replace the composer or its pending input on a profile change.
+    SESSION.with_borrow(|s| {
+        // A revision hint may be a revocation. Remove the old sample nodes
+        // immediately, using the same rule as full and scoped rerenders. Do
+        // not rebuild the editor, overwrite drafts or interrupt scoped Stop.
+        if s.start_stale {
+            if let Some(watch) = element("mission-watch") {
+                let markup = s
+                    .advisor_panel()
+                    .map(|p| observation::section(s, p).into_string())
+                    .unwrap_or_default();
+                watch.set_outer_html(&markup);
+            }
+        }
+        if let Some(info) = element("start-info") {
+            info.set_inner_html(&view::start_info(s).into_string());
+        }
+        if let Ok(Some(button)) = document().query_selector(".composer button.primary") {
+            if s.start_profile().is_ok() {
+                let _ = button.remove_attribute("disabled");
+            } else {
+                let _ = button.set_attribute("disabled", "");
+            }
+        }
+    });
+}
+
+// Keep the editing node, its value and selection while displaying a rejected
+// Start. Only a successful workspace readback or lost authorization replaces it.
+fn composer_warning() -> bool {
+    let Some(node) = element("notices").filter(|_| element("objective").is_some()) else {
+        return false;
+    };
+    if !SESSION.with_borrow(|s| s.paired && s.data.is_some() && s.notice.is_some()) {
+        return false;
+    }
+    SESSION.with_borrow(|s| node.set_inner_html(&view::notice(s).into_string()));
+    if let Some(busy) = element("busy") {
+        busy.set_text_content(None);
+    }
+    update_start_info();
+    true
+}
+
+fn submit(action: String, body: Option<String>) {
+    // A Stop can supersede pending readback. Late responses must not resurrect state.
+    if BUSY.get() && action != "stop" {
+        return;
+    }
+    let check_target = (action == "profile.preflight")
+        .then(|| SESSION.with_borrow(|s| s.profile.clone()))
+        .flatten();
+    let sequence = SEQUENCE.get().wrapping_add(1);
+    // Check before advancing SEQUENCE: a duplicate must not take ownership
+    // of the first Stop's pending indicator or its authenticated response.
+    if action == "stop"
+        && !SESSION.with_borrow(|s| STOPS.with_borrow_mut(|p| p.reserve(s, sequence)))
+    {
+        return;
+    }
+    BUSY.set(true);
+    SEQUENCE.set(sequence);
+    if let Some(el) = element("busy") {
+        el.set_text_content(Some("Waiting for the server…"));
+    }
+    spawn_local(async move {
+        let reply = readback(&action, body).await;
+        // Release even on transport errors and superseded responses. Only
+        // the latest sequence can still affect the displayed workspace.
+        if action == "stop" {
+            STOPS.with_borrow_mut(|p| p.release(sequence));
+        }
+        if SEQUENCE.get() != sequence {
+            return;
+        }
+        BUSY.set(false);
+        let refreshed = action == "refresh" && reply.is_ok();
+        // Preserve open receipts, focus and the inspector only after the
+        // authenticated GET returned the entire unchanged view. Still run
+        // receive(), reconnect the event channel and mark the real readback.
+        let keep_view = refreshed
+            && reply
+                .as_ref()
+                .is_ok_and(|snapshot| SESSION.with_borrow(|s| s.unchanged_refresh(snapshot)))
+            && element("workspace").is_some();
+        // An earlier SSE hint may already have disabled and removed the
+        // trigger. Never steal focus back from a draft or a different Lead.
+        let restore_check = check_target.is_some()
+            && reply.is_ok()
+            && document()
+                .active_element()
+                .is_some_and(|el| el.id() == "check-lead" || el.tag_name() == "BODY");
+        SESSION.with_borrow_mut(|s| {
+            let binding = s.private_binding();
+            s.ready = true;
+            if matches!(reply, Err(Failure::OutOfDate | Failure::Invalid | Failure::Unconfirmed)) {
+                s.start_stale = true;
+            }
+            match reply {
+                Ok(snapshot) => {
+                    let started = if action == "start" {
+                        snapshot.missions.iter().find(|m|
+                            !s.data.as_ref().is_some_and(|d|d.missions.iter().any(|prev|prev.id==m.id))
+                        ).map(|m|m.id.clone())
+                    } else { None };
+                    // An explicit refresh may discover the first Mission while
+                    // the owner is still composing a different objective.
+                    let editing = matches!(action.as_str(),"refresh"|"profile.preflight") && input_text("objective").is_some_and(|el| !el.value().is_empty());
+                    if s.receive(snapshot) {
+                        if editing { s.drafting=true; }
+                        if let Some(id) = started {
+                            s.drafting=false;
+                            s.supervisor_mission=None;
+                            s.selected=Some(id);
+                        }
+                        if s.drafting { s.selected=None; }
+                    }
+                }
+                Err(Failure::Denied(status)) => s.deny_access(&action,status),
+                Err(Failure::Rejected) => s.notice=Some("This action is unavailable. Check profile settings and the connected runtime.".into()),
+                Err(Failure::OutOfDate) if action=="start" => s.notice=Some("The workspace changed. Refresh the workspace before starting a mission.".into()),
+                Err(Failure::OutOfDate) => s.notice=Some("The workspace changed. Refresh before trying again.".into()),
+                Err(Failure::Invalid) => s.notice=Some("The server returned an unsupported response.".into()),
+                Err(Failure::Unconfirmed) if action=="start" => {
+                    // Keep an open composer, even if the owner cleared its text
+                    // while waiting. Never bind a guessed Mission to this draft.
+                    if input_text("objective").is_some() { s.drafting=true; }
+                    s.notice=Some("No confirmation for Start. Refresh the workspace and check the mission list before starting again.".into());
+                }
+                Err(Failure::Unconfirmed) if action=="stop" => s.notice=Some("No confirmation for Stop. Showing the last known state. Refresh to check whether Stop took effect before retrying.".into()),
+                Err(Failure::Unconfirmed) => s.notice=Some("No confirmation from the server. Refresh to check the current state before trying again.".into()),
+            }
+            if binding != s.private_binding() || (action=="supervisor.ask" && s.notice.is_none()) {
+                if let Some(input)=input_text("question"){input.set_value("");}
+            }
+        });
+        let problem = SESSION.with_borrow(|s| s.notice.clone().filter(|_| s.paired));
+        if keep_view {
+            if let Some(busy) = element("busy") {
+                busy.set_text_content(None);
+            }
+        } else if let Some(message) = problem
+            .filter(|_| action.starts_with("profile.") && element("profile-editor").is_some())
+        {
+            editor_dom::report(&message);
+            update_start_info();
+            if let Some(busy) = element("busy") {
+                busy.set_text_content(None);
+            }
+        } else if !SESSION.with_borrow(|s| s.start_stale) || !composer_warning() {
+            draw();
+        }
+        if restore_check
+            && SESSION.with_borrow(|s| {
+                s.profile == check_target && !s.menu && !s.nav && (!s.inspect || !overlays_main())
+            })
+        {
+            focus("check-lead");
+        }
+        if refreshed {
+            events::sync(true);
+        }
+        mark("dreaming:readback-dom");
+    });
+}
+
+// UI-only panel changes must not replace the composer, read feed.scrollTop,
+// reset selection/IME, or touch the authoritative workspace projection.
+fn update_inspector() -> Option<()> {
+    let shell = element("workspace")?;
+    let toggle = element("toggle-inspector")?;
+    let (visible, markup) = SESSION.with_borrow(|s| {
+        let workspace = s.data.as_ref()?;
+        Some((s.inspect, view::inspector(s, workspace).into_string()))
+    })?;
+    // The caller discarded private input if a local scope switch changed its binding.
+    let draft = input_text("question").map(|e| e.value());
+    if let Some(prev) = element("inspector") {
+        prev.remove();
+    }
+    let value = if visible { "true" } else { "false" };
+    shell.set_attribute("data-inspect", value).ok()?;
+    shell.set_attribute("data-nav", "false").ok()?;
+    element("toggle-nav")?
+        .set_attribute("aria-expanded", "false")
+        .ok()?;
+    toggle.set_attribute("aria-expanded", value).ok()?;
+    if visible {
+        shell.insert_adjacent_html("beforeend", &markup).ok()?;
+        if let (Some(field), Some(question)) = (input_text("question"), draft) {
+            field.set_value(&question);
+        }
+        if let Some(active) = element("inspector")?
+            .query_selector("button[aria-pressed=true]")
+            .ok()?
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+        {
+            let _ = active.focus();
+        }
+    }
+    drawer::sync();
+    if !visible {
+        focus("toggle-inspector");
+    }
+    mark("dreaming:dom-commit");
+    Some(())
+}
+
+// Mirrors the overlay breakpoint in app.css. A docked inspector can stay open;
+// an overlay must not steal the selected mission or the new composer's focus.
+fn overlays_main() -> bool {
+    web_sys::window()
+        .and_then(|w| w.inner_width().ok())
+        .and_then(|n| n.as_f64())
+        .is_some_and(|w| w <= 980.0)
+}
+
+// A sidebar toggle must not replace the composer, reset focus in an editor,
+// or destroy a draft because the owner's project list is long.
+fn toggle_navigation(desktop: bool) {
+    let (collapsed, mobile) = SESSION.with_borrow_mut(|s| {
+        if desktop {
+            s.collapsed = !s.collapsed;
+            s.nav = false;
+        } else {
+            s.nav = !s.nav;
+        }
+        (s.collapsed, s.nav)
+    });
+    let (Some(shell), Some(rail), Some(nav)) = (
+        element("workspace"),
+        element("toggle-rail"),
+        element("toggle-nav"),
+    ) else {
+        return draw();
+    };
+    let flag = |v: bool| if v { "true" } else { "false" };
+    let _ = shell.set_attribute("data-collapsed", flag(collapsed));
+    let _ = shell.set_attribute("data-nav", flag(mobile));
+    let _ = rail.set_attribute("aria-expanded", flag(!collapsed));
+    let _ = nav.set_attribute("aria-expanded", flag(mobile));
+    // Keep keyboard and pointer events out of the dimmed workspace. The
+    // command palette is a sibling dialog, so shortcuts still work.
+    for background in ["mission-workspace", "inspector"]
+        .into_iter()
+        .filter_map(element)
+    {
+        if mobile {
+            let _ = background.set_attribute("inert", "");
+        } else {
+            let _ = background.remove_attribute("inert");
+        }
+    }
+    // A hidden rail has no layout metrics at selection time.
+    if mobile || (desktop && !collapsed) {
+        palette::reveal_current();
+    }
+    if !desktop {
+        focus(if mobile { "close-nav" } else { "toggle-nav" });
+    }
+    mark("dreaming:dom-commit");
+}
+
+fn action(name: &str, id: Option<String>) {
+    mark("dreaming:handler");
+    // A disabled Start must also be inert on Ctrl/Command+Enter. Do not
+    // replace a pending indicator or a specific readback warning with a
+    // generic stale-workspace message. A plain SSE hint still gets guidance.
+    if name == "start"
+        && (BUSY.get() || SESSION.with_borrow(|s| s.start_stale && s.notice.is_some()))
+    {
+        return;
+    }
+    let binding = SESSION.with_borrow(Session::private_binding);
+    let switch_only =
+        matches!(name, "mission" | "new") && SESSION.with_borrow(|s| switch::eligible(s, name));
+    let panel_only = SESSION.with_borrow(|s| {
+        !s.menu
+            && (matches!(
+                name,
+                "tasks"
+                    | "supervisor"
+                    | "profiles"
+                    | "router"
+                    | "inspect"
+                    | "scope-primary"
+                    | "scope-mission"
+            ) || (name == "dismiss" && s.inspect && !s.nav))
+    });
+    match name {
+        "rail" => return toggle_navigation(true),
+        "nav" => return toggle_navigation(false),
+        "dismiss" if SESSION.with_borrow(|s| !s.menu && s.nav) => return toggle_navigation(false),
+        "dismiss" if SESSION.with_borrow(|s| !s.menu && !s.inspect) => return,
+        "refresh" => return submit(name.into(), None),
+        "palette" => return palette::toggle(),
+        "close-editor" => return editor_dom::close(),
+        "add-grant" | "add-skill" => return editor_dom::add(name),
+        "profile.create" | "profile.edit" | "profile.archive" | "profile.duplicate" => {
+            return editor_dom::open(name, id.as_deref().unwrap_or_default());
+        }
+        "pair" => {
+            if let Some(e) = element("token").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+                let token = e.value();
+                e.set_value("");
+                return submit(name.into(), Some(json!({"token":token.trim()}).to_string()));
+            }
+        }
+        "profile.preflight"
+        | "start"
+        | "stop"
+        | "supervisor.attach"
+        | "supervisor.ask"
+        | "supervisor.disable"
+        | "supervisor.enable"
+        | observation::ACTION => {
+            let input = if name == "start" {
+                "objective"
+            } else {
+                "question"
+            };
+            let text = if name == observation::ACTION {
+                id
+            } else if name == "profile.preflight" {
+                None
+            } else if name == "supervisor.attach" {
+                element("adviser")
+                    .and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
+                    .map(|e| e.value())
+            } else {
+                input_text(input).map(|e| e.value())
+            }
+            .unwrap_or_default();
+            let Ok(crypto) = web_sys::window().unwrap_throw().crypto() else {
+                return;
+            };
+            let command = SESSION.with_borrow(|s| s.command(crypto.random_uuid(), name, &text));
+            match command {
+                Ok(c) => {
+                    return submit(name.into(), Some(serde_json::to_string(&c).unwrap_throw()))
+                }
+                Err(message) => SESSION.with_borrow_mut(|s| s.notice = Some(message.to_owned())),
+            }
+        }
+        _ => SESSION.with_borrow_mut(|s| match name {
+            "scope-primary" => s.supervisor_mission = None,
+            "scope-mission" => {
+                if let Some(m) = s.mission() {
+                    s.supervisor_mission = Some(m.id.clone());
+                }
+            }
+            "mission" | "new" => {
+                s.supervisor_mission = None;
+                s.selected = id;
+                s.drafting = name == "new";
+                s.menu = false;
+                s.nav = false;
+                if overlays_main() {
+                    s.inspect = false;
+                }
+            }
+            "inspect" => {
+                s.inspect = !s.inspect;
+                s.nav = false;
+            }
+            "dismiss" => {
+                if s.menu {
+                    s.menu = false;
+                } else {
+                    s.inspect = false;
+                }
+            }
+            "tasks" | "supervisor" | "profiles" | "router" => {
+                s.panel = match name {
+                    "supervisor" => Panel::Supervisor,
+                    "profiles" => Panel::Profiles,
+                    "router" => Panel::Router,
+                    _ => Panel::Tasks,
+                };
+                s.inspect = true;
+                s.nav = false;
+            }
+            _ => {}
+        }),
+    }
+    if name == "start" && composer_warning() {
+        // Eligibility belongs to the selected profile, not the workspace.
+        // Do not resurrect the old alert after a profile change or redraw.
+        SESSION.with_borrow_mut(|s| {
+            if view::inline_start_alert(s) {
+                s.notice = None;
+            }
+        });
+        return;
+    }
+    if binding != SESSION.with_borrow(Session::private_binding) {
+        if let Some(input) = input_text("question") {
+            input.set_value("");
+        }
+    }
+    if panel_only && update_inspector().is_some() {
+        if matches!(name, "scope-primary" | "scope-mission") {
+            focus(name);
+        }
+        return;
+    }
+    if !switch_only || switch::update().is_none() {
+        draw();
+    }
+    if name == "mission" {
+        focus("feed");
+    }
+    if name == "new" {
+        focus("objective");
+    }
+    if matches!(name, "new" | "mission") {
+        if let Some(feed) = element("feed") {
+            feed.set_scroll_top(0);
+        }
+    }
+}
+
+fn on(event: &str, cb: impl FnMut(Event) + 'static) -> Result<(), JsValue> {
+    let listener = Closure::wrap(Box::new(cb) as Box<dyn FnMut(Event)>);
+    document().add_event_listener_with_callback(event, listener.as_ref().unchecked_ref())?;
+    listener.forget();
+    Ok(())
+}
+
+#[wasm_bindgen(start)]
+pub fn mount() -> Result<(), JsValue> {
+    mark("dreaming:wasm-ready");
+    // A mobile drawer cannot keep a wider viewport inert after a resize.
+    let resize = Closure::wrap(Box::new(|| {
+        if SESSION.with_borrow(|s| s.nav)
+            && web_sys::window()
+                .and_then(|w| w.inner_width().ok())
+                .and_then(|n| n.as_f64())
+                .is_some_and(|width| width > 720.0)
+        {
+            toggle_navigation(false);
+            focus("toggle-rail");
+        }
+        if SESSION.with_borrow(|s| s.inspect) {
+            drawer::sync();
+        }
+    }) as Box<dyn FnMut()>);
+    web_sys::window()
+        .unwrap_throw()
+        .add_event_listener_with_callback("resize", resize.as_ref().unchecked_ref())?;
+    resize.forget();
+    on("click", |ev| {
+        let Some(target) = ev.target().and_then(|e| e.dyn_into::<Element>().ok()) else {
+            return;
+        };
+        if target.id() == "workspace" && (SESSION.with_borrow(|s| s.nav) || drawer::covering()) {
+            action("dismiss", None);
+            return;
+        }
+        if let Ok(Some(button)) = target.closest("button[data-action]") {
+            if let Some(name) = button.get_attribute("data-action") {
+                ev.prevent_default();
+                if name == "remove-entry" {
+                    editor_dom::remove(&button);
+                } else {
+                    action(&name, button.get_attribute("data-id"));
+                }
+            }
+        }
+    })?;
+    on("submit", |ev| {
+        ev.prevent_default();
+        if let Some(name) = ev
+            .target()
+            .and_then(|e| e.dyn_into::<Element>().ok())
+            .and_then(|e| e.get_attribute("data-action"))
+        {
+            if name.starts_with("profile.") {
+                editor_dom::save(&name);
+            } else {
+                action(&name, None);
+            }
+        }
+    })?;
+    on("change", |ev| {
+        if let Some(el) = ev
+            .target()
+            .and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
+            .filter(|e| e.id() == "lead")
+        {
+            SESSION.with_borrow_mut(|s| s.profile = Some(el.value()));
+            update_start_info();
+        }
+    })?;
+    on("input", |ev| {
+        if let Some(prompt) = ev
+            .target()
+            .and_then(|e| e.dyn_into::<HtmlTextAreaElement>().ok())
+            .filter(|e| e.id() == "profile-prompt")
+        {
+            let _ = prompt.set_attribute("data-edited", "true");
+            return;
+        }
+        if let Some(input) = ev
+            .target()
+            .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+            .filter(|e| e.id() == "search")
+        {
+            palette::filter(&input.value());
+        }
+    })?;
+    on("keydown", |ev| {
+        let Some(key) = ev.dyn_ref::<KeyboardEvent>() else {
+            return;
+        };
+        if key.is_composing()
+            || (key.repeat() && key.key() != "Tab")
+            || !SESSION.with_borrow(|s| s.paired)
+        {
+            return;
+        }
+        if element("mission-search").is_some() {
+            palette::key(key);
+            return;
+        }
+        if element("profile-editor").is_some() {
+            if key.key() == "Escape" {
+                ev.prevent_default();
+                editor_dom::close();
+            }
+            return;
+        }
+        if key.key() == "Tab" && drawer::covering() {
+            drawer::wrap(key);
+            return;
+        }
+        if key.key() == "Tab" && SESSION.with_borrow(|s| s.nav) {
+            if let Some(active) = document().active_element() {
+                if !key.shift_key()
+                    && active.get_attribute("data-action").as_deref() == Some("router")
+                {
+                    key.prevent_default();
+                    focus("close-nav");
+                } else if key.shift_key() && active.id() == "close-nav" {
+                    key.prevent_default();
+                    focus("nav-cockpit");
+                }
+            }
+        }
+        let name = match key.key().as_str() {
+            "k" | "K" if key.meta_key() || key.ctrl_key() => "palette",
+            "n" | "N" if key.alt_key() => "new",
+            "Escape" => "dismiss",
+            "Enter"
+                if (key.meta_key() || key.ctrl_key())
+                    && document()
+                        .active_element()
+                        .is_some_and(|e| e.id() == "objective") =>
+            {
+                "start"
+            }
+            _ => return,
+        };
+        ev.prevent_default();
+        action(name, None);
+    })?;
+    draw();
+    submit("refresh".into(), None);
+    Ok(())
+}

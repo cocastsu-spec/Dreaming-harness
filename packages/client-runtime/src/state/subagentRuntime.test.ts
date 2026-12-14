@@ -12,6 +12,7 @@ import {
   deriveWorkflowGroups,
   isWorkflowScriptMessage,
   projectedSubagentsToRuntime,
+  resolveSlpOpening,
   resolveWorkflowOpening,
   workflowMemberModelSelection,
 } from "./subagentRuntime.ts";
@@ -329,4 +330,18 @@ describe("resolveWorkflowOpening", () => {
       isWorkflowScriptMessage({ role: "user", text: `${"/**/".repeat(200)}const x = 1;` }),
     ).toBe(false);
   });
+});
+
+it("summarizes only the opening message of the matching SLP Lead workflow", () => {
+  const origin = { workflow: "slp", step: "lead", runId: "op-1" };
+  const text = JSON.stringify({
+    role: "Lead",
+    event: "lead",
+    operationId: "op-1",
+    objective: "Pack",
+  });
+  const messages = [{ id: "first", role: "user", text }];
+  expect(resolveSlpOpening(origin, messages)).toMatchObject({ description: "Pack", script: text });
+  expect(resolveSlpOpening(null, messages)).toBeNull();
+  expect(resolveSlpOpening({ ...origin, runId: "op-2" }, messages)).toBeNull();
 });

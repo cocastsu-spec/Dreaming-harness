@@ -1,0 +1,42 @@
+{"fn":"proposedPlanTitle","args":["# Build Dreaming\n\n## Summary\nDo the work"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["# Build Dreaming\n\n## Summary\nDo the work"]}
+{"fn":"proposedPlanTitle","args":["  # ✨ 🚀 ####\r\n\r\nBody"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["  # ✨ 🚀 ####\r\n\r\nBody"]}
+{"fn":"proposedPlanTitle","args":["##\n# Next\n### Summary\n"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["##\n# Next\n### Summary\n"]}
+{"fn":"proposedPlanTitle","args":["~~~text\n# code\n~~~\n# after"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["~~~text\n# code\n~~~\n# after"]}
+{"fn":"proposedPlanTitle","args":["    # indented\n## OK"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["    # indented\n## OK"]}
+{"fn":"proposedPlanTitle","args":["<!-- comment\n# no\n-->\n# yes"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["<!-- comment\n# no\n-->\n# yes"]}
+{"fn":"proposedPlanTitle","args":["# No trail#\n# Summary"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["# No trail#\n# Summary"]}
+{"fn":"proposedPlanTitle","args":["﻿# Tên dự án\r\n\r\n## SUMMary\r\n\r\n- Đúng"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["﻿# Tên dự án\r\n\r\n## SUMMary\r\n\r\n- Đúng"]}
+{"fn":"proposedPlanTitle","args":["## invalid\rfoo"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["## invalid\rfoo"]}
+{"fn":"proposedPlanTitle","args":["## summary\nBody"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["## summary\nBody"]}
+{"fn":"proposedPlanTitle","args":["### title###  \t"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["### title###  \t"]}
+{"fn":"proposedPlanTitle","args":["endline\r"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["endline\r"]}
+{"fn":"proposedPlanTitle","args":["# ok"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["# ok"]}
+{"fn":"proposedPlanTitle","args":["# Foo bar"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["# Foo bar"]}
+{"fn":"proposedPlanTitle","args":["````\n# nope\n```\n# still hidden\n`````\n# shown"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["````\n# nope\n```\n# still hidden\n`````\n# shown"]}
+{"fn":"proposedPlanTitle","args":["##\n\n\n##\n"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["##\n\n\n##\n"]}
+{"fn":"proposedPlanTitle","args":["    # indent\n\n"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["    # indent\n\n"]}
+{"fn":"proposedPlanTitle","args":["  ### 💻\n```rs\n## skipped\n```"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["  ### 💻\n```rs\n## skipped\n```"]}
+{"fn":"proposedPlanTitle","args":["`````bad`here\n# allowed"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["`````bad`here\n# allowed"]}
+{"fn":"proposedPlanTitle","args":["## summary\n\n## Summary\nText\n"]}
+{"fn":"stripDisplayedPlanMarkdown","args":["## summary\n\n## Summary\nText\n"]}
+{"fn":"proposedPlanTitle","args":["### a  #  #   "]}
+{"fn":"stripDisplayedPlanMarkdown","args":["### a  #  #   "]}

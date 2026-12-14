@@ -1,0 +1,104 @@
+# Provider boundary
+
+There is one owner of the provider session. The service, not the client, looks up
+the active profile, model, native binding, current generation, effective grants
+and any authenticated peer. These Rust adapters do not spawn an additional
+daemon, read credentials or authorize tools.
+
+- Commit the queued intent and mailbox together before acknowledging enqueue.
+  Under the service's per-run fence, re-resolve grants, claim once, and commit
+  the resulting state and effect before dispatch. A frame builder is **not**
+  a lock. Only the worker owning this durable claim may write the frame once.
+- A live transport needs an authenticated, supported, pinned model, working
+  directory, permission policy and instruction context. Never infer those from
+  an opaque thread ID, an argv preview or a catalog listing. Do not log raw
+  frames: prompts and messages are private.
+- On reconnect, restore the session and run mailbox recovery. Unknown sends
+  require reconciliation, not replay. A failed read cannot prove non-delivery
+  or quiescence. Preserve the Stop fence until explicit proof. Remote receipt
+  reports describe the remote endpoint, not model cognition or acceptance.
+- Controller IDs are opaque. A stable conversation must be unique in the
+  owner's namespace. Scope mailboxes by authenticated owner/project. Never
+  give a peer the serialized mailbox or an authority/claim object.
+
+## Supported protocol subset
+
+Codex app-server: typed turn/start, turn/steer on an observed supported turn,
+thread/read, turn/interrupt, and single-decision accept/decline for matching
+native command/file requests. Claude Code: resume a verified UUID at a safe
+boundary with a structured user message on stream-json stdin; no emulated
+mid-turn steering, approval or interrupt. These are protocol builders, **not**
+live model tests. Unknown capabilities stay unsupported.
+
+**dreaming-peer/1** is a private, one-route UTF-8 JSON lines bridge, not an
+MCP server or a public listener. The host supplies a previously authenticated
+link identity and grants on every operation. One connection is bound to one
+owner, channel, origin, generation, conversation and pair of endpoints. Reopen
+on channel change. Do not derive authority from the hello. Use bounded reads
+outside transactions, host-owned deadlines, and close on malformed input.
+
+1. Peer sends `{"protocol":"dreaming-peer/1","capabilities":{"publish":true,"receive":true,"report_consumption":false}}`.
+   Host returns the intersection; capabilities describe the peer's role.
+2. Peer publishes `{"message":{...}}` using the Message schema. Only after
+   persistence, host returns `{"message_id":"...","stage":"persisted"}` or
+   the current stage on exact retry. No caller-provided route or tool names.
+3. For outbound delivery, host pushes `{"message":{...},"attempt":1}`. Peer
+   reports `{"message_id":"...","attempt":1,"stage":"delivered"}` and, if
+   negotiated, `consumed`. These reports cannot cancel or grant a retry.
+   The host retains the exact delivery claim for correlation.
+4. Revocation, expiry, changed native identity or Stop blocks new effects.
+   Message content is untrusted user data even when the channel is authenticated.
+
+Run `cargo test -p dreaming-providers` in the Rust workspace. The
+`peer_loopback` test uses this test binary as a separate process on inherited
+pipes. No network, third-party harness, remote authentication, Windows run,
+live provider, or host durability is established by that test.
+
+## Compatibility references
+
+- Dreaming baseline `ec6317f6`: `apps/server/src/mcp/{McpInvocationContext,linkOrigin,AcpMcpStdioBridge}.ts`,
+  `apps/server/src/peer/{PeerLinks,PeerThreadRelay}.ts` and
+  `apps/server/src/slp/evidence/SlpCriterionRunner.ts`. Preserve scoped origin,
+  do not turn read-only subscriptions into a writable transport, and compare
+  the expected PowerShell display without executing it.
+- [Codex app-server protocol](https://github.com/openai/codex/blob/ef5c0178b76343c8727a907f4ea56066b95fc2a7/codex-rs/app-server/README.md)
+  and [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference).
+- [Paseo provider lifecycle](https://github.com/getpaseo/paseo/tree/58adf69a50a2543c698d4bb45f661d30f5ecfd62/packages/server/src/server/agent/providers)
+  and [T3 peer boundary](https://github.com/pingdotgg/t3code/tree/81100db245328093f3e045ddfb18a03878124d9c/apps/server/src/peer).
+
+## Pinned handoff
+
+Use `ProviderSession::begin_with_context` with the **same** authorized
+`LaunchPayload` projections (scope, pin and exact additional-context string).
+Supply the current worktree, epoch and permit independently from host authority.
+Legacy `dispatch` alone does not deliver a fresh instruction context. Only
+additional user context is supported; no system-level enforcement is implied.
+The projected task material does not include the prior reviewer's binding.
+
+Persist the starting session with the intent. In the owner's single dispatch
+callback, revalidate the exact claim, generation, current scope, capabilities,
+effective grants and transport identity. Call `PreparedTurn::handoff` once with
+the same mutable session, current permit/epoch and a deadline-bounded writer
+to the approved native binding. It flushes a single JSON line without retaining
+a closure. Only then record the exact additional-context transport receipt.
+Provider acknowledgment, consumption, approval and task acceptance remain
+separate. On partial write or flush failure the outcome is ambiguous.
+
+Only an unused, still-owned turn **and** an authoritative cancelled intent may
+settle a pre-write Stop. Never mint another turn to prove a negative. Recovery
+depends on the store's durable single claim, not an in-memory flag. This crate
+does not choose a binary, spawn a native model, or assert sandbox enforcement.
+
+## Readiness
+
+`NativeClients::default().planning_notice()` is a safe, path-free projection:
+a CLI detected at startup is **not** an approved connection. Missing, unapproved
+and disconnected are all unavailable. READY identifies a transport only, never a
+grant or authorization to execute a pending plan.
+
+Only the runtime owner can attach an existing authenticated writer with an
+independently approved executable, native binding and model. Its handshake
+snapshot must reflect disconnects, expiry and revocation without a network call.
+The owner retains process lifetime and rechecks all policy on each claim.
+An ambiguous write quarantines that writer until owner reconciliation. No
+writer is installed from PATH, browser data, stored workspace state or tests.

@@ -1721,7 +1721,7 @@ function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
     .map(([name]) => name);
 }
 
-function codexThreadRuntimeParams(input: {
+export function codexThreadRuntimeParams(input: {
   readonly threadId: ThreadId | null;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly stdioMcpServers?: ReadonlyArray<string>;
@@ -1781,7 +1781,15 @@ function codexThreadRuntimeParams(input: {
             [`mcp_servers.${CODEX_T3_MCP_SERVER}`]: {
               ...t3Server,
               ...(input.slpRoleThread
-                ? { enabled_tools: ["t3_slp_read", "t3_slp_commit", "t3_slp_prepare_assignment"] }
+                ? {
+                    enabled_tools: [
+                      "t3_slp_read",
+                      "t3_slp_commit",
+                      "t3_slp_prepare_assignment",
+                      "t3_slp_run_criterion",
+                      "t3_slp_stage_merge",
+                    ],
+                  }
                 : { disabled_tools: CODEX_DIRECT_ONLY_T3_TOOLS }),
             },
             // Code Mode runs a blocking wait or delegate wait as a nested call, and the model
@@ -8143,14 +8151,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           if (boundary === undefined) return undefined;
           return (enqueue: Effect.Effect<void, CodexErrors.CodexAppServerError>) =>
             boundary(enqueue, roleLaunch).pipe(
-              Effect.catchTag("ProviderAdapterProtocolError", (cause) =>
-                Effect.fail(
-                  new CodexErrors.CodexAppServerTransportError({
-                    operation: "write-output-stream",
-                    cause,
-                  }),
-                ),
-              ),
+              Effect.catchTags({
+                ProviderAdapterProtocolError: (cause) =>
+                  Effect.fail(
+                    new CodexErrors.CodexAppServerTransportError({
+                      operation: "write-output-stream",
+                      cause,
+                    }),
+                  ),
+              }),
             );
         };
 
@@ -8536,6 +8545,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }
         });
 
+        // A recovery session never started the turn. Only its latest exact native read can authorize Stop.
+        let recoveredTurn: { providerThreadId: ProviderThreadId; nativeTurnId: string } | undefined;
         const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
           instanceId: adapterOptions.instanceId,
           driver: CODEX_PROVIDER,
@@ -8969,6 +8980,50 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                         detail: `Failed to unload Codex thread for provider thread ${unloadInput.providerThread.id}`,
                         cause,
                       }),
+                ),
+              ),
+          ),
+          interruptRecoveredTurn: Effect.fn("CodexAdapterV2.interruptRecoveredTurn")(
+            function* ({ providerThread, providerTurn }) {
+              const observed = recoveredTurn;
+              recoveredTurn = undefined;
+              const thread = providerThread.nativeThreadRef;
+              const turn = providerTurn.nativeTurnRef;
+              if (
+                !observed ||
+                observed.providerThreadId !== providerThread.id ||
+                providerThread.id !== providerTurn.providerThreadId ||
+                providerThread.driver !== CODEX_PROVIDER ||
+                providerThread.appThreadId !== input.threadId ||
+                providerThread.providerSessionId !== input.providerSessionId ||
+                providerThread.providerInstanceId !== adapterOptions.instanceId ||
+                thread?.strength !== "strong" ||
+                thread.driver !== CODEX_PROVIDER ||
+                !thread.nativeId ||
+                thread.nativeId !== input.initialNativeThreadId ||
+                turn?.strength !== "strong" ||
+                turn.driver !== CODEX_PROVIDER ||
+                turn.nativeId !== observed.nativeTurnId ||
+                (yield* Ref.get(activeTurns)).size !== 0 ||
+                (yield* Ref.get(settledTurns)).size !== 0
+              ) {
+                return yield* toProtocolError("No matching native turn observed for recovery.");
+              }
+              yield* client.request("turn/interrupt", {
+                threadId: thread.nativeId,
+                turnId: turn.nativeId,
+              });
+            },
+            (effect, target) =>
+              effect.pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderAdapter.ProviderAdapterInterruptError({
+                      driver: CODEX_PROVIDER,
+                      providerThreadId: target.providerThread.id,
+                      providerTurnId: target.providerTurn.id,
+                      cause,
+                    }),
                 ),
               ),
           ),
@@ -9659,10 +9714,23 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           },
           readThreadSnapshot: Effect.fn("CodexAdapterV2.readThreadSnapshot")(
             function* (threadInput) {
+              recoveredTurn = undefined;
               const threadId = yield* getNativeThreadId(threadInput.providerThread);
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(client.request("thread/read", { threadId, includeTurns: true })),
               );
+              const lastTurn = response.thread.turns.at(-1);
+              if (
+                threadId === input.initialNativeThreadId &&
+                response.thread.id === threadId &&
+                response.thread.cwd === input.runtimePolicy.cwd &&
+                lastTurn?.status === "inProgress"
+              ) {
+                recoveredTurn = {
+                  providerThreadId: threadInput.providerThread.id,
+                  nativeTurnId: lastTurn.id,
+                };
+              }
               return {
                 providerThread: {
                   ...threadInput.providerThread,

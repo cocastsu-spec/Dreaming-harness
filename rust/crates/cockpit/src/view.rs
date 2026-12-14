@@ -1,0 +1,157 @@
+//! Workspace projection for the authorized owner. No I/O, provider launch,
+//! credential resolution, scheduling or changes to the active run occur here.
+use crate::{CredentialSlot, Error, Pin, Router, RouterSnapshot, Transport};
+use serde::Serialize;
+
+/// Re-resolve from host authority on every read. Never deserialize a browser
+/// grant. The host must invalidate a grant on revocation or credential rotation.
+pub struct ReadGrant<'a> {
+    pub owner_id: &'a str,
+    pub project_id: &'a str,
+    pub instance_id: &'a str,
+    pub slot: CredentialSlot,
+    /// Exclusive Unix seconds, not the router's data refresh interval.
+    pub expires_at: u64,
+}
+
+/// The host selects the current run from authorization-scoped run storage.
+/// Keep its original identity alongside the immutable pin, not the latest catalog.
+pub struct ActiveModel<'a> {
+    pub owner_id: &'a str,
+    pub project_id: &'a str,
+    pub slot: CredentialSlot,
+    pub pin: &'a Pin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewStatus {
+    Unconfigured,
+    Pending,
+    Available,
+    Partial,
+    Offline,
+    Stale,
+    AuthorizationRequired,
+    Forbidden,
+    ServiceChanged,
+    Disabled,
+    QuotaExhausted,
+    RateLimited,
+    Incompatible,
+    Unsupported,
+}
+
+impl ViewStatus {
+    fn from_snapshot(view: &RouterSnapshot) -> Self {
+        match view.catalog.error {
+            Some(Error::Unauthorized) => Self::AuthorizationRequired,
+            Some(Error::Forbidden) => Self::Forbidden,
+            Some(Error::ServiceChanged) => Self::ServiceChanged,
+            Some(Error::Disabled) => Self::Disabled,
+            Some(Error::QuotaExhausted) => Self::QuotaExhausted,
+            Some(Error::Offline) => Self::Offline,
+            Some(Error::RateLimited) => Self::RateLimited,
+            Some(Error::Unsupported) => Self::Unsupported,
+            Some(Error::Stale) => Self::Stale,
+            Some(_) => Self::Incompatible,
+            None if view.catalog.data.is_none() => Self::Pending,
+            None if view.catalog.stale => Self::Stale,
+            None if view.quota.stale || view.usage.stale => Self::Partial,
+            None => Self::Available,
+        }
+    }
+}
+
+/// Versioned Cockpit projection for Workspace.router. Only an admitted view
+/// carries data. The source is a protocol identifier, not proof of a live service.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouterView {
+    schema_version: u8,
+    source: &'static str,
+    status: ViewStatus,
+    #[serde(flatten)]
+    snapshot: Option<RouterSnapshot>,
+    pin: Option<Pin>,
+}
+
+impl ActiveModel<'_> {
+    pub(crate) fn matches(
+        &self,
+        owner: &str,
+        project: &str,
+        instance: &str,
+        slot: CredentialSlot,
+    ) -> bool {
+        self.owner_id == owner
+            && self.project_id == project
+            && self.slot == slot
+            && self.pin.instance_id == instance
+    }
+}
+impl RouterView {
+    pub fn authorization_required() -> Self {
+        Self {
+            status: ViewStatus::AuthorizationRequired,
+            ..Self::unconfigured()
+        }
+    }
+    pub(crate) fn age(&mut self, now: u64, ttl: u64) {
+        if let Some(snapshot) = self.snapshot.as_mut() {
+            snapshot.age(now, ttl);
+            self.status = ViewStatus::from_snapshot(snapshot);
+        }
+    }
+
+    pub fn unconfigured() -> Self {
+        Self {
+            schema_version: 1,
+            source: "cockpit-tools",
+            status: ViewStatus::Unconfigured,
+            snapshot: None,
+            pin: None,
+        }
+    }
+
+    /// Reads a point-in-time snapshot, never polling while building the workspace.
+    /// Caller and project come from the authenticated request context. On error
+    /// return access denied; do not substitute another router or a previous view.
+    pub fn for_actor(
+        caller: &str,
+        project: &str,
+        grant: &ReadGrant<'_>,
+        router: &Router<impl Transport>,
+        active: Option<ActiveModel<'_>>,
+        now: u64,
+    ) -> Result<Self, Error> {
+        if caller.trim().is_empty()
+            || project.trim().is_empty()
+            || grant.owner_id != caller
+            || grant.project_id != project
+            || grant.slot != router.slot
+            || grant.instance_id != router.cache.instance_id
+            || grant.expires_at <= now
+            || active
+                .as_ref()
+                .is_some_and(|run| !run.matches(caller, project, grant.instance_id, router.slot))
+        {
+            return Err(Error::Forbidden);
+        }
+        let snapshot = router.snapshot(now);
+        let status = ViewStatus::from_snapshot(&snapshot);
+        // A denial or changed service clears the authorized observation. Later
+        // transport failures cannot restore that authorization; a successful read can.
+        // The active run stays pinned even when its model disappears from a fresh list.
+        let pin = snapshot
+            .catalog
+            .observed_at
+            .and_then(|_| active.map(|run| run.pin.clone()));
+        Ok(Self {
+            status,
+            snapshot: Some(snapshot),
+            pin,
+            ..Self::unconfigured()
+        })
+    }
+}

@@ -366,6 +366,36 @@ export interface WorkflowOpening {
   readonly group: SubagentWorkflowGroup | null;
 }
 
+export function resolveSlpOpening(
+  workflow: { workflow: string; step: string; runId: string } | null | undefined,
+  messages: ReadonlyArray<{ id: string; role: string; text: string }>,
+): WorkflowOpening | null {
+  if (workflow?.workflow !== "slp" || workflow.step !== "lead") return null;
+  const first = messages.find((message) => message.role === "user");
+  if (!first) return null;
+  try {
+    const data = JSON.parse(first.text);
+    if (
+      data?.role !== "Lead" ||
+      data.event !== workflow.step ||
+      data.operationId !== workflow.runId ||
+      typeof data.objective !== "string"
+    )
+      return null;
+    return {
+      messageId: first.id,
+      script: first.text,
+      name: "SLP Lead",
+      description: data.objective,
+      driver: null,
+      providerInstanceId: null,
+      group: null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The opening of a workflow coordinator's thread: its first user message is the workflow script,
  * shown as the workflow's plan. The coordinator row lives on the parent thread, so

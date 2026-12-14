@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import {
   AuthAdministrativeClientScopes,
   AuthSessionId,
+  ThreadId,
   type SlpRoleCommand,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -11,7 +12,7 @@ import { SqlClient } from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
 import { makeSlpAuthenticatedHandler } from "./SlpAuthenticatedHandler.ts";
-import { makeSlpNativeSendGate } from "./integrations/SlpNativeSendGate.ts";
+import { makeSlpNativeSendGate, makeSlpThreadRetention } from "./integrations/SlpNativeSendGate.ts";
 import { makeSlpRoleDispatch } from "./integrations/SlpRoleDispatch.ts";
 import { makeSlpCommandUow } from "./persistence/SlpCommandUow.ts";
 import { makeSlpIntentStore } from "./persistence/SlpIntentStore.ts";
@@ -357,7 +358,15 @@ it.effect(
         id: string;
       }>`SELECT intent_id AS id FROM slp_role_work WHERE operation_id=${f.started.operationId}`;
       const intent = yield* f.intents.get(work!.id);
+      const retain = yield* makeSlpThreadRetention;
+      const threads = new Set([ThreadId.make(intent!.threadId)]);
+      assert.isTrue(yield* retain(threads));
+      assert.isFalse(yield* retain(new Set([ThreadId.make("foreign-thread")])));
+      assert.isTrue(yield* f.intents.canForward(claimed!));
       assert.equal(intent?.action, "start");
+      const instructions = JSON.parse(intent!.input!.prompt).nextAction;
+      assert.include(instructions, "Inspect the repository");
+      assert.notInclude(instructions, "feature.test.mjs");
       assert.deepEqual(JSON.parse(intent!.input!.prompt).readTarget, {
         projectId,
         missionId: target.missionId,
@@ -378,6 +387,9 @@ it.effect(
       yield* dispatch.step();
       assert.equal(startPlans, 2);
       assert.lengthOf(yield* f.sql`SELECT intent_id FROM slp_dispatch_intents`, 1);
+      yield* f.sql`UPDATE slp_role_actors SET revoked=1 WHERE actor_id=${actorId}`;
+      assert.isFalse(yield* retain(threads));
+      assert.isFalse(yield* f.intents.canForward(claimed!));
       assert.isEmpty(yield* f.sql`PRAGMA foreign_key_check`);
     }).pipe(Effect.provide(Sqlite.layerMemory)),
 );

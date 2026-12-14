@@ -273,6 +273,21 @@ export class SlpNativeSendGate extends Context.Service<
   Effect.Success<ReturnType<typeof makeSlpNativeSendGate>>
 >()("t3/slp/integrations/SlpNativeSendGate") {}
 
+// This is a lifetime hint only. Every subsequent send still needs its own permit.
+export const makeSlpThreadRetention = Effect.gen(function* () {
+  const gate = yield* Effect.serviceOption(SlpNativeSendGate);
+  const sql = Option.isSome(gate) ? gate.value.sql : Option.getOrUndefined(yield* Effect.serviceOption(SqlClient));
+  return (threadIds: ReadonlySet<ThreadId>) => {
+    if (!sql || threadIds.size === 0) return Effect.succeed(false);
+    return sql`SELECT 1 FROM slp_role_actors a
+      JOIN slp_missions m USING(project_id,mission_id,generation)
+      JOIN slp_mission_start_plans p USING(project_id,mission_id)
+      WHERE a.thread_id IN (SELECT value FROM json_each(${JSON.stringify([...threadIds])}))
+        AND a.revoked=0 AND p.execution_owner=1 AND m.status IN ('DRAFT','RUNNING')
+      LIMIT 1`.pipe(Effect.map((rows) => rows.length > 0), Effect.catch(() => Effect.succeed(false)));
+  };
+});
+
 export const makeSlpThreadOwnership = Effect.gen(function* () {
   const gate = yield* Effect.serviceOption(SlpNativeSendGate);
   if (Option.isSome(gate)) return gate.value.ownsThread;

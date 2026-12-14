@@ -94,7 +94,25 @@ const codexPowerShell = (() => {
   }
 })();
 
-function sameNativeCommand(input: string, expected: string) {
+// Codex renders argv for display, switching quotes around shell metacharacters.
+// Render only the trusted expected values. Never parse or execute the observed text.
+function codexDisplayArgument(value: string) {
+  let quote = "";
+  let result = "";
+  for (const char of value) {
+    const next = "$`!".includes(char) ? "'" : char === "'" ? '"' : quote || '"';
+    if (next !== quote) {
+      result += quote + next;
+      quote = next;
+    }
+    if (quote === '"' && (char === '"' || char === "\\")) result += "\\";
+    result += char;
+  }
+  return result + quote;
+}
+
+export function sameNativeCommand(input: string, expected: string) {
+  if (codexPowerShell && input === codexDisplayArgument(codexPowerShell) + " -Command " + codexDisplayArgument(expected)) return true;
   if (input === expected) return true;
   if (codexPowerShell && input === '"' + codexPowerShell + '" -Command "' + expected + '"') return true;
   // Codex can project the complete invocation of the OS shell instead of only its script.

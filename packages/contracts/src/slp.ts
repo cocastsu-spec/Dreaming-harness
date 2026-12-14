@@ -111,7 +111,7 @@ export const SlpLaunchManifest = Schema.Struct({
   version: PositiveInt,
   digest: Digest,
   threadId: SlpId,
-  runId: SlpId,
+  runId: RunId,
   generation: NonNegativeInt,
   injectionMode: Schema.Literal("codex.turn/start.additionalContext.application"),
 });

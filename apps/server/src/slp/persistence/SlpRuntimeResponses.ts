@@ -407,9 +407,11 @@ export function makeSlpRuntimeResponses(
                 yield* mark("PLANNED", "ENQUEUING");
               }),
             );
-            const value = yield* enqueue;
-            yield* mark("ENQUEUING", "ENQUEUED");
-            return value;
+            // Codex can emit serverRequest/resolved as soon as the queue accepts the
+            // answer, interrupting the request handler before it records delivery.
+            return yield* Effect.uninterruptible(
+              enqueue.pipe(Effect.tap(() => mark("ENQUEUING", "ENQUEUED"))),
+            );
           }),
         ),
       );
