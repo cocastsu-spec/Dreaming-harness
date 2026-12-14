@@ -1,0 +1,101 @@
+//! The editor resolves owner-only choices on demand. Never wait for Git
+//! under the service lock, and recheck the router grant at response time.
+use super::*;
+use crate::{response, Host};
+use axum::{extract::State, response::Response, Json};
+use dreaming_providers::{Provider, Readiness};
+use dreaming_slp::checkout::LinkedOptions;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct List {
+    project_id: String,
+    expected_revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Create {
+    project_id: String,
+    expected_revision: u64,
+    request_id: String,
+}
+
+pub(crate) async fn list(State(host): State<Host>, Json(input): Json<List>) -> Response {
+    options(host, input, None).await
+}
+
+pub(crate) async fn create(State(host): State<Host>, Json(input): Json<Create>) -> Response {
+    options(
+        host,
+        List {
+            project_id: input.project_id,
+            expected_revision: input.expected_revision,
+        },
+        Some(input.request_id),
+    )
+    .await
+}
+
+impl Service {
+    fn match_options(&self, input: &List) -> Result<(), Error> {
+        if self.id != input.project_id || *self.revisions.borrow() != input.expected_revision {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    fn runtime(&self, provider: Provider, label: &str) -> Value {
+        let status = match self.clients.readiness(provider) {
+            Readiness::NotDetected => "not_detected",
+            Readiness::NotApproved => "not_approved",
+            Readiness::Disconnected => "disconnected",
+            Readiness::Ready => "transport_ready",
+        };
+        json!({"id":provider,"label":label,"status":status,"available":status=="transport_ready"})
+    }
+}
+
+async fn options(host: Host, input: List, create: Option<String>) -> Response {
+    response(
+        tokio::task::spawn_blocking(move || {
+            let _writer = create
+                .as_ref()
+                .map(|_| host.worktree_writer.try_lock().map_err(|_| Error::Conflict))
+                .transpose()?;
+            let (project, data) = {
+                let service = host.service.lock().map_err(|_| Error::Invalid)?;
+                service.match_options(&input)?;
+                (service.path.clone(), service.data.clone())
+            };
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let project = Path::new(&project);
+            let options = std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .filter_map(|dir| {
+                    dir.join(format!("git{}", std::env::consts::EXE_SUFFIX))
+                        .canonicalize()
+                        .ok()
+                })
+                .find(|exe| exe.is_file() && !exe.starts_with(project))
+                .and_then(|exe| {
+                    LinkedOptions::inspect(&exe, project, &data, create.as_deref()).ok()
+                });
+            if create.is_some() && options.is_none() {
+                return Err(Error::Rejected("worktree unavailable"));
+            }
+            let mut result = serde_json::to_value(options.unwrap_or_default())?;
+            let service = host.service.lock().map_err(|_| Error::Invalid)?;
+            service.match_options(&input)?;
+            result["projectId"] = json!(input.project_id);
+            result["revision"] = json!(input.expected_revision);
+            result["router"] = serde_json::to_value(service.router_view())?;
+            result["runtimes"] = json!([
+                {"id":"planning","label":"Local planning","available":true,"status":"local"},
+                service.runtime(Provider::Codex,"Codex"),service.runtime(Provider::Claude,"Claude")
+            ]);
+            Ok(result)
+        })
+        .await,
+    )
+}

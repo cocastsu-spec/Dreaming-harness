@@ -1,0 +1,189 @@
+use super::*;
+use std::{fs, path::Path, process::Command};
+
+const OPTIONS: &str = "/api/v1/profile-options";
+const CREATE: &str = "/api/v1/worktrees";
+const ID: &str = "cfa431ce-8356-444e-86d3-294c677691bb";
+
+fn git(path: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(path)
+        .args([
+            "-c",
+            "user.name=Local test",
+            "-c",
+            "user.email=owner@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    String::from_utf8(output.stdout).unwrap()
+}
+fn seed(project: &Path) {
+    git(project, &["init", "-b", "main"]);
+    fs::write(project.join("file.txt"), "original").unwrap();
+    git(project, &["add", "file.txt"]);
+    git(project, &["commit", "-m", "fixture"]);
+}
+
+#[tokio::test]
+async fn options_create_requires_paired_exact_project_and_revision() {
+    let (d, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let w = request(&app, WS, None, &cookie, HOST, "").await.2;
+    let q = json!({"projectId":w["projectId"],"expectedRevision":0});
+    let mut c = q.clone();
+    c["requestId"] = json!(ID);
+    let post = |path, body| request(&app, path, Some(body), &cookie, HOST, ORIGIN);
+    let choices = post(OPTIONS, q.clone()).await;
+    assert_eq!(choices.0, 200);
+    assert_eq!(choices.2["canCreateWorktree"], false);
+    assert_eq!(choices.2["router"]["status"], "unconfigured");
+    assert_eq!(choices.2["runtimes"][0]["available"], true);
+    assert_eq!(choices.2["runtimes"][1]["id"], "codex");
+    assert_eq!(choices.2["runtimes"][2]["id"], "claude");
+    assert_eq!(choices.2["runtimes"][1]["available"], false);
+    assert_eq!(post(CREATE, c.clone()).await.0, 422);
+    let repo = d.path().join("project");
+    seed(&repo);
+    assert_eq!(
+        request(&app, OPTIONS, Some(q.clone()), "", HOST, ORIGIN)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        request(&app, CREATE, Some(c.clone()), "", HOST, ORIGIN)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        request(&app, CREATE, Some(c.clone()), &cookie, HOST, "")
+            .await
+            .0,
+        403
+    );
+    for (key, value, status) in [
+        ("projectId", json!("wrong-project"), 409),
+        ("expectedRevision", json!(1), 409),
+        ("path", json!("../other"), 422),
+        ("requestId", json!("../other"), 422),
+        ("branch", json!("main"), 422),
+    ] {
+        let mut forged = c.clone();
+        forged[key] = value;
+        assert_eq!(post(CREATE, forged).await.0, status, "{key}");
+    }
+    assert_eq!(post(OPTIONS, c.clone()).await.0, 422);
+    assert_eq!(post(OPTIONS, q.clone()).await.2["worktrees"], json!([]));
+    git(&repo, &["config", "filter.local.clean", "cat"]);
+    assert_eq!(post(OPTIONS, q.clone()).await.2["canCreateWorktree"], false);
+    assert_eq!(post(CREATE, c).await.0, 422);
+    assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
+}
+
+#[tokio::test]
+async fn options_creates_one_real_checkout_at_head_without_changing_the_original_or_database() {
+    let (d, app, token) = fixture();
+    let repo = d.path().join("project");
+    seed(&repo);
+    fs::write(repo.join("file.txt"), "dirty").unwrap();
+    let cookie = pair(&app, &token).await;
+    let w = request(&app, WS, None, &cookie, HOST, "").await.2;
+    let q = json!({"projectId":w["projectId"],"expectedRevision":0});
+    let mut c = q.clone();
+    c["requestId"] = json!(ID);
+    let options = request(&app, OPTIONS, Some(q.clone()), &cookie, HOST, ORIGIN).await;
+    assert_eq!(options.2["canCreateWorktree"], true);
+    let created = request(&app, CREATE, Some(c.clone()), &cookie, HOST, ORIGIN).await;
+    assert_eq!(created.0, 200);
+    let list = &created.2["worktrees"];
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(created.2["createdWorktree"], list[0]["id"]);
+    assert!(list[0]["id"].as_str().unwrap().starts_with("wt-"));
+    assert!(list[0]["label"]
+        .as_str()
+        .unwrap()
+        .starts_with("dreaming/profile-"));
+    assert!(!created.2.to_string().contains(d.path().to_str().unwrap()));
+    let repeat = request(&app, CREATE, Some(c.clone()), &cookie, HOST, ORIGIN).await;
+    assert_eq!(repeat.2, created.2);
+    assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 2);
+    assert_eq!(git(&repo, &["branch", "--show-current"]).trim(), "main");
+    assert_eq!(fs::read_to_string(repo.join("file.txt")).unwrap(), "dirty");
+    let tree = fs::read_dir(d.path())
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("dreaming-"))
+        .unwrap()
+        .path();
+    assert_eq!(
+        git(&repo, &["rev-parse", "HEAD"]),
+        git(&tree, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        fs::read_to_string(tree.join("file.txt")).unwrap(),
+        "original"
+    );
+    assert_eq!(request(&app, WS, None, &cookie, HOST, "").await.2, w);
+    drop(app);
+    let (service, token) = application(
+        Service::open(&d.path().join("data"), &repo).unwrap(),
+        d.path(),
+        39123,
+    )
+    .unwrap();
+    let cookie = pair(&service, &token).await;
+    assert_eq!(
+        request(&service, OPTIONS, Some(q), &cookie, HOST, ORIGIN)
+            .await
+            .2["worktrees"],
+        *list
+    );
+    assert_eq!(
+        request(&service, CREATE, Some(c), &cookie, HOST, ORIGIN)
+            .await
+            .2,
+        created.2
+    );
+}
+
+#[tokio::test]
+async fn options_never_overwrites_a_collision_or_initializes_the_wrong_project() {
+    let (d, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let w = request(&app, WS, None, &cookie, HOST, "").await.2;
+    let project = d.path().join("project");
+    seed(&project);
+    let id =
+        dreaming_slp::sha256(format!("{}\0{ID}", w["projectPath"].as_str().unwrap()).as_bytes());
+    let target = d.path().join(format!("dreaming-{}", &id[7..31]));
+    fs::create_dir(&target).unwrap();
+    let file = target.join("unrelated.txt");
+    fs::write(&file, "untouched").unwrap();
+    let req = json!({"projectId":w["projectId"],"expectedRevision":0,"requestId":ID});
+    assert_eq!(
+        request(&app, CREATE, Some(req), &cookie, HOST, ORIGIN)
+            .await
+            .0,
+        422
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), "untouched");
+    assert_eq!(git(&project, &["worktree", "list"]).lines().count(), 1);
+    assert_eq!(git(&project, &["branch", "--list"]).lines().count(), 1);
+    // Offer an existing externally-created checkout by label and opaque ID.
+    let extra = d.path().join("other");
+    git(
+        &project,
+        &["worktree", "add", "-b", "existing", extra.to_str().unwrap()],
+    );
+    let q = json!({"projectId":w["projectId"],"expectedRevision":0});
+    let options = request(&app, OPTIONS, Some(q.clone()), &cookie, HOST, ORIGIN).await;
+    assert_eq!(options.2["worktrees"][0]["label"], "existing");
+    assert!(!options.2.to_string().contains(extra.to_str().unwrap()));
+    git(&project, &["worktree", "lock", extra.to_str().unwrap()]);
+    let options = request(&app, OPTIONS, Some(q), &cookie, HOST, ORIGIN).await;
+    assert_eq!(options.2["worktrees"], json!([]));
+}

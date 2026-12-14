@@ -1,8 +1,10 @@
-//! Read-only, bounded Git observations on trusted host-owned checkouts.
-//! Not a checkout mutator, process sandbox, OS isolation claim or lock on a live ref.
+//! Bounded Git operations on trusted host-owned checkouts.
+//! Observations never mutate. Only the explicit linked checkout action writes.
 //! Hold the host's exclusive repository lease throughout capture + admission.
 mod custody;
+mod linked;
 pub use custody::{Custody, CustodyError, Registration};
+pub use linked::{LinkedCheckout, LinkedOptions};
 
 use crate::{hex, sha256, text, Artifact};
 use serde::Serialize;
@@ -85,6 +87,9 @@ struct Git<'a> {
 }
 impl Git<'_> {
     fn read(&self, args: &[&str], limit: usize) -> Result<Vec<u8>> {
+        self.run(args, limit)
+    }
+    fn run(&self, args: &[&str], limit: usize) -> Result<Vec<u8>> {
         let now = Instant::now();
         if now >= self.deadline {
             return Err(ReadError::Limit);
