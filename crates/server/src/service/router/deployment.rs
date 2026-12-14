@@ -171,10 +171,20 @@ impl Service {
             CodexRoute {
                 base_url: format!("{}/v1", deployment.secret.origin),
                 bearer: deployment.secret.token.clone(),
-                home: self.data.join("cockpit-codex").join(instance),
+                // The wire digest includes a colon, which is reserved on Windows.
+                home: self
+                    .data
+                    .join("cockpit-codex")
+                    .join(pin_directory(instance).ok_or(Error::Conflict)?),
             },
         ))
     }
+}
+
+fn pin_directory(instance: &str) -> Option<&str> {
+    instance
+        .strip_prefix("sha256:")
+        .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 pub(crate) fn routes() -> Router<Host> {
