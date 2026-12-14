@@ -7,6 +7,15 @@ With Microsoft Edge WebView2 Runtime installed, extract the **entire** trusted b
 - Close the app and reopen it. The last successfully opened project and its saved missions return. **Project → Local workspace** returns to the first workspace. If a project is missing, restore its folder and select **Try again** or select another folder. If another copy holds the data, close it first.
 - Local planning is not model execution. Browser pairing, remote access and provider authorization are separate. No public URL is created.
 
+## Direct coding without a Mission
+
+1. Configure a trusted, signed-in native Codex CLI outside the project, using the [supported policy](../crates/providers/README.md). Set `DREAMING_CODEX_BIN` to its absolute executable path before launching Dreaming. A configured executable is not proof of an authenticated model.
+2. Open a trusted project with **Ctrl+O**, then choose **Project → Allow project edits…**. Confirm the exact folder in the native dialog. The built-in private workspace cannot receive this grant. No browser or web request can enable it.
+3. Start a direct Codex conversation with workspace edits selected. You can use a saved workspace Engineer profile instead of separate model/effort overrides. Required skills must be present and match the pinned digest. Start a new chat to change modes or profiles.
+4. Review output and file changes before committing. To revoke access, finish or interrupt active turns, then choose **Project → Disable project edits**. Switching projects or reopening the service also clears edit access. Reconfirm before continuing a saved editing chat.
+
+The grant permits editing, creating and deleting project files and running local commands under the provider's workspace sandbox. It **does not isolate reads to the project**: files accessible to your account may be read and their contents may be sent to the provider. Use a dedicated, trusted workspace. Command network access and requests for higher sandbox privileges are denied. No write grant is supplied to browser preview, Claude, Cockpit, Supervisor or peer exchanges through this flow.
+
 ## Build from source
 
 Use Windows with [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) including MSVC C++ Build Tools, a Windows SDK, WebView2 and Rust stable MSVC. In a fresh, trusted checkout follow the first [Windows build block](../README.md#windows) to generate the UI assets. Do not start the separate browser server. Then run from the repository root:

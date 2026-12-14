@@ -6,7 +6,8 @@ use axum::{
     body::{to_bytes, Body},
     http::{Request, Response as Reply},
 };
-use tokio::sync::{RwLock, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::{watch, RwLock, RwLockWriteGuard};
 use tower::ServiceExt;
 
 pub const ORIGIN: &str = "https://dreaming.localhost";
@@ -16,6 +17,9 @@ const MARKER: &str = "x-dreaming-view";
 
 pub struct Embedded {
     app: Router,
+    chat: native::Chat,
+    project: Arc<same_file::Handle>,
+    observing: AtomicBool,
     grant: Arc<Mutex<Pairing>>,
     rotation: RwLock<()>,
 }
@@ -74,24 +78,58 @@ fn permits(label: &str, req: &Request<Vec<u8>>) -> bool {
                     | "/api/v1/profile-detail"
                     | "/api/v1/profile-options"
                     | "/api/v1/worktrees"
+                    | "/api/v1/chat/send"
+                    | "/api/v1/chat/interrupt"
+                    | "/api/v1/chat/approval"
             ) && unique(h, header::CONTENT_TYPE) == Some("application/json")
                 && unique(h, header::ORIGIN) == Some(ORIGIN)
         } else {
-            uri.path() == "/api/v1/workspace"
+            matches!(uri.path(), "/api/v1/workspace" | "/api/v1/chat")
         }
 }
 
 impl Embedded {
     /// UI bytes must be trusted build-time assets: index, boot, CSS, JS, WASM.
     pub fn new(service: Service, assets: [&'static [u8]; 5]) -> Result<Self, Error> {
+        let project = Arc::new(same_file::Handle::from_path(&service.path)?);
         let host = host(service, HOST.into(), ORIGIN.into(), None, |i, _| {
             Ok(Bytes::from_static(assets[i]))
         })?;
         Ok(Self {
             grant: host.pairing.clone(),
+            chat: host.native.clone(),
+            project,
+            observing: AtomicBool::new(false),
             rotation: RwLock::new(()),
             app: router(host, false),
         })
+    }
+
+    /// Host-only capability. Never register this as a web or IPC command.
+    /// Require the original directory object to still occupy the chosen path.
+    pub fn set_project_edits(&self, enabled: bool) -> bool {
+        self.chat.set_edits(enabled.then(|| self.project.clone()))
+    }
+
+    /// A project switch must not strand a live turn in the old host.
+    pub fn chat_idle(&self) -> bool {
+        self.chat.idle()
+    }
+
+    /// Install one payload-free hint stream per service, before the first
+    /// authorized chat read. No renderer command, URL or session is exported.
+    pub fn take_chat_hints(
+        &self,
+        label: &str,
+        request: &Request<Vec<u8>>,
+    ) -> Option<watch::Receiver<()>> {
+        if request.uri().path() != "/api/v1/chat"
+            || !permits(label, request)
+            || self.observing.swap(true, Ordering::Relaxed)
+        {
+            return None;
+        }
+        Some(self.chat.changes())
     }
 
     /// Only a valid native navigation can start or retry a private workspace.
@@ -286,5 +324,104 @@ mod tests {
             format!("dreaming_session={previous}").parse().unwrap(),
         );
         assert!(!grant.authorized(&headers));
+    }
+    fn chat() -> Request<Vec<u8>> {
+        Request::get("dreaming://localhost/api/v1/chat")
+            .header(MARKER, "workspace")
+            .body(vec![])
+            .unwrap()
+    }
+    fn post_json(path: &str, body: serde_json::Value) -> Request<Vec<u8>> {
+        Request::post(format!("dreaming://localhost/api/v1/chat/{path}"))
+            .header(MARKER, "workspace")
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&body).unwrap())
+            .unwrap()
+    }
+
+    async fn state(app: &Embedded) -> serde_json::Value {
+        let res = app.handle(WINDOW, chat()).await;
+        assert_eq!(res.status(), 200);
+        assert!(!res.headers().contains_key(header::SET_COOKIE));
+        serde_json::from_slice(res.body()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn private_chat_honors_the_same_view_origin_and_authority_checks() {
+        let (_dir, app) = fixture();
+        let mut req = chat();
+        req.headers_mut().remove(MARKER);
+        assert_eq!(app.handle(WINDOW, req).await.status(), 403);
+        assert_eq!(app.handle("other", chat()).await.status(), 403);
+        for action in ["send", "approval", "interrupt"] {
+            let mut req = post_json(action, json!({}));
+            req.headers_mut().remove(header::ORIGIN);
+            assert_eq!(app.handle(WINDOW, req).await.status(), 403);
+            let mut req = post_json(action, json!({}));
+            req.headers_mut()
+                .append(MARKER, HeaderValue::from_static("workspace"));
+            assert_eq!(app.handle(WINDOW, req).await.status(), 403);
+            // These valid routes reach the inner JSON extractor; none can
+            // manufacture a turn, project, or approval from an empty object.
+            assert_eq!(
+                app.handle(WINDOW, post_json(action, json!({})))
+                    .await
+                    .status(),
+                422
+            );
+        }
+        for action in [
+            "allow",
+            "grant",
+            "session",
+            "peer",
+            "supervisor",
+            "send?extra",
+        ] {
+            assert_eq!(
+                app.handle(WINDOW, post_json(action, json!({})))
+                    .await
+                    .status(),
+                403
+            );
+        }
+        let snapshot = state(&app).await;
+        assert_eq!(snapshot["workspaceWriteAvailable"], false);
+        assert_eq!(snapshot["threads"], json!([]));
+        let send = json!({"requestId":"t1","projectId":snapshot["projectId"],"provider":"codex","prompt":"Edit file","mode":"workspace-write"});
+        let res = app.handle(WINDOW, post_json("send", send.clone())).await;
+        assert_eq!(res.status(), 422);
+        assert!(String::from_utf8_lossy(res.body()).contains("desktop workspace authorization"));
+        let mut denied = send.clone();
+        denied["workspaceWriteAvailable"] = json!(true);
+        assert_eq!(
+            app.handle(WINDOW, post_json("send", denied)).await.status(),
+            422
+        );
+        assert!(app.set_project_edits(true));
+        assert_eq!(state(&app).await["workspaceWriteAvailable"], true);
+        for (key, value) in [("provider", "claude"), ("routerInstanceId", "cockpit")] {
+            let mut req = send.clone();
+            req[key] = json!(value);
+            let res = app.handle(WINDOW, post_json("send", req)).await;
+            assert_eq!(res.status(), 422);
+            assert!(String::from_utf8_lossy(res.body()).contains("desktop workspace authorization"));
+        }
+        assert!(app.set_project_edits(false));
+        assert_eq!(state(&app).await, snapshot);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replacing_a_granted_directory_invalidates_its_identity_even_if_path_is_unchanged() {
+        let (dir, app) = fixture();
+        assert!(app.set_project_edits(true));
+        assert_eq!(state(&app).await["workspaceWriteAvailable"], true);
+        let path = dir.path().join("project");
+        fs::rename(&path, dir.path().join("old")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(state(&app).await["workspaceWriteAvailable"], false);
+        assert!(!app.set_project_edits(true));
     }
 }

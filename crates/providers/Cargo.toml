@@ -24,3 +24,7 @@ harness = false
 [[test]]
 name = "peer_loopback"
 harness = false
+
+[[test]]
+name = "workspace_loopback"
+harness = false

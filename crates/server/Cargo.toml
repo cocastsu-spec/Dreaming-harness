@@ -8,6 +8,7 @@ publish = false
 desktop = ["dep:tower"]
 
 [dependencies]
+same-file = "1.0.6"
 tower = { version = "0.5", features = ["util"], optional = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 futures-util = { version = "0.3", default-features = false }
@@ -33,4 +34,9 @@ harness = false
 
 [[test]]
 name = "cockpit_loopback"
+harness = false
+
+[[test]]
+name = "embedded_chat"
+required-features = ["desktop"]
 harness = false

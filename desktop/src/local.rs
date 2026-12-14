@@ -193,6 +193,13 @@ impl Desktop {
         {
             return Ok(());
         }
+        if active
+            .as_ref()
+            .and_then(|p| p.host.as_ref())
+            .is_some_and(|h| !h.chat_idle())
+        {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
         let stores = self.root.join("Stores");
         directory(&stores)?;
         let name = path.to_str().ok_or_else(invalid)?;
@@ -230,7 +237,34 @@ impl Desktop {
         Ok(())
     }
 
+    pub fn edit_target(&self) -> Option<PathBuf> {
+        let state = self.active.try_read().ok()?;
+        let selected = state.as_ref()?;
+        if selected.path.starts_with(&self.root) || selected.host.is_none() {
+            return None;
+        }
+        Some(selected.path.clone())
+    }
+
+    pub fn allow_edits(&self, target: &Path, enabled: bool) -> bool {
+        let Ok(state) = self.active.try_read() else {
+            return false;
+        };
+        let Some(selected) = state.as_ref() else {
+            return false;
+        };
+        !target.starts_with(&self.root)
+            && target == selected.path
+            && selected
+                .host
+                .as_ref()
+                .is_some_and(|host| host.set_project_edits(enabled))
+    }
+
     fn retire(&self, failed: &Arc<Embedded>) {
+        if !failed.chat_idle() {
+            return;
+        }
         if let Ok(mut state) = self.active.write() {
             if let Some(project) = state.as_mut() {
                 if project
@@ -244,7 +278,7 @@ impl Desktop {
         }
     }
 
-    fn current(&self) -> Option<Arc<Embedded>> {
+    pub(crate) fn current(&self) -> Option<Arc<Embedded>> {
         self.active.read().ok()?.as_ref()?.host.clone()
     }
 

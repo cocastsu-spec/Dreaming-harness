@@ -253,6 +253,37 @@ impl ProfileService {
 }
 
 impl ProfileService {
+    /// Resume only an existing, host-stored direct project pin. Edits create a
+    /// new revision for future conversations; archiving revokes all sends.
+    pub fn pinned_project(&self, pin: &ManifestPin) -> Result<&Profile, Error> {
+        self.profiles
+            .current(&pin.profile_id)
+            .ok_or(Error::Denied)?;
+        let p = self
+            .profiles
+            .revision(&pin.profile_id, pin.profile_version)
+            .ok_or(Error::Unavailable)?;
+        require(
+            p.worktree == "project" && p.environment == "project",
+            Error::Denied,
+        )?;
+        p.native_selector()?;
+        Ok(p)
+    }
+
+    pub fn rebind_project(
+        &self,
+        pin: &ManifestPin,
+        host: &LaunchContext,
+    ) -> Result<Manifest, Error> {
+        self.pinned_project(pin)?;
+        let manifest = self
+            .profiles
+            .resolve_version(&pin.profile_id, pin.profile_version, host)?;
+        require(manifest.pin() == pin, Error::Stale)?;
+        Ok(manifest)
+    }
+
     /// Mission snapshots survive ordinary edits. Archiving revokes future sends.
     pub fn mission_profile(&self, pin: &ManifestPin) -> Result<&Profile, Error> {
         let id = &pin.profile_id;

@@ -783,6 +783,7 @@ dependencies = [
  "dreaming-ui-contract",
  "futures-util",
  "getrandom 0.4.4",
+ "same-file",
  "serde",
  "serde_json",
  "subtle",

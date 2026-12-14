@@ -1,6 +1,8 @@
 //! Owner-only projections. A chat can resume only its own completed provider session.
+mod access;
 use super::*;
 use crate::view::icon;
+pub(crate) use access::Choice;
 use maud::{html, Html};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -8,6 +10,12 @@ use std::collections::BTreeMap;
 #[derive(Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
+    // Set only from the renderer origin after an authenticated readback.
+    // A JSON field cannot turn an ordinary browser into a local WebView.
+    #[serde(skip)]
+    pub(crate) local: bool,
+    #[serde(default)]
+    pub workspace_write_available: bool,
     pub project_id: String,
     pub selected_thread_id: Option<String>,
     pub providers: Vec<Provider>,
@@ -30,6 +38,9 @@ pub struct Provider {
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Thread {
+    #[serde(default = "read_only")]
+    pub mode: String,
+    pub profile: Option<Value>,
     pub id: String,
     pub provider: String,
     pub title: String,
@@ -56,6 +67,9 @@ pub struct Approval {
     description: String,
 }
 
+fn read_only() -> String {
+    "read-only".into()
+}
 impl Thread {
     pub fn active(&self) -> bool {
         matches!(self.status.as_str(), "running" | "approval")
@@ -64,6 +78,8 @@ impl Thread {
 
 #[derive(Default)]
 pub struct Chat {
+    pub(crate) choice: Choice,
+    pub(crate) profile: Option<(String, u64)>,
     pub open: bool,
     pub selected: Option<String>,
     pub snapshot: Option<Snapshot>,
@@ -72,6 +88,8 @@ pub struct Chat {
     pub effort: String,
     pub route: Option<String>,
     pub drafts: BTreeMap<Option<String>, String>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) draft_positions: BTreeMap<Option<String>, (u32, u32, String)>,
     pub pending: bool,
     pub error: Option<String>,
     pub retry: Option<Value>,
@@ -99,18 +117,86 @@ impl Chat {
             providers.iter().find(|p| &p.provider == key)
         }
     }
+    /// No provider action, cross-thread overwrite or implicit retry. Terminal
+    /// turns keep the original editable draft available until access ends.
+    fn can_recover(&self) -> bool {
+        self.open
+            && !self.pending
+            && self
+                .thread()
+                .is_some_and(|t| !t.active() && t.status != "completed")
+            && self
+                .drafts
+                .get(&self.selected)
+                .is_some_and(|v| !v.is_empty())
+            && self.drafts.get(&None).is_none_or(String::is_empty)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn copy_to_new(&mut self) -> bool {
+        if !self.can_recover() {
+            return false;
+        }
+        self.drafts
+            .insert(None, self.drafts[&self.selected].clone());
+        self.draft_positions.remove(&None);
+        if let Some(position) = self.draft_positions.get(&self.selected).cloned() {
+            self.draft_positions.insert(None, position);
+        }
+        true
+    }
+
     pub fn title(&self) -> &str {
         self.thread().map_or("New chat", |t| &t.title)
     }
-    pub fn can_send(&self) -> bool {
-        !self.pending
+    pub fn can_send(&self, w: &Workspace) -> bool {
+        self.access_valid(w)
+            && !self.pending
             && self.provider().is_some_and(|p| p.available)
             && (self.selected.is_none() || self.thread().is_some_and(|t| t.status == "completed"))
     }
+    /// Do not bind a send to whichever thread happened to finish first.
+    /// A new draft typed in flight stays with the composer the user chose.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn accept_send(
+        &mut self,
+        snapshot: &Snapshot,
+        selection: &Option<String>,
+        prompt: &str,
+    ) -> bool {
+        let Some(target) = snapshot.selected_thread_id.as_ref().filter(|id| {
+            selection.as_ref().is_none_or(|old| old == *id)
+                && snapshot
+                    .threads
+                    .iter()
+                    .any(|t| &t.id == *id && t.supervisor_for.is_none())
+        }) else {
+            self.error = Some(
+                "No matching conversation was confirmed. Refresh chats before resending.".into(),
+            );
+            return false;
+        };
+        self.retry = None;
+        if self
+            .drafts
+            .get(selection)
+            .is_some_and(|draft| draft != prompt)
+        {
+            return false;
+        }
+        self.drafts.remove(selection);
+        self.draft_positions.remove(selection);
+        if self.open && self.selected == *selection && self.selected.as_ref() != Some(target) {
+            self.selected = Some(target.clone());
+            return true;
+        }
+        false
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     pub fn command(
         &mut self,
-        project: &str,
+        w: &Workspace,
         action: &str,
         prompt: &str,
         request_id: &str,
@@ -118,16 +204,18 @@ impl Chat {
         if !self.open || self.pending {
             return None;
         }
+        let project = &w.project_id;
         let t = self.thread();
         if action == "chat.send" {
-            if !self.can_send() || prompt.trim().is_empty() {
+            if !self.can_send(w) || !route_valid(self, w) || prompt.trim().is_empty() {
                 return None;
             }
             let mut body =
                 json!({"projectId":project,"provider":self.provider()?.provider,"prompt":prompt});
+            self.set_access(w, &mut body)?;
             if let Some(t) = t {
                 body["threadId"] = json!(t.id);
-            } else {
+            } else if self.profile.is_none() {
                 if let Some(route) = &self.route {
                     if self.model.is_empty() || self.provider()?.provider != "codex" {
                         return None;
@@ -189,15 +277,60 @@ pub fn rail(chat: &Chat) -> Html {
     }
 }
 
+/// Render escaped observations, not inferred outcomes. A provider-reported
+/// diff is neither a filesystem check nor a promise that a patch applied.
+fn activity(raw: &str) -> Html {
+    let (kind, label, body) = match raw.split_once('\n') {
+        Some(("Command", body)) => ("command", "Command", body),
+        Some(("Result", body)) => ("result", "Result", body),
+        Some(("Files", body)) => ("files", "File activity", body),
+        Some(("Output", body)) => ("output", "Output", body),
+        Some(("Diff", body)) => ("diff", "Reported diff", body),
+        Some(("Policy", body)) => ("policy", "Policy", body),
+        _ => ("tool", "Tool activity", raw),
+    };
+    let excerpt = body
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(96)
+        .collect::<String>();
+    html! {
+        details.tool data-kind=(kind) {
+            summary { strong { (label) } " " bdi { (excerpt) } }
+            code dir="ltr" tabindex="0" aria-label=(label) {
+                @if kind=="diff" {
+                    @for line in body.split_inclusive('\n') {
+                        @let shade = match line.as_bytes().first() {
+                            Some(b'+') if !line.starts_with("+++ ") => "add",
+                            Some(b'-') if !line.starts_with("--- ") => "remove",
+                            Some(b'@') if line.starts_with("@@") => "hunk",
+                            _ => "",
+                        };
+                        @if shade.is_empty() { (line) } @else { span class=(shade) { (line) } }
+                    }
+                } @else { (body) }
+            }
+        }
+    }
+}
+
 pub fn history(chat: &Chat) -> Html {
+    history_from(chat, 0)
+}
+
+/// Every message is exactly one root element so a stream can replace only
+/// its changed suffix, retaining focus, open disclosures and code scroll.
+pub(crate) fn history_from(chat: &Chat, skip: usize) -> Html {
     html! {
         @if let Some(t)=chat.thread() {
-            @for m in &t.messages {
+            @for m in t.messages.iter().skip(skip) {
                 @match m.role.as_str() {
                     "user" => { p.objective dir="auto" { (m.text) } }
                     "assistant" => { div.answer { strong { (name(&t.provider)) } p dir="auto" { (m.text) } } }
                     "peer" => { (relay::peer_message(chat,&m.text)) }
-                    "tool" => { details.tool { summary { "Tool activity" } code { (m.text) } } }
+                    "tool" => { (activity(&m.text)) }
                     _ => { p.warning dir="auto" { (m.text) } }
                 }
             }
@@ -261,6 +394,8 @@ pub fn route_valid(chat: &Chat, w: &Workspace) -> bool {
         && route_models(w)
             .any(|m| m["id"] == model && (effort.is_empty() || efforts(m).any(|e| e == effort)))
 }
+/// HTML consumes one leading LF immediately after a textarea start tag.
+/// Both live and unsent composers supply it so pasted code remains exact.
 pub fn controls(chat: &Chat, w: &Workspace) -> Html {
     let thread = chat.thread();
     let provider = chat.provider();
@@ -268,6 +403,11 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
         @if let Some(t)=thread {
             div.chat-state {
                 strong { (name(&t.provider)) }
+                @if t.provider=="codex" { span.access-label { @match t.mode.as_str() {
+                    "workspace-write"=>{ "Project edits" }
+                    "read-only"=>{ "Read only" }
+                    _=>{ "Unknown access" }
+                } } }
                 @if let Some(model)=&t.model { span { (model) } }
                 @if let Some(effort)=&t.effort { span { (effort) } }
                 span.status data-state=(t.status) role="status" { @if t.stopping {"Stopping…"} @else { (t.status) } }
@@ -275,6 +415,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                     button.stop data-action="chat.interrupt" disabled[t.stopping || chat.pending] { (icon("M6 6h12v12H6z")) "Stop turn" }
                 }
             }
+            (access::receipt(t))
             @if let Some(pin)=&t.cockpit_pin {
                 details.identities {
                     summary { "Cockpit · Native Codex" }
@@ -295,10 +436,11 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
         @if chat.selected.is_none() || thread.is_some_and(|t|t.status=="completed") {
             form.composer.chat-composer data-action="chat.send" {
                 textarea #message rows="3" required maxlength="65536" aria-label="Chat message"
-                    placeholder="Ask a question or describe a change…" { (chat.drafts.get(&chat.selected).map_or("",String::as_str)) }
+                    placeholder="Ask a question or describe a change…" { "\n" (chat.drafts.get(&chat.selected).map_or("",String::as_str)) }
+                (access::access(chat,w))
                 div.chat-options {
                     @if thread.is_none() {
-                        select #chat-provider aria-label="Provider" {
+                        select #chat-provider aria-label="Provider" disabled[chat.pending] {
                             @for p in chat.snapshot.iter().flat_map(|d| &d.providers) {
                                 option value=(p.provider) selected[chat.route.is_none() && provider==Some(p)] {
                                     (name(&p.provider)) @if !p.available { " · Unavailable" }
@@ -328,7 +470,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                                     option value=(level) selected[level==chat.effort] { (level) }
                                 }
                             }
-                        } @else {
+                        } @else if chat.profile.is_none() {
                         input #chat-model list="chat-models" maxlength="256" aria-label="Model ID" title="Specify a native model ID or leave blank to use the CLI default" value=(chat.model) placeholder="CLI default" autocomplete="off" spellcheck="false";
                         datalist #chat-models {
                             @for (id, label) in crate::choices::catalog(w.router.as_ref()) {
@@ -342,7 +484,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                         }
                     }
                     kbd aria-hidden="true" { "Ctrl + Enter" }
-                    button.primary aria-label="Send message" title="Send message (Ctrl or ⌘ + Enter)" disabled[!chat.can_send() || !route_valid(chat,w)] {
+                    button.primary aria-label="Send message" title="Send message (Ctrl or ⌘ + Enter)" disabled[!chat.can_send(w) || !route_valid(chat,w)] {
                         (icon("M12 20V4 M5 11l7-7 7 7"))
                     }
                 }
@@ -351,9 +493,27 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 small.warning { "Choose a current Cockpit model and supported effort. Existing sessions keep their pinned route." }
                 button data-action="router" { "Check Cockpit" }
             } @else if let Some(p)=provider {
-                small #provider-note { (p.detail) }
+                @if !thread.map_or(chat.choice!=Choice::Read, |t| t.mode=="workspace-write") {
+                    small #provider-note { (p.detail) }
+                }
             } @else if chat.error.is_none() {
                 small role="status" { "Checking providers…" }
+            }
+        } @else if let Some(draft)=chat.drafts.get(&chat.selected).filter(|v| thread.is_some() && !v.is_empty()) {
+            section.composer.chat-composer aria-label="Unsent draft" {
+                small #chat-draft-note {
+                    @if thread.is_some_and(Thread::active) { "Unsent draft · Not queued" }
+                    @else { "Unsent draft · This session cannot continue" }
+                }
+                textarea #message rows="3" maxlength="65536" aria-label="Unsent message" aria-describedby="chat-draft-note" { "\n" (draft) }
+                @if !thread.is_some_and(Thread::active) {
+                    div.title.run-controls {
+                        @if chat.drafts.get(&None).is_some_and(|v| !v.is_empty()) {
+                            small { "New chat already has a draft. Copy this text manually or clear the other draft first." }
+                        }
+                        button type="button" data-action="chat.recover" disabled[!chat.can_recover()] { "Copy to new chat" }
+                    }
+                }
             }
         } @else if !thread.is_some_and(Thread::active) {
             div.title.run-controls { small { "This session cannot continue." } button data-action="chat.new" { "New chat" } }
@@ -379,6 +539,9 @@ pub fn conversation(s: &Session, w: &Workspace) -> Html {
         div.dock.chat-dock data-new=(new) {
             div #updates role="status" {}
             p #busy role="status" {}
+            p #chat-pending role="status" {
+                @if chat.pending { "Waiting for confirmation…" }
+            }
             div #chat-error role="alert" {
                 @if let Some(m)=&chat.error { (m) " " button data-action="chat.refresh" { "Refresh chats" } }
             }
@@ -397,6 +560,7 @@ mod tests {
         c.model = "model%3Aβ".into();
         c.effort = "high".into();
         let mut w = Workspace {
+            project_id: "p".into(),
             router: Some(
                 json!({"instanceId":"pool","execution":"native_codex","catalog":{"stale":false,"data":[
             {"id":"model%3Aβ","capabilities":["completion","tools"],"reasoningEfforts":["high"]}]},"quota":{"stale":false}}),
@@ -405,7 +569,7 @@ mod tests {
         };
         assert!(route_valid(&c, &w));
         assert_eq!(
-            c.command("p", "chat.send", "Hi", "1").unwrap()["routerInstanceId"],
+            c.command(&w, "chat.send", "Hi", "1").unwrap()["routerInstanceId"],
             "pool"
         );
         c.effort = "xhigh".into();
@@ -414,6 +578,12 @@ mod tests {
         w.router.as_mut().unwrap()["catalog"]["data"] = json!([]);
         assert!(!route_valid(&c, &w));
         assert!(controls(&c, &w).into_string().contains("Unavailable"));
+    }
+    fn workspace() -> Workspace {
+        Workspace {
+            project_id: "p".into(),
+            ..Default::default()
+        }
     }
     fn active() -> Chat {
         Chat {open:true, snapshot:Some(serde_json::from_value(json!({
@@ -426,13 +596,13 @@ mod tests {
     #[test]
     fn retries_keep_identity_and_only_completed_sessions_resume() {
         let mut c = active();
-        let send = |c: &mut Chat, id: &str| c.command("p", "chat.send", "Hi", id).unwrap();
+        let send = |c: &mut Chat, id: &str| c.command(&workspace(), "chat.send", "Hi", id).unwrap();
         assert_eq!(send(&mut c, "one"), send(&mut c, "two"));
         c.model = "other".into();
         assert_eq!(send(&mut c, "three")["requestId"], "three");
         c.selected = Some("t%3Aβ".into());
-        assert!(c.command("p", "chat.send", "Hi", "four").is_none());
-        let decision = c.command("p", "chat.decline", "", "").unwrap();
+        assert!(c.command(&workspace(), "chat.send", "Hi", "four").is_none());
+        let decision = c.command(&workspace(), "chat.decline", "", "").unwrap();
         assert_eq!(
             decision,
             json!({"projectId":"p","threadId":"t%3Aβ","turnId":"turn1","allow":false,"id":"exact"})
@@ -442,7 +612,7 @@ mod tests {
             .into_string()
             .contains("<img>"));
         c.snapshot.as_mut().unwrap().threads[0].stopping = true;
-        assert!(c.command("p", "chat.allow", "", "").is_none());
+        assert!(c.command(&workspace(), "chat.allow", "", "").is_none());
         let t = &mut c.snapshot.as_mut().unwrap().threads[0];
         t.stopping = false;
         t.status = "completed".into();
@@ -450,5 +620,216 @@ mod tests {
             send(&mut c, "four"),
             json!({"projectId":"p","threadId":"t%3Aβ","provider":"codex","prompt":"Hi","requestId":"four"})
         );
+    }
+
+    #[test]
+    fn signed_in_desktop_has_the_same_direct_entry_points_not_pairing_or_relay() {
+        let mut session = Session {
+            desktop: true,
+            ..Default::default()
+        };
+        assert!(!session.render().contains("chat.new"));
+        session.receive(Workspace {
+            project_id: "p".into(),
+            ..Default::default()
+        });
+        session.chat = active();
+        let page = session.render();
+        assert_eq!(page.matches("data-action=\"chat.new\"").count(), 2);
+        assert!(page.contains("id=\"chat-list\"") && page.contains("chat.open"));
+        assert!(!page.contains("id=\"token\"") && !page.contains("relay.configure"));
+        session.deny_access("chat.refresh", 403);
+        assert!(!session.render().contains("chat.new") && session.chat.snapshot.is_none());
+    }
+    #[test]
+    fn tool_transcript_is_inert_distinct_and_readable_without_native_success_claims() {
+        let mut c = active();
+        c.selected = Some("t%3Aβ".into());
+        let t = &mut c.snapshot.as_mut().unwrap().threads[0];
+        for text in [
+            "Command\ncargo test",
+            "Output\n<svg onload='bad'>",
+            "Result\nfailed · exit 1\nFAIL",
+            "Files\ninProgress\nsrc/lib.rs",
+            "Diff\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-bad\n+<img>",
+            "Policy\nBlocked",
+            "Diff: pretend\nx",
+        ] {
+            t.messages.push(Message {
+                role: "tool".into(),
+                text: text.into(),
+            });
+        }
+        let page = history(&c).into_string();
+        for kind in [
+            "command", "output", "result", "files", "diff", "policy", "tool",
+        ] {
+            assert!(page.contains(&format!("data-kind=\"{kind}\"")), "{kind}");
+        }
+        for text in [
+            "failed · exit 1",
+            "src/lib.rs",
+            "+&lt;img&gt;",
+            "-bad",
+            "Blocked",
+            "Diff: pretend",
+        ] {
+            assert!(page.contains(text));
+        }
+        for text in ["<img>", "<svg", "Tests passed", "Changes applied"] {
+            assert!(!page.contains(text));
+        }
+    }
+
+    #[test]
+    fn unconfirmed_or_delayed_sends_never_replace_new_drafts_or_bind_a_guessed_thread() {
+        let mut c = active();
+        let mut snapshot = active().snapshot.take().unwrap();
+        c.drafts.insert(None, "first".into());
+        let request = c.command(&workspace(), "chat.send", "first", "1").unwrap();
+        assert!(!c.accept_send(&snapshot, &None, "first"));
+        assert_eq!(c.retry.as_ref(), Some(&request));
+        assert_eq!(c.selected, None);
+        assert_eq!(c.drafts[&None], "first");
+        c.error = None;
+        snapshot.selected_thread_id = Some("t%3Aβ".into());
+        c.drafts.insert(None, "separate draft".into());
+        assert!(!c.accept_send(&snapshot, &None, "first"));
+        assert_eq!(c.drafts[&None], "separate draft");
+        assert!(c.retry.is_none() && c.selected.is_none());
+        assert!(c.accept_send(&snapshot, &None, "separate draft"));
+        assert_eq!(c.selected, snapshot.selected_thread_id);
+        assert!(c.drafts.is_empty());
+        snapshot.threads[0].supervisor_for = Some("private".into());
+        assert!(!c.accept_send(&snapshot, &None, "first"));
+        assert!(c.error.is_some());
+    }
+
+    #[test]
+    fn native_mode_needs_both_local_transport_and_current_grant() {
+        let mut c = active();
+        let w = workspace();
+        let forged: Snapshot = serde_json::from_value(json!({
+            "projectId":"p", "providers":[{"provider":"codex","available":true,"detail":"Configured"}],
+            "threads":[], "workspaceWriteAvailable":true, "local":true
+        })).unwrap();
+        c.snapshot = Some(forged);
+        assert!(!c.edits_available());
+        c.choose_mode("workspace-write");
+        let read = c.command(&w, "chat.send", "hi", "read").unwrap();
+        assert!(read.get("mode").is_none());
+        assert!(!controls(&c, &w).into_string().contains("Edit project"));
+        c.snapshot.as_mut().unwrap().local = true;
+        assert!(c.edits_available());
+        assert!(!controls(&c, &w)
+            .into_string()
+            .contains("without further prompts"));
+        c.choose_mode("workspace-write");
+        let send = c.command(&w, "chat.send", "hi", "edit").unwrap();
+        assert_eq!(send["mode"], "workspace-write");
+        assert_eq!(send["requestId"], "edit");
+        assert!(send.get("profile").is_none());
+        let pane = controls(&c, &w).into_string();
+        assert!(pane.contains("without further prompts") && pane.contains("read files accessible"));
+        c.snapshot.as_mut().unwrap().workspace_write_available = false;
+        assert!(c.command(&w, "chat.send", "hi", "edit2").is_none());
+        c.snapshot.as_mut().unwrap().workspace_write_available = true;
+        c.route = Some("pool".into());
+        assert!(!c.access_valid(&w));
+        c.route = None;
+        c.snapshot.as_mut().unwrap().providers[0].provider = "claude".into();
+        assert!(!c.access_valid(&w));
+    }
+    #[test]
+    fn desktop_profile_pin_has_no_overrides_or_client_receipt_and_never_falls_back() {
+        let mut c = active();
+        let mut w = workspace();
+        w.profiles.push(ProfileRow {
+            id: "engineer".into(),
+            version: 2,
+            name: "Test <engineer>".into(),
+            model: "fixture".into(),
+            chat_writable: true,
+            ..Default::default()
+        });
+        let snapshot = c.snapshot.as_mut().unwrap();
+        snapshot.local = true;
+        snapshot.workspace_write_available = true;
+        c.model = "loose".into();
+        c.effort = "low".into();
+        c.choose_mode("workspace-write");
+        c.choose_profile(&w, "engineer");
+        let pane = controls(&c, &w).into_string();
+        assert!(pane.contains("Test &lt;engineer&gt;") && !pane.contains("id=\"chat-model\""));
+        let send = c.command(&w, "chat.send", "hi", "edit").unwrap();
+        assert_eq!(
+            send,
+            json!({"projectId":"p","provider":"codex","prompt":"hi","requestId":"edit","mode":"workspace-write","profile":{"id":"engineer","version":2}})
+        );
+        w.profiles[0].version = 3;
+        assert!(c.command(&w, "chat.send", "hi", "stale").is_none());
+        assert!(controls(&c, &w).into_string().contains("Profile changed"));
+        let t = &mut c.snapshot.as_mut().unwrap().threads[0];
+        t.mode = "workspace-write".into();
+        t.status = "completed".into();
+        t.approval = None;
+        t.profile = Some(
+            json!({"id":"engineer","version":2,"name":"Engineer","manifestDigest":"saved","sent":false}),
+        );
+        c.selected = Some(t.id.clone());
+        c.reset_access();
+        assert!(c.command(&w, "chat.send", "next", "resume").is_none());
+        assert!(controls(&c, &w).into_string().contains("not confirmed"));
+        c.choose_mode("workspace-write");
+        let resume = c.command(&w, "chat.send", "next", "resume").unwrap();
+        assert_eq!(resume["profile"], json!({"id":"engineer","version":2}));
+        assert_eq!(resume["mode"], "workspace-write");
+        assert_eq!(resume["threadId"], "t%3Aβ");
+        assert!(!resume.to_string().contains("manifestDigest"));
+        c.snapshot.as_mut().unwrap().local = false;
+        assert!(c.command(&w, "chat.send", "next", "resume").is_none());
+        assert!(controls(&c, &w).into_string().contains("desktop app"));
+    }
+    #[test]
+    fn desktop_starts_in_direct_chat_without_stealing_a_mission_draft() {
+        let mut s = Session {
+            desktop: true,
+            ..Default::default()
+        };
+        assert!(s.receive(workspace()));
+        assert!(s.chat.open && s.render().contains("id=\"message\""));
+        s.chat.open = false;
+        s.drafting = true;
+        assert!(s.receive(workspace()));
+        assert!(!s.chat.open);
+        let mut browser = Session::default();
+        assert!(browser.receive(workspace()));
+        assert!(!browser.chat.open);
+    }
+
+    #[test]
+    fn a_terminal_turn_cannot_send_and_recovery_never_overwrites_another_draft() {
+        let mut c = active();
+        let w = workspace();
+        c.selected = Some("t%3Aβ".into());
+        c.drafts.insert(c.selected.clone(), "edited <draft>".into());
+        c.draft_positions
+            .insert(c.selected.clone(), (1, 5, "backward".into()));
+        assert!(!c.copy_to_new());
+        assert!(controls(&c, &w).into_string().contains("Not queued"));
+        for status in ["interrupted", "failed"] {
+            c.snapshot.as_mut().unwrap().threads[0].status = status.into();
+            assert!(c.command(&w, "chat.send", "edited", "no").is_none());
+            let pane = controls(&c, &w).into_string();
+            assert!(pane.contains("edited &lt;draft&gt;") && pane.contains("Copy to new chat"));
+            assert!(!pane.contains("data-action=\"chat.send\""));
+            c.drafts.insert(None, "separate draft".into());
+            assert!(!c.copy_to_new());
+            assert_eq!(c.drafts[&None], "separate draft");
+            c.drafts.remove(&None);
+            assert!(c.copy_to_new());
+            assert_eq!(c.drafts[&None], "edited <draft>");
+            assert_eq!(c.draft_positions[&None], (1, 5, "backward".into()));
+        }
     }
 }

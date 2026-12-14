@@ -82,7 +82,10 @@ pub(super) fn members<'a>(
     Ok(members)
 }
 
-pub(super) fn context(p: &Profile, tree: &str, data: &Path) -> Result<LaunchContext> {
+pub(crate) fn skill_bodies(
+    p: &Profile,
+    data: &Path,
+) -> Result<BTreeMap<(String, String), Vec<u8>>> {
     let mut skills = BTreeMap::new();
     for skill in &p.skills {
         let digest = skill
@@ -112,6 +115,10 @@ pub(super) fn context(p: &Profile, tree: &str, data: &Path) -> Result<LaunchCont
         }
         skills.insert((skill.id.clone(), skill.version.clone()), bytes);
     }
+    Ok(skills)
+}
+
+pub(super) fn context(p: &Profile, tree: &str, data: &Path) -> Result<LaunchContext> {
     // Only the exact broker operations admitted by members() reach this point.
     // The CLI has neither a project cwd nor native tool access.
     Ok(LaunchContext {
@@ -128,7 +135,7 @@ pub(super) fn context(p: &Profile, tree: &str, data: &Path) -> Result<LaunchCont
         supported: p.grants.clone(),
         enforced: p.grants.clone(),
         approvals_supported: true,
-        skill_bodies: skills,
+        skill_bodies: skill_bodies(p, data)?,
     })
 }
 

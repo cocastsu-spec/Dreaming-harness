@@ -19,11 +19,11 @@ pub(super) fn sync() {
     }
 }
 
-// The stream is an invalidation, not authority. Read only after the
-// subscription opens, then collapse hints arriving during a command or
-// snapshot into one trailing read. Never replay a command or clear its error.
+// Browser SSE and app-window signals are invalidations, never authority.
+// Collapse hints during a command or snapshot into one trailing read.
+// Never replay a command or clear its error.
 pub(super) fn invalidated() {
-    if !SESSION.with_borrow(|s| s.paired && !s.desktop && s.chat.error.is_none()) {
+    if !SESSION.with_borrow(|s| s.paired && s.chat.error.is_none()) {
         return;
     }
     if LOADING.get() {
@@ -51,14 +51,19 @@ fn schedule() {
 }
 
 pub(super) fn action(name: &str, id: Option<String>) {
-    if SESSION.with_borrow(|s| s.desktop) {
+    if !SESSION.with_borrow(|s| s.paired) {
         return;
     }
     match name {
-        "chat.new" | "chat.open" => {
+        "chat.new" | "chat.open" | "chat.recover" => {
+            remember_selection();
+            if name == "chat.recover" && !SESSION.with_borrow_mut(|s| s.chat.copy_to_new()) {
+                return;
+            }
             SESSION.with_borrow_mut(|s| {
                 s.chat.open = true;
                 s.chat.selected = id;
+                s.chat.reset_access();
                 s.selected = None;
                 s.supervisor_mission = None;
                 s.nav = false;
@@ -77,6 +82,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
             } else {
                 "feed"
             });
+            restore_selection();
             request("chat.refresh");
         }
         _ => request(name),
@@ -95,6 +101,7 @@ pub(super) fn input(target: &Element) {
             return;
         };
         SESSION.with_borrow_mut(|s| {
+            s.chat.draft_positions.remove(&s.chat.selected);
             s.chat.drafts.insert(s.chat.selected.clone(), e.value());
         });
     } else if target.id() == "chat-model" {
@@ -108,8 +115,20 @@ pub(super) fn change(target: &Element) {
         return;
     };
     match el.id().as_str() {
+        "chat-mode" | "chat-profile" => {
+            SESSION.with_borrow_mut(|s| {
+                if el.id() == "chat-mode" {
+                    s.chat.choose_mode(&el.value());
+                } else if let Some(w) = &s.data {
+                    s.chat.choose_profile(w, &el.value());
+                }
+            });
+            render_controls();
+            focus(&el.id());
+        }
         "chat-provider" => {
             SESSION.with_borrow_mut(|s| {
+                s.chat.reset_access();
                 s.chat.route = if el.value() == "cockpit" {
                     s.data
                         .as_ref()
@@ -151,9 +170,53 @@ pub(super) fn change(target: &Element) {
 
 pub(super) fn render_controls() {
     if let Some(node) = element("chat-controls") {
+        let active = document()
+            .active_element()
+            .filter(|e| node.contains(Some(e)))
+            .map(|e| e.id());
+        remember_selection();
         SESSION.with_borrow(|s| {
             if let Some(w) = &s.data {
                 node.set_inner_html(&chat::controls(&s.chat, w).into_string());
+            }
+        });
+        if let Some(id) = active.filter(|id| !id.is_empty()) {
+            focus(&id);
+        }
+        restore_selection();
+    }
+}
+
+pub(super) fn remember_selection() {
+    let Some(e) = input_text("message") else {
+        return;
+    };
+    let (Ok(Some(start)), Ok(Some(end))) = (e.selection_start(), e.selection_end()) else {
+        return;
+    };
+    SESSION.with_borrow_mut(|s| {
+        let chat = &mut s.chat;
+        if chat
+            .drafts
+            .get(&chat.selected)
+            .is_some_and(|text| *text == e.value())
+        {
+            let direction = e
+                .selection_direction()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "none".into());
+            chat.draft_positions
+                .insert(chat.selected.clone(), (start, end, direction));
+        }
+    });
+}
+
+fn restore_selection() {
+    if let Some(e) = input_text("message") {
+        SESSION.with_borrow(|s| {
+            if let Some((start, end, direction)) = s.chat.draft_positions.get(&s.chat.selected) {
+                let _ = e.set_selection_range_with_direction(*start, *end, direction);
             }
         });
     }
@@ -218,7 +281,7 @@ pub(super) fn request(action: &str) {
             return None;
         }
         let project = &w.project_id;
-        if s.desktop || !s.paired || s.chat.pending {
+        if !s.paired || s.chat.pending || (s.desktop && relay_action) {
             return None;
         }
         let body = if refresh {
@@ -235,9 +298,10 @@ pub(super) fn request(action: &str) {
                 s.chat.relay_retry = Some(body.clone());
                 body
             } else {
-                s.chat.command(project, action, &prompt, &uuid)?
+                s.chat.command(w, action, &prompt, &uuid)?
             };
             s.chat.pending = true;
+            s.chat.error = None;
             Some(body.to_string())
         };
         Some((project.clone(), s.chat.selected.clone(), body))
@@ -259,12 +323,24 @@ pub(super) fn request(action: &str) {
             el.set_text_content(Some("Waiting for confirmation…"));
         }
     } else if !refresh {
-        render_controls();
-        error(Some(if sending {
-            "Sending…"
-        } else {
-            "Waiting for the provider…"
-        }));
+        error(None);
+        if let Some(node) = element("chat-pending") {
+            node.set_text_content(Some(if sending {
+                "Sending…"
+            } else {
+                "Waiting for confirmation…"
+            }));
+        }
+        // Keep the live textarea (including selection and IME) until the
+        // host answers. The command guard also rejects repeated shortcuts.
+        if let Ok(Some(button)) = document().query_selector(match action {
+            "chat.interrupt" => "[data-action='chat.interrupt']",
+            "chat.allow" => "[data-action='chat.allow']",
+            "chat.decline" => "[data-action='chat.decline']",
+            _ => ".chat-composer button.primary",
+        }) {
+            let _ = button.set_attribute("disabled", "");
+        }
     }
     let action = action.to_owned();
     let sequence = REQUEST.get().wrapping_add(1);
@@ -282,13 +358,14 @@ pub(super) fn request(action: &str) {
         LOADING.set(false);
         let mut changed = false;
         let mut replace = false;
+        let mut retained = 0;
         let mut relay_changed = relay_action;
         let mut controls = !refresh && !relay_action;
         let mut rail = false;
         SESSION.with_borrow_mut(|s| {
             let c = &mut s.chat;
             c.pending = false;
-            let snapshot = match reply {
+            let mut snapshot = match reply {
                 Ok(data) if data.project_id == project => data,
                 Err((_, reason)) => {
                     c.error = Some(reason);
@@ -301,25 +378,23 @@ pub(super) fn request(action: &str) {
                     return;
                 }
             };
+            snapshot.local = s.desktop;
+            snapshot.workspace_write_available &= s.desktop;
+            controls |= c.snapshot.as_ref().is_some_and(|old| {
+                old.workspace_write_available != snapshot.workspace_write_available
+            });
+            if !snapshot.workspace_write_available && c.choice == chat::Choice::Edit {
+                c.choice = chat::Choice::Confirm;
+                controls = true;
+            }
             c.error = None;
             if relay_action {
                 c.relay_retry = None;
             }
             if sending {
-                c.retry = None;
-                if c.drafts.get(&selection) == Some(&prompt) {
-                    c.drafts.remove(&selection);
-                }
-                if c.open && c.selected == selection {
-                    let target = snapshot
-                        .selected_thread_id
-                        .clone()
-                        .or_else(|| selection.clone())
-                        .or_else(|| snapshot.threads.first().map(|t| t.id.clone()));
-                    if c.selected != target {
-                        c.selected = target;
-                        replace = true;
-                    }
+                replace = c.accept_send(&snapshot, &selection, &prompt);
+                if c.error.is_some() {
+                    return;
                 }
             }
             relay_changed |= c.snapshot.as_ref() != Some(&snapshot);
@@ -335,12 +410,28 @@ pub(super) fn request(action: &str) {
                     t.id.clone(),
                     t.status.clone(),
                     t.stopping,
+                    t.mode.clone(),
+                    t.profile.clone(),
                     t.approval.as_ref().map(|x| x.id.clone()),
                 )
             };
             controls |= prev.map(signature) != now.map(signature)
                 || old.as_ref().map(|v| &v.providers) != c.snapshot.as_ref().map(|v| &v.providers);
             changed = prev != now;
+            if changed {
+                // The host appends immutable tool events and revises the
+                // trailing answer. Keep only identical, same-thread rows.
+                if let (Some(a), Some(b)) = (prev, now) {
+                    if a.provider == b.provider && a.supervisor_for.is_none() {
+                        retained = a
+                            .messages
+                            .iter()
+                            .zip(&b.messages)
+                            .take_while(|(x, y)| x == y && x.role != "peer")
+                            .count();
+                    }
+                }
+            }
             rail = old.as_ref().is_none_or(|d| {
                 !d.threads
                     .iter()
@@ -348,6 +439,9 @@ pub(super) fn request(action: &str) {
                     .eq(c.threads().iter().map(signature))
             });
         });
+        if let Some(node) = element("chat-pending") {
+            node.set_text_content(None);
+        }
         if rail {
             if let Some(node) = element("chat-list") {
                 SESSION.with_borrow(|s| node.set_inner_html(&chat::rail(&s.chat).into_string()));
@@ -373,7 +467,23 @@ pub(super) fn request(action: &str) {
                     let follow =
                         feed.scroll_height() - feed.client_height() - feed.scroll_top() < 60;
                     SESSION.with_borrow(|s| {
-                        node.set_inner_html(&chat::history(&s.chat).into_string())
+                        if retained == 0 || (node.child_element_count() as usize) < retained {
+                            node.set_inner_html(&chat::history(&s.chat).into_string());
+                        } else {
+                            while node.child_element_count() as usize > retained {
+                                if let Some(last) = node.last_element_child() {
+                                    last.remove();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let tail = chat::history_from(&s.chat, retained).into_string();
+                            if !tail.is_empty()
+                                && node.insert_adjacent_html("beforeend", &tail).is_err()
+                            {
+                                node.set_inner_html(&chat::history(&s.chat).into_string());
+                            }
+                        }
                     });
                     follow_tail = follow
                         || (sending && SESSION.with_borrow(|s| s.chat.selected == selection));

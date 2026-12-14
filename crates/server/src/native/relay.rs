@@ -361,7 +361,10 @@ async fn configure(State(host): State<Host>, Json(mut c): Json<Config>) -> Respo
             {
                 return Err(Error::Rejected("Select only roles from this Mission."));
             }
-        } else if thread(h, &c.thread_id)?.supervisor_for.is_some() || !c.actors.is_empty() {
+        } else if thread(h, &c.thread_id)?.supervisor_for.is_some()
+            || thread(h, &c.thread_id)?.mode != Mode::ReadOnly
+            || !c.actors.is_empty()
+        {
             return Err(Error::Conflict);
         }
         let prior = h
@@ -394,6 +397,8 @@ async fn configure(State(host): State<Host>, Json(mut c): Json<Config>) -> Respo
             start = t.messages.len();
         } else {
             next.threads.push(Thread {
+                mode: Mode::ReadOnly,
+                profile: None,
                 id: id.clone(),
                 provider: c.provider,
                 title: "Supervisor".into(),
@@ -498,7 +503,11 @@ fn prepare(host: &Host, h: &mut History, id: &str, text: String, role: &str) -> 
         return Err(Error::Rejected("Wait for a native turn to finish."));
     }
     let source = thread(h, id)?;
-    if h.active.contains_key(&source.turn_id) || source.stopping || source.cockpit_pin.is_some() {
+    if source.mode != Mode::ReadOnly
+        || h.active.contains_key(&source.turn_id)
+        || source.stopping
+        || source.cockpit_pin.is_some()
+    {
         return Err(Error::Conflict);
     }
     if !host.native.runtime.available(source.provider) {
@@ -589,7 +598,7 @@ async fn send_peer(State(host): State<Host>, Json(q): Json<SendPeer>) -> Respons
     run(host,move|host,h|{
         let Some(digest)=validate(h,host,&q.project_id,&q.request_id,"exchange",&q)? else{return Ok(host.native.snapshot(h))};
         let sender=thread(h,&q.sender_thread_id)?;
-        if q.prompt.trim().is_empty() || q.prompt.len() > 32768 || sender.cockpit_pin.is_some() {
+        if q.prompt.trim().is_empty() || q.prompt.len() > 32768 || sender.cockpit_pin.is_some() || sender.mode != Mode::ReadOnly {
             return Err(Error::Rejected("Enter a question and choose a direct native session."))
         }
         let mut pending=None;
@@ -610,7 +619,7 @@ async fn send_peer(State(host): State<Host>, Json(q): Json<SendPeer>) -> Respons
         }else{
             let recipient=thread(h,&q.recipient_thread_id)?;
             if sender.id==recipient.id||recipient.supervisor_for.is_some()||recipient.session.is_none()
-                ||recipient.cockpit_pin.is_some()||recipient.stopping
+                ||recipient.cockpit_pin.is_some()||recipient.mode != Mode::ReadOnly||recipient.stopping
                 ||!matches!(recipient.status.as_str(),"completed"|"approval"|"running")
                 ||!host.native.runtime.available(recipient.provider){
                 return Err(Error::Rejected("Choose another connected native chat."))

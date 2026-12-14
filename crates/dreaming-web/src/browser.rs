@@ -553,6 +553,9 @@ fn action(name: &str, id: Option<String>) {
     if name.starts_with("chat.") {
         return chatting::action(name, id);
     }
+    if matches!(name, "new" | "mission") {
+        chatting::remember_selection();
+    }
     let binding = SESSION.with_borrow(Session::private_binding);
     let switch_only =
         matches!(name, "mission" | "new") && SESSION.with_borrow(|s| switch::eligible(s, name));
@@ -578,6 +581,7 @@ fn action(name: &str, id: Option<String>) {
         "palette" => return palette::toggle(),
         "close-editor" => return editor_dom::close(),
         "add-grant" | "add-skill" => return editor_dom::add(name),
+        "workspace-preset" => return picker::workspace_preset(),
         "profile.create" | "profile.edit" | "profile.archive" | "profile.duplicate" => {
             return editor_dom::open(name, id.as_deref().unwrap_or_default());
         }
@@ -728,6 +732,19 @@ pub fn mount() -> Result<(), JsValue> {
     // As in the browser, the first real readback still has to succeed.
     let origin = web_sys::window().unwrap_throw().location().origin()?;
     SESSION.with_borrow_mut(|s| s.desktop = origin == "https://dreaming.localhost");
+    if SESSION.with_borrow(|s| s.desktop) {
+        // A native menu grant is outside the renderer. Becoming active
+        // re-reads it; we never carry or mint the grant here.
+        let resume = Closure::wrap(Box::new(|| {
+            if SESSION.with_borrow(|s| s.paired && s.chat.open) {
+                chatting::request("chat.refresh");
+            }
+        }) as Box<dyn FnMut()>);
+        web_sys::window()
+            .unwrap_throw()
+            .add_event_listener_with_callback("focus", resume.as_ref().unchecked_ref())?;
+        resume.forget();
+    }
     // A mobile drawer cannot keep a wider viewport inert after a resize.
     let resize = Closure::wrap(Box::new(|| {
         if SESSION.with_borrow(|s| s.nav)
@@ -747,6 +764,19 @@ pub fn mount() -> Result<(), JsValue> {
         .unwrap_throw()
         .add_event_listener_with_callback("resize", resize.as_ref().unchecked_ref())?;
     resize.forget();
+    if SESSION.with_borrow(|s| s.desktop) {
+        // One-way wakeup from the private app window, not a command bus.
+        // No event data, path or authority is consumed. The normal guarded
+        // readback and pairing/sequence checks remain the sole data source.
+        let notify = Closure::wrap(Box::new(chatting::invalidated) as Box<dyn FnMut()>);
+        web_sys::window()
+            .unwrap_throw()
+            .add_event_listener_with_callback(
+                "dreaming:chat-changed",
+                notify.as_ref().unchecked_ref(),
+            )?;
+        notify.forget();
+    }
     on("click", |ev| {
         let Some(target) = ev.target().and_then(|e| e.dyn_into::<Element>().ok()) else {
             return;
@@ -857,7 +887,7 @@ pub fn mount() -> Result<(), JsValue> {
         let name = match key.key().as_str() {
             "k" | "K" if key.meta_key() || key.ctrl_key() => "palette",
             "n" | "N" if key.alt_key() => "new",
-            "c" | "C" if key.alt_key() && !SESSION.with_borrow(|s| s.desktop) => "chat.new",
+            "c" | "C" if key.alt_key() => "chat.new",
             "Enter"
                 if (key.meta_key() || key.ctrl_key())
                     && document()

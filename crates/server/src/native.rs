@@ -1,5 +1,6 @@
 //! Authenticated, project-local chat. Persist a single-use intent before
 //! launching a process. Only translate operator decisions against live turns.
+pub(crate) mod profile;
 mod relay;
 use crate::{service::Service, Host};
 use axum::{
@@ -46,6 +47,10 @@ struct History {
     receipts: HashMap<String, String>,
     #[serde(default)]
     selections: HashMap<String, String>,
+    // Native menu grant for this service instance, never part of a chat
+    // receipt, cookie, renderer request, or persisted project snapshot.
+    #[serde(skip)]
+    edits: Option<Arc<same_file::Handle>>,
     #[serde(skip)]
     active: HashMap<String, mpsc::Sender<NativeControl>>,
 }
@@ -53,6 +58,10 @@ struct History {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Thread {
+    #[serde(default)]
+    mode: Mode,
+    #[serde(default)]
+    profile: Option<profile::Pin>,
     id: String,
     provider: Provider,
     title: String,
@@ -80,6 +89,14 @@ struct Message {
 struct Approval {
     id: String,
     description: String,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Mode {
+    #[default]
+    ReadOnly,
+    WorkspaceWrite,
 }
 
 impl Thread {
@@ -124,16 +141,47 @@ impl Chat {
         })
     }
 
+    fn edits_allowed(&self, h: &History) -> bool {
+        h.edits.as_ref().is_some_and(|granted| {
+            self.cwd.canonicalize().as_ref().ok() == Some(&self.cwd)
+                && same_file::Handle::from_path(&self.cwd).as_ref().ok() == Some(granted.as_ref())
+        })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn set_edits(&self, grant: Option<Arc<same_file::Handle>>) -> bool {
+        let Ok(mut h) = self.state.try_lock() else {
+            return false;
+        };
+        if !h.active.is_empty() {
+            return false;
+        }
+        h.edits = grant;
+        let ok = h.edits.is_none() || self.edits_allowed(&h);
+        if !ok {
+            h.edits = None;
+        }
+        self.changes.send_replace(());
+        ok
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn idle(&self) -> bool {
+        self.state.try_lock().is_ok_and(|h| h.active.is_empty())
+    }
+
     pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.changes.subscribe()
     }
 
     fn snapshot(&self, h: &History) -> Value {
+        let edits_allowed = self.edits_allowed(h);
         let providers=[Provider::Codex,Provider::Claude].map(|provider|{
             let available=self.runtime.available(provider);
             let detail=match (provider,available) {
                 (Provider::Codex,false)=>"Configure DREAMING_CODEX_BIN with an absolute native executable path.",
                 (Provider::Claude,false)=>"Configure DREAMING_CLAUDE_BIN with an absolute native executable path.",
+                (Provider::Codex,true) if edits_allowed=>"Configured. Read-only by default. Explicit workspace turns may edit this project and run sandboxed commands.",
                 (Provider::Codex,true)=>"Configured. CLI login checked on send. Read-only sandbox with individual approvals.",
                 (Provider::Claude,true)=>"Configured. Claude Code restricted chat with tools disabled. CLI login checked on send.",
             };
@@ -144,11 +192,11 @@ impl Chat {
             .iter()
             .map(|t| {
                 json!({"id":t.id,"provider":t.provider,"title":t.title,
-            "turnId":t.turn_id,"status":t.status,"messages":t.messages,"approval":t.approval,
+            "mode":t.mode,"profile":t.profile,"turnId":t.turn_id,"status":t.status,"messages":t.messages,"approval":t.approval,
             "model":t.model,"effort":t.effort,"cockpitPin":t.cockpit_pin,"stopping":t.stopping,"supervisorFor":t.supervisor_for})
             })
             .collect::<Vec<_>>();
-        json!({"projectId":self.project,"providers":providers,"threads":threads,
+        json!({"projectId":self.project,"workspaceWriteAvailable":edits_allowed,"providers":providers,"threads":threads,
             "externalAvailable":self.peer.as_ref().is_some_and(|peer|peer.available()),
             "supervisors":h.relay.snapshot(h), "inbox":h.relay.inbox()})
     }
@@ -199,6 +247,10 @@ struct SendRequest {
     router_instance_id: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode: Option<Mode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<profile::Selection>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -287,6 +339,29 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
         }
         return Err(Error::Conflict);
     }
+    let mode = request.mode.unwrap_or_default();
+    let writable = mode == Mode::WorkspaceWrite;
+    if writable
+        && (request.provider != Provider::Codex
+            || request.router_instance_id.is_some()
+            || !chat.edits_allowed(data))
+    {
+        return Err(Error::Rejected(
+            "Project edits require direct Codex and current desktop workspace authorization.",
+        ));
+    }
+    // Serialize native writers per project. A second conversation should
+    // not silently race an existing agent over the same checkout.
+    if writable
+        && data
+            .threads
+            .iter()
+            .any(|t| t.mode == Mode::WorkspaceWrite && data.active.contains_key(&t.turn_id))
+    {
+        return Err(Error::Rejected(
+            "Another conversation is editing this project. Wait for it to finish.",
+        ));
+    }
     if !chat.runtime.available(request.provider) {
         return Err(Error::Rejected(match request.provider {
             Provider::Codex=>"Codex unavailable. Set DREAMING_CODEX_BIN to a trusted native executable and restart the host.",
@@ -308,6 +383,8 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             .ok_or(Error::Conflict)?;
         let t = &data.threads[index];
         if t.supervisor_for.is_some()
+            || t.mode != mode
+            || t.profile.is_some() != request.profile.is_some()
             || t.provider != request.provider
             || t.status != "completed"
             || t.session.is_none()
@@ -327,6 +404,8 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
     let mut t = match &prior {
         Some((_, t)) => t.clone(),
         None => Thread {
+            mode,
+            profile: None,
             id: crate::key()?,
             provider: request.provider,
             title: request.prompt.trim().chars().take(72).collect(),
@@ -342,6 +421,9 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             cockpit_pin: None,
         },
     };
+    if writable && t.cockpit_pin.is_some() {
+        return Err(Error::Conflict);
+    }
     let instance = t
         .cockpit_pin
         .as_ref()
@@ -365,14 +447,21 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
     } else {
         None
     };
+    let prompt = profile::bind(
+        host,
+        &mut t,
+        request.profile.as_ref(),
+        writable,
+        &request.prompt,
+    )?;
     let turn = NativeTurn {
         provider: t.provider,
         cwd: chat.cwd.clone(),
-        prompt: request.prompt.clone(),
+        prompt,
         resume: t.session.clone(),
         model: t.model.clone(),
         effort: t.effort.clone(),
-        writable: false,
+        writable,
         no_tools: false,
     };
     t.turn_id = turn_id.clone();
@@ -499,6 +588,7 @@ fn observe(host: &Host, turn_id: &str, event: NativeEvent) -> Result<(), String>
         .lock()
         .map_err(|_| "Chat state unavailable.")?;
     relay::progress(host, &mut data, turn_id, &event)?;
+    let edits_allowed = !matches!(event, NativeEvent::Sending) || host.native.edits_allowed(&data);
     let t = data
         .threads
         .iter_mut()
@@ -510,6 +600,15 @@ fn observe(host: &Host, turn_id: &str, event: NativeEvent) -> Result<(), String>
         NativeEvent::Session(id) => t.session = Some(id),
         NativeEvent::Sending if t.stopping => return Err("Cancelled before send.".into()),
         NativeEvent::Sending => {
+            if t.mode == Mode::WorkspaceWrite
+                && (!edits_allowed
+                    || t.provider != Provider::Codex
+                    || t.cockpit_pin.is_some()
+                    || t.supervisor_for.is_some())
+            {
+                return Err("Project authorization changed before send.".into());
+            }
+            profile::revalidate(host, t).map_err(|_| "Profile or skills changed before send.")?;
             if let Some(pin) = &t.cockpit_pin {
                 host.service
                     .lock()
@@ -519,6 +618,7 @@ fn observe(host: &Host, turn_id: &str, event: NativeEvent) -> Result<(), String>
             }
             return Ok(());
         }
+        NativeEvent::Sent if t.profile.is_some() => profile::sent(t),
         NativeEvent::Sent | NativeEvent::Started(_) => return Ok(()),
         NativeEvent::Text(text) | NativeEvent::Tool(text) if text.is_empty() => return Ok(()),
         NativeEvent::Text(text) => {

@@ -57,7 +57,7 @@ pub(crate) fn model_fields(c: &Choices) -> Html {
         }
         @if c.native() {
             p.meta #model-note { "Enter an exact Codex model ID or choose a suggestion from Cockpit. The CLI checks support on launch." }
-            details.team-help open {
+            details.team-help {
                 summary { "Set up a Codex team" }
                 p { "Use one Lead, one Engineer and one Reviewer. Choose the mission worktree and the project environment for all three." }
                 p { "Give each role the same Read permissions, one tracked file per row, for example " code { "tracked:src/lib.rs" } ". Add matching Write permissions for the Engineer. Supervised mode asks before applying each change." }
@@ -70,6 +70,17 @@ pub(crate) fn model_fields(c: &Choices) -> Html {
 pub(crate) fn launch_fields(c: &Choices) -> Html {
     html! {
         section.launch-setup {
+            @if c.cli_configured {
+                details.team-help open {
+                    summary { "Direct coding · desktop" }
+                    p { "Local Codex can read files your account can access, including outside this project. It can write in this project and run sandboxed commands without separate approval. No tool network access." }
+                    button type="button" data-action="workspace-preset" disabled[c.create_pending] {
+                        "Use workspace Engineer preset"
+                    }
+                    p.meta { "Ask applies to the desktop workspace grant. Requests beyond it are declined, never escalated. Saving does not authorize a run." }
+                    p.meta { "Instructions and pinned skills are sent as additional context on each turn, not as system permissions." }
+                }
+            }
             fieldset #runtime {
                 legend { "Runtime" }
                 div.runtime-options {

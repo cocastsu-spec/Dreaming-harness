@@ -18,10 +18,20 @@ impl Controller {
         }
     }
 
+    #[cfg(test)]
     pub async fn dispatch(
         &self,
         label: &str,
         request: http::Request<Vec<u8>>,
+    ) -> http::Response<Vec<u8>> {
+        self.dispatch_observing(label, request, |_| {}).await
+    }
+
+    pub async fn dispatch_observing(
+        &self,
+        label: &str,
+        request: http::Request<Vec<u8>>,
+        observe: impl FnOnce(tokio::sync::watch::Receiver<()>),
     ) -> http::Response<Vec<u8>> {
         let resume = Embedded::reads_workspace(label, &request);
         if (Embedded::opens(label, &request) || resume)
@@ -34,9 +44,33 @@ impl Controller {
             }
         }
         match self.owner.read().await.as_ref() {
-            Some(desktop) => desktop.handle(label, request).await,
+            Some(desktop) => {
+                if request.uri().path() == "/api/v1/chat" {
+                    if let Some(changes) = desktop
+                        .current()
+                        .and_then(|h| h.take_chat_hints(label, &request))
+                    {
+                        observe(changes);
+                    }
+                }
+                desktop.handle(label, request).await
+            }
             None => unavailable(),
         }
+    }
+
+    // Only the native menu calls these; a request body never chooses
+    // the target. Re-check after the modal confirmation.
+    pub fn edit_target(&self) -> Option<PathBuf> {
+        self.owner.try_read().ok()?.as_ref()?.edit_target()
+    }
+
+    pub fn allow_edits(&self, target: &std::path::Path, enabled: bool) -> bool {
+        self.owner.try_read().is_ok_and(|owner| {
+            owner
+                .as_ref()
+                .is_some_and(|desktop| desktop.allow_edits(target, enabled))
+        })
     }
 
     pub fn select(&self, folder: Option<PathBuf>) -> bool {
@@ -189,5 +223,112 @@ mod tests {
         symlink(&trap, &link).unwrap();
         assert!(app.choose(&link).is_err());
         assert_eq!(fs::read_dir(trap).unwrap().count(), 0);
+    }
+
+    async fn can_edit(app: &Controller) -> bool {
+        let req = Request::get("dreaming://localhost/api/v1/chat")
+            .header("x-dreaming-view", "workspace")
+            .body(vec![])
+            .unwrap();
+        let res = app.dispatch(WINDOW, req).await;
+        assert_eq!(res.status(), 200);
+        let v: Value = serde_json::from_slice(res.body()).unwrap();
+        v["workspaceWriteAvailable"].as_bool().unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_native_grant_for_the_current_project_survives_until_switch_or_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Desktop");
+        let a = tmp.path().join("Project α");
+        let b = tmp.path().join("Project β");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let app = Controller::new(root.clone());
+        assert_eq!(app.dispatch(WINDOW, page()).await.status(), 200);
+        assert!(app.edit_target().is_none());
+        assert!(!app.allow_edits(&root.join("Workspace"), true));
+        assert!(app.select(Some(a.clone())));
+        let target = app.edit_target().unwrap();
+        assert_eq!(target, a.canonicalize().unwrap());
+        assert!(!can_edit(&app).await);
+        assert!(app.allow_edits(&target, true));
+        assert!(can_edit(&app).await);
+        assert!(app.select(Some(b)));
+        assert!(!app.allow_edits(&target, true));
+        assert!(!can_edit(&app).await);
+        assert!(app.select(Some(a)));
+        assert!(!can_edit(&app).await);
+        assert!(app.allow_edits(&target, true));
+        drop(app);
+        let app = Controller::new(root);
+        assert_eq!(app.dispatch(WINDOW, page()).await.status(), 200);
+        assert_eq!(app.edit_target().unwrap(), target);
+        assert!(!can_edit(&app).await);
+    }
+
+    #[tokio::test]
+    async fn private_chat_hints_follow_the_single_live_host_and_never_open_a_listener() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = Controller::new(tmp.path().join("Desktop"));
+        let a = tmp.path().join("A");
+        fs::create_dir(&a).unwrap();
+        let chat = || {
+            Request::get("dreaming://localhost/api/v1/chat")
+                .header("x-dreaming-view", "workspace")
+                .body(vec![])
+                .unwrap()
+        };
+        let unexpected = |_| panic!("Invalid or duplicate observation");
+        app.dispatch_observing(WINDOW, page(), unexpected).await;
+        assert!(app.select(Some(a)));
+        assert_eq!(
+            app.dispatch_observing("other", chat(), unexpected)
+                .await
+                .status(),
+            403
+        );
+        let mut invalid = chat();
+        invalid.headers_mut().remove("x-dreaming-view");
+        assert_eq!(
+            app.dispatch_observing(WINDOW, invalid, unexpected)
+                .await
+                .status(),
+            403
+        );
+        let target = app.edit_target().unwrap();
+        let mut hints = None;
+        let first = app
+            .dispatch_observing(WINDOW, chat(), |rx| {
+                hints = Some(rx);
+                // Test the subscribe-before-read fence with a menu update.
+                assert!(app.allow_edits(&target, true));
+            })
+            .await;
+        assert_eq!(first.status(), 200);
+        let state: Value = serde_json::from_slice(first.body()).unwrap();
+        assert_eq!(state["workspaceWriteAvailable"], true);
+        let mut hints = hints.unwrap();
+        assert!(hints.has_changed().unwrap());
+        hints.borrow_and_update();
+        assert_eq!(
+            app.dispatch_observing(WINDOW, chat(), unexpected)
+                .await
+                .status(),
+            200
+        );
+        assert!(!hints.has_changed().unwrap());
+        assert!(app.allow_edits(&target, false));
+        assert!(hints.has_changed().unwrap());
+        assert!(app.select(None));
+        assert!(hints.has_changed().is_err());
+        let mut next = None;
+        assert_eq!(
+            app.dispatch_observing(WINDOW, chat(), |rx| next = Some(rx))
+                .await
+                .status(),
+            200
+        );
+        assert!(!next.unwrap().has_changed().unwrap());
     }
 }

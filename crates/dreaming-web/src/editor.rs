@@ -111,7 +111,7 @@ pub fn dialog(action: &str, row: &ProfileRow, p: &Value) -> Html {
                                 }
                             }
                             @if create || edit {
-                                label { "System instructions"
+                                label { "Profile instructions"
                                     textarea #profile-prompt rows="3" required maxlength="4000" { "\n" (text(&p["system_prompt"])) }
                                 }
                                 label.toggle { input #profile-supervises type="checkbox" checked[p["supervisor_default"]==true]; "Supervisor by default" }

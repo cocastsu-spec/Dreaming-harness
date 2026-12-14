@@ -1,0 +1,210 @@
+//! Real private bridge, persisted profile, process transport and restart.
+//! This test executable stands in for app-server. It is not a model, OS
+//! sandbox or WebView2 run, and it never modifies a user's working tree.
+use axum::http::{header, Request};
+use dreaming_server::{
+    embedded::{Embedded, ORIGIN, WINDOW},
+    service::Service,
+};
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::{self, Write},
+    time::Duration,
+};
+
+const PROMPT: &str = "Audit the fixture";
+const SKILL: &str = "Give a verifiable answer";
+const SESSION: &str = "opaque-fixture-session";
+
+fn read() -> Value {
+    let mut buf = String::new();
+    io::stdin().read_line(&mut buf).unwrap();
+    serde_json::from_str(&buf).unwrap()
+}
+fn send(frame: Value) {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{frame}").unwrap();
+    out.flush().unwrap();
+}
+fn answer(method: &str, result: Value) -> Value {
+    let req = read();
+    assert_eq!(req["method"], method);
+    send(json!({"id":req["id"],"result":result}));
+    req["params"].clone()
+}
+fn fixture() {
+    let cwd = env::current_dir().unwrap().canonicalize().unwrap();
+    answer(
+        "initialize",
+        json!({"userAgent":"controlled/0.172.0","codexHome":cwd.parent().unwrap().join("fixture-home")}),
+    );
+    assert_eq!(read()["method"], "initialized");
+    answer(
+        "account/read",
+        json!({"requiresOpenaiAuth":true,"account":{"type":"chatgpt"}}),
+    );
+    answer(
+        "config/read",
+        json!({"config":{"model_provider":"openai","web_search":"disabled",
+        "allow_login_shell":false,"shell_environment_policy":{"inherit":"core",
+        "ignore_default_excludes":false,"experimental_use_profile":false},
+        "mcp_servers":{},"features":{"hooks":false,"apps":false,"multi_agent":false},
+        "sandbox_workspace_write":{"exclude_slash_tmp":true,"exclude_tmpdir_env_var":true,
+        "network_access":false,"writable_roots":[]}}}),
+    );
+    answer("mcpServerStatus/list", json!({"data":[]}));
+    let req = read();
+    let resume = req["method"] == "thread/resume";
+    if resume {
+        assert_eq!(req["params"]["threadId"], SESSION);
+    } else {
+        assert_eq!(req["method"], "thread/start");
+    }
+    assert_eq!(req["params"]["sandbox"], "workspace-write");
+    send(
+        json!({"id":req["id"],"result":{"thread":{"id":SESSION,"turns":[{"status":"completed"}]},
+        "model":"fixture","modelProvider":"openai","cwd":cwd,"runtimeWorkspaceRoots":[cwd],
+        "approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"workspaceWrite",
+        "writableRoots":[],"networkAccess":false,"excludeSlashTmp":true,"excludeTmpdirEnvVar":true}}}),
+    );
+    let turn = answer("turn/start", json!({"turn":{"id":"work"}}));
+    assert_eq!(turn["sandboxPolicy"]["writableRoots"], json!([cwd]));
+    let prompt = turn["input"][0]["text"].as_str().unwrap();
+    assert!(prompt.contains(PROMPT) && prompt.contains(SKILL));
+    assert!(prompt.ends_with(if resume { "second" } else { "first" }));
+    let status = if resume {
+        let stop = read();
+        assert_eq!(stop["method"], "turn/interrupt");
+        assert_eq!(stop["params"]["threadId"], SESSION);
+        "interrupted"
+    } else {
+        send(
+            json!({"method":"turn/diff/updated","params":{"threadId":SESSION,"turnId":"work",
+            "diff":"+test evidence"}}),
+        );
+        "completed"
+    };
+    send(
+        json!({"method":"turn/completed","params":{"threadId":SESSION,"turn":{"id":"work","status":status}}}),
+    );
+}
+
+async fn call(app: &Embedded, action: &str, payload: Option<Value>, code: u16) -> Value {
+    let url = format!("dreaming://localhost/api/v1/{action}");
+    let request = if let Some(body) = payload {
+        Request::post(url)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-dreaming-view", "workspace")
+            .body(serde_json::to_vec(&body).unwrap())
+            .unwrap()
+    } else {
+        Request::get(url)
+            .header("x-dreaming-view", "workspace")
+            .body(vec![])
+            .unwrap()
+    };
+    let response = app.handle(WINDOW, request).await;
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let view: Value = serde_json::from_slice(response.body()).unwrap();
+    assert_eq!(response.status(), code, "{action}: {view}");
+    view
+}
+
+async fn wait(app: &Embedded, status: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = call(app, "chat", None, 200).await;
+            let thread = &state["threads"][0];
+            assert_ne!(thread["status"], "failed", "{thread}");
+            if thread["status"] == status && thread["profile"]["sent"] == true {
+                return thread.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    if env::args().nth(1).as_deref() == Some("app-server") {
+        return fixture();
+    }
+    env::set_var("DREAMING_CODEX_BIN", env::current_exe().unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let project = tmp.path().join("example β");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(tmp.path().join("fixture-home")).unwrap();
+    env::set_var("CODEX_HOME", tmp.path().join("fixture-home"));
+    let open = || Embedded::new(Service::open(&data, &project).unwrap(), [b"asset"; 5]).unwrap();
+    let app = open();
+    let digest = dreaming_slp::sha256(SKILL.as_bytes());
+    fs::create_dir(data.join("skills")).unwrap();
+    let skill = data.join("skills").join(format!("{}.md", &digest[7..]));
+    fs::write(&skill, SKILL).unwrap();
+    let view = call(&app, "workspace", None, 200).await;
+    let id = &view["projectId"];
+    let created=call(&app,"commands",Some(json!({"action":"profile.create","requestId":"create",
+        "projectId":id,"expectedRevision":0,"payload":{"id":"build","name":"Builder","profileVersion":0,
+        "profile":{"role":"engineer","runtime":"codex","provider_instance":"codex","model":"fixture",
+        "reasoning":null,"system_prompt":PROMPT,"mode":"ask","environment":"project","worktree":"project",
+        "supervisor_default":false,"skills":[{"id":"audit","version":"1","required":true,"digest":digest}],
+        "grants":[{"capability":"read","resource":"host-readable"},{"capability":"write","resource":"project"},
+        {"capability":"shell","resource":"sandbox"}]}}})),200).await;
+    assert_eq!(created["missions"], json!([]));
+    let mut req = json!({"requestId":"one","projectId":id,"provider":"codex","mode":"workspace-write",
+        "prompt":"first","profile":{"id":"build","version":1}});
+    call(&app, "chat/send", Some(req.clone()), 422).await;
+    assert!(app.set_project_edits(true));
+    let send = call(&app, "chat/send", Some(req.clone()), 200).await;
+    let thread = wait(&app, "completed").await;
+    assert_eq!(send["selectedThreadId"], thread["id"]);
+    assert_eq!(thread["mode"], "workspace-write");
+    assert_eq!(thread["profile"]["loadedSkills"], 1);
+    assert_eq!(thread["messages"][0]["text"], "first");
+    assert!(thread["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["text"] == "Diff\n+test evidence"));
+    for hidden in [SESSION, PROMPT, SKILL] {
+        assert!(!thread.to_string().contains(hidden));
+    }
+    let repeated = call(&app, "chat/send", Some(req.clone()), 200).await;
+    assert_eq!(repeated["threads"], json!([thread]));
+    drop(app);
+    let app = open();
+    assert_eq!(
+        call(&app, "chat", None, 200).await["workspaceWriteAvailable"],
+        false
+    );
+    req["threadId"] = thread["id"].clone();
+    req["requestId"] = json!("two");
+    req["prompt"] = json!("second");
+    call(&app, "chat/send", Some(req.clone()), 422).await;
+    assert!(app.set_project_edits(true));
+    for key in ["profile", "mode"] {
+        let mut wrong = req.clone();
+        wrong.as_object_mut().unwrap().remove(key);
+        call(&app, "chat/send", Some(wrong), 409).await;
+    }
+    fs::write(&skill, "Changed").unwrap();
+    call(&app, "chat/send", Some(req.clone()), 422).await;
+    fs::write(&skill, SKILL).unwrap();
+    call(&app, "chat/send", Some(req.clone()), 200).await;
+    let pending = wait(&app, "running").await;
+    assert!(!app.chat_idle());
+    assert!(!app.set_project_edits(false));
+    req["requestId"] = json!("three");
+    req["threadId"] = Value::Null;
+    call(&app, "chat/send", Some(req), 422).await;
+    let stop = json!({"projectId":id,"threadId":thread["id"],"turnId":pending["turnId"]});
+    call(&app, "chat/interrupt", Some(stop), 200).await;
+    wait(&app, "interrupted").await;
+    assert!(app.set_project_edits(false));
+    println!("PASS embedded_chat: private write grant, profile/skill, receipt, restart, resume, single writer and stop (controlled subprocess only)");
+}

@@ -304,11 +304,11 @@ fn router(host: Host, browser: bool) -> Router {
         app = app
             .route("/api/v1/pair", post(pair))
             .route("/api/v1/events", get(events::events))
-            .merge(native::routes())
             .merge(service::router::routes())
             .merge(supervisor::routes());
     }
-    app.route("/api/v1/workspace", get(read))
+    app.merge(native::routes())
+        .route("/api/v1/workspace", get(read))
         .route("/api/v1/commands", post(write))
         .route("/api/v1/profile-detail", post(profile))
         .route("/api/v1/profile-options", post(service::options::list))

@@ -15,6 +15,7 @@ use dreaming_slp::{
     NativeCommand, Observation, Principal, Profile, ProfileService, Role, Status, TaskStatus,
     Verdict,
 };
+pub(crate) use policy::skill_bodies;
 use policy::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

@@ -137,6 +137,10 @@ impl Service {
         self.revisions.subscribe()
     }
 
+    pub(crate) fn chat_profiles(&self) -> Result<ProfileService, Error> {
+        Ok(self.store.read::<Project>()?.state.profiles)
+    }
+
     pub fn view(&self) -> Result<Workspace, Error> {
         let snapshot = self.store.read::<Project>()?;
         let profiles = snapshot
@@ -160,6 +164,11 @@ impl Service {
                     status.reason = check.err().unwrap_or("native_ready").into();
                 }
                 ProfileRow {
+                    chat_writable: snapshot
+                        .state
+                        .profiles
+                        .detail(&p.id, p.version)
+                        .is_ok_and(crate::native::profile::eligible),
                     preflight: snapshot.state.checks.row(&p.id, p.version),
                     eligibility: Some(Eligibility {
                         can_start: status.can_start,

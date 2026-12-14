@@ -1,0 +1,401 @@
+//! Controlled transport only. This binary stands in for app-server; it is not
+//! a Codex model, a native sandbox, a credential check or Windows acceptance.
+use dreaming_providers::{process::*, Provider};
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::Path,
+    time::Duration,
+};
+use tokio::sync::mpsc;
+
+const THREAD: &str = "thread%3Aone";
+const TURN: &str = "work%3Aturn";
+
+fn next() -> Value {
+    let mut s = String::new();
+    io::stdin().read_line(&mut s).unwrap();
+    serde_json::from_str(&s).unwrap()
+}
+fn send(frame: Value) {
+    let mut writer = io::stdout().lock();
+    writeln!(writer, "{frame}").unwrap();
+    writer.flush().unwrap();
+}
+fn rpc(method: &str, result: Value) -> Value {
+    let req = next();
+    assert_eq!(req["method"], method);
+    send(json!({"id":req["id"], "result":result}));
+    req["params"].clone()
+}
+
+fn provider() {
+    let cwd = env::current_dir().unwrap();
+    let scenario = cwd.file_name().unwrap().to_str().unwrap();
+    let args = env::args().collect::<Vec<_>>();
+    for expected in [
+        "sandbox_workspace_write.exclude_slash_tmp=true",
+        "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+        "sandbox_workspace_write.network_access=false",
+        "sandbox_workspace_write.writable_roots=[]",
+        "model_provider=\"openai\"",
+        "features.hooks=false",
+        "allow_login_shell=false",
+        r#"shell_environment_policy.inherit="core""#,
+        "shell_environment_policy.ignore_default_excludes=false",
+        "shell_environment_policy.experimental_use_profile=false",
+    ] {
+        assert!(args.windows(2).any(|pair| pair == ["-c", expected]));
+    }
+    let home = if scenario == "wrong-home" {
+        cwd.clone()
+    } else {
+        std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap())
+    };
+    rpc(
+        "initialize",
+        json!({"userAgent":"dreaming/0.177.4","codexHome":home}),
+    );
+    if scenario == "wrong-home" {
+        return;
+    }
+    assert_eq!(next()["method"], "initialized");
+    if scenario == "signed-out" {
+        rpc(
+            "account/read",
+            json!({"requiresOpenaiAuth":true,"account":null}),
+        );
+        return;
+    }
+    rpc(
+        "account/read",
+        json!({"requiresOpenaiAuth":true,"account":{"type":"chatgpt"}}),
+    );
+    let mut config = json!({
+        "model_provider":"openai","web_search":"disabled","mcp_servers":{},
+        "features":{"hooks":false,"multi_agent":false,"apps":false},"allow_login_shell":false,
+        "shell_environment_policy":{"inherit":"core","ignore_default_excludes":false,
+            "experimental_use_profile":false,"set":null},
+        "sandbox_workspace_write":{"exclude_slash_tmp":true,"exclude_tmpdir_env_var":true,
+             "network_access":false,"writable_roots":[]}
+    });
+    match scenario {
+        "overlay" => {
+            config["shell_environment_policy"]["set"] = json!({"FIXTURE_LABEL":"unrequested"})
+        }
+        "login" => config["allow_login_shell"] = json!(true),
+        "plugins" => config["plugins"] = json!({"external":{"enabled":true}}),
+        "hooks" => config["features"]["hooks"] = json!(true),
+        "proxy" => config["openai_base_url"] = json!("http://127.0.0.1:9"),
+        "config-root" => {
+            config["sandbox_workspace_write"]["writable_roots"] = json!([cwd.parent()])
+        }
+        _ => {}
+    }
+    let params = rpc("config/read", json!({"config":config}));
+    assert_eq!(params["cwd"], json!(cwd));
+    if matches!(
+        scenario,
+        "hooks" | "plugins" | "proxy" | "config-root" | "overlay" | "login"
+    ) {
+        return;
+    }
+    if scenario == "mcp" {
+        rpc(
+            "mcpServerStatus/list",
+            json!({"data":[{"name":"unexpected"}]}),
+        );
+        return;
+    }
+    rpc("mcpServerStatus/list", json!({"data":[]}));
+    let mut result = json!({
+        "thread":{"id":THREAD,"turns":[{"status":"completed"}]},
+        "cwd":cwd,"runtimeWorkspaceRoots":[cwd],"model":"fixture","modelProvider":"openai",
+        "approvalPolicy":"never","approvalsReviewer":"user","sandbox":{
+           "type":"workspaceWrite","networkAccess":false,"writableRoots":[],
+           "excludeSlashTmp":true,"excludeTmpdirEnvVar":true}
+    });
+    match scenario {
+        "model-drift" => result["model"] = json!("different"),
+        "bad-root" => result["sandbox"]["writableRoots"] = json!([cwd.parent()]),
+        "runtime-root" => result["runtimeWorkspaceRoots"] = json!([cwd, cwd.parent()]),
+        "tmp" => result["sandbox"]["excludeSlashTmp"] = json!(false),
+        "network" => result["sandbox"]["networkAccess"] = json!(true),
+        "approval" => result["approvalPolicy"] = json!("on-request"),
+        "wrong-model-provider" => result["modelProvider"] = json!("other"),
+        _ => {}
+    }
+    let params = rpc(
+        if scenario == "resume" {
+            "thread/resume"
+        } else {
+            "thread/start"
+        },
+        result,
+    );
+    assert_eq!(params["sandbox"], "workspace-write");
+    assert_eq!(params["approvalPolicy"], "never");
+    assert_eq!(params["modelProvider"], "openai");
+    assert_eq!(params["runtimeWorkspaceRoots"], json!([cwd]));
+    if scenario == "resume" {
+        assert_eq!(params["threadId"], THREAD);
+    }
+    if !matches!(
+        scenario,
+        "positive" | "resume" | "oversize" | "stop" | "hook" | "foreign-tool" | "unknown-tool"
+    ) {
+        return;
+    }
+    let start = rpc("turn/start", json!({"turn":{"id":TURN}}));
+    assert_eq!(start["threadId"], THREAD);
+    assert_eq!(start["approvalPolicy"], "never");
+    assert_eq!(
+        start["sandboxPolicy"],
+        json!({"type":"workspaceWrite","networkAccess":false,
+        "excludeSlashTmp":true,"excludeTmpdirEnvVar":true,"writableRoots":[cwd]})
+    );
+    assert_eq!(start["input"][0]["text"], "Check the project");
+    let unsupported = match scenario {
+        "hook" => Some("hookPrompt"),
+        "foreign-tool" => Some("mcpToolCall"),
+        "unknown-tool" => Some("unknownToolCall"),
+        _ => None,
+    };
+    if let Some(kind) = unsupported {
+        send(
+            json!({"method":"item/started","params":{"threadId":THREAD,"turnId":TURN,"item":{"id":"unexpected","type":kind,"fragments":[]}}}),
+        );
+        send(
+            json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"completed"}}}),
+        );
+        return;
+    }
+    if scenario == "stop" {
+        let interrupt = next();
+        assert_eq!(interrupt["method"], "turn/interrupt");
+        assert_eq!(
+            interrupt["params"],
+            json!({"threadId":THREAD,"turnId":TURN})
+        );
+        send(
+            json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"interrupted"}}}),
+        );
+        return;
+    }
+    for method in [
+        "item/commandExecution/requestApproval",
+        "item/fileChange/requestApproval",
+    ] {
+        send(
+            json!({"method":method,"id":method,"params":{"threadId":THREAD,"turnId":TURN,
+            "itemId":"c","command":"example","cwd":cwd,"availableDecisions":["accept"]}}),
+        );
+        assert_eq!(next(), json!({"id":method,"result":{"decision":"decline"}}));
+    }
+    let emit = |method: &str, item: Value| {
+        send(json!({"method":method,"params":{
+        "threadId":THREAD,"turnId":TURN,"item":item}}))
+    };
+    emit(
+        "item/started",
+        json!({"id":"c","type":"commandExecution","command":"validate sample"}),
+    );
+    send(
+        json!({"method":"item/commandExecution/outputDelta","params":{"threadId":THREAD,"turnId":TURN,"itemId":"c","delta":"checking…"}}),
+    );
+    emit(
+        "item/completed",
+        json!({"id":"c","type":"commandExecution","command":"validate sample",
+         "aggregatedOutput":"value missing","status":"failed","exitCode":1}),
+    );
+    emit(
+        "item/completed",
+        json!({"id":"f","type":"fileChange","status":"completed",
+        "changes":[{"path":"sample.toml","kind":{"type":"update"},"diff":"+value = 2"}]}),
+    );
+    for (turn, diff) in [
+        (TURN, "obsolete"),
+        ("other", "foreign"),
+        (TURN, "+value = 2"),
+    ] {
+        send(
+            json!({"method":"turn/diff/updated","params":{"threadId":THREAD,"turnId":turn,"diff":diff}}),
+        );
+    }
+    if scenario == "oversize" {
+        send(
+            json!({"method":"turn/diff/updated","params":{"threadId":THREAD,"turnId":TURN,"diff":"λ".repeat(40_000)}}),
+        );
+    }
+    emit(
+        "item/completed",
+        json!({"id":"c2","type":"commandExecution",
+        "command":"validate sample","aggregatedOutput":"ok","status":"completed","exitCode":0}),
+    );
+    send(
+        json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"completed"}}}),
+    );
+}
+
+async fn scenario(runtime: &NativeRuntime, root: &Path, name: &str) {
+    let cwd = root.join(name);
+    fs::create_dir(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let home = if name == "profile-root" {
+        cwd.clone()
+    } else {
+        root.join("login-home")
+    };
+    env::set_var("CODEX_HOME", home);
+    let turn = NativeTurn {
+        cwd,
+        provider: Provider::Codex,
+        model: Some("fixture".into()),
+        effort: None,
+        prompt: "Check the project".into(),
+        writable: true,
+        no_tools: false,
+        resume: (name == "resume").then(|| THREAD.into()),
+    };
+    let (tx, rx) = mpsc::channel(4);
+    let mut events = vec![];
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        runtime.run(turn, rx, |e| {
+            if name == "stop" && matches!(e, NativeEvent::Started(_)) {
+                tx.try_send(NativeControl::Interrupt).unwrap();
+            }
+            assert!(
+                !matches!(e, NativeEvent::Approval { .. }),
+                "workspace requests never approve escalation"
+            );
+            events.push(e);
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+    if matches!(name, "hook" | "foreign-tool" | "unknown-tool") {
+        assert!(result.unwrap_err().contains("Unexpected"));
+        assert!(events.contains(&NativeEvent::Sent) && !events.contains(&NativeEvent::Completed));
+        return;
+    }
+    if !matches!(name, "positive" | "resume" | "oversize" | "stop") {
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("Codex") && !error.contains("disconnected"),
+            "{name}: {error}"
+        );
+        assert!(
+            events.is_empty(),
+            "must reject {name} before session or send"
+        );
+        return;
+    }
+    assert!(result.is_ok(), "{name}: {result:?} {events:?}");
+    if name == "stop" {
+        assert_eq!(events.last(), Some(&NativeEvent::Interrupted));
+        return;
+    }
+    assert_eq!(events.last(), Some(&NativeEvent::Completed));
+    let lines = events
+        .iter()
+        .filter_map(|e| {
+            if let NativeEvent::Tool(s) = e {
+                Some(s.as_str())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    for text in [
+        "Command\nvalidate sample",
+        "Output\nchecking…",
+        "Result\nfailed · exit 1\nvalue missing",
+        "Files\ncompleted\nsample.toml",
+        "Result\ncompleted · exit 0\nok",
+    ] {
+        assert!(lines.contains(&text), "missing {text}");
+    }
+    assert!(lines.iter().any(|s| s.starts_with("Policy\n")));
+    let diffs = lines
+        .iter()
+        .filter(|s| s.starts_with("Diff\n"))
+        .collect::<Vec<_>>();
+    assert_eq!(diffs.len(), 1);
+    if name == "oversize" {
+        assert!(diffs[0].ends_with("[truncated]") && diffs[0].len() < 33_000);
+    } else {
+        assert_eq!(*diffs[0], "Diff\n+value = 2");
+    }
+}
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    if env::args().nth(1).as_deref() == Some("app-server") {
+        return provider();
+    }
+    let root = env::temp_dir().join(format!("Dreaming codex 字 {}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("login-home")).unwrap();
+    env::set_var("DREAMING_CODEX_BIN", env::current_exe().unwrap());
+    let runtime = NativeRuntime::from_env();
+    for name in [
+        "positive",
+        "resume",
+        "oversize",
+        "stop",
+        "hooks",
+        "overlay",
+        "login",
+        "wrong-home",
+        "profile-root",
+        "model-drift",
+        "foreign-tool",
+        "unknown-tool",
+        "hook",
+        "plugins",
+        "signed-out",
+        "proxy",
+        "config-root",
+        "mcp",
+        "bad-root",
+        "runtime-root",
+        "tmp",
+        "network",
+        "approval",
+        "wrong-model-provider",
+    ] {
+        scenario(&runtime, &root, name).await;
+        fs::remove_dir(root.join(name)).unwrap();
+        println!("PASS workspace_loopback/{name}");
+    }
+    #[cfg(unix)]
+    {
+        let link = root.join("replaced");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let (_tx, rx) = mpsc::channel(4);
+        let error = runtime
+            .run(
+                NativeTurn {
+                    cwd: link.clone(),
+                    provider: Provider::Codex,
+                    model: Some("fixture".into()),
+                    effort: None,
+                    prompt: "Check the project".into(),
+                    writable: true,
+                    no_tools: false,
+                    resume: None,
+                },
+                rx,
+                |_| panic!("changed project must be rejected before spawn"),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("project path changed"));
+        fs::remove_file(link).unwrap();
+        println!("PASS workspace_loopback/replaced-project");
+    }
+    fs::remove_dir(root.join("login-home")).unwrap();
+    fs::remove_dir(root).unwrap();
+}

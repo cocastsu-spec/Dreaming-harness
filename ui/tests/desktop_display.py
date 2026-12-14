@@ -18,8 +18,43 @@ NATIVE = "https://dreaming.localhost"
 WORKSPACE = "/api/v1/workspace"
 
 
+def observe_listener(page):
+    # The paired browser has a long-lived SSE connection and cannot be
+    # considered network-idle. Inspect registration before app startup.
+    page.add_init_script("""(() => {
+      window.desktopListeners = 0;
+      const on = window.addEventListener;
+      window.addEventListener = function(...args) {
+        if (args[0] === "dreaming:chat-changed") window.desktopListeners++;
+        return on.apply(this, args);
+      };
+    })()""")
+
+
+def ignored_hint(page):
+    # A desktop event cannot read chat before a workspace is admitted.
+    # Hold two frames to observe async fetches.
+    calls = []
+
+    def request(req):
+        if urlsplit(req.url).path == "/api/v1/chat":
+            calls.append(req.method)
+
+    page.on("request", request)
+    try:
+        page.evaluate("""() => new Promise(resolve => {
+          window.dispatchEvent(new Event("dreaming:chat-changed"));
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        })""")
+        if calls:
+            raise AssertionError("A desktop hint must not wake this surface")
+    finally:
+        page.remove_listener("request", request)
+
+
 def denied_origin(browser, dist, origin):
     page = browser.new_page()
+    observe_listener(page)
     page.set_default_timeout(4000)
     requests, errors = [], []
     page.on("pageerror", lambda e: errors.append(e.name))
@@ -70,6 +105,8 @@ def denied_origin(browser, dist, origin):
         else:
             expect(page.locator("#token")).to_be_visible()
             assert requests == [("GET", None)]
+        assert page.evaluate("window.desktopListeners") == int(origin == NATIVE)
+        ignored_hint(page)
         assert not errors, errors
     finally:
         page.close()
@@ -92,11 +129,13 @@ def main():
                 headers = {"x-dreaming-view": "workspace"}
                 assert reader.get(url, headers=headers).status == 401
                 page = browser.new_page()
+                observe_listener(page)
                 sent = []
                 page.on("request", lambda r: sent.append("x-dreaming-view" in r.headers))
                 connect(page, origin, code)
                 expect(page.locator("#updates")).to_have_attribute("data-channel", "connected")
                 assert sent and not any(sent)
+                assert page.evaluate("window.desktopListeners") == 0
                 # A paired browser can read its own workspace, but the
                 # desktop origin is not an alias or an exception to its guard.
                 paired = page.context.request

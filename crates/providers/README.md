@@ -131,3 +131,49 @@ as uncertain. It never repeats a send. Only completed conversations can
 continue. Child stdio tests run with cargo test --locked -p dreaming-providers
 --test process_loopback. They exercise the compiled test as the subprocess
 and do not establish model availability or quota.
+
+## Project edits from direct chat (CORE_A)
+
+This is a separate, opt-in Codex transport. A host must first verify the
+operator's current project grant, bind the conversation and profile, then
+pass `writable: true, no_tools: false` only for that direct turn. A model
+selection, an executable on disk and a request field are **not** grants.
+Never forward the flag from an external peer or a Supervisor. Cockpit-routed,
+Claude, tool-free and system-injected turns cannot use this path.
+
+Use a trusted local Codex app-server executable and dedicated native login
+outside the checkout. The existing login directory (CODEX_HOME or the
+default .codex) must be separate from the project. Commands use core CLI
+environment inheritance without login shells or custom environment overlays. The host must trust the project, provider, account and
+CLI configuration: a workspace-write policy constrains agent *writes*, not
+reads of host-accessible files. Do not open a checkout with untrusted
+dependencies or sensitive adjacent data on a shared machine. Use an isolated
+OS account/environment when read separation matters.
+
+For the granted project, commands and edits inside the native sandbox need no
+second confirmation. Networking by those commands, extra writable roots,
+shared temp writes, plugins, hooks, external MCP tools and escalation are
+not supported. Normal model traffic still goes to the native provider.
+The adapter checks the CLI account and effective project config, requests
+the same workspace and policy on thread start **and** resume, checks the
+returned roots and permissions before sending text, and repeats the scope
+on the turn. It declines unexpected native escape prompts. A mismatched
+provider or a CLI that cannot attest the required fields fails closed. A
+sandbox failure is not a reason to retry with a weaker policy.
+
+In the tool transcript, `Command` marks a start, `Output` is live progress,
+`Result` carries command status, exit code and aggregate output, and
+`Files` describes reported file changes. The last provider `Diff` is a
+cumulative snapshot at the end of the turn, not evidence of the whole disk
+state. Receipts are bounded and marked if truncated. A completed turn can
+include failed tests or no diff at all. Review the working tree before
+shipping. Interruption does not roll back edits.
+
+Run `cargo test --locked -p dreaming-providers --test workspace_loopback`.
+The subprocess exercises policy negotiation, refusal, continuation, Stop
+and activity reporting. It uses no real account and does not establish the
+CLI's OS-level enforcement or model performance. The policy split adapts
+the thread and turn boundary of the T3-derived `CodexAdapterV2.ts`
+(`ec6317f6c4c02d7ec77585dac1cae1b098fcc62a`) without broad access or
+automatic approval of escalations. Protocol:
+[Codex app-server](https://github.com/openai/codex/blob/ef5c0178b76343c8727a907f4ea56066b95fc2a7/codex-rs/app-server/README.md).

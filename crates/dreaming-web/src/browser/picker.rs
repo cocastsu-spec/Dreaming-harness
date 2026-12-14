@@ -4,6 +4,64 @@
 use super::*;
 use crate::{choices::Choices, editor_view};
 
+/// Keep existing skills, text, model and name intact. Never replace an
+/// existing permission table or opt the owner out of a Supervisor.
+pub(super) fn workspace_preset() {
+    let (Some(container), Some(grants), Some(supervisor)) = (
+        element("launch-options"),
+        element("grant-items"),
+        element("profile-supervises").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()),
+    ) else {
+        return;
+    };
+    if BUSY.get() || grants.first_element_child().is_some() || supervisor.checked() {
+        editor_dom::report("Keep your current permissions, or remove them and turn off Supervisor by default before applying this preset.");
+        return;
+    }
+    let applied = OPEN.with_borrow_mut(|state| {
+        let Some(c) = state else { return false };
+        if !c.workspace_preset() {
+            return false;
+        }
+        container.set_inner_html(&editor_view::launch_fields(c).into_string());
+        true
+    });
+    if !applied {
+        return;
+    }
+    for (key, value) in [("profile-role", "engineer"), ("profile-mode", "ask")] {
+        if let Ok(Some(el)) =
+            document().query_selector(&format!("#profile-editor [data-field={key}]"))
+        {
+            if let Some(field) = el.dyn_ref::<HtmlSelectElement>() {
+                field.set_value(value);
+            }
+        }
+    }
+    for (key, value) in [("provider_instance", "codex"), ("environment", "project")] {
+        if let Some(el) = element(key).and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) {
+            el.set_value(value);
+        }
+    }
+    let mut rows = String::new();
+    for (capability, resource) in [
+        ("read", "host-readable"),
+        ("write", "project"),
+        ("shell", "sandbox"),
+    ] {
+        rows.push_str(
+            &crate::editor::grant(&json!({"capability":capability, "resource":resource}))
+                .into_string(),
+        );
+    }
+    grants.set_inner_html(&rows);
+    enable_save(can_save());
+    editor_dom::report(
+        "Workspace preset applied. Review the model, instructions and permissions before saving.",
+    );
+    focus("model");
+}
+
 thread_local! {
     static OPEN: RefCell<Option<Choices>> = const {RefCell::new(None)};
 }

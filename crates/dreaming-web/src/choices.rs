@@ -160,6 +160,11 @@ impl Choices {
         });
         if self.cli_configured {
             self.worktree.push(Item::option(
+                "project",
+                "Open project · direct desktop chat",
+                false,
+            ));
+            self.worktree.push(Item::option(
                 "mission",
                 "Isolated worktree per mission role",
                 false,
@@ -223,7 +228,7 @@ impl Choices {
         self.set_model(&model, &effort);
         for row in rows(&snapshot["worktrees"]) {
             let (id, label) = (text(&row["id"]), text(&row["label"]));
-            if usable(id) && id != "none" {
+            if usable(id) && !matches!(id, "none" | "mission" | "project") {
                 self.worktree.push(Item::option(
                     id,
                     if label.is_empty() { id } else { label },
@@ -235,7 +240,7 @@ impl Choices {
         let new_tree = self
             .worktree
             .iter()
-            .any(|i| i.id == created && i.id != "none");
+            .any(|i| i.id == created && !matches!(i.id.as_str(), "none" | "mission" | "project"));
         retain(&mut self.worktree, if new_tree { created } else { &tree });
         self.can_create = snapshot["canCreateWorktree"] == true;
         self.update_worktree_note(new_tree);
@@ -299,7 +304,9 @@ impl Choices {
         }
         match field {
             "runtime" => {
-                if self.cli_configured && matches!(selected(&self.worktree), "none" | "mission") {
+                if self.cli_configured
+                    && matches!(selected(&self.worktree), "none" | "mission" | "project")
+                {
                     let tree = if self.native() { "mission" } else { "none" };
                     for row in &mut self.worktree {
                         row.selected = row.id == tree;
@@ -327,6 +334,15 @@ impl Choices {
             _ => {}
         }
         true
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn workspace_preset(&mut self) -> bool {
+        self.cli_configured
+            && !self.loading
+            && !self.create_pending
+            && self.choose("runtime", "codex")
+            && self.choose("worktree", "project")
     }
 }
 
@@ -378,6 +394,32 @@ mod tests {
                     {"id":"another","reasoningEfforts":["other"]}]}},
             "worktrees":[], "canCreateWorktree":true
         })
+    }
+
+    #[test]
+    fn workspace_preset_needs_local_cli_never_selects_a_model_for_you() {
+        let mut c = Choices::loading(&profile());
+        assert!(!c.workspace_preset());
+        let mut r = live();
+        c.apply(&r);
+        assert!(!c.workspace_preset());
+        r["runtimes"][1] =
+            json!({"id":"codex","label":"Codex","available":true,"status":"cli_configured"});
+        c.apply(&r);
+        assert!(c.workspace_preset());
+        assert_eq!(selected(&c.runtime), "codex");
+        assert_eq!(selected(&c.worktree), "project");
+        assert!(c.model_id().is_empty());
+        assert!(c.choose("model", "my-model") && c.choose("reasoning", "medium"));
+        assert!(c.workspace_preset());
+        assert_eq!(
+            (c.model_id(), selected(&c.reasoning)),
+            ("my-model", "medium")
+        );
+        let html = crate::editor_view::launch_fields(&c).into_string();
+        assert!(html.contains("workspace-preset") && html.contains("outside this project"));
+        assert!(c.choose("runtime", "planning"));
+        assert_eq!(selected(&c.worktree), "none");
     }
 
     #[test]

@@ -28,6 +28,9 @@ pub struct ProfileRow {
     pub provider: String,
     pub model: String,
     pub permission_mode: String,
+    /// Compatible with direct workspace chat. Never grants access on its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_writable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eligibility: Option<Eligibility>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

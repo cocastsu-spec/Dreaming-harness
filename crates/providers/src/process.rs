@@ -192,10 +192,16 @@ impl NativeRuntime {
         let binary = self
             .binary(turn.provider)
             .ok_or("Native executable unavailable or changed. Check the host configuration.")?;
-        turn.cwd = turn
+        let canonical = turn
             .cwd
             .canonicalize()
             .map_err(|_| "Working directory unavailable.")?;
+        // Service::open already pins canonical project paths. Never follow
+        // a later symlink/junction replacement to a different writable root.
+        if turn.writable && (canonical != turn.cwd || canonical.parent().is_none()) {
+            return Err("The Codex project path changed or is a filesystem root.".into());
+        }
+        turn.cwd = canonical;
         if binary.starts_with(&turn.cwd) {
             return Err("Native executable must be outside the working directory.".into());
         }

@@ -16,7 +16,7 @@ dreaming-slp = { path = "../crates/slp" }
 tempfile = "3"
 dreaming-server = { path = "../crates/server", features = ["desktop"] }
 http = "1"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["sync","time"] }
 
 [target.'cfg(windows)'.dependencies]
 tauri = "=2.13.1"
