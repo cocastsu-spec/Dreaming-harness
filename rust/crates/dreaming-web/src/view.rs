@@ -391,21 +391,54 @@ pub fn page(s: &Session) -> Html {
         .unwrap_or(&w.project_id);
     html! {
         div.shell #workspace data-nav=(s.nav) data-inspect=(s.inspect) {
-            nav aria-label="Project and missions" {
-                div.logo { img.mark alt="" src="/brand.png"; "Dreaming" }
-                button.new data-action="new" { span { "+ New mission" } kbd { "Alt N" } }
-                button data-action="palette" { "Search" kbd { "Ctrl K" } }
+            nav #project-nav aria-label="Project and missions" {
+                div.logo {
+                    img.mark alt="" src="/brand.png";
+                    "Dreaming"
+                    button.mobile #close-nav data-action="dismiss" aria-label="Close project list" {
+                        (icon("M6 6l12 12M18 6 6 18"))
+                    }
+                }
+                button.new data-action="new" aria-keyshortcuts="Alt+N" {
+                    (icon("M14 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-9M17 4l3 3M9 15l1-4 9-9 3 3-9 9-4 1Z"))
+                    "New mission" kbd aria-hidden="true" { "Alt N" }
+                }
+                button.find data-action="palette" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" {
+                    (icon(SEARCH_ICON))
+                    "Search" kbd aria-hidden="true" { "Ctrl K" }
+                }
                 h3 { "Project" }
-                strong.path title=(w.project_path) { (w.project_path.rsplit(['/', '\\']).find(|p|!p.is_empty()).unwrap_or(&w.project_id)) }
-                div.rail {
-                    @for row in &w.missions {
-                        button.row data-action="mission" data-id=(row.id) aria-current=(s.selected.as_ref()==Some(&row.id)) title=(row.objective) {
-                            i data-state=(row.status) {} span { (row.objective) }
+                details.project open {
+                    summary title=(w.project_path) {
+                        (icon("M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"))
+                        span.path { (name) }
+                        span.count { (w.missions.len()) }
+                        (icon("m6 9 6 6 6-6"))
+                    }
+                    div.rail #mission-list {
+                        @if w.missions.is_empty() {
+                            p.meta { "Your missions will appear here." }
+                        }
+                        @for (i, row) in w.missions.iter().enumerate() {
+                            button.row id=(format!("mission-row-{i}")) data-action="mission" data-id=(row.id)
+                                aria-current=(s.selected.as_ref()==Some(&row.id))
+                                aria-description=(row.status) title=(row.objective) {
+                                i data-state=(row.status) aria-hidden="true" {}
+                                span dir="auto" { (row.objective) }
+                            }
                         }
                     }
                 }
-                button data-action="profiles" { "Profiles" }
-                button data-action="router" { "Cockpit" }
+                div.rail-tools {
+                    button data-action="profiles" {
+                        (icon("M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4 21v-1a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v1"))
+                        "Profiles"
+                    }
+                    button data-action="router" {
+                        (icon("M3 17a10 10 0 1 1 18 0M12 14l5-5M3 17h18M10 17a2 2 0 1 1 4 0"))
+                        "Cockpit"
+                    }
+                }
             }
             main {
                 header {
@@ -451,22 +484,38 @@ pub fn page(s: &Session) -> Html {
     }
 }
 
+const SEARCH_ICON: &str = "M17.5 10.5a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 5 5";
+
 pub(crate) fn palette(w: &Workspace) -> Html {
+    let first = (!w.missions.is_empty()).then_some("mission-result-0");
     html! {
         dialog #mission-search aria-labelledby="palette-title" {
-            div.title { strong #palette-title { "Find a mission" } button data-action="palette" aria-label="Close search" { "Esc" } }
-            input #search role="combobox" aria-autocomplete="list" aria-controls="matches" aria-expanded="true"
-                aria-label="Filter missions" placeholder="Search by objective…" autocomplete="off" autofocus;
+            div.search-bar {
+                (icon(SEARCH_ICON))
+                input #search role="combobox" aria-autocomplete="list" aria-controls="matches" aria-expanded="true"
+                    aria-activedescendant=[first] aria-label="Filter missions"
+                    placeholder="Search by objective or status…" autocomplete="off" spellcheck="false" autofocus;
+                button data-action="palette" aria-label="Close search" { "Esc" }
+            }
+            h3 #palette-title { "Missions" }
             div #matches role="listbox" aria-label="Matching missions" {
                 @for (i,row) in w.missions.iter().enumerate() {
-                    button id=(format!("mission-result-{i}")) type="button" role="option" tabindex="-1" aria-selected="false"
-                        data-action="mission" data-id=(row.id) { (row.objective) }
+                    button id=(format!("mission-result-{i}")) type="button" role="option" tabindex="-1"
+                        aria-selected=(i == 0) data-action="mission" data-id=(row.id)
+                        aria-description=(row.status) title=(row.objective) {
+                        span dir="auto" { (row.objective) }
+                        small data-state=(row.status) aria-hidden="true" {}
+                    }
                 }
             }
-            p.meta #no-matches role="status" hidden {
+            p.meta #no-matches role="status" hidden[first.is_some()] {
                 @if w.missions.is_empty() { "No missions yet." } @else { "No matching missions." }
             }
-            small { "↑ ↓ Navigate · Enter Open · Esc Close" }
+            div.search-help {
+                kbd { "↑ ↓" } "Navigate"
+                kbd { "Enter" } "Open"
+                kbd { "Esc" } "Close"
+            }
         }
     }
 }

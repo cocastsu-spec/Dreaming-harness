@@ -81,6 +81,7 @@ fn draw() {
     if let Some(el) = element("busy") {
         el.set_text_content(BUSY.get().then_some("Waiting for the server…"));
     }
+    palette::reveal_current();
     mark("dreaming:dom-commit");
 }
 

@@ -77,10 +77,9 @@ pub(super) fn activate() {
         element("mission-search").and_then(|d| d.dyn_into::<HtmlDialogElement>().ok())
     {
         save_selection(&dialog);
-        if dialog.show_modal().is_ok() {
-            focus("search");
-            filter("");
-        } else {
+        // The first option and empty state are already present in the markup.
+        // Let native autofocus place the caret without a second O(n) DOM walk.
+        if dialog.show_modal().is_err() {
             dialog.remove();
             SESSION.with_borrow_mut(|s| s.menu = false);
         }
@@ -100,16 +99,8 @@ fn choose(row: Option<&Element>) {
     if let Some(row) = row {
         let _ = input.set_attribute("aria-activedescendant", &row.id());
         let _ = row.set_attribute("aria-selected", "true");
-        if let Some(list) = element("matches").and_then(|e| e.dyn_into::<HtmlElement>().ok()) {
-            if let Some(button) = row.dyn_ref::<HtmlElement>() {
-                let top = button.offset_top();
-                let end = top + button.offset_height();
-                if top < list.scroll_top() {
-                    list.set_scroll_top(top);
-                } else if end > list.scroll_top() + list.client_height() {
-                    list.set_scroll_top(end - list.client_height());
-                }
-            }
+        if let Some(list) = element("matches") {
+            reveal_row(&list, row);
         }
     } else {
         let _ = input.remove_attribute("aria-activedescendant");
@@ -120,20 +111,26 @@ pub(super) fn filter(query: &str) {
     let query = query.trim().to_lowercase();
     let mut row = element("matches").and_then(|e| e.first_element_child());
     let mut first = None;
-    while let Some(el) = row {
-        if el
-            .text_content()
-            .unwrap_or_default()
-            .to_lowercase()
-            .contains(&query)
-        {
-            let _ = el.remove_attribute("hidden");
-            first.get_or_insert_with(|| el.clone());
-        } else {
-            let _ = el.set_attribute("hidden", "");
+    // The menu and its options are always rendered together from this exact
+    // readback. Match the projection, not inlined icons, hints or DOM labels.
+    SESSION.with_borrow(|s| {
+        let Some(w) = &s.data else { return };
+        for mission in &w.missions {
+            let Some(el) = row else { break };
+            let show = query.is_empty()
+                || mission.objective.to_lowercase().contains(&query)
+                || mission.status.to_lowercase().contains(&query);
+            if show {
+                if el.has_attribute("hidden") {
+                    let _ = el.remove_attribute("hidden");
+                }
+                first.get_or_insert_with(|| el.clone());
+            } else if !el.has_attribute("hidden") {
+                let _ = el.set_attribute("hidden", "");
+            }
+            row = el.next_element_sibling();
         }
-        row = el.next_element_sibling();
-    }
+    });
     if let Some(note) = element("no-matches") {
         if first.is_none() {
             let _ = note.remove_attribute("hidden");
@@ -142,6 +139,34 @@ pub(super) fn filter(query: &str) {
         }
     }
     choose(first.as_ref());
+}
+
+// A full readback replaces the rail, losing its scroll offset. Reveal only in
+// this scroller; scrolling the whole document can displace the editor or feed.
+pub(super) fn reveal_current() {
+    let Some(list) = element("mission-list") else {
+        return;
+    };
+    let Ok(Some(active)) = list.query_selector("[aria-current=true]:not(:first-child)") else {
+        return;
+    };
+    reveal_row(&list, &active);
+}
+
+// Both lists position their rows relative to the scroll container. Keep the
+// existing anchor when the user chooses an option already inside its bounds.
+pub(super) fn reveal_row(list: &Element, row: &Element) {
+    let Some(button) = row.dyn_ref::<HtmlElement>() else {
+        return;
+    };
+    let top = button.offset_top();
+    let end = top + button.offset_height();
+    let scroll = list.scroll_top();
+    if top < scroll {
+        list.set_scroll_top(top);
+    } else if end > scroll + list.client_height() {
+        list.set_scroll_top(end - list.client_height());
+    }
 }
 
 pub(super) fn key(key: &KeyboardEvent) {
