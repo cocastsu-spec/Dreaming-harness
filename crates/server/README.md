@@ -90,12 +90,12 @@ committed lifecycle changes. The cursor identifies the Mission revision, not
 an agent event stream. Disable pauses collection; revoking consent hides the
 recorded status. This grants neither a message route nor a native launch.
 
-Cockpit starts unconfigured. An operator can supply a project-scoped
-`DREAMING_COCKPIT_GRANT` and a separate server-only credential reference.
-See [Cockpit setup and execution capabilities](../cockpit/README.md).
-The worker refreshes the catalog, quota and key usage independently of
-workspace reads and Mission revisions. The paired browser also supports
-manual refresh and explicitly routed native Codex chat.
+The standalone host has no Cockpit grant. An embedding host can bind a
+read-only `RouterFeed` to the owner and exact project. Keep the writer on a
+separate blocking worker, call `install_router` with the reader, and drop
+the writer on revocation. A workspace read never refreshes upstream. Use
+Refresh to observe updates or revocation: this ephemeral view can change
+without a new Mission or workspace revision. Restart requires a new grant.
 
 The paired profile editor reads transport hints and the current authorized
 catalog with `POST /api/v1/profile-options`. The editor can request a local
