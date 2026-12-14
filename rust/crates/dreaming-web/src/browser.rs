@@ -6,15 +6,16 @@ use std::cell::{Cell, RefCell};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{
-    Element, Event, HtmlElement, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement,
-    KeyboardEvent, Request, RequestCache, RequestCredentials, RequestInit, RequestMode,
-    RequestRedirect, Response,
+    AbortController, AbortSignal, Element, Event, HtmlElement, HtmlInputElement, HtmlSelectElement,
+    HtmlTextAreaElement, KeyboardEvent, Request, RequestCache, RequestCredentials, RequestInit,
+    RequestMode, RequestRedirect, Response,
 };
 
 thread_local! {
     static SESSION: RefCell<Session> = RefCell::new(Session::default());
     static SEQUENCE: Cell<u32> = const { Cell::new(0) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
+    static STOPS: RefCell<PendingStops> = RefCell::new(PendingStops::default());
 }
 
 fn document() -> web_sys::Document {
@@ -37,6 +38,9 @@ fn input_text(id: &str) -> Option<HtmlTextAreaElement> {
     element(id).and_then(|e| e.dyn_into::<HtmlTextAreaElement>().ok())
 }
 fn draw() {
+    if !SESSION.with_borrow(|s| s.paired) {
+        STOPS.replace(PendingStops::default());
+    }
     let scroll = element("feed").map(|e| e.scroll_top()).unwrap_or_default();
     let draft = input_text("objective").map(|e| {
         let focused = document()
@@ -80,8 +84,55 @@ fn draw() {
     mark("dreaming:dom-commit");
 }
 
+// Limit only the browser's wait, not the server operation. Hold this guard
+// until the response body settles. Drop disarms early completions, including
+// superseded Stops, without cancelling any other request.
+struct StopDeadline {
+    signal: AbortSignal,
+    timer: i32,
+    _abort: Closure<dyn FnMut()>,
+}
+
+impl StopDeadline {
+    fn arm() -> Result<Self, JsValue> {
+        let controller = AbortController::new()?;
+        let signal = controller.signal();
+        let abort = Closure::wrap(Box::new(move || controller.abort()) as Box<dyn FnMut()>);
+        let timer = web_sys::window()
+            .unwrap_throw()
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                abort.as_ref().unchecked_ref(),
+                10_000,
+            )?;
+        Ok(Self {
+            signal,
+            timer,
+            _abort: abort,
+        })
+    }
+}
+
+impl Drop for StopDeadline {
+    fn drop(&mut self) {
+        if let Some(window) = web_sys::window() {
+            window.clear_timeout_with_handle(self.timer);
+        }
+    }
+}
+
 async fn fetch(path: &str, body: Option<String>) -> Result<Response, JsValue> {
+    send(path, body, None).await
+}
+
+async fn send(
+    path: &str,
+    body: Option<String>,
+    deadline: Option<&StopDeadline>,
+) -> Result<Response, JsValue> {
     let init = RequestInit::new();
+    if let Some(deadline) = deadline {
+        init.set_signal(Some(&deadline.signal));
+    }
     init.set_credentials(RequestCredentials::SameOrigin);
     init.set_cache(RequestCache::NoStore);
     init.set_mode(RequestMode::SameOrigin);
@@ -112,6 +163,10 @@ enum Failure {
 }
 
 async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failure> {
+    let deadline = (action == "stop")
+        .then(StopDeadline::arm)
+        .transpose()
+        .map_err(|_| Failure::Unconfirmed)?;
     let response = match action {
         "refresh" => fetch("/api/v1/workspace", None).await,
         "pair" => {
@@ -123,7 +178,7 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
             }
             fetch("/api/v1/workspace", None).await
         }
-        _ => fetch("/api/v1/commands", body).await,
+        _ => send("/api/v1/commands", body, deadline.as_ref()).await,
     }
     .map_err(|_| Failure::Unconfirmed)?;
     match response.status() {
@@ -131,10 +186,18 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
         409 => Err(Failure::OutOfDate),
         422 => Err(Failure::Rejected),
         200 => {
-            let promise = response.text().map_err(|_| Failure::Invalid)?;
+            // Even a 200 header does not confirm Stop without its readback.
+            let unreadable = |_| {
+                if deadline.is_some() {
+                    Failure::Unconfirmed
+                } else {
+                    Failure::Invalid
+                }
+            };
+            let promise = response.text().map_err(unreadable)?;
             let text = JsFuture::from(promise)
                 .await
-                .map_err(|_| Failure::Invalid)?
+                .map_err(unreadable)?
                 .as_string()
                 .ok_or(Failure::Invalid)?;
             serde_json::from_str(&text).map_err(|_| Failure::Invalid)
@@ -196,14 +259,26 @@ fn submit(action: String, body: Option<String>) {
     let check_target = (action == "profile.preflight")
         .then(|| SESSION.with_borrow(|s| s.profile.clone()))
         .flatten();
-    BUSY.set(true);
     let sequence = SEQUENCE.get().wrapping_add(1);
+    // Check before advancing SEQUENCE: a duplicate must not take ownership
+    // of the first Stop's pending indicator or its authenticated response.
+    if action == "stop"
+        && !SESSION.with_borrow(|s| STOPS.with_borrow_mut(|p| p.reserve(s, sequence)))
+    {
+        return;
+    }
+    BUSY.set(true);
     SEQUENCE.set(sequence);
     if let Some(el) = element("busy") {
         el.set_text_content(Some("Waiting for the server…"));
     }
     spawn_local(async move {
         let reply = readback(&action, body).await;
+        // Release even on transport errors and superseded responses. Only
+        // the latest sequence can still affect the displayed workspace.
+        if action == "stop" {
+            STOPS.with_borrow_mut(|p| p.release(sequence));
+        }
         if SEQUENCE.get() != sequence {
             return;
         }
@@ -254,6 +329,7 @@ fn submit(action: String, body: Option<String>) {
                 Err(Failure::Rejected) => s.notice=Some("This action is unavailable. Check profile settings and the connected runtime.".into()),
                 Err(Failure::OutOfDate) => s.notice=Some("The workspace changed. Refresh before trying again.".into()),
                 Err(Failure::Invalid) => s.notice=Some("The server returned an unsupported response.".into()),
+                Err(Failure::Unconfirmed) if action=="stop" => s.notice=Some("No confirmation for Stop. Showing the last known state. Refresh to check whether Stop took effect before retrying.".into()),
                 Err(Failure::Unconfirmed) => s.notice=Some("No confirmation from the server. Refresh to check the current state before trying again.".into()),
             }
             if binding != s.private_binding() || (action=="supervisor.ask" && s.notice.is_none()) {
