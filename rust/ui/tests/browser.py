@@ -527,6 +527,37 @@ def live_change(args, state, objective):
     return pending
 
 
+def refresh_readback(page):
+    """Wait for the product's completed GET mark, not a spinner disappearing."""
+    previous = page.evaluate("performance.getEntriesByName('dreaming:readback-dom').length")
+    with page.expect_response(lambda r: urlparse(r.url).path == "/api/v1/workspace") as reply:
+        page.get_by_role("button", name="Refresh workspace", exact=True).click()
+    page.wait_for_function("n => performance.getEntriesByName('dreaming:readback-dom').length > n", arg=previous)
+    assert reply.value.request.method == "GET"
+    return reply.value.status
+
+
+def unchanged_refresh(page):
+    pin = page.locator("main .lead-pin")
+    pin.locator("summary").click()
+    expect(pin.locator("code")).to_be_visible()
+    page.evaluate("""() => {
+        window.openReceipt = document.querySelector("main .lead-pin");
+        window.openDetails = document.querySelector("#inspector");
+        window.refreshControl = document.querySelector("header [data-action=refresh]");
+    }""")
+    assert refresh_readback(page) == 200
+    expect(page.locator("#busy")).to_be_empty()
+    expect(pin.locator("code")).to_be_visible()
+    assert page.evaluate("""() => window.openReceipt === document.querySelector("main .lead-pin") &&
+        window.openDetails === document.querySelector("#inspector") && !!window.openDetails &&
+        window.refreshControl === document.querySelector("header [data-action=refresh]") &&
+        window.refreshControl === document.activeElement""")
+    page.evaluate("() => { delete window.openReceipt; delete window.openDetails; delete window.refreshControl; }")
+    pin.locator("summary").click()
+    expect(pin.locator("code")).not_to_be_visible()
+
+
 def stop_from_peer(page, state, previous):
     tab, streams, reads, commands = state
     status = tab.locator("#updates")
@@ -652,6 +683,9 @@ def check(args, browser, root):
         if args.mission_advisor:
             page.locator('header [data-action="supervisor"]').click()
             assert current_conversation(page, "Enabled") == primary_chat
+            if args.events:
+                unchanged_refresh(page)
+                steps.append("unchanged authenticated Refresh retains expanded Lead pin, inspector and keyboard focus")
             first_chat = attach_mission(page, args, objective, "local-supervisor")
             assert first_chat != primary_chat
             page.locator('aside [data-action="inspect"]').click()
@@ -751,6 +785,13 @@ def check(args, browser, root):
                 if state == "Disabled":
                     expect(page.get_by_role("button", name="Turn on")).to_be_disabled()
             steps.append("fresh browser and second service restart preserve primary and both Mission IDs, distinct controls and profile revocation")
+            if args.events:
+                # Remove only this throwaway browser's synthetic test session.
+                page.context.clear_cookies()
+                assert refresh_readback(page) in (401, 403)
+                expect(page.locator("#token")).to_be_visible()
+                expect(page.locator("#workspace, #inspector, .lead-pin, nav .row")).to_have_count(0)
+                steps.append("denied Refresh clears prior Mission and Supervisor, requires fresh pairing")
         page.context.close()
     assert not failures, failures
     return steps
