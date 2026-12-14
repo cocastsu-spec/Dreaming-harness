@@ -59,6 +59,7 @@ pub enum NativeControl {
 }
 
 type Result<T> = std::result::Result<T, String>;
+pub type Question<'a> = dyn FnMut(&str) -> Option<String> + Send + 'a;
 type Emit<'a> = dyn FnMut(NativeEvent) -> Result<()> + Send + 'a;
 const DISCONNECTED: &str =
     "Native provider disconnected. Delivery is uncertain. No automatic retry.";
@@ -118,11 +119,40 @@ impl NativeRuntime {
 
     pub async fn run_routed(
         &self,
+        turn: NativeTurn,
+        controls: Receiver<NativeControl>,
+        emit: impl FnMut(NativeEvent) -> Result<()> + Send,
+        system: Option<&str>,
+        route: Option<&CodexRoute>,
+    ) -> Result<()> {
+        self.execute(turn, controls, emit, system, route, None)
+            .await
+    }
+
+    /// Only an isolated Mission may receive one owner-authorized question,
+    /// selected after session negotiation at the native send fence.
+    pub async fn run_mission(
+        &self,
+        turn: NativeTurn,
+        controls: Receiver<NativeControl>,
+        emit: impl FnMut(NativeEvent) -> Result<()> + Send,
+        question: &mut Question<'_>,
+    ) -> Result<()> {
+        if turn.provider != Provider::Codex || !turn.no_tools || turn.resume.is_some() {
+            return Err(INVALID.into());
+        }
+        self.execute(turn, controls, emit, None, None, Some(question))
+            .await
+    }
+
+    async fn execute(
+        &self,
         mut turn: NativeTurn,
         mut controls: Receiver<NativeControl>,
         mut emit: impl FnMut(NativeEvent) -> Result<()> + Send,
         system: Option<&str>,
         route: Option<&CodexRoute>,
+        question: Option<&mut Question<'_>>,
     ) -> Result<()> {
         if route.is_some()
             && (turn.provider != Provider::Codex
@@ -261,7 +291,16 @@ impl NativeRuntime {
         let exchange = async {
             match turn.provider {
                 Provider::Codex => {
-                    codex::run(&turn, &mut pipe, &mut controls, &mut emit, system, route).await
+                    codex::run(
+                        &turn,
+                        &mut pipe,
+                        &mut controls,
+                        &mut emit,
+                        system,
+                        route,
+                        question,
+                    )
+                    .await
                 }
                 Provider::Claude => claude::run(&turn, &mut pipe, &mut controls, &mut emit).await,
             }

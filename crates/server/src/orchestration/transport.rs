@@ -87,7 +87,11 @@ impl Host<'_> {
                     launch = Some(value);
                 }
                 Sending if launch.is_some() && !sent => self.live()?,
-                Sent if launch.is_some() && !sent => sent = true,
+                Sent if launch.is_some() && !sent => {
+                    sent = true;
+                    let session = &launch.as_ref().ok_or(INVALID)?.scope().session_id;
+                    (self.observe.mail)(m, actor, Mail::Delivered(session));
+                }
                 Started(id) if sent && turn.is_none() => {
                     (self.observe)(m.id(), actor, "active", &manifest.snapshot().worktree);
                     turn = Some(id);
@@ -137,18 +141,31 @@ impl Host<'_> {
                 no_tools: true,
             };
             let (control, rx) = tokio::sync::mpsc::channel(1);
-            let run = self.runtime.run(request, rx, &mut on_event);
-            tokio::pin!(run);
-            let result = tokio::select! {
-                value=&mut run=>value,
-                _=async {while self.live().is_ok(){tokio::time::sleep(Duration::from_millis(40)).await;}} => {
-                    let _=control.send(NativeControl::Interrupt).await;
-                    run.await
+            let mut claim = |session: &str| {
+                if self.live().is_err() {
+                    return None;
+                }
+                (self.observe.mail)(m, actor, Mail::Claim(session))
+            };
+            let result = {
+                let run = self
+                    .runtime
+                    .run_mission(request, rx, &mut on_event, &mut claim);
+                tokio::pin!(run);
+                tokio::select! {
+                    value=&mut run=>value,
+                    _=async {while self.live().is_ok(){tokio::time::sleep(Duration::from_millis(40)).await;}} => {
+                        let _=control.send(NativeControl::Interrupt).await;
+                        run.await
+                    }
                 }
             };
             // Never remove anything a provider wrote.
             let _ = std::fs::remove_dir(&scratch);
             if let Err(reason) = result {
+                if let Some(launch) = &launch {
+                    (self.observe.mail)(m, actor, Mail::Failed(&launch.scope().session_id));
+                }
                 if reason.contains("shutdown unconfirmed")
                     || reason.contains("uncertain")
                     || reason.contains("ownership")
@@ -172,7 +189,19 @@ impl Host<'_> {
         }
         // Emit only public role decisions. Edits, skill bodies and provider metadata
         // never become part of an observation, even when the model echoes them.
-        if let Ok(Value::Object(reply)) = serde_json::from_str(&text) {
+        if let Ok(Value::Object(mut reply)) = serde_json::from_str(&text) {
+            let answer = reply.remove("peerReply");
+            (self.observe.mail)(
+                m,
+                actor,
+                Mail::Completed(
+                    &launch.as_ref().ok_or(INVALID)?.scope().session_id,
+                    answer.as_ref().and_then(Value::as_str),
+                ),
+            );
+            if answer.is_some() {
+                text = Value::Object(reply.clone()).to_string();
+            }
             let mut visible = serde_json::Map::new();
             for field in ["type", "task", "commit", "finding"] {
                 if let Some(Value::String(value)) = reply.get(field) {

@@ -1,6 +1,7 @@
 //! One owner-approved conversation, one delegation and at most one reply.
 //! Native session bindings and mailbox stages never come from an HTTP body.
 mod external;
+mod mission;
 use super::*;
 use dreaming_providers::{
     Activity, Binding, Delivery, Endpoint, Grant, Mailbox, Outcome, Payload, Route,
@@ -95,6 +96,8 @@ pub(super) struct Relay {
 struct Exchange {
     sender: String,
     recipient: String,
+    #[serde(default)]
+    mission: Option<mission::Pending>,
     generation: u64,
     turn: Option<String>,
     offset: usize,
@@ -107,40 +110,47 @@ struct Exchange {
 pub(crate) fn observer(host: &crate::Host) -> crate::orchestration::Observe {
     let history = Arc::downgrade(&host.native.state);
     let service = Arc::downgrade(&host.service);
-    Arc::new(move |mission, actor, kind, text| {
-        let (Some(history), Some(service)) = (history.upgrade(), service.upgrade()) else {
-            return;
-        };
-        let Ok(mut data) = history.lock() else { return };
-        let Some(a) = data.relay.supervisors.iter_mut().find(|a| {
-            let c = &a.config;
-            c.enabled
-                && c.mission_id.as_deref() == Some(mission)
-                && match kind {
-                    "fileRead" | "fileWrite" => c.observe_files,
-                    "tool" => c.observe_tools,
-                    _ => c.observe_transcript,
-                }
-                && c.actors.iter().any(|id| id == actor)
-        }) else {
-            return;
-        };
-        let cursor = a.observations.last().map_or(1, |o| o.cursor + 1);
-        let event = Observation {
-            source_id: format!("{mission}/{actor}/{cursor}"),
-            at_ms: now(),
-            cursor,
-            kind: kind.into(),
-            text: format!("{actor} · {}", safe(text)),
-        };
-        a.observations.push(event);
-        if a.observations.len() > 128 {
-            a.observations.remove(0);
-        }
-        if let Ok(mut service) = service.lock() {
-            let _ = service.store.chat_write(&*data);
-        };
-    })
+    let weak_history = history.clone();
+    let weak_service = service.clone();
+    crate::orchestration::Observe {
+        mail: Arc::new(move |m, actor, event| {
+            mission::receive(&weak_history, &weak_service, m, actor, event)
+        }),
+        event: Arc::new(move |mission, actor, kind, text| {
+            let (Some(history), Some(service)) = (history.upgrade(), service.upgrade()) else {
+                return;
+            };
+            let Ok(mut data) = history.lock() else { return };
+            let Some(a) = data.relay.supervisors.iter_mut().find(|a| {
+                let c = &a.config;
+                c.enabled
+                    && c.mission_id.as_deref() == Some(mission)
+                    && match kind {
+                        "fileRead" | "fileWrite" => c.observe_files,
+                        "tool" => c.observe_tools,
+                        _ => c.observe_transcript,
+                    }
+                    && c.actors.iter().any(|id| id == actor)
+            }) else {
+                return;
+            };
+            let cursor = a.observations.last().map_or(1, |o| o.cursor + 1);
+            let event = Observation {
+                source_id: format!("{mission}/{actor}/{cursor}"),
+                at_ms: now(),
+                cursor,
+                kind: kind.into(),
+                text: format!("{actor} · {}", safe(text)),
+            };
+            a.observations.push(event);
+            if a.observations.len() > 128 {
+                a.observations.remove(0);
+            }
+            if let Ok(mut service) = service.lock() {
+                let _ = service.store.chat_write(&*data);
+            };
+        }),
+    }
 }
 
 fn thread<'a>(h: &'a History, id: &str) -> Result<&'a Thread, Error> {
@@ -238,6 +248,15 @@ impl Relay {
                 "persistedAtMs":s.persisted_at_ms,"deliveredAtMs":s.delivered_at_ms,"consumedAtMs":s.consumed_at_ms})
         }).collect();
         entries.reverse();
+        for e in self.exchanges.iter().filter(|e| e.route.is_none()) {
+            if let Some(m) = e.mission.as_ref().and_then(|p| p.question.as_ref()) {
+                if let Payload::Question(text) = &m.payload {
+                    entries.push(json!({"messageId":m.message_id,"correlationId":m.correlation_id,"senderThreadId":e.sender,
+                    "recipientThreadId":e.recipient,"createdAtMs":m.created_at_ms,"persistedAtMs":m.created_at_ms,
+                    "stage":if e.done{"cancelled"}else{"persisted"},"text":text}));
+                }
+            }
+        }
         entries
     }
 }
@@ -294,58 +313,114 @@ fn mission(host: &Host, c: &Config) -> Result<dreaming_ui_contract::MissionRow, 
 }
 
 async fn configure(State(host): State<Host>, Json(mut c): Json<Config>) -> Response {
-    run(host,move|host,h|{
-        let Some(digest)=validate(h,host,&c.project_id,&c.request_id,"configure",&c)? else{return Ok(host.native.snapshot(h))};
-        if c.enabled && (c.system_prompt.trim().is_empty() || c.system_prompt.len()>8192 || c.system_prompt.contains('\0')
-            || c.model.as_ref().is_some_and(|v|v.is_empty()||v.trim()!=v||v.starts_with('-')||v.chars().any(char::is_control)||v.len()>256)) {
-            return Err(Error::Rejected("Choose a valid model and a non-empty Supervisor prompt up to 8 KiB."))
+    run(host, move |host, h| {
+        let Some(digest) = validate(h, host, &c.project_id, &c.request_id, "configure", &c)? else {
+            return Ok(host.native.snapshot(h));
+        };
+        if c.enabled
+            && (c.system_prompt.trim().is_empty()
+                || c.system_prompt.len() > 8192
+                || c.system_prompt.contains('\0')
+                || c.model.as_ref().is_some_and(|v| {
+                    v.is_empty()
+                        || v.trim() != v
+                        || v.starts_with('-')
+                        || v.chars().any(char::is_control)
+                        || v.len() > 256
+                }))
+        {
+            return Err(Error::Rejected(
+                "Choose a valid model and a non-empty Supervisor prompt up to 8 KiB.",
+            ));
         }
         if c.mission_id.is_some() {
-            let m=mission(host,&c)?;
-            if c.allow_send || c.actors.len()>64 || c.actors.iter().any(|id|id!=&m.lead && !m.tasks.iter().any(|t|t.owner.as_ref()==Some(id))) {
-                return Err(Error::Rejected("Select only roles from this Mission. Mission roles do not accept chat continuations."))
+            let m = mission(host, &c)?;
+            if c.actors.len() > 64
+                || c.actors.iter().any(|id| {
+                    id != &m.lead && !m.tasks.iter().any(|t| t.owner.as_ref() == Some(id))
+                })
+            {
+                return Err(Error::Rejected("Select only roles from this Mission."));
             }
-        }else if thread(h,&c.thread_id)?.supervisor_for.is_some() || !c.actors.is_empty(){
-            return Err(Error::Conflict)
+        } else if thread(h, &c.thread_id)?.supervisor_for.is_some() || !c.actors.is_empty() {
+            return Err(Error::Conflict);
         }
-        let prior=h.relay.supervisors.iter().find(|a|a.config.thread_id==c.thread_id);
-        if prior.map_or(0,|a|a.config.generation)!=c.generation {return Err(Error::Conflict)}
-        let id=if let Some(a)=prior {a.supervisor_thread_id.clone()}else{
-            if !c.enabled||h.threads.len()>=256 {return Err(Error::Rejected("Cannot attach Supervisor."))}
+        let prior = h
+            .relay
+            .supervisors
+            .iter()
+            .find(|a| a.config.thread_id == c.thread_id);
+        if prior.map_or(0, |a| a.config.generation) != c.generation {
+            return Err(Error::Conflict);
+        }
+        let id = if let Some(a) = prior {
+            a.supervisor_thread_id.clone()
+        } else {
+            if !c.enabled || h.threads.len() >= 256 {
+                return Err(Error::Rejected("Cannot attach Supervisor."));
+            }
             crate::key()?
         };
-        let mut next=h.clone();
-        let mut interrupt=None;
-        let mut start=0;
-        if let Some(t)=next.threads.iter_mut().find(|t|t.id==id) {
-            if let Some(tx)=next.active.get(&t.turn_id) {
-                interrupt=Some(tx.clone());
-                t.stopping=true;
+        let mut next = h.clone();
+        let mut interrupt = None;
+        let mut start = 0;
+        if let Some(t) = next.threads.iter_mut().find(|t| t.id == id) {
+            if let Some(tx) = next.active.get(&t.turn_id) {
+                interrupt = Some(tx.clone());
+                t.stopping = true;
             }
-            t.provider=c.provider;
-            t.model=c.model.clone();
-            t.session=None;
-            start=t.messages.len();
+            t.provider = c.provider;
+            t.model = c.model.clone();
+            t.session = None;
+            start = t.messages.len();
         } else {
-            next.threads.push(Thread{id:id.clone(),provider:c.provider,title:"Supervisor".into(),
-                status:"idle".into(),turn_id:String::new(),messages:vec![],approval:None,session:None,
-                model:c.model.clone(),effort:None,stopping:false,cockpit_pin:None,supervisor_for:Some(c.thread_id.clone())});
+            next.threads.push(Thread {
+                id: id.clone(),
+                provider: c.provider,
+                title: "Supervisor".into(),
+                status: "idle".into(),
+                turn_id: String::new(),
+                messages: vec![],
+                approval: None,
+                session: None,
+                model: c.model.clone(),
+                effort: None,
+                stopping: false,
+                cockpit_pin: None,
+                supervisor_for: Some(c.thread_id.clone()),
+            });
         }
         for e in &mut next.relay.exchanges {
-            if !e.done&&e.sender==id {e.cancel(&mut next.relay.mailbox);}
+            if !e.done && e.sender == id {
+                e.cancel(&mut next.relay.mailbox);
+            }
         }
-        next.relay.supervisors.retain(|a|a.config.thread_id!=c.thread_id);
-        c.generation=c.generation.checked_add(1).ok_or(Error::Conflict)?;
+        next.relay
+            .supervisors
+            .retain(|a| a.config.thread_id != c.thread_id);
+        c.generation = c.generation.checked_add(1).ok_or(Error::Conflict)?;
         if !c.enabled {
-            c.allow_send=false;c.observe_transcript=false;c.observe_tools=false;c.observe_files=false;c.actors.clear();
+            c.allow_send = false;
+            c.observe_transcript = false;
+            c.observe_tools = false;
+            c.observe_files = false;
+            c.actors.clear();
         }
-        next.receipts.insert(c.request_id.clone(),digest);
-        next.relay.supervisors.push(Attachment{config:c,supervisor_thread_id:id,history_start:start,observations:vec![]});
-        persist(host,&next)?;
-        *h=next;
-        if let Some(tx)=interrupt {let _=tx.try_send(NativeControl::Interrupt);}
+        next.receipts.insert(c.request_id.clone(), digest);
+        next.relay.supervisors.push(Attachment {
+            config: c,
+            supervisor_thread_id: id,
+            history_start: start,
+            observations: vec![],
+        });
+        persist(host, &next)?;
+        *h = next;
+        if let Some(tx) = interrupt {
+            let _ = tx.try_send(NativeControl::Interrupt);
+        }
         Ok(host.native.snapshot(h))
-    }).await
+    })
+    .await
 }
 
 #[derive(Serialize, Deserialize)]
@@ -498,7 +573,17 @@ async fn send_peer(State(host): State<Host>, Json(q): Json<SendPeer>) -> Respons
         if q.prompt.trim().is_empty() || q.prompt.len() > 32768 || sender.cockpit_pin.is_some() {
             return Err(Error::Rejected("Enter a question and choose a direct native session."))
         }
-        if q.recipient_thread_id=="external" {
+        let mut pending=None;
+        if let Some(a)=h.relay.supervisors.iter().find(|a|a.supervisor_thread_id==sender.id&&a.config.mission_id.is_some()){
+            if !a.config.allow_send||!a.config.enabled||!a.config.actors.contains(&q.recipient_thread_id){return Err(Error::Conflict)}
+            let m=mission(host,&a.config)?;
+            if m.execution.is_none()||matches!(m.status.as_str(),"stopped"|"stopping"|"completed"){
+                return Err(Error::Rejected("This Mission has no active native role queue."))
+            }
+            let task=m.tasks.iter().find(|t|t.owner.as_ref()==Some(&q.recipient_thread_id)).map(|t|t.id.clone());
+            if m.lead!=q.recipient_thread_id && task.is_none(){return Err(Error::Conflict)}
+            pending=Some(mission::Pending{mission:m.id,generation:m.generation,task,question:None});
+        } else if q.recipient_thread_id=="external" {
             if !host.native.peer.as_ref().is_some_and(|peer|peer.available()) ||
                 h.relay.exchanges.iter().any(|e|!e.done && e.recipient=="external") {
                 return Err(Error::Rejected("The pinned peer is unavailable or busy."))
@@ -512,7 +597,7 @@ async fn send_peer(State(host): State<Host>, Json(q): Json<SendPeer>) -> Respons
                 return Err(Error::Rejected("Choose another connected native chat."))
             }
         }
-        let mut exchange=Exchange{sender:sender.id.clone(),recipient:q.recipient_thread_id,
+        let mut exchange=Exchange{sender:sender.id.clone(),recipient:q.recipient_thread_id,mission:pending,
             generation:q.generation.unwrap_or(0),turn:None,offset:sender.messages.len()+1,
             route:None,seq:None,delivery:None,done:false};
         if !exchange.authorized(h) {return Err(Error::Conflict)}
@@ -569,7 +654,13 @@ impl Exchange {
                 && a.config.enabled
                 && a.config.allow_send
                 && a.config.generation == self.generation
-                && a.config.thread_id == self.recipient
+                && match &self.mission {
+                    Some(p) => {
+                        a.config.mission_id.as_ref() == Some(&p.mission)
+                            && a.config.actors.contains(&self.recipient)
+                    }
+                    None => a.config.mission_id.is_none() && a.config.thread_id == self.recipient,
+                }
         })
     }
     fn cancel(&mut self, mailbox: &mut Mailbox) {
@@ -606,6 +697,20 @@ impl Exchange {
             return Err(Error::Rejected(
                 "Peer response was empty, too long or potentially sensitive.",
             ));
+        }
+        if let Some(p) = &mut self.mission {
+            let id = crate::key()?;
+            p.question = Some(dreaming_providers::Message {
+                message_id: id.clone(),
+                idempotency_key: id.clone(),
+                correlation_id: id,
+                reply_to: None,
+                causation_id: None,
+                created_at_ms: now(),
+                payload: Payload::Question(text),
+            });
+            self.turn = None;
+            return Ok(());
         }
         let (route, parent) = if let Some(d) = &self.delivery {
             let mut r = d.route.clone();
@@ -769,7 +874,7 @@ pub(super) fn finish(host: &Host, h: &mut History, id: &str, success: bool) {
 fn drain(host: &Host, h: &mut History) {
     for i in 0..h.relay.exchanges.len() {
         let mut e = h.relay.exchanges[i].clone();
-        if e.done || e.turn.is_some() {
+        if e.done || e.turn.is_some() || e.mission.is_some() {
             continue;
         }
         if e.route

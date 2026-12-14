@@ -181,13 +181,16 @@ async fn isolated_replies_drive_git_revision_acceptance_and_integration() {
         },
         cancel: Arc::new(AtomicBool::new(false)),
         runtime: NativeRuntime::from_env(),
-        observe: Arc::new(move |mission, actor, kind, text| {
-            assert_eq!(mission, "m%3A1");
-            capture
-                .lock()
-                .unwrap()
-                .push((actor.to_owned(), kind.to_owned(), text.to_owned()));
-        }),
+        observe: Observe {
+            event: Arc::new(move |mission, actor, kind, text| {
+                assert_eq!(mission, "m%3A1");
+                capture
+                    .lock()
+                    .unwrap()
+                    .push((actor.to_owned(), kind.to_owned(), text.to_owned()));
+            }),
+            mail: Arc::new(|_, _, _| None),
+        },
         fixture: Some(fixture),
     };
     let mut original = None;

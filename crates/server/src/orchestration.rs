@@ -135,7 +135,34 @@ pub(crate) fn start(
     })
 }
 
-pub(crate) type Observe = Arc<dyn Fn(&str, &str, &str, &str) + Send + Sync>;
+pub(crate) enum Mail<'a> {
+    Claim(&'a str),
+    Delivered(&'a str),
+    Completed(&'a str, Option<&'a str>),
+    Failed(&'a str),
+}
+type EventSink = dyn Fn(&str, &str, &str, &str) + Send + Sync;
+type MailSink = dyn Fn(&Mission, &str, Mail<'_>) -> Option<String> + Send + Sync;
+#[derive(Clone)]
+pub(crate) struct Observe {
+    pub event: Arc<EventSink>,
+    pub mail: Arc<MailSink>,
+}
+#[cfg(test)]
+impl Observe {
+    pub(crate) fn silent() -> Self {
+        Self {
+            event: Arc::new(|_, _, _, _| {}),
+            mail: Arc::new(|_, _, _| None),
+        }
+    }
+}
+impl std::ops::Deref for Observe {
+    type Target = EventSink;
+    fn deref(&self) -> &Self::Target {
+        &*self.event
+    }
+}
 
 struct Host<'a> {
     observe: Observe,
