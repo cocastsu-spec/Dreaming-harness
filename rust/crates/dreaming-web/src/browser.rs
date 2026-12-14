@@ -35,12 +35,7 @@ fn mark(name: &str) {
     if let Some(perf) = web_sys::window().and_then(|w| w.performance()) {
         // Polling readers need only the latest mark. Clearing the timeline
         // leaves entries already queued for PerformanceObserver intact.
-        if matches!(
-            name,
-            "dreaming:handler" | "dreaming:dom-commit" | "dreaming:readback-dom"
-        ) {
-            perf.clear_marks_with_mark_name(name);
-        }
+        perf.clear_marks_with_mark_name(name);
         let _ = perf.mark(name);
     }
 }
