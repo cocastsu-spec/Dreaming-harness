@@ -170,6 +170,8 @@ async fn isolated_replies_drive_git_revision_acceptance_and_integration() {
     let profiles = profiles();
     let mut m = mission();
     let mut plan = start(&mut m, &profiles, "lead", 1, &source, &data).unwrap();
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = observed.clone();
     let host = Host {
         profiles: &profiles,
         repo: Repository {
@@ -179,7 +181,13 @@ async fn isolated_replies_drive_git_revision_acceptance_and_integration() {
         },
         cancel: Arc::new(AtomicBool::new(false)),
         runtime: NativeRuntime::from_env(),
-        observe: Arc::new(|_, _, _, _| {}),
+        observe: Arc::new(move |mission, actor, kind, text| {
+            assert_eq!(mission, "m%3A1");
+            capture
+                .lock()
+                .unwrap()
+                .push((actor.to_owned(), kind.to_owned(), text.to_owned()));
+        }),
         fixture: Some(fixture),
     };
     let mut original = None;
@@ -204,6 +212,18 @@ async fn isolated_replies_drive_git_revision_acceptance_and_integration() {
         }
     }
     assert_eq!(m.status(), Status::Completed);
+    {
+        let events = observed.lock().unwrap();
+        for expected in ["active", "decision", "fileRead", "fileWrite"] {
+            assert!(events.iter().any(|(_, kind, _)| kind == expected));
+        }
+        assert!(events.iter().any(|(actor, kind, text)| actor == "lead%3A1"
+            && kind == "decision"
+            && text.contains("plan")));
+        assert!(!events
+            .iter()
+            .any(|(_, _, text)| text.contains("Pinned ") || text.contains("needs review")));
+    }
     assert_eq!(m.task("one").unwrap().review_rounds(), 2);
     assert_eq!(m.task("two").unwrap().review_rounds(), 1);
     assert!(m.integration_history().last().unwrap().accepted);

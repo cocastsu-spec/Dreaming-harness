@@ -209,9 +209,38 @@ fn find<'a>(s: &'a Value, id: &Value) -> &'a Value {
         .unwrap()
 }
 
+fn external() {
+    assert!(env::var_os("DREAMING_CODEX_BIN").is_none());
+    send(
+        json!({"protocol":"dreaming-peer/1","capabilities":{"publish":true,"receive":true,"report_consumption":true}}),
+    );
+    let hello = receive();
+    assert_eq!(hello["protocol"], "dreaming-peer/1");
+    let offer = receive();
+    let message = &offer["message"];
+    assert!(message["payload"]["question"].is_string());
+    for forbidden in [
+        "codex%3Athread",
+        "other-thread-canary",
+        "never-export-this",
+        "Pinned guidance",
+    ] {
+        assert!(!offer.to_string().contains(forbidden));
+    }
+    let id = &message["message_id"];
+    for stage in ["delivered", "consumed"] {
+        send(json!({"message_id":id,"attempt":offer["attempt"],"stage":stage}));
+    }
+    send(
+        json!({"message":{"message_id":"external:reply","idempotency_key":"external:key","correlation_id":id,
+        "causation_id":id,"reply_to":id,"created_at_ms":1,"payload":{"reply":"Verified external test response."}}}),
+    );
+    assert_eq!(receive()["stage"], "persisted");
+}
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     match env::args().nth(1).as_deref() {
+        Some("--dreaming-peer-stdio") => return external(),
         Some("app-server") => return codex(),
         Some("--print") => return claude(),
         _ => {}
@@ -219,6 +248,10 @@ async fn main() {
     for key in ["DREAMING_CODEX_BIN", "DREAMING_CLAUDE_BIN"] {
         env::set_var(key, env::current_exe().unwrap());
     }
+    env::set_var("DREAMING_PEER_BIN", env::current_exe().unwrap());
+    env::set_var("DREAMING_PEER_ID", "trusted-test-harness");
+    env::set_var("DREAMING_PEER_SESSION", "peer%3A1");
+    env::set_var("DREAMING_PEER_PROVIDER", "claude");
     let root = tempfile::tempdir().unwrap();
     let path = root.path();
     fs::create_dir(path.join("project")).unwrap();
@@ -337,5 +370,33 @@ async fn main() {
     let state = client.post(CONFIG, cfg).await;
     assert_eq!(state["supervisors"][0]["supervisorThreadId"], supervisor);
     assert_eq!(state["supervisors"].as_array().unwrap().len(), 1);
+    assert_eq!(state["externalAvailable"], true);
+    let request = peer(&a, &json!("external"), "external");
+    client.post(SEND, request.clone()).await;
+    let state = client.until(|v| v["inbox"][7]["stage"] == "consumed").await;
+    assert_eq!(state["inbox"][6]["stage"], "replied");
+    assert_eq!(state["inbox"][7]["senderThreadId"], "external");
+    assert_eq!(
+        state["inbox"][7]["text"],
+        "Verified external test response."
+    );
+    let state = client.post(SEND, request).await;
+    assert_eq!(state["inbox"].as_array().unwrap().len(), 8);
+    let workspace=client.post("commands",json!({"action":"start","requestId":"local-mission","projectId":project,"expectedRevision":0,
+        "payload":{"objective":"Trace a scoped mission","profileId":"local-planning","profileVersion":1}})).await;
+    let m = &workspace["missions"][0];
+    let mut mission_config = json!({"projectId":project,"threadId":m["supervisor"]["threadId"],"missionId":m["id"],
+        "requestId":"attach-mission","generation":0,"provider":"claude","model":"fixture","systemPrompt":"Pinned guidance",
+        "enabled":true,"observeTranscript":true,"observeTools":false,"observeFiles":false,"allowSend":false,"actors":["wrong"]});
+    client.call(CONFIG, Some(mission_config.clone()), 422).await;
+    mission_config["actors"] = json!([m["lead"]]);
+    let state = client.post(CONFIG, mission_config).await;
+    let identity = state["supervisors"][1]["supervisorThreadId"].clone();
+    assert_ne!(identity, supervisor);
+    client.post(ASK,json!({"projectId":project,"requestId":"ask-mission","threadId":m["supervisor"]["threadId"],"generation":1,"prompt":"Which Mission?"})).await;
+    let state = client.settled().await;
+    assert_eq!(find(&state, &identity)["status"], "completed", "{state}");
+    println!("PASS scoped Mission attachment, foreign actor denial and isolated Claude-mode chat");
+    println!("PASS controlled private stdio bridge: handshake, scoped offer, remote receipts, reply and dedup");
     println!("PASS controlled stdio and paired router: scoped Supervisor, revoke/restart, active queue, dedup, replies in both directions");
 }

@@ -1,5 +1,6 @@
 //! One owner-approved conversation, one delegation and at most one reply.
 //! Native session bindings and mailbox stages never come from an HTTP body.
+mod external;
 use super::*;
 use dreaming_providers::{
     Activity, Binding, Delivery, Endpoint, Grant, Mailbox, Outcome, Payload, Route,
@@ -328,7 +329,7 @@ async fn configure(State(host): State<Host>, Json(mut c): Json<Config>) -> Respo
         } else {
             next.threads.push(Thread{id:id.clone(),provider:c.provider,title:"Supervisor".into(),
                 status:"idle".into(),turn_id:String::new(),messages:vec![],approval:None,session:None,
-                model:c.model.clone(),effort:None,stopping:false,supervisor_for:Some(c.thread_id.clone())});
+                model:c.model.clone(),effort:None,stopping:false,cockpit_pin:None,supervisor_for:Some(c.thread_id.clone())});
         }
         for e in &mut next.relay.exchanges {
             if !e.done&&e.sender==id {e.cancel(&mut next.relay.mailbox);}
@@ -391,7 +392,7 @@ struct Job {
 }
 impl Job {
     fn launch(self, host: &Host, h: &mut History) {
-        launch(host, h, self.turn, self.id, self.system)
+        launch(host, h, self.turn, self.id, self.system, None)
     }
 }
 
@@ -403,7 +404,7 @@ fn prepare(host: &Host, h: &mut History, id: &str, text: String, role: &str) -> 
         return Err(Error::Rejected("Wait for a native turn to finish."));
     }
     let source = thread(h, id)?;
-    if h.active.contains_key(&source.turn_id) || source.stopping {
+    if h.active.contains_key(&source.turn_id) || source.stopping || source.cockpit_pin.is_some() {
         return Err(Error::Conflict);
     }
     if !host.native.runtime.available(source.provider) {
@@ -494,13 +495,24 @@ async fn send_peer(State(host): State<Host>, Json(q): Json<SendPeer>) -> Respons
     run(host,move|host,h|{
         let Some(digest)=validate(h,host,&q.project_id,&q.request_id,"exchange",&q)? else{return Ok(host.native.snapshot(h))};
         let sender=thread(h,&q.sender_thread_id)?;
-        let recipient=thread(h,&q.recipient_thread_id)?;
-        if sender.id==recipient.id||recipient.supervisor_for.is_some()||recipient.session.is_none()
-            ||recipient.stopping||!matches!(recipient.status.as_str(),"completed"|"approval"|"running")
-            ||q.prompt.trim().is_empty()||q.prompt.len()>32768||!host.native.runtime.available(recipient.provider){
-            return Err(Error::Rejected("Choose another connected chat and enter a question."))
+        if q.prompt.trim().is_empty() || q.prompt.len() > 32768 || sender.cockpit_pin.is_some() {
+            return Err(Error::Rejected("Enter a question and choose a direct native session."))
         }
-        let mut exchange=Exchange{sender:sender.id.clone(),recipient:recipient.id.clone(),
+        if q.recipient_thread_id=="external" {
+            if !host.native.peer.as_ref().is_some_and(|peer|peer.available()) ||
+                h.relay.exchanges.iter().any(|e|!e.done && e.recipient=="external") {
+                return Err(Error::Rejected("The pinned peer is unavailable or busy."))
+            }
+        }else{
+            let recipient=thread(h,&q.recipient_thread_id)?;
+            if sender.id==recipient.id||recipient.supervisor_for.is_some()||recipient.session.is_none()
+                ||recipient.cockpit_pin.is_some()||recipient.stopping
+                ||!matches!(recipient.status.as_str(),"completed"|"approval"|"running")
+                ||!host.native.runtime.available(recipient.provider){
+                return Err(Error::Rejected("Choose another connected native chat."))
+            }
+        }
+        let mut exchange=Exchange{sender:sender.id.clone(),recipient:q.recipient_thread_id,
             generation:q.generation.unwrap_or(0),turn:None,offset:sender.messages.len()+1,
             route:None,seq:None,delivery:None,done:false};
         if !exchange.authorized(h) {return Err(Error::Conflict)}
@@ -566,7 +578,7 @@ impl Exchange {
         }
         self.done = true;
     }
-    fn enqueue(&mut self, h: &mut History) -> Result<(), Error> {
+    fn enqueue(&mut self, host: &Host, h: &mut History) -> Result<(), Error> {
         if !self.authorized(h) {
             return Err(Error::Conflict);
         }
@@ -596,19 +608,25 @@ impl Exchange {
             ));
         }
         let (route, parent) = if let Some(d) = &self.delivery {
-            if d.message.reply_to.is_some() {
-                self.done = true;
-                return Ok(());
-            }
             let mut r = d.route.clone();
             std::mem::swap(&mut r.sender, &mut r.recipient);
             (r, Some(d.message.message_id.clone()))
         } else {
-            let to = thread(h, &self.recipient)?;
+            let target = if self.recipient == "external" {
+                host.native
+                    .peer
+                    .as_ref()
+                    .filter(|peer| peer.available())
+                    .ok_or(Error::Conflict)?
+                    .endpoint()
+                    .clone()
+            } else {
+                endpoint(thread(h, &self.recipient)?, 1)?
+            };
             (
                 Route {
                     sender: endpoint(source, self.generation)?,
-                    recipient: endpoint(to, 1)?,
+                    recipient: target,
                     conversation: crate::key()?,
                     mission: None,
                     task: None,
@@ -676,16 +694,43 @@ pub(super) fn progress(
     id: &str,
     event: &NativeEvent,
 ) -> Result<(), String> {
+    if matches!(
+        event,
+        NativeEvent::Sending | NativeEvent::Text(_) | NativeEvent::Tool(_)
+    ) {
+        if let Some(t) = h
+            .threads
+            .iter()
+            .find(|t| t.turn_id == id && t.supervisor_for.is_some())
+        {
+            let a = h
+                .relay
+                .supervisors
+                .iter()
+                .find(|a| a.supervisor_thread_id == t.id && a.config.enabled && !t.stopping)
+                .ok_or("Supervisor permission revoked.")?;
+            if matches!(event, NativeEvent::Sending) && a.config.mission_id.is_some() {
+                let m = mission(host, &a.config).map_err(|_| "Mission unavailable.")?;
+                if matches!(m.status.as_str(), "stopping" | "stopped") {
+                    return Err("Mission stopped.".into());
+                }
+            }
+        }
+    }
     let Some(e) = h
         .relay
         .exchanges
         .iter()
-        .find(|e| !e.done && e.turn.as_deref() == Some(id))
+        .find(|e| e.turn.as_deref() == Some(id))
     else {
         return Ok(());
     };
     if !e.authorized(h) {
-        return Err("Agent link revoked.".into());
+        return if matches!(event, NativeEvent::Sending) {
+            Err("Agent link revoked before dispatch.".into())
+        } else {
+            Ok(())
+        };
     }
     let Some(d) = &e.delivery else { return Ok(()) };
     let outcome = match event {
@@ -708,7 +753,7 @@ pub(super) fn finish(host: &Host, h: &mut History, id: &str, success: bool) {
         .position(|e| !e.done && e.turn.as_deref() == Some(id))
     {
         let mut e = h.relay.exchanges[i].clone();
-        if !success || e.enqueue(h).is_err() {
+        if !success || e.enqueue(host, h).is_err() {
             e.cancel(&mut h.relay.mailbox);
             if let Some(t) = h.threads.iter_mut().find(|t| t.id == e.sender) {
                 t.message("system","Exchange stopped. A turn failed or its response was empty, sensitive or too long.".into());
@@ -719,9 +764,23 @@ pub(super) fn finish(host: &Host, h: &mut History, id: &str, success: bool) {
     if persist(host, h).is_err() {
         return;
     }
+    drain(host, h);
+}
+fn drain(host: &Host, h: &mut History) {
     for i in 0..h.relay.exchanges.len() {
         let mut e = h.relay.exchanges[i].clone();
         if e.done || e.turn.is_some() {
+            continue;
+        }
+        if e.route
+            .as_ref()
+            .is_some_and(|r| r.recipient.link_origin.is_some())
+        {
+            if external::begin(host, h, i).is_err() {
+                e.cancel(&mut h.relay.mailbox);
+                h.relay.exchanges[i] = e;
+                let _ = persist(host, h);
+            }
             continue;
         }
         let mut next = h.clone();
