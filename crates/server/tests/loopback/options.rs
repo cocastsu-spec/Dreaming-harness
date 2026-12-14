@@ -187,3 +187,47 @@ async fn options_never_overwrites_a_collision_or_initializes_the_wrong_project()
     let options = request(&app, OPTIONS, Some(q), &cookie, HOST, ORIGIN).await;
     assert_eq!(options.2["worktrees"], json!([]));
 }
+
+#[tokio::test]
+async fn local_catalog_is_opt_in_authenticated_revision_scoped_and_never_a_cockpit_result() {
+    let (_d, app, token) = fixture();
+    let cookie = pair(&app, &token).await;
+    let w = request(&app, WS, None, &cookie, HOST, "").await.2;
+    let mut q = json!({"projectId":w["projectId"],"expectedRevision":0});
+    let post = |body| request(&app, OPTIONS, Some(body), &cookie, HOST, ORIGIN);
+    assert!(post(q.clone()).await.2.get("localCodex").is_none());
+    q["discoverLocalCodex"] = json!(true);
+    assert_eq!(
+        request(&app, OPTIONS, Some(q.clone()), "", HOST, ORIGIN)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        request(&app, OPTIONS, Some(q.clone()), &cookie, HOST, "")
+            .await
+            .0,
+        403
+    );
+    for (key, value, status) in [
+        ("projectId", json!("wrong"), 409),
+        ("expectedRevision", json!(2), 409),
+        ("executable", json!("/untrusted/path"), 422),
+        ("account", json!("other"), 422),
+        ("modelProvider", json!("other"), 422),
+    ] {
+        let mut altered = q.clone();
+        altered[key] = value;
+        assert_eq!(post(altered).await.0, status);
+    }
+    let result = post(q).await;
+    assert_eq!(result.0, 200);
+    assert_eq!(result.2["localCodex"]["status"], "unavailable");
+    assert_eq!(result.2["localCodex"]["models"], json!([]));
+    assert_eq!(result.2["localCodex"]["source"], "codex-app-server");
+    assert!(result.2["localCodex"]["observedAtMs"].as_u64().unwrap() > 0);
+    assert_eq!(result.2["projectId"], w["projectId"]);
+    assert_eq!(result.2["revision"], 0);
+    assert!(result.2.get("router").is_none() && result.2.get("worktrees").is_none());
+    assert_eq!(request(&app, WS, None, &cookie, HOST, "").await.2, w);
+}

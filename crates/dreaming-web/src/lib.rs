@@ -205,6 +205,13 @@ impl Session {
                 Some("Readback no longer matches this workspace. Reload to reconnect.".into());
             return false;
         }
+        if self
+            .data
+            .as_ref()
+            .is_some_and(|old| old.revision != snapshot.revision)
+        {
+            self.chat.invalidate_local();
+        }
         // Start an empty desktop in the direct coding composer. A refresh
         // must not steal the focus from a deliberate New mission draft.
         if self.desktop && self.data.is_none() && snapshot.missions.is_empty() {

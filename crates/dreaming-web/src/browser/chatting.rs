@@ -3,6 +3,7 @@
 use super::*;
 
 thread_local! {
+    static DISCOVERY: Cell<u32> = const { Cell::new(0) };
     static REQUEST: Cell<u32> = const { Cell::new(0) };
     static LOADING: Cell<bool> = const { Cell::new(false) };
     static DIRTY: Cell<bool> = const { Cell::new(false) };
@@ -55,12 +56,31 @@ pub(super) fn action(name: &str, id: Option<String>) {
         return;
     }
     match name {
+        "chat.discover" => discover(),
+        "chat.reuse" => {
+            if SESSION.with_borrow_mut(|s| s.chat.draft_last_request(id.as_deref())) {
+                action("chat.new", None);
+            }
+        }
+        "chat.manual" => {
+            SESSION.with_borrow_mut(|s| {
+                if s.chat.direct() && !s.chat.pending {
+                    s.chat.local = chat::Local::default();
+                }
+            });
+            render_controls();
+            focus("chat-model");
+        }
         "chat.new" | "chat.open" | "chat.recover" => {
             remember_selection();
             if name == "chat.recover" && !SESSION.with_borrow_mut(|s| s.chat.copy_to_new()) {
                 return;
             }
             SESSION.with_borrow_mut(|s| {
+                if s.chat.local.pending.is_some() {
+                    s.chat.local =
+                        chat::Local::error("Local lookup canceled. Refresh models or enter an ID.");
+                }
                 s.chat.open = true;
                 s.chat.selected = id;
                 s.chat.reset_access();
@@ -86,6 +106,32 @@ pub(super) fn action(name: &str, id: Option<String>) {
             request("chat.refresh");
         }
         _ => request(name),
+    }
+}
+
+pub(super) fn reveal_decision(event: Event) {
+    let Some(row) = event
+        .target()
+        .and_then(|e| e.dyn_into::<Element>().ok())
+        .filter(|el| {
+            el.matches("#chat-history details.decision[open]")
+                .unwrap_or(false)
+        })
+    else {
+        return;
+    };
+    let Some(feed) = element("feed") else {
+        return;
+    };
+    let bounds = feed.get_bounding_client_rect();
+    let expanded = row.get_bounding_client_rect();
+    // A delayed event must not yank the user back to a row they left.
+    if expanded.top() >= bounds.bottom() || expanded.bottom() <= bounds.top() {
+        return;
+    }
+    let overflow = (expanded.bottom() - bounds.bottom()).min(expanded.top() - bounds.top());
+    if overflow > 0.0 {
+        feed.set_scroll_top(feed.scroll_top() + overflow.ceil() as i32);
     }
 }
 
@@ -120,15 +166,16 @@ pub(super) fn change(target: &Element) {
                 if el.id() == "chat-mode" {
                     s.chat.choose_mode(&el.value());
                 } else if let Some(w) = &s.data {
+                    s.chat.local = chat::Local::default();
                     s.chat.choose_profile(w, &el.value());
                 }
             });
-            render_controls();
-            focus(&el.id());
+            render_choice(target);
         }
         "chat-provider" => {
             SESSION.with_borrow_mut(|s| {
                 s.chat.reset_access();
+                s.chat.local = chat::Local::default();
                 s.chat.route = if el.value() == "cockpit" {
                     s.data
                         .as_ref()
@@ -146,26 +193,42 @@ pub(super) fn change(target: &Element) {
                 s.chat.model.clear();
                 s.chat.effort.clear();
             });
-            render_controls();
-            focus("chat-provider");
+            render_choice(target);
         }
         "chat-model" => {
             SESSION.with_borrow_mut(|s| {
                 s.chat.model = el.value();
                 s.chat.effort.clear();
             });
-            render_controls();
-            focus("chat-model");
+            render_choice(target);
         }
         "chat-effort" => {
             SESSION.with_borrow_mut(|s| s.chat.effort = el.value());
-            if SESSION.with_borrow(|s| s.chat.route.is_some()) {
-                render_controls();
-                focus("chat-effort");
+            if SESSION.with_borrow(|s| s.chat.route.is_some() || s.chat.uses_local_list()) {
+                render_choice(target);
             }
         }
         _ => {}
     }
+}
+
+// Replacing a focused edited field commits its text via another synchronous
+// change. The delegated WASM change listener is mutable; let it return before
+// doing any DOM replacement. Never repaint a different composer or move focus
+// the user has already carried elsewhere.
+fn render_choice(changed: &Element) {
+    let control = changed.clone();
+    let active = document().active_element();
+    spawn_local(async move {
+        if !control.is_connected() {
+            return;
+        }
+        let restore = document().active_element() == active;
+        render_controls();
+        if restore {
+            focus(&control.id());
+        }
+    });
 }
 
 pub(super) fn render_controls() {
@@ -408,7 +471,7 @@ pub(super) fn request(action: &str) {
                 }
             }
             relay_changed |= c.snapshot.as_ref() != Some(&snapshot);
-            let old = c.snapshot.replace(snapshot);
+            let old = c.replace_snapshot(snapshot);
             let prev = old.as_ref().and_then(|v| {
                 v.threads
                     .iter()
@@ -521,6 +584,71 @@ pub(super) fn request(action: &str) {
             schedule();
         }
         mark("dreaming:chat-readback");
+    });
+}
+
+fn discover() {
+    if BUSY.get() {
+        return;
+    }
+    let id = DISCOVERY.get().wrapping_add(1);
+    let scope = SESSION.with_borrow_mut(|s| {
+        let w = s.data.as_ref()?;
+        if !s.paired || !s.chat.direct() || s.chat.pending || s.chat.local.pending.is_some() {
+            return None;
+        }
+        if s.start_stale {
+            s.chat.local =
+                chat::Local::error("Refresh the workspace first, then check local models.");
+            return None;
+        }
+        s.chat.local = chat::Local::loading(id);
+        Some((w.project_id.clone(), w.revision))
+    });
+    render_controls();
+    let Some((project, revision)) = scope else {
+        return;
+    };
+    DISCOVERY.set(id);
+    let pairing = PAIRING.get();
+    let query = json!({"projectId":project,"expectedRevision":revision,"discoverLocalCodex":true});
+    spawn_local(async move {
+        let reply = picker::post("/api/v1/profile-options", &query).await;
+        if let Err(status @ (401 | 403)) = reply {
+            return editor_dom::denied(pairing, status);
+        }
+        if PAIRING.get() != pairing || DISCOVERY.get() != id {
+            return;
+        }
+        let accepted = SESSION.with_borrow_mut(|s| {
+            if !s.paired || s.chat.local.pending != Some(id) {
+                return false;
+            }
+            if s.start_stale
+                || s.data
+                    .as_ref()
+                    .is_none_or(|w| w.project_id != project || w.revision != revision)
+                || matches!(reply, Err(409))
+            {
+                return s.chat.invalidate_local();
+            }
+            s.chat
+                .accept_local(id, &project, revision, &reply.unwrap_or(Value::Null))
+        });
+        if accepted {
+            let focus_result = document()
+                .active_element()
+                .is_some_and(|e| e.tag_name() == "BODY" || e.id() == "chat-discover");
+            render_controls();
+            if focus_result {
+                focus(if element("chat-model").is_some() {
+                    "chat-model"
+                } else {
+                    "chat-discover"
+                });
+            }
+            mark("dreaming:chat-models");
+        }
     });
 }
 

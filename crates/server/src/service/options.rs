@@ -2,13 +2,20 @@
 //! under the service lock, and recheck the router grant at response time.
 use super::*;
 use crate::{response, Host};
-use axum::{extract::State, response::Response, Json};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::Response,
+    Json,
+};
 use dreaming_providers::{Provider, Readiness};
 use dreaming_slp::checkout::LinkedOptions;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct List {
+    #[serde(default)]
+    discover_local_codex: bool,
     project_id: String,
     expected_revision: u64,
 }
@@ -21,14 +28,57 @@ pub(crate) struct Create {
     request_id: String,
 }
 
-pub(crate) async fn list(State(host): State<Host>, Json(input): Json<List>) -> Response {
-    options(host, input, None).await
+pub(crate) async fn list(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    Json(input): Json<List>,
+) -> Response {
+    if !input.discover_local_codex {
+        return options(host, input, None).await;
+    }
+    // This is a separate, explicitly requested projection. Merely opening a
+    // profile or creating a worktree must never spawn the native CLI.
+    static DISCOVERY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(slot) = DISCOVERY.try_acquire() else {
+        return crate::problem(StatusCode::TOO_MANY_REQUESTS);
+    };
+    let pairing = host.pairing.clone();
+    let result = tokio::spawn(async move {
+        // Keep the slot through cleanup even when the HTTP reader disconnects.
+        let _slot = slot;
+        let (project, data, runtime) = {
+            let service = host.service.lock().map_err(|_| Error::Invalid)?;
+            service.match_options(&input)?;
+            (
+                service.path.clone(),
+                service.data.clone(),
+                service.runtime.clone(),
+            )
+        };
+        let catalog = runtime.local_codex_models(Path::new(&project), &data).await;
+        let service = host.service.lock().map_err(|_| Error::Invalid)?;
+        service.match_options(&input)?;
+        if !service.runtime.same_codex_binding(&runtime) {
+            return Err(Error::Conflict);
+        }
+        Ok(json!({
+            "projectId": input.project_id,
+            "revision": input.expected_revision,
+            "localCodex": catalog,
+        }))
+    })
+    .await;
+    if !pairing.lock().is_ok_and(|p| p.authorized(&headers)) {
+        return crate::problem(StatusCode::UNAUTHORIZED);
+    }
+    response(result)
 }
 
 pub(crate) async fn create(State(host): State<Host>, Json(input): Json<Create>) -> Response {
     options(
         host,
         List {
+            discover_local_codex: false,
             project_id: input.project_id,
             expected_revision: input.expected_revision,
         },

@@ -193,6 +193,12 @@ impl Embedded {
             inner = inner.header(header::COOKIE, cookie);
             if req.method() == Method::POST {
                 inner = inner.header(header::CONTENT_TYPE, "application/json");
+            } else if path == "/api/v1/chat" {
+                // Only after window, origin, method, URI and session admission.
+                // Reconstruct a single bounded value, never forward other headers.
+                if let Some(key) = native::prefix::request(req.headers()) {
+                    inner = inner.header(native::prefix::HEADER, key);
+                }
             }
         }
         let Ok(inner) = inner.body(Body::from(req.into_body())) else {
@@ -331,6 +337,96 @@ mod tests {
             .body(vec![])
             .unwrap()
     }
+    fn prefix_read(value: &str) -> Request<Vec<u8>> {
+        let mut r = chat();
+        r.headers_mut()
+            .insert(native::prefix::HEADER, value.parse().unwrap());
+        r
+    }
+
+    async fn compact(app: &Embedded, value: &str) -> serde_json::Value {
+        let response = app.handle(WINDOW, prefix_read(value)).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        serde_json::from_slice(response.body()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn private_prefix_is_not_authority_and_never_hides_grant_changes() {
+        let (_dir, app) = fixture();
+        let full = compact(&app, "v1").await;
+        let key = full["messagePrefix"]["id"].as_str().unwrap();
+        assert_eq!(app.handle("other", prefix_read(key)).await.status(), 403);
+        for (header, value) in [
+            ("origin", "https://other.invalid"),
+            ("authorization", "denied"),
+            ("cookie", "unknown=denied"),
+            ("host", "localhost"),
+            ("sec-fetch-site", "same-site"),
+            (MARKER, "workspace"),
+        ] {
+            let mut req = prefix_read(key);
+            req.headers_mut()
+                .append(header, HeaderValue::from_static(value));
+            assert_eq!(app.handle(WINDOW, req).await.status(), 403);
+        }
+        let mut req = prefix_read(key);
+        req.headers_mut().remove(MARKER);
+        assert_eq!(app.handle(WINDOW, req).await.status(), 403);
+        let mut repeat = prefix_read(key);
+        repeat
+            .headers_mut()
+            .append(native::prefix::HEADER, key.parse().unwrap());
+        let no_hint = state(&app).await;
+        let repeated = app.handle(WINDOW, repeat).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(repeated.body()).unwrap(),
+            no_hint
+        );
+        assert_eq!(compact(&app, "v1,v1").await, no_hint);
+        assert_eq!(compact(&app, &"x".repeat(1024)).await, no_hint);
+        for granted in [true, false] {
+            assert!(app.set_project_edits(granted));
+            app.grant.lock().unwrap().issued -= SESSION_TTL;
+            let next = compact(&app, key).await;
+            assert_eq!(next["messagePrefix"]["reused"], true);
+            assert_eq!(next["workspaceWriteAvailable"], granted);
+        }
+    }
+
+    #[tokio::test]
+    async fn private_prefix_cannot_cross_a_project_handoff_or_service_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |project: &str| {
+            let path = dir.path().join(project);
+            fs::create_dir_all(&path).unwrap();
+            let mut service =
+                Service::open(&dir.path().join(format!("{project}.db")), &path).unwrap();
+            service.store.chat_write(&json!({"receipts":{},"threads":[{
+                "id":"t","provider":"codex","turnId":"turn","title":"example","status":"completed",
+                "messages":[{"role":"user","text":"hello"},{"role":"assistant","text":project}],
+                "stopping":false
+            }]})).unwrap();
+            Embedded::new(service, [b"static"; 5]).unwrap()
+        };
+        let first = open("a");
+        let full = compact(&first, "v1").await;
+        let key = full["messagePrefix"]["id"].as_str().unwrap();
+        assert_eq!(full["threads"][0]["messages"][1]["text"], "a");
+        let short = compact(&first, key).await;
+        assert_eq!(short["messagePrefix"]["reused"], true);
+        assert_eq!(short["threads"][0]["messages"], json!([]));
+        drop(first);
+        for project in ["b", "a"] {
+            let next = open(project);
+            let fresh = compact(&next, key).await;
+            assert_eq!(fresh["messagePrefix"]["reused"], false);
+            assert_ne!(fresh["messagePrefix"]["id"], key);
+            assert_eq!(fresh["threads"][0]["messages"][1]["text"], project);
+        }
+    }
+
     fn post_json(path: &str, body: serde_json::Value) -> Request<Vec<u8>> {
         Request::post(format!("dreaming://localhost/api/v1/chat/{path}"))
             .header(MARKER, "workspace")

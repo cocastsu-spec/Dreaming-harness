@@ -55,3 +55,26 @@ different fresh `--out` folder. This records profile authoring, not provider use
 The last case is an API assertion, indexed in JSON rather than a visual
 transition: the paired browser requests a desktop editing turn, which must
 be denied by the host before any thread exists. Never use a live CLI here.
+
+## Record local model discovery
+
+Build the controlled `catalog_loopback` test executable instead of
+`process_loopback`: in the Cargo test block above substitute
+`catalog_loopback` for both uses of `process_loopback` and export the path as
+`DREAMING_CATALOG_FIXTURE`. This binary returns synthetic model metadata,
+not a live account, and does not perform inference. Run two separate
+recordings, each in a new browser and project:
+
+```sh
+for scenario in ok empty; do
+  DREAMING_CATALOG_CASE="$scenario" python3 ui/tests/catalog_journey.py \
+    --server target/release/dreaming-server --dist ui/dist \
+    --chromium "$(command -v chromium)" --revision "$(git rev-parse HEAD)" \
+    --profile release --out "$(mktemp -d)/$scenario"
+done
+```
+
+The first journey compares direct chat and the saved Engineer profile,
+including a model with no effort levels. The second requires a visible
+explanation and explicit manual fallback when the list is empty. Neither
+should send the draft, infer provider access, or grant desktop authority.

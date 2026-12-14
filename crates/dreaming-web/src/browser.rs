@@ -168,9 +168,10 @@ async fn send(
         // Non-secret request marker, never an access credential. The native
         // adapter owns the actual session outside the renderer.
         request.headers().set("x-dreaming-view", "workspace")?;
-    } else if body.is_none() && path == "/api/v1/chat" {
-        // Opt into prefix reuse only for authenticated browser chat reads.
-        // Desktop and command receipts continue to request full projections.
+    }
+    if body.is_none() && path == "/api/v1/chat" {
+        // A read hint, never an access credential. Both transports still
+        // authorize each read and send full command receipts.
         SESSION.with_borrow(|s| {
             let key = s
                 .chat
@@ -251,6 +252,9 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
 }
 
 fn update_start_info() {
+    if SESSION.with_borrow_mut(|s| s.start_stale && s.chat.invalidate_local()) {
+        chatting::render_controls();
+    }
     // Never replace the composer or its pending input on a profile change.
     SESSION.with_borrow(|s| {
         if s.start_stale {
@@ -548,6 +552,7 @@ fn action(name: &str, id: Option<String>) {
     if name == "cockpit.chat" {
         SESSION.with_borrow_mut(|s| {
             if !s.desktop {
+                s.chat.local = chat::Local::default();
                 s.chat.route = s
                     .data
                     .as_ref()
@@ -595,6 +600,7 @@ fn action(name: &str, id: Option<String>) {
         "close-editor" => return editor_dom::close(),
         "add-grant" | "add-skill" => return editor_dom::add(name),
         "workspace-preset" => return picker::workspace_preset(),
+        "profile.discover-local" => return picker::discover_local(),
         "profile.create" | "profile.edit" | "profile.archive" | "profile.duplicate" => {
             return editor_dom::open(name, id.as_deref().unwrap_or_default());
         }
@@ -790,6 +796,15 @@ pub fn mount() -> Result<(), JsValue> {
             )?;
         notify.forget();
     }
+    // A details toggle does not bubble. Only reveal an explicitly expanded
+    // operator receipt, not every tool, stream append, or native inspector.
+    let disclose = Closure::wrap(Box::new(chatting::reveal_decision) as Box<dyn FnMut(Event)>);
+    document().add_event_listener_with_callback_and_bool(
+        "toggle",
+        disclose.as_ref().unchecked_ref(),
+        true,
+    )?;
+    disclose.forget();
     on("click", |ev| {
         let Some(target) = ev.target().and_then(|e| e.dyn_into::<Element>().ok()) else {
             return;

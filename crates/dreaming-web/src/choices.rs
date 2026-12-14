@@ -2,6 +2,8 @@
 //! actual launch authority are distinct. Never infer a grant from a picker.
 use serde_json::Value;
 use std::collections::BTreeMap;
+mod local;
+pub(crate) use local::LocalCatalog;
 
 pub(crate) struct Item {
     pub id: String,
@@ -54,6 +56,9 @@ pub(crate) struct Choices {
     pub cli_configured: bool,
     pub create_pending: bool,
     pub loading: bool,
+    pub local: Option<LocalCatalog>,
+    pub local_pending: bool,
+    pub local_note: String,
     efforts: BTreeMap<String, Vec<String>>,
 }
 
@@ -63,6 +68,68 @@ impl Choices {
     }
     pub fn model_id(&self) -> &str {
         selected(&self.model)
+    }
+
+    pub fn local_models(&self) -> Vec<Item> {
+        let mut list = Vec::new();
+        if self.model_id().is_empty() {
+            list.push(Item::option("", "Choose a local model", true));
+        }
+        if let Some(catalog) = &self.local {
+            for model in &catalog.models {
+                let label = if model.id == model.display_name {
+                    model.id.clone()
+                } else {
+                    format!("{} · {}", model.display_name, model.id)
+                };
+                list.push(Item::option(&model.id, &label, false));
+            }
+        }
+        retain(&mut list, self.model_id());
+        list
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn begin_discovery(&mut self) -> bool {
+        if !self.native() || self.loading || self.create_pending || self.local_pending {
+            return false;
+        }
+        self.local = None;
+        self.local_pending = true;
+        self.local_note = "Checking the local Codex CLI…".into();
+        self.refresh_levels();
+        true
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn finish_discovery(&mut self, data: &Value, project: &str, revision: u64) {
+        if !self.local_pending || !self.native() {
+            return;
+        }
+        self.local_pending = false;
+        self.local = LocalCatalog::from_reply(data, project, revision);
+        self.local_note = if self.local.is_some() {
+            String::new()
+        } else if data["projectId"] == project && data["revision"] == revision {
+            LocalCatalog::notice(&data["localCodex"]).into()
+        } else {
+            LocalCatalog::notice(&Value::Null).into()
+        };
+        self.refresh_levels();
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn refresh_levels(&mut self) {
+        let model = self.model_id().to_owned();
+        let effort = selected(&self.reasoning).to_owned();
+        self.set_effort(&model, &effort);
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn clear_local(&mut self) {
+        self.local = None;
+        self.local_pending = false;
+        self.local_note.clear();
     }
     pub fn loading(p: &Value) -> Self {
         let mut c = Self {
@@ -103,9 +170,22 @@ impl Choices {
     }
 
     fn set_effort(&mut self, model: &str, effort: &str) {
-        let levels = self.efforts.get(model);
-        self.reasoning = vec![Item::option("", "Not specified", false)];
-        if self.native() && levels.is_none_or(Vec::is_empty) {
+        let local = self
+            .local
+            .as_ref()
+            .and_then(|c| c.models.iter().find(|m| m.id == model));
+        let observing = self.local.is_some() || !self.local_note.is_empty();
+        let levels = if observing {
+            local.map(|m| &m.reasoning)
+        } else {
+            self.efforts.get(model)
+        };
+        let default = local
+            .and_then(|m| m.default_reasoning.as_deref())
+            .map(|effort| format!("CLI default · {effort}"))
+            .unwrap_or_else(|| "Not specified".into());
+        self.reasoning = vec![Item::option("", &default, false)];
+        if self.native() && !observing && levels.is_none_or(Vec::is_empty) {
             for level in ["low", "medium", "high"] {
                 self.reasoning.push(Item::option(level, level, false));
             }
@@ -119,6 +199,21 @@ impl Choices {
 
     fn update_model_note(&mut self) {
         let model = selected(&self.model);
+        if let Some(catalog) = &self.local {
+            self.model_note = if !model.is_empty() && !catalog.models.iter().any(|m| m.id == model)
+            {
+                "This model was not listed by local Codex. Your selection was preserved.".into()
+            } else if self.reasoning.iter().any(|i| i.selected && i.disabled) {
+                "This reasoning level was not listed. Choose another or retain the saved value."
+                    .into()
+            } else {
+                format!(
+                    "Local Codex · {} models. This list does not grant access or confirm quota.",
+                    catalog.models.len()
+                )
+            };
+            return;
+        }
         let planning = selected(&self.runtime) == "planning";
         self.model_note = if self.loading {
             ""
@@ -150,6 +245,7 @@ impl Choices {
             selected(&self.worktree).to_owned(),
         );
         self.loading = false;
+        self.clear_local();
         self.create_pending = false;
         self.runtime.clear();
         self.model.clear();
@@ -282,6 +378,20 @@ impl Choices {
 
     #[cfg(any(target_arch = "wasm32", test))]
     pub fn choose(&mut self, field: &str, value: &str) -> bool {
+        if self.local_pending && matches!(field, "model" | "reasoning") {
+            return false;
+        }
+        if field == "model" && self.local.is_some() {
+            if !self
+                .local_models()
+                .iter()
+                .any(|i| i.id == value && !i.disabled)
+            {
+                return false;
+            }
+            self.set_model(value, "");
+            return true;
+        }
         if field == "model"
             && self.native()
             && !self.model.iter().any(|i| i.id == value && !i.disabled)
@@ -304,6 +414,9 @@ impl Choices {
         }
         match field {
             "runtime" => {
+                if !self.native() {
+                    self.clear_local();
+                }
                 if self.cli_configured
                     && matches!(selected(&self.worktree), "none" | "mission" | "project")
                 {
@@ -341,34 +454,20 @@ impl Choices {
         self.cli_configured
             && !self.loading
             && !self.create_pending
+            && !self.local_pending
             && self.choose("runtime", "codex")
             && self.choose("worktree", "project")
     }
 }
 
-// Only current Cockpit observations are choices. The CLI validates model compatibility.
-pub(crate) fn catalog(router: Option<&Value>) -> impl Iterator<Item = (&str, &str)> {
-    router
-        .into_iter()
-        .filter(|r| {
-            r["schemaVersion"] == 1
-                && r["source"] == "cockpit-tools"
-                && matches!(text(&r["status"]), "available" | "partial")
-                && r["catalog"]["stale"] == false
-                && r["catalog"].get("error").is_some_and(Value::is_null)
-        })
-        .flat_map(|r| rows(&r["catalog"]["data"]))
-        .filter_map(|row| {
-            let id = text(&row["id"]);
-            (usable(id) && id != "unavailable").then(|| (id, text(&row["displayName"])))
-        })
-}
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
+#[cfg(any(target_arch = "wasm32", test))]
 fn rows(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
+#[cfg(any(target_arch = "wasm32", test))]
 fn usable(s: &str) -> bool {
     !s.trim().is_empty() && !s.chars().any(char::is_control)
 }
@@ -394,6 +493,97 @@ mod tests {
                     {"id":"another","reasoningEfforts":["other"]}]}},
             "worktrees":[], "canCreateWorktree":true
         })
+    }
+
+    fn direct() -> Choices {
+        let mut snapshot = live();
+        snapshot["runtimes"][1] =
+            json!({"id":"codex","label":"Codex","available":true,"status":"cli_configured"});
+        let mut c = Choices::loading(&profile());
+        c.apply(&snapshot);
+        assert!(c.workspace_preset());
+        c
+    }
+
+    fn local_reply() -> Value {
+        json!({"projectId":"p","revision":3,"localCodex":{
+            "source":"codex-app-server","status":"available","observedAtMs":123,
+            "models":[{"id":"local","displayName":"Local <beta>","reasoning":["low","xhigh"],"defaultReasoning":"low"},
+              {"id":"m%3Aβ","displayName":"Shared slug","reasoning":["high"],"defaultReasoning":null},
+              {"id":"fixed","displayName":"Fixed","reasoning":[],"defaultReasoning":null}]
+        }})
+    }
+
+    #[test]
+    fn explicit_local_refresh_never_borrows_cockpit_effort_or_picks_a_default() {
+        let mut c = direct();
+        assert!(c.local.is_none() && !c.local_pending);
+        assert!(c.begin_discovery());
+        assert!(!c.begin_discovery() && !c.choose("model", "another"));
+        c.finish_discovery(&local_reply(), "p", 3);
+        assert_eq!(c.model_id(), "");
+        let form = crate::editor_view::model_fields(&c).into_string();
+        assert!(form.contains("Local &lt;beta&gt;") && !form.contains("another"));
+        assert!(!form.contains("profile-models"));
+        assert!(!c.choose("model", "another"));
+        assert!(c.choose("model", "local"));
+        assert_eq!(selected(&c.reasoning), "");
+        assert!(c.reasoning[0].label.contains("default · low"));
+        assert!(!c.choose("reasoning", "medium"));
+        assert!(c.choose("reasoning", "xhigh"));
+        assert!(c.choose("model", "m%3Aβ"));
+        assert_eq!(selected(&c.reasoning), "");
+        assert!(!c.choose("reasoning", "deep"));
+        assert!(c.choose("reasoning", "high"));
+        assert!(c.choose("model", "fixed"));
+        assert_eq!(c.reasoning.len(), 1);
+        assert!(!c.choose("reasoning", "low"));
+    }
+
+    #[test]
+    fn first_lookup_and_refresh_lock_model_and_reasoning_as_one_choice() {
+        let mut c = direct();
+        assert!(c.choose("model", "saved") && c.choose("reasoning", "high"));
+        for _ in 0..2 {
+            assert!(c.begin_discovery());
+            let html = crate::editor_view::model_fields(&c).into_string();
+            for id in ["model", "reasoning"] {
+                let (_, tag) = html.split_once(&format!("id=\"{id}\"")).unwrap();
+                assert!(tag.split('>').next().unwrap().contains(" disabled"), "{id}");
+                assert!(!c.choose(id, ""));
+            }
+            c.finish_discovery(&local_reply(), "p", 3);
+            assert_eq!(c.model_id(), "saved");
+            assert_eq!(selected(&c.reasoning), "high");
+        }
+        assert!(c.choose("model", "local") && c.choose("reasoning", "xhigh"));
+    }
+
+    #[test]
+    fn refresh_preserves_saved_selection_but_invalidates_old_choices_and_late_replies() {
+        let mut c = direct();
+        assert!(c.choose("model", "saved") && c.choose("reasoning", "high"));
+        assert!(c.begin_discovery());
+        c.finish_discovery(&local_reply(), "p", 3);
+        assert_eq!(c.model_id(), "saved");
+        assert_eq!(selected(&c.reasoning), "high");
+        assert!(c
+            .local_models()
+            .iter()
+            .any(|r| r.id == "saved" && r.selected && r.disabled));
+        assert!(c.model_note.contains("preserved"));
+        assert!(c.begin_discovery());
+        assert!(c.local.is_none());
+        c.finish_discovery(&local_reply(), "wrong-project", 3);
+        assert!(c.local.is_none() && c.local_note.contains("unavailable"));
+        let form = crate::editor_view::model_fields(&c).into_string();
+        assert!(!form.contains("Local &lt;beta&gt;") && !form.contains("another"));
+        assert!(form.contains("saved"));
+        assert!(c.begin_discovery());
+        assert!(c.choose("runtime", "planning"));
+        c.finish_discovery(&local_reply(), "p", 3);
+        assert!(c.local.is_none() && c.local_note.is_empty() && !c.local_pending);
+        assert!(!c.begin_discovery());
     }
 
     #[test]

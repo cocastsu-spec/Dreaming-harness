@@ -134,14 +134,35 @@ async fn main() {
         return fixture();
     }
     env::set_var("DREAMING_CODEX_BIN", env::current_exe().unwrap());
+    env::remove_var("DREAMING_CLAUDE_BIN");
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
     let project = tmp.path().join("example β");
     fs::create_dir(&project).unwrap();
     fs::create_dir(tmp.path().join("fixture-home")).unwrap();
     env::set_var("CODEX_HOME", tmp.path().join("fixture-home"));
-    let open = || Embedded::new(Service::open(&data, &project).unwrap(), [b"asset"; 5]).unwrap();
-    let app = open();
+    let service = Service::open(&data, &project).unwrap();
+    // A late env override must not remove the executable approved at project
+    // open, or add a provider the service never approved.
+    env::remove_var("DREAMING_CODEX_BIN");
+    env::set_var("DREAMING_CLAUDE_BIN", env::current_exe().unwrap());
+    let app = Embedded::new(service, [b"asset"; 5]).unwrap();
+    env::set_var("DREAMING_CODEX_BIN", env::current_exe().unwrap());
+    env::remove_var("DREAMING_CLAUDE_BIN");
+    let chat = call(&app, "chat", None, 200).await;
+    for (provider, expected) in [("codex", true), ("claude", false)] {
+        let row = chat["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == provider)
+            .unwrap();
+        assert_eq!(
+            row["available"], expected,
+            "{provider} changed after service open"
+        );
+    }
+    println!("PASS embedded_chat/service-provider-pins");
     let digest = dreaming_slp::sha256(SKILL.as_bytes());
     fs::create_dir(data.join("skills")).unwrap();
     let skill = data.join("skills").join(format!("{}.md", &digest[7..]));
@@ -177,7 +198,7 @@ async fn main() {
     let repeated = call(&app, "chat/send", Some(req.clone()), 200).await;
     assert_eq!(repeated["threads"], json!([thread]));
     drop(app);
-    let app = open();
+    let app = Embedded::new(Service::open(&data, &project).unwrap(), [b"asset"; 5]).unwrap();
     assert_eq!(
         call(&app, "chat", None, 200).await["workspaceWriteAvailable"],
         false

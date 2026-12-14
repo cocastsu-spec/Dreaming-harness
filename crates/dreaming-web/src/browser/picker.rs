@@ -80,6 +80,7 @@ pub(super) fn can_save() -> bool {
         state.as_ref().is_none_or(|c| {
             !c.loading
                 && !c.create_pending
+                && !c.local_pending
                 && (c.native() || c.model.iter().any(|m| m.selected && !m.id.is_empty()))
         })
     })
@@ -111,7 +112,7 @@ pub(super) fn create() {
     if BUSY.get()
         || !OPEN.with_borrow(|p| {
             p.as_ref()
-                .is_some_and(|c| c.can_create && !c.create_pending)
+                .is_some_and(|c| c.can_create && !c.create_pending && !c.local_pending)
         })
     {
         return;
@@ -241,6 +242,67 @@ pub(super) async fn post(path: &str, query: &Value) -> Result<Value, u16> {
     serde_json::from_str(&body).map_err(|_| 0_u16)
 }
 
+/// Only the explicit button can start discovery. The replacement button is
+/// also a request identity: closing, switching runtime, or replacing the
+/// editor invalidates late replies, even for the same project and revision.
+pub(super) fn discover_local() {
+    if BUSY.get() {
+        return;
+    }
+    let scope = || {
+        SESSION.with_borrow(|s| {
+            let w = s.data.as_ref()?;
+            (s.paired && !s.start_stale).then(|| (w.project_id.clone(), w.revision))
+        })
+    };
+    let (Some((project, revision)), Some(container)) = (scope(), element("model-options")) else {
+        return;
+    };
+    let started = OPEN.with_borrow_mut(|state| {
+        let Some(c) = state else { return false };
+        if !c.begin_discovery() {
+            return false;
+        }
+        container.set_inner_html(&editor_view::model_fields(c).into_string());
+        true
+    });
+    if !started {
+        return;
+    }
+    let Some(button) = element("discover-local") else {
+        return invalidate();
+    };
+    enable_save(false);
+    let pairing = PAIRING.get();
+    spawn_local(async move {
+        let query =
+            json!({"projectId":project, "expectedRevision":revision, "discoverLocalCodex":true});
+        let reply = post("/api/v1/profile-options", &query).await;
+        if let Err(status @ (401 | 403)) = reply {
+            return editor_dom::denied(pairing, status);
+        }
+        if pairing != PAIRING.get() || !button.is_connected() {
+            return;
+        }
+        if matches!(reply, Err(409)) || scope() != Some((project.clone(), revision)) {
+            return invalidate();
+        }
+        OPEN.with_borrow_mut(|state| {
+            if let Some(c) = state {
+                c.finish_discovery(&reply.unwrap_or(Value::Null), &project, revision);
+                container.set_inner_html(&editor_view::model_fields(c).into_string());
+            }
+        });
+        enable_save(can_save());
+        if document()
+            .active_element()
+            .is_some_and(|el| el.tag_name() == "BODY")
+        {
+            focus("model");
+        }
+    });
+}
+
 pub(super) fn change(target: &Element) {
     let (field, value) = if let Some(el) = target
         .dyn_ref::<HtmlInputElement>()
@@ -299,7 +361,7 @@ pub(super) fn change(target: &Element) {
                     el.set_disabled(editor_view::locked(&c.reasoning));
                 }
             }
-            if !c.native() {
+            if !c.native() || c.local.is_some() {
                 note("model-note", &c.model_note);
             }
         }

@@ -133,6 +133,12 @@ impl Service {
         Ok(service)
     }
 
+    // Direct chat and model discovery must use the same approved binaries.
+    // Clones share the original identity stamps, never a second env lookup.
+    pub(crate) fn native_runtime(&self) -> dreaming_providers::process::NativeRuntime {
+        self.runtime.clone()
+    }
+
     pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.revisions.subscribe()
     }

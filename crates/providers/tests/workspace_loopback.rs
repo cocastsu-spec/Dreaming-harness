@@ -126,6 +126,18 @@ fn provider() {
         "wrong-model-provider" => result["modelProvider"] = json!("other"),
         _ => {}
     }
+    if matches!(scenario, "host-sandbox" | "mixed-reply") {
+        let request = next();
+        assert_eq!(request["method"], "thread/start");
+        let mut reply = json!({"id":request["id"], "error":{"code":-32603,
+            "message":"error creating thread: failed to load AGENTS.md instructions for environment local: fs sandbox helper failed with status exit status: 1: error building bubblewrap command: app-server socket directory must be a user-owned directory with mode 0700",
+            "data":"PRIVATE-FIXTURE"}});
+        if scenario == "mixed-reply" {
+            reply["result"] = result;
+        }
+        send(reply);
+        return;
+    }
     let params = rpc(
         if scenario == "resume" {
             "thread/resume"
@@ -140,6 +152,27 @@ fn provider() {
     assert_eq!(params["runtimeWorkspaceRoots"], json!([cwd]));
     if scenario == "resume" {
         assert_eq!(params["threadId"], THREAD);
+    }
+    if scenario.starts_with("failure-") {
+        let start = rpc("turn/start", json!({"turn":{"id":TURN}}));
+        assert_eq!(start["threadId"], THREAD);
+        let (status, info) = match scenario {
+            "failure-login" => ("failed", json!("unauthorized")),
+            "failure-model" => ("failed", json!("modelNotFound")),
+            "failure-budget" => ("failed", json!("usageLimitExceeded")),
+            "failure-stream" => (
+                "failed",
+                json!({"responseStreamDisconnected":{"httpStatusCode":null}}),
+            ),
+            "failure-inconsistent" => ("completed", json!("unauthorized")),
+            _ => ("failed", json!("PRIVATE-FIXTURE")),
+        };
+        send(
+            json!({"method":"turn/completed","params":{"threadId":THREAD,
+            "turn":{"id":TURN,"status":status,"items":[],"error":{"message":"PRIVATE-FIXTURE: do not display",
+            "additionalDetails":"PRIVATE-FIXTURE", "codexErrorInfo":info}}}}),
+        );
+        return;
     }
     if !matches!(
         scenario,
@@ -276,6 +309,42 @@ async fn scenario(runtime: &NativeRuntime, root: &Path, name: &str) {
     )
     .await
     .unwrap();
+    if matches!(name, "host-sandbox" | "mixed-reply") {
+        let error = result.unwrap_err();
+        assert!(events.is_empty(), "never send when thread setup fails");
+        assert!(!error.contains("PRIVATE-FIXTURE") && !error.contains("AGENTS.md"));
+        if name == "host-sandbox" {
+            assert!(
+                error.contains("local sandbox")
+                    && error.contains("No turn")
+                    && !error.contains("login"),
+                "{error}"
+            );
+        }
+        return;
+    }
+    if name.starts_with("failure-") {
+        let error = result.unwrap_err();
+        assert!(!error.contains("PRIVATE-FIXTURE"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, NativeEvent::Sent))
+                .count(),
+            1
+        );
+        assert!(!events.contains(&NativeEvent::Completed));
+        let expected = match name {
+            "failure-login" => "authentication",
+            "failure-model" => "model",
+            "failure-budget" => "usage limit",
+            "failure-stream" => "connection",
+            "failure-inconsistent" => "inconsistent",
+            _ => "failed",
+        };
+        assert!(error.contains(expected), "{name}: {error}");
+        return;
+    }
     if matches!(name, "hook" | "foreign-tool" | "unknown-tool") {
         assert!(result.unwrap_err().contains("Unexpected"));
         assert!(events.contains(&NativeEvent::Sent) && !events.contains(&NativeEvent::Completed));
@@ -365,6 +434,14 @@ async fn main() {
         "network",
         "approval",
         "wrong-model-provider",
+        "host-sandbox",
+        "mixed-reply",
+        "failure-login",
+        "failure-model",
+        "failure-budget",
+        "failure-stream",
+        "failure-inconsistent",
+        "failure-redaction",
     ] {
         scenario(&runtime, &root, name).await;
         fs::remove_dir(root.join(name)).unwrap();

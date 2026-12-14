@@ -177,3 +177,34 @@ the thread and turn boundary of the T3-derived `CodexAdapterV2.ts`
 (`ec6317f6c4c02d7ec77585dac1cae1b098fcc62a`) without broad access or
 automatic approval of escalations. Protocol:
 [Codex app-server](https://github.com/openai/codex/blob/ef5c0178b76343c8727a907f4ea56066b95fc2a7/codex-rs/app-server/README.md).
+
+## Local model discovery
+
+Request a fresh local list explicitly from a paired owner view. POST the
+project's current `projectId` and `expectedRevision` to
+`/api/v1/profile-options` with `discoverLocalCodex: true`. Without that
+flag the ordinary options path does not start Codex. The discovery response
+is separate: the same project and revision plus `localCodex` with source
+`codex-app-server`, `observedAtMs`, `status` and `models`. It does not
+return a Cockpit list. An empty, signed-out or unavailable response carries
+no retained rows. A stale request, failed refresh or closed editor must
+discard the selection suggestions, not invent a different model.
+
+The owner-approved CLI uses its own existing login and may consult its
+provider for metadata. Dreaming asks for no token refresh, launches no
+thread or turn, and scans from a new private OS temp directory outside
+the project, store, login and CLI folders. Nonempty scratch is never
+recursively deleted or adopted as project data. It reads
+neither credential files nor raw provider caches. A usable model row is
+a suggestion, not proof that native authentication, inference, quota or
+workspace policy will succeed on send. Observation time refers to the
+CLI reply, not the age of any upstream cache.
+
+As in `CodexProvider.ts` at `ec6317f6`, the launch slug is `model.model`,
+not the opaque catalog row id. Hidden entries aren't shown. Efforts are
+the intersection of each advertised set with direct-profile values;
+an omitted/unsupported default stays unset. No profile inherits options
+from other models. At most eight pages of 32 rows are read, under one
+deadline. Ambiguous slugs, cursor loops, malformed or incomplete pages
+fail the whole refresh. `cargo test --locked -p dreaming-providers --test
+catalog_loopback` uses a separate scripted process; it is not a live login.

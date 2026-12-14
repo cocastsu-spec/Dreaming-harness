@@ -1,3 +1,5 @@
+pub(super) mod catalog;
+mod diagnostic;
 mod workspace;
 use super::*;
 use std::collections::{HashMap, HashSet};
@@ -6,11 +8,7 @@ use tokio::time::Instant;
 const ROUTE: &str = "dreaming_cockpit";
 const KEY: &str = "DREAMING_ROUTED_API_KEY";
 
-pub(super) fn configure(
-    cmd: &mut Command,
-    turn: &NativeTurn,
-    route: Option<&CodexRoute>,
-) -> Result<()> {
+fn configure_base(cmd: &mut Command) {
     cmd.args([
         "app-server",
         "--listen",
@@ -26,8 +24,16 @@ pub(super) fn configure(
         "-c",
         "features.multi_agent=false",
     ]);
+}
+
+pub(super) fn configure(
+    cmd: &mut Command,
+    turn: &NativeTurn,
+    route: Option<&CodexRoute>,
+) -> Result<()> {
+    configure_base(cmd);
     if turn.writable {
-        workspace::configure(cmd, turn)?;
+        workspace::configure(cmd, &turn.cwd)?;
     }
     if let Some(route) = route {
         std::fs::create_dir_all(&route.home)
@@ -60,18 +66,22 @@ pub(super) fn configure(
 }
 
 async fn rpc(pipe: &mut Pipe, method: &str, params: Value) -> Result<Value> {
-    pipe.write(json!({"id":method,"method":method,"params":params}))
+    correlated_rpc(pipe, method, method, params).await
+}
+async fn correlated_rpc(pipe: &mut Pipe, id: &str, method: &str, params: Value) -> Result<Value> {
+    pipe.write(json!({"id":id,"method":method,"params":params}))
         .await?;
     loop {
         let v = pipe.read().await?;
-        if v["id"] == method && v["method"].is_null() {
+        if v["id"] == id && v["method"].is_null() {
+            if !v["error"].is_null() {
+                return Err(diagnostic::setup(method, &v["error"]));
+            }
             return v
                 .get("result")
                 .filter(|v| v.is_object())
                 .cloned()
-                .ok_or_else(|| {
-                    format!("Codex rejected {method}. Check native login, model and permissions.")
-                });
+                .ok_or_else(|| INVALID.into());
         }
         if !v["id"].is_null() {
             return Err(INVALID.into());
@@ -111,7 +121,7 @@ async fn prepare(
     )
     .await?;
     if t.writable {
-        workspace::verify_home(t, &init)?;
+        workspace::verify_home(&t.cwd, &init)?;
     }
     if t.no_tools && !environments_supported(init["userAgent"].as_str().unwrap_or("")) {
         return Err("Codex 0.177 or newer with disabled environments is required.".into());
@@ -141,7 +151,7 @@ async fn prepare(
         return Err("Codex is not signed in. Sign in using the configured CLI.".into());
     }
     if t.writable {
-        workspace::check_config(t, pipe, &account).await?;
+        workspace::check_config(&t.cwd, pipe, &account).await?;
     }
     if t.no_tools || t.writable {
         let tools = rpc(pipe, "mcpServerStatus/list", json!({})).await?;
@@ -428,12 +438,10 @@ pub(super) async fn run(
                 emit(NativeEvent::Tool(text))?;
             }
             return match p["turn"]["status"].as_str() {
-                Some("completed") => Ok(NativeEvent::Completed),
+                Some("completed") if p["turn"]["error"].is_null() => Ok(NativeEvent::Completed),
                 Some("interrupted") => Ok(NativeEvent::Interrupted),
-                _ => Err(
-                    "Codex turn failed. Check native authentication, quota, model and sandbox."
-                        .into(),
-                ),
+                Some("failed") => Err(diagnostic::failure(&p["turn"]["error"]).into()),
+                _ => Err("Codex returned an inconsistent turn outcome. Review the project before sending again.".into()),
             };
         }
         if p["turnId"] != *id || stopping {

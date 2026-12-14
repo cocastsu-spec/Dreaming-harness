@@ -31,7 +31,8 @@ def isolated(home):
 
 
 @contextlib.contextmanager
-def service(args, root, *, process_fixture=None, terminal=None, cockpit=None, peer=None):
+def service(args, root, *, process_fixture=None, terminal=None, cockpit=None, peer=None,
+            catalog_case=None):
     data, project = root / "data", root / "Dreaming demo β"
     project.mkdir(exist_ok=True)
     assets = root / "assets"
@@ -40,6 +41,12 @@ def service(args, root, *, process_fixture=None, terminal=None, cockpit=None, pe
     env = isolated(root)
     if process_fixture:
         env.update(DREAMING_CODEX_BIN=str(process_fixture), DREAMING_CLAUDE_BIN=str(process_fixture))
+    if catalog_case is not None:
+        assert process_fixture is not None and process_fixture.stem.replace("-", "_").startswith("catalog_loopback_")
+        assert catalog_case in ("ok", "empty", "signed-out", "wrong-id")
+        home = root / "isolated-fixture" / catalog_case
+        home.mkdir(parents=True)
+        env.update(CODEX_HOME=str(home))
     if terminal:
         env.update(DREAMING_TERMINAL_BIN=str(terminal))
     if cockpit:

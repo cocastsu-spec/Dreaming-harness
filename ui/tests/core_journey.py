@@ -196,12 +196,16 @@ def record(args, browser, origin, token, root, report, run):
         report["pageErrors"] = errors
 
 
-def main(run=journey, scope="6.7.5, 6.7.7"):
+def main(run=journey, scope="6.7.5, 6.7.7", *, catalog_case=None):
     args = options()
     require(re.fullmatch("[0-9a-f]{40}", args.revision), "Use a full revision")
-    fixture = Path(os.environ["DREAMING_PROCESS_FIXTURE"]).resolve(strict=True)
-    require(fixture.stem.replace("-", "_").startswith("process_loopback_"),
-            "Use cargo's process_loopback test binary")
+    if catalog_case is None:
+        variable, target = "DREAMING_PROCESS_FIXTURE", "process_loopback"
+    else:
+        variable, target = "DREAMING_CATALOG_FIXTURE", "catalog_loopback"
+    fixture = Path(os.environ[variable]).resolve(strict=True)
+    require(fixture.stem.replace("-", "_").startswith(target + "_"),
+            f"Use cargo's {target} test binary")
     report = dict(candidate=args.revision, profile=args.profile, platform=platform.platform(),
                   requirement=f"CORE_A {scope} (paired browser subset), 10–11",
                   setup="Temporary Unicode Git project, paired browser, no Mission",
@@ -210,6 +214,8 @@ def main(run=journey, scope="6.7.5, 6.7.7"):
                   assets={name: digest(args.dist / name) for name in
                           ["index.html", "app.css", "boot.js", "dreaming_web.js", "dreaming_web_bg.wasm"]},
                   cases=[], complete=False)
+    if catalog_case is not None:
+        report["catalogCase"] = catalog_case
     with tempfile.TemporaryDirectory(prefix="dreaming-check-") as folder, sync_playwright() as pw:
         root = Path(folder)
         project = root / "Dreaming demo β"
@@ -222,7 +228,7 @@ def main(run=journey, scope="6.7.5, 6.7.7"):
                                      args=["--disable-background-networking"], env=isolated(root))
         report["browser"] = browser.version
         try:
-            with service(args, root, process_fixture=fixture) as (origin, token):
+            with service(args, root, process_fixture=fixture, catalog_case=catalog_case) as (origin, token):
                 record(args, browser, origin, token, root, report, run)
             report["complete"] = True
         finally:

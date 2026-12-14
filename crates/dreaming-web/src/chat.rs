@@ -1,9 +1,13 @@
 //! Owner-only projections. A chat can resume only its own completed provider session.
 mod access;
+mod approval;
+mod local;
 mod prefix;
+mod reuse;
 use super::*;
 use crate::view::icon;
 pub(crate) use access::Choice;
+pub(crate) use local::Local;
 use maud::{html, Html};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -80,6 +84,7 @@ impl Thread {
 
 #[derive(Default)]
 pub struct Chat {
+    pub(crate) local: Local,
     pub(crate) choice: Choice,
     pub(crate) profile: Option<(String, u64)>,
     pub open: bool,
@@ -119,6 +124,31 @@ impl Chat {
             providers.iter().find(|p| &p.provider == key)
         }
     }
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn replace_snapshot(&mut self, snapshot: Snapshot) -> Option<Snapshot> {
+        // The first displayed provider becomes a choice, not a live fallback.
+        // If its executable disappears never route this draft, model, effort
+        // or workspace access to another available provider.
+        if self.provider.is_empty() {
+            if let Some(provider) = snapshot
+                .providers
+                .iter()
+                .find(|p| p.available)
+                .or_else(|| snapshot.providers.first())
+            {
+                self.provider.clone_from(&provider.provider);
+            }
+        }
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|old| old.providers != snapshot.providers)
+        {
+            self.invalidate_local();
+        }
+        self.snapshot.replace(snapshot)
+    }
+
     /// No provider action, cross-thread overwrite or implicit retry. Terminal
     /// turns keep the original editable draft available until access ends.
     fn can_recover(&self) -> bool {
@@ -153,6 +183,7 @@ impl Chat {
     }
     pub fn can_send(&self, w: &Workspace) -> bool {
         self.access_valid(w)
+            && self.valid_model(w)
             && !self.pending
             && self.provider().is_some_and(|p| p.available)
             && (self.selected.is_none() || self.thread().is_some_and(|t| t.status == "completed"))
@@ -291,7 +322,11 @@ fn activity(raw: &str) -> Html {
         Some(("Policy", body)) => ("policy", "Policy", body),
         _ => ("tool", "Tool activity", raw),
     };
-    let excerpt = body
+    let preview = approval::summary(raw);
+    let (label, excerpt) = preview
+        .as_ref()
+        .map_or((label, body), |(label, cmd)| (*label, cmd.as_str()));
+    let excerpt = excerpt
         .lines()
         .next()
         .unwrap_or("")
@@ -333,6 +368,7 @@ pub(crate) fn history_from(chat: &Chat, skip: usize) -> Html {
                     "assistant" => { div.answer { strong { (name(&t.provider)) } p dir="auto" { (m.text) } } }
                     "peer" => { (relay::peer_message(chat,&m.text)) }
                     "tool" => { (activity(&m.text)) }
+                    "system" => { (approval::decision(&m.text)) }
                     _ => { p.warning dir="auto" { (m.text) } }
                 }
             }
@@ -428,9 +464,8 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
             }
             @if let Some(a)=t.approval.as_ref().filter(|_| t.status=="approval" && !t.stopping) {
                 section.approval aria-label="Provider approval" {
-                    strong { "Waiting for approval" }
-                    pre { (a.description) }
-                    div { button data-action="chat.decline" disabled[chat.pending] { "Decline" }
+                    (approval::prompt(&a.description))
+                    div.approval-actions { button data-action="chat.decline" disabled[chat.pending] { "Decline" }
                           button.primary data-action="chat.allow" disabled[chat.pending] { "Approve once" } }
                 }
             }
@@ -443,6 +478,9 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 div.chat-options {
                     @if thread.is_none() {
                         select #chat-provider aria-label="Provider" disabled[chat.pending] {
+                            @if chat.route.is_none() && !chat.provider.is_empty() && provider.is_none() {
+                                option disabled selected value=(chat.provider) { (name(&chat.provider)) " · Unavailable" }
+                            }
                             @for p in chat.snapshot.iter().flat_map(|d| &d.providers) {
                                 option value=(p.provider) selected[chat.route.is_none() && provider==Some(p)] {
                                     (name(&p.provider)) @if !p.available { " · Unavailable" }
@@ -473,16 +511,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                                 }
                             }
                         } @else if chat.profile.is_none() {
-                        input #chat-model list="chat-models" maxlength="256" aria-label="Model ID" title="Specify a native model ID or leave blank to use the CLI default" value=(chat.model) placeholder="CLI default" autocomplete="off" spellcheck="false";
-                        datalist #chat-models {
-                            @for (id, label) in crate::choices::catalog(w.router.as_ref()) {
-                                option value=(id) { (label) }
-                            }
-                        }
-                        select #chat-effort aria-label="Reasoning effort" {
-                            option value="" { "Default effort" }
-                            @for level in ["low","medium","high"] { option value=(level) selected[chat.effort==level] { (level) } }
-                        }
+                            (local::fields(chat,w))
                         }
                     }
                     kbd aria-hidden="true" { "Ctrl + Enter" }
@@ -491,6 +520,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                     }
                 }
             }
+            (local::note(chat,w))
             @if !route_valid(chat,w) {
                 small.warning { "Choose a current Cockpit model and supported effort. Existing sessions keep their pinned route." }
                 button data-action="router" { "Check Cockpit" }
@@ -498,6 +528,8 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 @if !thread.map_or(chat.choice!=Choice::Read, |t| t.mode=="workspace-write") {
                     small #provider-note { (p.detail) }
                 }
+            } @else if !chat.provider.is_empty() {
+                small role="status" { "Provider unavailable. Choose another provider explicitly to start a new chat." }
             } @else if chat.error.is_none() {
                 small role="status" { "Checking providers…" }
             }
@@ -518,7 +550,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 }
             }
         } @else if !thread.is_some_and(Thread::active) {
-            div.title.run-controls { small { "This session cannot continue." } button data-action="chat.new" { "New chat" } }
+            (reuse::terminal(chat))
         }
     }
 }
@@ -833,5 +865,101 @@ mod tests {
             assert_eq!(c.drafts[&None], "edited <draft>");
             assert_eq!(c.draft_positions[&None], (1, 5, "backward".into()));
         }
+    }
+
+    #[test]
+    fn direct_lookup_never_uses_cockpit_models_and_validates_the_selected_effort() {
+        let mut c = active();
+        let mut w = workspace();
+        w.router = Some(
+            json!({"schemaVersion":1,"source":"cockpit-tools","status":"available","catalog":{"stale":false,"error":null,"data":[{"id":"do-not-suggest","displayName":"Routed only"}]}}),
+        );
+        assert!(!controls(&c, &w).into_string().contains("do-not-suggest"));
+        c.model = "existing-id".into();
+        c.effort = "low".into();
+        c.local = Local::loading(7);
+        let reply = json!({"projectId":"p","revision":0,"localCodex":{"source":"codex-app-server","status":"available","observedAtMs":5,"models":[
+            {"id":"alpha","displayName":"Alpha","reasoning":["medium","high"],"defaultReasoning":"medium"},
+            {"id":"beta","displayName":"Beta","reasoning":[]}
+        ]}});
+        assert!(!c.accept_local(6, "p", 0, &reply));
+        assert!(!c.can_send(&w));
+        assert!(c.accept_local(7, "p", 0, &reply));
+        assert!(!c.can_send(&w));
+        assert_eq!(c.model, "existing-id");
+        assert!(controls(&c, &w).into_string().contains("Not listed"));
+        c.model = "alpha".into();
+        assert!(c.command(&w, "chat.send", "query", "zero").is_none());
+        c.effort = "high".into();
+        let command = c.command(&w, "chat.send", "query", "one").unwrap();
+        assert_eq!(command["model"], "alpha");
+        assert_eq!(command["effort"], "high");
+        assert!(command.get("routerInstanceId").is_none());
+        c.model = "beta".into();
+        assert!(c.command(&w, "chat.send", "query", "two").is_none());
+        c.effort.clear();
+        assert!(c.can_send(&w));
+        w.revision += 1;
+        assert!(!c.can_send(&w));
+        assert!(c.invalidate_local());
+        assert!(!controls(&c, &w).into_string().contains("value=\"alpha\""));
+    }
+
+    #[test]
+    fn changing_provider_or_pinning_profile_rejects_late_local_lookup() {
+        let mut c = active();
+        c.local = Local::loading(2);
+        let reply = json!({"projectId":"p","revision":0,"localCodex":{"source":"codex-app-server","status":"signed_out"}});
+        c.route = Some("cockpit".into());
+        assert!(!c.accept_local(2, "p", 0, &reply));
+        c.route = None;
+        c.profile = Some(("profile".into(), 3));
+        assert!(!c.accept_local(2, "p", 0, &reply));
+        c.profile = None;
+        assert!(c.accept_local(2, "p", 0, &reply));
+        assert!(!c.can_send(&workspace()));
+        assert!(controls(&c, &workspace())
+            .into_string()
+            .contains("Sign in with your local Codex CLI"));
+    }
+
+    #[test]
+    fn direct_draft_and_model_never_move_to_a_different_available_provider() {
+        let mut c = active();
+        let w = workspace();
+        let initial = c.snapshot.take().unwrap();
+        c.replace_snapshot(initial);
+        c.local = Local::loading(2);
+        let reply = json!({"projectId":"p","revision":0,"localCodex":{
+            "source":"codex-app-server","status":"available","observedAtMs":1,
+            "models":[{"id":"alpha","displayName":"Alpha","reasoning":["high"]}]
+        }});
+        assert!(c.accept_local(2, "p", 0, &reply));
+        c.model = "alpha".into();
+        c.effort = "high".into();
+        assert!(c.can_send(&w));
+        let mut unavailable = active().snapshot.take().unwrap();
+        unavailable.providers[0].available = false;
+        unavailable.providers.push(Provider {
+            provider: "claude".into(),
+            available: true,
+            detail: "Ready".into(),
+        });
+        c.replace_snapshot(unavailable);
+        assert!(!c.can_send(&w), "The draft cannot fall back to Claude");
+        assert_eq!(c.provider, "codex");
+        assert!(c.command(&w, "chat.send", "private", "one").is_none());
+        let mut removed = active().snapshot.take().unwrap();
+        removed.providers[0].provider = "claude".into();
+        c.replace_snapshot(removed);
+        assert!(c.command(&w, "chat.send", "private", "two").is_none());
+        assert!(controls(&c, &w)
+            .into_string()
+            .contains("Codex · Unavailable"));
+        c.replace_snapshot(active().snapshot.take().unwrap());
+        assert!(
+            !c.can_send(&w),
+            "Restored provider still requires a fresh lookup or explicit manual choice"
+        );
     }
 }

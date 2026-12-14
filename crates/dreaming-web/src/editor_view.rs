@@ -16,11 +16,11 @@ pub(crate) fn locked(items: &[Item]) -> bool {
     !items.iter().any(|item| !item.disabled && !item.selected)
 }
 
-fn picker(id: &str, label: &str, items: &[Item], note: &str) -> Html {
+fn picker(id: &str, label: &str, items: &[Item], note: &str, busy: bool) -> Html {
     html! {
         label for=(id) {
             (label)
-            select id=(id) required[id=="model"] disabled[locked(items)] aria-describedby=(note) {
+            select id=(id) required[id=="model"] disabled[busy || locked(items)] aria-describedby=(note) {
                 (options(items))
             }
         }
@@ -45,18 +45,36 @@ pub(crate) fn fixed_fields(c: &Choices) -> Html {
 
 pub(crate) fn model_fields(c: &Choices) -> Html {
     html! {
+        @if c.native() {
+            button #discover-local type="button" data-action="profile.discover-local"
+                aria-describedby="model-note" disabled[c.local_pending || c.create_pending] {
+                @if c.local_pending { "Checking Codex…" }
+                @else if c.local.is_some() || !c.local_note.is_empty() { "Refresh local models" }
+                @else { "Read local Codex models" }
+            }
+        }
         div.profile-grid.model-options {
             @let note = "model-note";
-            @if c.native() {
+            @if c.native() && c.local.is_some() {
+                (picker("model", "Local Codex model", &c.local_models(), note, c.local_pending))
+            } @else if c.native() {
                 label { "Native model ID"
-                    input #model list="profile-models" value=(c.model_id()) maxlength="256" required autocomplete="off" spellcheck="false" placeholder="Exact model ID";
-                    datalist #profile-models { (options(&c.model)) }
+                    input #model list=[c.local_note.is_empty().then_some("profile-models")] value=(c.model_id()) maxlength="256" required autocomplete="off" spellcheck="false" placeholder="Exact model ID" disabled[c.local_pending];
+                    @if c.local_note.is_empty() {
+                        datalist #profile-models { (options(&c.model)) }
+                    }
                 }
-            } @else { (picker("model", "Cockpit model", &c.model, note)) }
-            (picker("reasoning", "Reasoning", &c.reasoning, note))
+            } @else { (picker("model", "Cockpit model", &c.model, note, false)) }
+            (picker("reasoning", "Reasoning", &c.reasoning, note, c.local_pending))
         }
         @if c.native() {
-            p.meta #model-note { "Enter an exact Codex model ID or choose a suggestion from Cockpit. The CLI checks support on launch." }
+            p.meta #model-note role="status" {
+                @if c.local.is_some() { (c.model_note) }
+                @else if !c.local_note.is_empty() { (c.local_note) }
+                @else {
+                    "Read models starts your configured Codex CLI without sending a prompt. Suggestions here are from Cockpit until you request local models."
+                }
+            }
             details.team-help {
                 summary { "Set up a Codex team" }
                 p { "Use one Lead, one Engineer and one Reviewer. Choose the mission worktree and the project environment for all three." }
@@ -101,7 +119,7 @@ pub(crate) fn launch_fields(c: &Choices) -> Html {
                 p.meta #runtime-note { (c.runtime_note) }
             }
             div #model-options { (model_fields(c)) }
-            (picker("worktree", "Worktree", &c.worktree, "worktree-note"))
+            (picker("worktree", "Worktree", &c.worktree, "worktree-note", false))
             p.meta #worktree-note role="status" hidden[c.worktree_note.is_empty()] { (c.worktree_note) }
             @if c.can_create || c.create_pending {
                 details #new-worktree open[c.create_pending] {

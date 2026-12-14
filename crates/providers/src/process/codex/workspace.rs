@@ -6,7 +6,7 @@ use super::*;
 // Check the configured path before starting app-server, then attest the
 // actual path again at initialize. A project must not contain its own login
 // or be nested in a writable provider state directory.
-fn home(t: &NativeTurn) -> Result<PathBuf> {
+pub(super) fn home(project: &Path) -> Result<PathBuf> {
     let value = match std::env::var_os("CODEX_HOME") {
         Some(path) => PathBuf::from(path),
         None => std::env::home_dir()
@@ -19,14 +19,14 @@ fn home(t: &NativeTurn) -> Result<PathBuf> {
     let home = value
         .canonicalize()
         .map_err(|_| "Codex home unavailable.")?;
-    if home.starts_with(&t.cwd) || t.cwd.starts_with(&home) {
+    if home.starts_with(project) || project.starts_with(&home) {
         return Err("The Codex login directory and project must be separate.".into());
     }
     Ok(home)
 }
 
-pub(super) fn verify_home(t: &NativeTurn, init: &Value) -> Result<()> {
-    let expected = home(t)?;
+pub(super) fn verify_home(project: &Path, init: &Value) -> Result<()> {
+    let expected = home(project)?;
     if !init["codexHome"].as_str().is_some_and(|s| {
         Path::new(s).is_absolute() && Path::new(s).canonicalize().ok().as_ref() == Some(&expected)
     }) {
@@ -35,8 +35,8 @@ pub(super) fn verify_home(t: &NativeTurn, init: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn configure(cmd: &mut Command, t: &NativeTurn) -> Result<()> {
-    cmd.env("CODEX_HOME", home(t)?);
+pub(super) fn configure(cmd: &mut Command, project: &Path) -> Result<()> {
+    cmd.env("CODEX_HOME", home(project)?);
     cmd.args([
         "-c",
         r#"model_provider="openai""#,
@@ -62,7 +62,7 @@ pub(super) fn configure(cmd: &mut Command, t: &NativeTurn) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn check_config(t: &NativeTurn, pipe: &mut Pipe, account: &Value) -> Result<()> {
+pub(super) async fn check_config(project: &Path, pipe: &mut Pipe, account: &Value) -> Result<()> {
     if account["requiresOpenaiAuth"] != true || !account["account"].is_object() {
         return Err("Workspace edits require a signed-in local Codex account.".into());
     }
@@ -70,7 +70,7 @@ pub(super) async fn check_config(t: &NativeTurn, pipe: &mut Pipe, account: &Valu
     let response = rpc(
         pipe,
         "config/read",
-        json!({"includeLayers":false,"cwd":t.cwd}),
+        json!({"includeLayers":false,"cwd":project}),
     )
     .await?;
     let c = &response["config"];

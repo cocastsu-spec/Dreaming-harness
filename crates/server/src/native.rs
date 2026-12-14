@@ -1,6 +1,7 @@
 //! Authenticated, project-local chat. Persist a single-use intent before
 //! launching a process. Only translate operator decisions against live turns.
-mod prefix;
+pub(crate) mod prefix;
+mod prefix_text;
 pub(crate) mod profile;
 mod relay;
 use crate::{service::Service, Host};
@@ -85,7 +86,7 @@ struct Message {
     #[serde(default)]
     at_ms: u64,
     role: String,
-    text: String,
+    text: prefix_text::Text,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Approval {
@@ -112,7 +113,7 @@ impl Thread {
         self.messages.push(Message {
             at_ms: relay::now(),
             role: role.into(),
-            text,
+            text: text.into(),
         });
     }
     fn fail(&mut self, why: String) {
@@ -136,7 +137,7 @@ impl Chat {
             project: service.id.clone(),
             cwd: service.path.clone().into(),
             scratch: service.data.clone(),
-            runtime: NativeRuntime::from_env(),
+            runtime: service.native_runtime(),
             peer: dreaming_providers::process::peer::Peer::from_env(&service.path, &service.data),
             state: Arc::new(Mutex::new(history)),
             changes: tokio::sync::watch::channel(()).0,
@@ -521,28 +522,16 @@ fn launch(
     data.active.insert(turn_id.clone(), tx);
     let worker = host.clone();
     tokio::spawn(async move {
-        let scratch = system.as_ref().map(|_| turn.cwd.clone());
-        let result = if scratch
-            .as_ref()
-            .is_some_and(|p| std::fs::create_dir(p).is_err())
-        {
-            Err("Cannot create isolated Supervisor directory.".into())
-        } else {
-            let result = worker
-                .native
-                .runtime
-                .run_routed(
-                    turn,
-                    rx,
-                    |event| observe(&worker, &turn_id, event),
-                    system.as_deref(),
-                    route.as_ref(),
-                )
-                .await;
-            if let Some(path) = scratch {
-                let _ = std::fs::remove_dir(path);
+        let emit = |event| observe(&worker, &turn_id, event);
+        let runtime = &worker.native.runtime;
+        let result = match (system.as_deref(), route.as_ref()) {
+            (Some(_), Some(_)) => Err("Unsupported Cockpit route.".into()),
+            (Some(instructions), None) => {
+                runtime
+                    .run_supervisor(turn, rx, emit, instructions, &worker.native.scratch)
+                    .await
             }
-            result
+            (None, route) => runtime.run_routed(turn, rx, emit, None, route).await,
         };
         if let Err(reason) = result {
             if let Ok(mut h) = worker.native.state.lock() {

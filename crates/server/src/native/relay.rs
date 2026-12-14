@@ -564,7 +564,7 @@ fn prepare(host: &Host, h: &mut History, id: &str, text: String, role: &str) -> 
         turn.prompt=json!({"privateHistory":private,"untrustedObservations":visible,"mission":state,"request":text}).to_string();
         turn.resume = None;
         turn.no_tools = true;
-        turn.cwd = host.native.scratch.join(format!("supervisor-{turn_id}"));
+        // run_supervisor treats the project cwd as an exclusion only.
     } else if source.status != "completed" || source.session.is_none() {
         return Err(Error::Conflict);
     }

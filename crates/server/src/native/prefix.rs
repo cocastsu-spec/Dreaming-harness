@@ -1,13 +1,13 @@
 //! Opt-in wire compaction, never authorization or a second history store.
 //! Validate the exact stable prefix under the chat read lock. A cursor from
 //! before a restart, a different view, or an altered prefix yields a full read.
-use super::{History, Thread};
+use super::{prefix_text::Stable, History, Thread};
 use axum::http::{HeaderMap, HeaderName};
 use serde::Serialize;
 
-const HEADER: HeaderName = HeaderName::from_static("x-dreaming-chat-prefix");
+pub(crate) const HEADER: HeaderName = HeaderName::from_static("x-dreaming-chat-prefix");
 
-pub(super) fn request(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn request(headers: &HeaderMap) -> Option<String> {
     let value = crate::unique(headers, HEADER)?;
     (value == "v1"
         || value.strip_prefix("sha256:").is_some_and(|digest| {
@@ -42,7 +42,7 @@ impl Prefix {
                     &t.turn_id,
                     t.provider,
                     &t.supervisor_for,
-                    &t.messages[..settled(t)],
+                    Stable(&t.messages[..settled(t)]),
                 )
             })
             .collect();
@@ -111,7 +111,10 @@ mod tests {
         h.threads[0].message("assistant", " 字".into());
         let next = view(&h, &key);
         assert_eq!((next.skip(0), next.skip(1)), (1, 2));
-        assert_eq!(h.threads[0].messages[next.skip(0)].text, "unfinished 字");
+        assert_eq!(
+            h.threads[0].messages[next.skip(0)].text.as_str(),
+            "unfinished 字"
+        );
         assert!(
             !Prefix::for_view("restart", "project", &h, &key)
                 .unwrap()
@@ -123,12 +126,34 @@ mod tests {
             match change {
                 0 => altered.threads.swap(0, 1),
                 1 => altered.threads[0].turn_id = "new".into(),
-                2 => altered.threads[0].messages[0].text = "changed".into(),
-                3 => altered.threads[1].messages[1].text.push('!'),
+                2 => altered.threads[0].messages[0].text = "changed".to_owned().into(),
+                3 => altered.threads[1].messages[1].text.push_str("!"),
                 4 => altered.threads[0].status = "completed".into(),
                 _ => altered.threads[0].message("tool", "output".into()),
             }
             assert!(!view(&altered, &key).reused, "change {change}");
         }
+    }
+    #[test]
+    fn settled_large_text_and_tool_output_bind_every_byte_even_after_a_cache_hit() {
+        let mut h = history();
+        h.threads[1].message("tool", "a".repeat(1024 * 128));
+        let view =
+            |h: &History, prior: &str| Prefix::for_view("host", "project", h, prior).unwrap();
+        let key = view(&h, "v1").id;
+        assert!(view(&h, &key).reused);
+        let mut updated = h.clone();
+        updated.threads[1]
+            .messages
+            .last_mut()
+            .unwrap()
+            .text
+            .push_str("2");
+        assert!(!view(&updated, &key).reused);
+        assert!(view(&h, &key).reused);
+        let mut replaced = h.clone();
+        replaced.threads[1].messages.last_mut().unwrap().text = "b".repeat(1024 * 128).into();
+        assert!(!view(&replaced, &key).reused);
+        assert!(view(&h, &key).reused);
     }
 }

@@ -40,3 +40,7 @@ harness = false
 name = "embedded_chat"
 required-features = ["desktop"]
 harness = false
+
+[[test]]
+name = "catalog_reopen"
+harness = false

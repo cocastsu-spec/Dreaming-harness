@@ -2,7 +2,9 @@
 //! directory, tool policy and prior session. Disconnects are never replayed.
 mod claude;
 mod codex;
+pub use codex::catalog::LocalCatalog;
 pub mod peer;
+mod scratch;
 mod tree;
 use crate::{
     readiness::{executable, ExecutableStamp},
@@ -205,48 +207,13 @@ impl NativeRuntime {
         if binary.starts_with(&turn.cwd) {
             return Err("Native executable must be outside the working directory.".into());
         }
-        let mut command = Command::new(binary);
-        command
-            .current_dir(&turn.cwd)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        // Do not forward host tokens, connection strings, inherited agent IDs
-        // or untrusted loader/preload settings. Each CLI uses its own login.
-        for key in [
-            "PATH",
-            "HOME",
-            "USER",
-            "USERPROFILE",
-            "USERNAME",
-            "LOCALAPPDATA",
-            "APPDATA",
-            "SystemRoot",
-            "WINDIR",
-            "COMSPEC",
-            "TEMP",
-            "TMP",
-            "TMPDIR",
-            "LANG",
-            "LC_ALL",
-            "PATHEXT",
-            "PROGRAMFILES",
-            "PROGRAMDATA",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-        ] {
-            if let Some(v) = std::env::var_os(key) {
-                command.env(key, v);
+        let mut command = owned_command(binary, &turn.cwd, turn.provider);
+        if system.is_some() {
+            // Supervisor child temporaries may not spill into the service
+            // store, even if a CLI chooses the OS temp path over its cwd.
+            for key in ["TMPDIR", "TMP", "TEMP"] {
+                command.env(key, &turn.cwd);
             }
-        }
-        let home = match turn.provider {
-            Provider::Codex => "CODEX_HOME",
-            Provider::Claude => "CLAUDE_CONFIG_DIR",
-        };
-        if let Some(value) = std::env::var_os(home).filter(|v| Path::new(v).is_absolute()) {
-            command.env(home, value);
         }
         match turn.provider {
             Provider::Codex => codex::configure(&mut command, &turn, route)?,
@@ -318,6 +285,53 @@ impl NativeRuntime {
         let event = outcome.map_err(|_| "Native turn deadline expired. No automatic retry.")??;
         emit(event)
     }
+}
+
+fn owned_command(binary: &Path, cwd: &Path, provider: Provider) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    // Do not forward host tokens, connection strings, inherited agent IDs
+    // or untrusted loader/preload settings. Each CLI uses its own login.
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "USERPROFILE",
+        "USERNAME",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "PATHEXT",
+        "PROGRAMFILES",
+        "PROGRAMDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+    ] {
+        if let Some(v) = std::env::var_os(key) {
+            command.env(key, v);
+        }
+    }
+    let home = match provider {
+        Provider::Codex => "CODEX_HOME",
+        Provider::Claude => "CLAUDE_CONFIG_DIR",
+    };
+    if let Some(value) = std::env::var_os(home).filter(|v| Path::new(v).is_absolute()) {
+        command.env(home, value);
+    }
+    command
 }
 
 // The owner can commit Stop while the Session or Sending callback holds its

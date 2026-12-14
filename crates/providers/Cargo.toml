@@ -28,3 +28,7 @@ harness = false
 [[test]]
 name = "workspace_loopback"
 harness = false
+
+[[test]]
+name = "catalog_loopback"
+harness = false

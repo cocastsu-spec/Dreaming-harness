@@ -1,5 +1,6 @@
 //! Only reuse an in-memory, authenticated transcript from the same service.
 //! The incoming snapshot still owns every mutable control and permission.
+#[cfg(any(target_arch = "wasm32", test))]
 use super::Snapshot;
 use serde::Deserialize;
 

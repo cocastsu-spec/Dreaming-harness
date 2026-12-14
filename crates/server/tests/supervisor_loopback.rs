@@ -72,6 +72,14 @@ fn codex() {
     if isolated {
         assert!(!text.contains("other-thread-canary"));
         assert!(!text.contains("never-export-this"));
+        if serde_json::from_str::<Value>(text).unwrap()["request"] == "explain" {
+            // A local CLI can leave a log or cache behind even if the
+            // model is read-only. Never clean unexpected output recursively.
+            fs::File::create_new("fixture-residue")
+                .unwrap()
+                .write_all(b"codex")
+                .unwrap();
+        }
         if text.contains("hold-supervisor") {
             assert_eq!(receive()["method"], "turn/interrupt");
             send(
@@ -107,6 +115,10 @@ fn claude() {
         assert!(fs::read_to_string(&args[i + 1])
             .unwrap()
             .contains("Pinned guidance"));
+        fs::File::create_new("fixture-residue")
+            .unwrap()
+            .write_all(b"claude")
+            .unwrap();
     }
     let result = answer(input["message"]["content"].as_str().unwrap());
     send(
@@ -237,6 +249,47 @@ fn external() {
     );
     assert_eq!(receive()["stage"], "persisted");
 }
+
+// Run before the host or any provider starts, in this single-threaded test
+// process. Even a missing configured login cannot be created inside the store.
+async fn invalid_homes(path: &Path) {
+    use dreaming_providers::{
+        process::{NativeRuntime, NativeTurn},
+        Provider,
+    };
+    let runtime = NativeRuntime::from_env();
+    let project = path.join("project").canonicalize().unwrap();
+    let store = path.join("store");
+    fs::create_dir(&store).unwrap();
+    let store = store.canonicalize().unwrap();
+    for bad in [&project, &store, &store.join("absent")] {
+        env::set_var("CODEX_HOME", bad);
+        let turn = NativeTurn {
+            provider: Provider::Codex,
+            cwd: project.clone(),
+            resume: None,
+            prompt: "explain".into(),
+            model: None,
+            effort: None,
+            writable: false,
+            no_tools: true,
+        };
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let reason = runtime
+            .run_supervisor(
+                turn,
+                rx,
+                |_| panic!("no dispatch"),
+                "Pinned guidance",
+                &store,
+            )
+            .await
+            .unwrap_err();
+        assert!(reason.contains("isolated provider directory"), "{reason}");
+        assert!(store.read_dir().unwrap().next().is_none());
+    }
+    env::set_var("CODEX_HOME", path.join("CODEX_HOME"));
+}
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     match env::args().nth(1).as_deref() {
@@ -254,7 +307,17 @@ async fn main() {
     env::set_var("DREAMING_PEER_PROVIDER", "claude");
     let root = tempfile::tempdir().unwrap();
     let path = root.path();
+    let cache = path.join("cache");
+    fs::create_dir(&cache).unwrap();
+    for key in ["TMPDIR", "TEMP", "TMP"] {
+        env::set_var(key, &cache);
+    }
+    for key in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+        fs::create_dir(path.join(key)).unwrap();
+        env::set_var(key, path.join(key));
+    }
     fs::create_dir(path.join("project")).unwrap();
+    invalid_homes(path).await;
     for name in [
         "index.html",
         "app.css",
@@ -396,6 +459,27 @@ async fn main() {
     client.post(ASK,json!({"projectId":project,"requestId":"ask-mission","threadId":m["supervisor"]["threadId"],"generation":1,"prompt":"Which Mission?"})).await;
     let state = client.settled().await;
     assert_eq!(find(&state, &identity)["status"], "completed", "{state}");
+    drop(client);
+    let client = Client::open(path).await;
+    let reopened = client.view().await;
+    assert_eq!(find(&reopened, &identity)["status"], "completed");
+    assert!(path.join("project").read_dir().unwrap().next().is_none());
+    let mut residue = vec![];
+    for entry in cache.read_dir().unwrap() {
+        let dir = entry.unwrap().path();
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o077, 0);
+        }
+        // No private Claude prompt should be left after a regular exit.
+        assert_eq!(dir.read_dir().unwrap().count(), 1);
+        residue.push(fs::read_to_string(dir.join("fixture-residue")).unwrap());
+    }
+    residue.sort();
+    assert_eq!(residue, ["claude", "codex"]);
+    println!("PASS private supervisor output and invalid homes cannot strand the store");
     println!("PASS scoped Mission attachment, foreign actor denial and isolated Claude-mode chat");
     println!("PASS controlled private stdio bridge: handshake, scoped offer, remote receipts, reply and dedup");
     println!("PASS controlled stdio and paired router: scoped Supervisor, revoke/restart, active queue, dedup, replies in both directions");

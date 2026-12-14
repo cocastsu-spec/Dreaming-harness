@@ -1,6 +1,6 @@
 # Streaming without repeatedly transferring settled transcripts
 
-Authenticated browser reads of `GET /api/v1/chat` can opt in with
+Authenticated browser and private desktop reads of `GET /api/v1/chat` can opt in with
 `x-dreaming-chat-prefix: v1`. The first response is complete. It includes
 `messagePrefix` with an opaque `id`, a message count per returned thread
 and `reused: false`. Only this in-memory representation is reused; it isn't
@@ -14,6 +14,13 @@ holding the existing history lock, the host compares it with a digest of:
 - the ordered thread, turn, provider and supervisor identifiers;
 - every message except the replaceable assistant tail of a running turn.
 
+The host fingerprints settled bodies of 4096 bytes or more once. A private,
+read-only string wrapper invalidates its lazy fingerprint on append. Changing
+a body, a role or a timestamp changes the comparison; a literal is tagged
+differently from a fingerprint. Neither the stored history nor messages sent
+to a client contain a per-message digest. Cloning a message copies its cache
+independently. Small bodies are compared as raw text.
+
 Only on equality does the host set `reused: true` and omit exactly the
 specified messages. A growing tail is sent whole, not as an offset from
 an earlier event. Tool, turn or project changes, restart and terminal
@@ -25,8 +32,9 @@ The client checks the host key, scope, ordered thread identities and
 counts before applying a compact response. A missing or inconsistent
 base never replaces the existing transcript; Refresh requests a full
 read. Requests without an opt-in, unrecognized values, repeated headers
-and command receipts keep the original full format. The desktop renderer
-does not opt in in this increment.
+and command receipts keep the original full format. The private desktop
+adapter reconstructs only a recognized value for a previously admitted
+chat read. It never forwards arbitrary renderer credentials or headers.
 
 ## Reproduce with an isolated process fixture
 
@@ -36,6 +44,7 @@ browser tests use a synthetic provider, not a live account or a WebView.
 
 ```sh
 cargo test --locked -p dreaming-server --lib native::prefix
+cargo test --locked -p dreaming-server --features desktop --lib private_prefix
 cargo test --locked -p dreaming-server --test loopback chat_prefix
 cargo test --locked -p dreaming-web --lib chat::prefix
 for test in chat_prefix chat_invalidation; do
