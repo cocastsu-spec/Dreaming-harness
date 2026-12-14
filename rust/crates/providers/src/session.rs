@@ -46,6 +46,16 @@ pub enum RequestId {
     Text(String),
 }
 
+/// A server-side request can settle before the host projects its approval.
+/// Persist both outcomes. At capacity, suspend approvals on this turn rather
+/// than evicting an old ID (which would let a delayed callback reopen it).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Resolution {
+    Recorded,
+    Suspended,
+}
+const EARLY_RESOLUTION_LIMIT: usize = 128;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Approval {
     pub request: RequestId,
@@ -72,6 +82,8 @@ pub struct ProviderSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal: Option<TerminalStatus>,
     approvals: Vec<Pending>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    early_resolutions: Vec<RequestId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     launch: Option<launch::LaunchPin>,
     #[serde(default)]
@@ -101,6 +113,7 @@ impl ProviderSession {
             native_run_id: None,
             terminal: None,
             approvals: vec![],
+            early_resolutions: vec![],
             launch: None,
             handoff_attempted: false,
         }
@@ -112,10 +125,18 @@ impl ProviderSession {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+    fn approvals_suspended(&self) -> bool {
+        self.early_resolutions.len() >= EARLY_RESOLUTION_LIMIT
+    }
     pub fn pending_approvals(&self) -> impl Iterator<Item = &Approval> {
         self.approvals
             .iter()
-            .filter(|p| !p.resolved && p.answered.is_none() && self.phase == Phase::Running)
+            .filter(|p| {
+                !p.resolved
+                    && p.answered.is_none()
+                    && self.phase == Phase::Running
+                    && !self.approvals_suspended()
+            })
             .map(|p| &p.approval)
     }
 
@@ -274,6 +295,7 @@ impl ProviderSession {
             Phase::Starting => return Err(Error::Unknown),
         };
         self.approvals.clear();
+        self.early_resolutions.clear();
         Ok(())
     }
 
@@ -282,6 +304,12 @@ impl ProviderSession {
             || self.phase != Phase::Running
             || self.turn_id.as_deref() != Some(&approval.turn_id)
         {
+            return Err(Error::Stale);
+        }
+        if self.approvals_suspended() {
+            return Err(Error::Backpressure);
+        }
+        if self.early_resolutions.contains(&approval.request) {
             return Err(Error::Stale);
         }
         if !super::protocol::pinned_digest(&approval.action_digest)
@@ -324,6 +352,12 @@ impl ProviderSession {
         {
             return Err(Error::Stale);
         }
+        if self.approvals_suspended() {
+            return Err(Error::Backpressure);
+        }
+        if self.early_resolutions.contains(&approval.request) {
+            return Err(Error::Stale);
+        }
         let pending = self
             .approvals
             .iter_mut()
@@ -338,16 +372,63 @@ impl ProviderSession {
         )
     }
 
+    /// Feed authenticated Codex serverRequest/resolved notifications here.
+    /// The host must match params.threadId to the observed binding, use the
+    /// requestId as typed (not itemId/approvalId), and retain the original
+    /// callback's intent, turn, run and generation. Never infer these from the
+    /// newest active turn. A successful suspension must also be persisted.
+    pub fn resolve_codex(
+        &mut self,
+        turn: NativeTurn<'_>,
+        generation: u64,
+        id: &RequestId,
+    ) -> Result<Resolution, Error> {
+        if self.binding.provider != Provider::Codex {
+            return Err(Error::Unsupported);
+        }
+        if self.phase != Phase::Running || generation != self.generation || !self.owns(turn) {
+            return Err(Error::Stale);
+        }
+        if matches!(id, RequestId::Text(t) if !valid(t)) {
+            return Err(Error::Invalid);
+        }
+        if !self.resolve_pending(id)
+            && !self.approvals_suspended()
+            && !self.early_resolutions.contains(id)
+        {
+            self.early_resolutions.push(id.clone());
+        }
+        Ok(if self.approvals_suspended() {
+            Resolution::Suspended
+        } else {
+            Resolution::Recorded
+        })
+    }
+
+    /// Compatibility only for an already projected legacy request or late
+    /// cleanup after the turn closes. Never insert an unscoped early receipt.
     pub fn resolved(&mut self, binding: &Binding, id: &RequestId) -> Result<(), Error> {
         if binding != &self.binding {
             return Err(Error::Denied);
         }
-        let pending = self
+        if (self.phase == Phase::Running && self.native_run_id.is_some())
+            || !self.resolve_pending(id)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    fn resolve_pending(&mut self, id: &RequestId) -> bool {
+        if let Some(pending) = self
             .approvals
             .iter_mut()
             .find(|p| &p.approval.request == id)
-            .ok_or(Error::Stale)?;
-        pending.resolved = true;
-        Ok(())
+        {
+            pending.resolved = true;
+            true
+        } else {
+            false
+        }
     }
 }
