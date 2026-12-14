@@ -127,11 +127,11 @@ impl RouterView {
             return self;
         };
         let available = (|| {
-            if !enabled || !snapshot.responses {
-                return Err(Error::RuntimeUnavailable);
-            }
             if let Some(err) = snapshot.catalog.error.or(snapshot.quota.error) {
                 return Err(err);
+            }
+            if !enabled || !snapshot.responses {
+                return Err(Error::RuntimeUnavailable);
             }
             if snapshot.catalog.stale || snapshot.quota.stale {
                 return Err(Error::Stale);

@@ -26,3 +26,7 @@ tower = { version = "0.5", features = ["util"] }
 [[test]]
 name = "supervisor_loopback"
 harness = false
+
+[[test]]
+name = "cockpit_loopback"
+harness = false

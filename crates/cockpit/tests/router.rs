@@ -628,3 +628,75 @@ fn revoking_a_reader_during_a_refresh_fences_the_next_request_and_publication() 
     resume.send(()).unwrap();
     assert_eq!(job.join().unwrap(), Err(Error::Unauthorized));
 }
+
+#[test]
+fn codex_execution_is_separate_from_catalog_visibility_and_rechecks_quota() {
+    for (case, expected) in [
+        ("ok", None),
+        ("read-only", Some(Error::RuntimeUnavailable)),
+        ("missing-responses", Some(Error::RuntimeUnavailable)),
+        ("no-tools", Some(Error::RuntimeUnavailable)),
+        ("upstream-stale", Some(Error::Stale)),
+        ("missing-health", Some(Error::Stale)),
+        ("empty-pool", Some(Error::QuotaExhausted)),
+        ("weekly-zero", Some(Error::QuotaExhausted)),
+        ("five-hour-zero", Some(Error::QuotaExhausted)),
+        ("other-service", Some(Error::ServiceChanged)),
+    ] {
+        let mut transport = Replay::default();
+        let mut conn = connection(ID);
+        conn["capabilities"]["responses"] = json!(case != "missing-responses");
+        transport.read(Resource::Connection, 200, conn);
+        if case != "other-service" {
+            let mut list = models(ID);
+            if case != "no-tools" {
+                list["data"][0]["capabilities"] = json!(["completion", "tools"]);
+            }
+            transport.read(Resource::Models, 200, list);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let mut pool = quota(now);
+            if case != "missing-health" {
+                pool["availableAccountCount"] = json!(if case == "empty-pool" { 0 } else { 2 });
+            }
+            pool["stale"] = json!(case == "upstream-stale");
+            if case == "weekly-zero" {
+                pool["weeklyRemainingPercent"] = json!(0);
+            }
+            if case == "five-hour-zero" {
+                pool["fiveHourRemainingPercent"] = json!(0);
+            }
+            transport.read(Resource::Quota, 200, pool);
+            transport.read(Resource::WeeklyUsage, 501, Value::Null);
+        }
+        let grant = live_grant();
+        let (mut writer, reader) = RouterFeed::bind(&grant, 60, transport).unwrap();
+        writer
+            .expect_service(if case == "other-service" {
+                "other"
+            } else {
+                "service-a"
+            })
+            .unwrap();
+        writer.refresh(None).unwrap();
+        let view = reader
+            .view(grant.owner_id, grant.project_id)
+            .unwrap()
+            .with_codex_grant(case != "read-only");
+        let pin = view.codex_pin(grant.instance_id, ID, Some("high"));
+        assert_eq!(pin.as_ref().err().copied(), expected, "{case}");
+        if case == "ok" {
+            assert_eq!(pin.unwrap().effective, ID);
+            assert_eq!(
+                view.codex_pin("other", ID, None),
+                Err(Error::RuntimeUnavailable)
+            );
+            assert_eq!(
+                view.codex_pin(grant.instance_id, ID, Some("ultra")),
+                Err(Error::UnsupportedReasoning)
+            );
+        }
+    }
+}

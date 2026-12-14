@@ -1,11 +1,78 @@
-# Cockpit read model (D15 / D16)
+# Cockpit Tools integration (D15 / D16)
 
-The stock launcher has **no router configured**. A trusted embedding host can
-install the read half of a feed before calling `dreaming_server::application`.
-Neither the browser nor a profile can create a feed, select a network origin,
-supply an API key, authorize a native client or start a worker.
+Both Rust launchers use the same authenticated workspace and chat routes.
+The default is `unconfigured`. There is no discovery, account import or
+reading of Cockpit data files. The browser cannot install a grant.
 
-## Host contract
+## Operator setup
+
+1. Ask the operator of an approved Cockpit Native Rust API service for its
+   bare origin, expected `serviceId`, expiry and a scoped API key with the
+   four reads below. Only approve Responses inference if routed chat is
+   required. Avoid master and admin keys.
+2. Get the project's exact `projectId` from the paired workspace. Set
+   `DREAMING_COCKPIT_GRANT` in the host process to JSON in the following
+   format. Replace the placeholders and the deliberately invalid zero expiry
+   with an exclusive Unix timestamp in seconds. Use a TTL of 5–3600 seconds.
+   A trusted local service may use `http://127.0.0.1:PORT` with a nonzero
+   port. Use verified HTTPS on shared machines. Omit paths and trailing slashes.
+3. Have the operator's secret manager inject the key into the referenced
+   process-only environment slot. Slot names must start with
+   `DREAMING_COCKPIT_KEY_` followed by 1–64 uppercase ASCII letters, digits
+   or underscores. Keep the key out of files, URLs, command lines, profiles
+   and browser storage. For native chat set `codex` to true and
+   `DREAMING_CODEX_BIN` to the approved absolute executable path.
+4. Restart the host with this environment and pair normally. Invalid,
+   wrong-project, missing-key and expired grants show `authorization_required`.
+   Revoke at Cockpit for immediate upstream denial. Stop any in-flight turn
+   and restart with a new slot on rotation or service replacement. Protect
+   the host, its process environment and private data directory.
+
+```json
+{
+  "projectId": "<workspace projectId>",
+  "origin": "https://router.example.org:8443",
+  "serviceId": "<approved serviceId>",
+  "credentialRef": "DREAMING_COCKPIT_KEY_TEAM",
+  "expiresAt": 0,
+  "ttlSeconds": 60,
+  "codex": false
+}
+```
+
+The host worker refreshes at startup and once per TTL. Failed reads retry
+within 15 seconds. The paired `POST /api/v1/cockpit/refresh` accepts only
+`{"projectId":"…"}` and returns the same router projection as the workspace.
+Manual retries coalesce for five seconds. Each resource reports its own
+`observedAt` in Unix seconds, staleness and error. The observation never
+changes a mission revision.
+
+## Execution capability
+
+| Request | Admission |
+| --- | --- |
+| Catalog read | Scoped grant, expected service, compatible protocol |
+| Routed native Codex chat | Explicit approval, trusted executable, advertised Responses, fresh usable pool, exact allowed completion/tools model and compatible reasoning |
+| Routed Claude, Supervisor, Mission or peer exchange | Unsupported. Direct native paths retain their own authorization. |
+| Direct API turns by Dreaming | Unsupported. The execution adapter is native Codex. |
+
+Send the current `routerInstanceId` and exact `model` with optional `effort`
+to `POST /api/v1/chat/send`. Only direct CLI chats omit the route on creation.
+Routed continuations inherit the stored pin. A stale, removed or changed route
+blocks a new turn. Each chat exposes `cockpitPin` with its requested/effective
+ID, execution, reasoning and observation time. A refresh never changes an
+in-flight turn. Effective means the exact model required from the CLI before
+dispatch. Upstream provider-internal aliases are outside this check.
+
+The child uses a project/route-specific `CODEX_HOME` and the
+[Codex Responses provider settings](https://developers.openai.com/codex/config-reference/).
+Only routed Codex receives the key in a dedicated environment slot. Shell
+inheritance is disabled and that slot is excluded. Dreaming validates the
+effective provider, endpoint, auth mode, shell policy, thread model and
+sandbox before sending input. It rechecks authorization and quota at send
+time. No alternative provider is tried.
+
+## Embedding a separate read-only host
 
 1. Resolve the authenticated owner, canonical project ID, approved instance,
    exclusive Unix expiry (seconds) and opaque server-side credential slot.
@@ -39,8 +106,13 @@ supply an API key, authorize a native client or start a worker.
 
 ## Source and limits
 
-Cockpit Tools 1.5.10, [server](https://github.com/jlcodes99/cockpit-tools/blob/f600947846f070a0688a635ca5442b7a105b6daf/src-tauri/src/modules/codex_native_api/server.rs)
-and [diagnostics](https://github.com/jlcodes99/cockpit-tools/blob/f600947846f070a0688a635ca5442b7a105b6daf/src-tauri/src/modules/codex_native_api/diagnostics.rs).
+Reviewed [Cockpit Tools 1.6.0](https://github.com/jlcodes99/cockpit-tools/releases/tag/v1.6.0)
+at `95370197197957e9166086689255cfdb30b052f7`. See
+[server](https://github.com/jlcodes99/cockpit-tools/blob/95370197197957e9166086689255cfdb30b052f7/src-tauri/src/modules/codex_native_api/server.rs),
+[authorization](https://github.com/jlcodes99/cockpit-tools/blob/95370197197957e9166086689255cfdb30b052f7/src-tauri/src/modules/codex_native_api/diagnostics.rs),
+[connection and key usage](https://github.com/jlcodes99/cockpit-tools/blob/95370197197957e9166086689255cfdb30b052f7/src-tauri/src/modules/codex_local_access_remote_protocol.rs),
+[model metadata](https://github.com/jlcodes99/cockpit-tools/blob/95370197197957e9166086689255cfdb30b052f7/src-tauri/src/modules/codex_local_access_native_catalog.rs)
+and [pool quota](https://github.com/jlcodes99/cockpit-tools/blob/95370197197957e9166086689255cfdb30b052f7/src-tauri/src/modules/codex_local_access_native_diagnostics.rs).
 A compatible deployment is an external prerequisite, not implied by these sources.
 
 | GET                            | Upstream check                    | Projection                                                            |
@@ -63,10 +135,12 @@ From the repository root, after fetching locked dependencies:
 cargo test --locked --offline -p dreaming-cockpit -j1
 cargo test --locked --offline -p dreaming-server -j1 --lib service::router
 cargo test --locked --offline -p dreaming-cockpit --features https -j1
+cargo test --locked --offline -p dreaming-server --test cockpit_loopback -j1
 ```
 
-Fixtures use synthetic responses. The optional HTTPS suite includes isolated
-loopback tests, not a live TLS grant. The service test uses a fresh temporary
+Fixtures use synthetic responses. The paired integration test uses a real
+loopback listener, controlled stdio child, dynamic model replacement and
+continuation denial. The service test uses a fresh temporary
 store and the real workspace projection. It checks no mission, grant or
 revision change; a second router cannot replace the first; clearing the
 publisher redacts data; restarting starts unconfigured. A real deployed
