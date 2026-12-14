@@ -233,7 +233,12 @@ impl Resolved {
                 && p.provider_instance == host.provider_instance
                 && p.runtime == host.runtime
                 && p.environment == host.environment
-                && p.worktree == host.worktree,
+                && (p.worktree == host.worktree
+                    || (p.worktree == "mission"
+                        && host
+                            .worktree
+                            .strip_prefix("slp-")
+                            .is_some_and(|hash| hash.len() == 64 && crate::hex(hash)))),
             Error::Denied,
         )?;
         require(
@@ -269,7 +274,7 @@ impl Resolved {
             role: p.role,
             mode: p.mode,
             environment: p.environment.clone(),
-            worktree: p.worktree.clone(),
+            worktree: host.worktree.clone(),
             provider_instance: p.provider_instance.clone(),
             runtime: p.runtime.clone(),
             requested_model: p.model.clone(),

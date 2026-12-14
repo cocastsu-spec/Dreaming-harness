@@ -65,7 +65,17 @@ impl ProfileService {
         let id = &pin.profile_id;
         let version = pin.profile_version;
         let p = self.profiles.revision(id, version)?;
-        let exact = Self::local_pin_for(id, version, Role::Lead, p).ok()?;
+        let exact = if p.runtime == "planning" {
+            Self::local_pin_for(id, version, Role::Lead, p).ok()?
+        } else {
+            if mission.native_lead()?.pin() != pin
+                || p.role != Role::Lead
+                || p.native_selector().is_err()
+            {
+                return None;
+            }
+            pin.clone()
+        };
         if &exact != pin {
             return None;
         }

@@ -233,3 +233,33 @@ dependency pins. This preserves SlpMissionReviewStore's revision admission
 check. Stale or missing proof emits no intent and consumes no review round.
 A normal wait/resume has no handback and must still use candidate = None.
 The host remains responsible for process fencing and session continuity.
+
+### Native mission adapter
+
+The server orchestration module runs a claimed job against the domain above.
+A mission uses an exact Lead revision and one eligible Engineer and Reviewer
+template each. The host derives unique actor and checkout IDs per mission,
+assignment and review. Editing a template preserves pinned runs. Archiving
+revokes subsequent sends. Use the Codex instance and runtime, an explicit
+model, environment `project` and worktree `mission`. Each role needs identical
+read grants of the form `tracked:src/lib.rs`. The Engineer also needs matching
+write grants on the files it can edit and mode Ask or Full access. Supervised
+writes and Claude SLP require additional authorization support and fail closed.
+Install skill bytes under the private data root in `skills/<sha256-hex>.md`.
+
+Only authorize trusted repositories and non-sensitive source files. The broker
+reads exact regular Git blobs at the pinned commit. Its path and text filters
+cannot recognize every secret. It permits no arbitrary shell, repository tests
+or model-selected executables. Each criterion references one granted file and
+a required literal. The broker runs fixed Git whitespace and literal checks
+on the candidate and again before acceptance, including all task criteria on
+the staged commit. These checks alone do not establish functional correctness.
+Edits and merges stay on generated branches in siblings of the data directory.
+Unresolved conflicts, failed checks, stale pins or uncertain provider delivery
+require inspection. The host never rewrites the primary branch or cleans these
+worktrees. Retain exclusive ownership of the project and its Git metadata while
+the host is running. The provider works in a fresh empty directory with tools
+disabled and receives only the explicitly assembled context.
+
+The server orchestration tests use fixture responses and real disposable Git.
+They do not establish live provider behavior, quota, tool isolation or latency.

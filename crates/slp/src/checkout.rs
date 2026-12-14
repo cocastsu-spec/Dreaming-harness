@@ -1,8 +1,9 @@
 //! Bounded Git operations on trusted host-owned checkouts.
-//! Observations never mutate. Only the explicit linked checkout action writes.
+//! Observations never mutate. The linked and mission brokers can write private trees.
 //! Hold the host's exclusive repository lease throughout capture + admission.
 mod custody;
 mod linked;
+pub mod mission;
 pub use custody::{Custody, CustodyError, Registration};
 pub use linked::{LinkedCheckout, LinkedOptions};
 

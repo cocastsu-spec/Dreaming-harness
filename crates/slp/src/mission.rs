@@ -263,6 +263,8 @@ pub struct Mission {
     generation: u64,
     status: Status,
     lead_manifest: Option<ManifestPin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_lead: Option<crate::Manifest>,
     tasks: Map<String, Task>,
     integration: Vec<Criterion>,
     staging: Option<Stage>,
@@ -369,6 +371,7 @@ impl Mission {
             generation: 1,
             status: Status::Draft,
             lead_manifest: None,
+            native_lead: None,
             tasks: Map::new(),
             integration: vec![],
             staging: None,
@@ -387,6 +390,22 @@ impl Mission {
     pub(crate) fn lead_pin(&self) -> Option<&ManifestPin> {
         self.lead_manifest.as_ref()
     }
+    pub(crate) fn native_lead(&self) -> Option<&crate::Manifest> {
+        self.native_lead.as_ref()
+    }
+    /// Retain the resolved native manifest separately from the planning-only pin.
+    pub fn start_native(&mut self, lead: crate::Manifest) -> Result<Vec<Intent>, Error> {
+        require(lead.snapshot().role == crate::Role::Lead, Error::Denied)?;
+        let result = self.apply_as(
+            Principal::Operator,
+            0,
+            Action::Start {
+                manifest: lead.pin().clone(),
+            },
+        )?;
+        self.native_lead = Some(lead);
+        Ok(result)
+    }
     pub fn tasks(&self) -> &Map<String, Task> {
         &self.tasks
     }
@@ -404,6 +423,12 @@ impl Mission {
     }
     pub fn task(&self, id: &str) -> Option<&Task> {
         self.tasks.get(id)
+    }
+    pub fn integration_criteria(&self) -> &[Criterion] {
+        &self.integration
+    }
+    pub fn staged_artifact(&self) -> Option<&Artifact> {
+        self.staging.as_ref()?.artifact.as_ref()
     }
     pub fn integration_rounds(&self) -> usize {
         self.staging.as_ref().map_or(0, |stage| stage.reviews.len())

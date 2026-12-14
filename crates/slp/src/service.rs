@@ -251,3 +251,36 @@ impl ProfileService {
         self.profiles.resolve(id, host)
     }
 }
+
+impl ProfileService {
+    /// Mission snapshots survive ordinary edits. Archiving revokes future sends.
+    pub fn mission_profile(&self, pin: &ManifestPin) -> Result<&Profile, Error> {
+        let id = &pin.profile_id;
+        self.profiles.current(id).ok_or(Error::Denied)?;
+        let p = self
+            .profiles
+            .revision(id, pin.profile_version)
+            .ok_or(Error::Unavailable)?;
+        require(p.worktree == "mission", Error::Denied)?;
+        p.native_selector()?;
+        Ok(p)
+    }
+
+    /// A template can allocate another host-generated checkout. Nothing else in
+    /// the admitted role, model, skills or effective grants may change.
+    pub fn resolve_role_tree(
+        &self,
+        seed: &Manifest,
+        host: &LaunchContext,
+    ) -> Result<Manifest, Error> {
+        let pin = seed.pin();
+        self.mission_profile(pin)?;
+        let result = self
+            .profiles
+            .resolve_version(&pin.profile_id, pin.profile_version, host)?;
+        let mut expected = seed.snapshot().clone();
+        expected.worktree.clone_from(&host.worktree);
+        require(result.snapshot() == &expected, Error::Stale)?;
+        Ok(result)
+    }
+}
