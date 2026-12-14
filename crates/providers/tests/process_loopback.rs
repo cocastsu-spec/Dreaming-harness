@@ -173,7 +173,35 @@ fn codex() {
         );
         return;
     }
-    if let Some(case) = prompt.as_str().filter(|p| p.starts_with("proposal-")) {
+    if prompt.as_str().is_some_and(|s| s.starts_with("compact-")) || isolated {
+        let completed = json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":TURN,
+            "item":{"type":"contextCompaction","id":"PRIVATE-ITEM","summary":"PRIVATE-SUMMARY"}}});
+        let legacy =
+            json!({"method":"thread/compacted","params":{"threadId":THREAD,"turnId":TURN}});
+        let mut foreign = completed.clone();
+        foreign["params"]["threadId"] = json!("elsewhere");
+        send(foreign);
+        let mut old = legacy.clone();
+        old["params"]["turnId"] = json!("unrelated");
+        send(old);
+        let mut observed = completed.clone();
+        observed["method"] = json!("item/started");
+        send(observed);
+        if matches!(prompt.as_str(), Some("compact-both" | "compact-modern")) || isolated {
+            send(completed.clone());
+        }
+        if matches!(prompt.as_str(), Some("compact-both" | "compact-legacy")) || isolated {
+            send(legacy.clone());
+            send(legacy);
+        }
+        if prompt == "compact-both" {
+            send(completed);
+        } else if prompt == "compact-error" {
+            let mut bad = completed;
+            bad["params"]["item"]["status"] = json!("failed");
+            send(bad);
+        }
+    } else if let Some(case) = prompt.as_str().filter(|p| p.starts_with("proposal-")) {
         challenge_consent(case);
     } else if matches!(prompt.as_str(), Some("file-accept" | "file-decline")) {
         let mut item = json!({"id":"change","type":"fileChange","status":"inProgress",
@@ -297,6 +325,11 @@ async fn main() {
     let cases = [
         (Provider::Codex, "allow", None),
         (Provider::Codex, "deny", Some(THREAD)),
+        (Provider::Codex, "compact-modern", None),
+        (Provider::Codex, "compact-both", None),
+        (Provider::Codex, "compact-legacy", Some(THREAD)),
+        (Provider::Codex, "compact-start", Some(THREAD)),
+        (Provider::Codex, "compact-error", None),
         (Provider::Codex, "proposal-ended", None),
         (Provider::Codex, "proposal-extended", None),
         (Provider::Codex, "proposal-queued-kind", None),
@@ -377,7 +410,25 @@ async fn main() {
                 _ => None,
             })
             .collect();
+        let notices = events
+            .iter()
+            .filter(|e| matches!(e, NativeEvent::ContextCompacted))
+            .count();
+        assert_eq!(
+            notices,
+            usize::from(matches!(
+                prompt,
+                "compact-both" | "compact-modern" | "compact-legacy"
+            )),
+            "{prompt}"
+        );
         match (prompt, resume) {
+            _ if prompt.starts_with("compact-") => {
+                assert_eq!(start_models, ["fixture"]);
+                assert!(!events
+                    .iter()
+                    .any(|e| matches!(e, NativeEvent::Tool(_) | NativeEvent::Approval { .. })));
+            }
             _ if prompt.starts_with("proposal-") => {
                 assert_eq!(start_models, ["fixture"]);
                 let mut prompts = Vec::new();

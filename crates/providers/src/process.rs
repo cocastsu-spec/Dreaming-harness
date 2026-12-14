@@ -54,8 +54,14 @@ pub enum NativeEvent {
     Text(String),
     Tool(String),
     StartModel(String),
+    /// At least one confirmed provider compaction in this turn. No summary
+    /// or token count is implied by the notification.
+    ContextCompacted,
     Usage(TokenUsage),
-    Approval { id: String, description: String },
+    Approval {
+        id: String,
+        description: String,
+    },
     ApprovalResolved(String),
     Completed,
     Interrupted,

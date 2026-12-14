@@ -6,11 +6,24 @@ const STALE: &str = "Workspace changed. Refresh before checking this profile.";
 const FAILED: &str = "Couldn’t check this profile. Try again.";
 
 pub(super) fn invalidate() {
+    invalidate_draft();
     if let Ok(rows) = document().query_selector_all(".desktop-check [role=status]:not(:empty)") {
         for i in 0..rows.length() {
             if let Some(row) = rows.item(i) {
                 row.set_text_content(Some(STALE));
             }
+        }
+    }
+}
+
+// A grant may have been revoked and restored by the time a reply arrives.
+// Emptying the live note retires its pending text node, even when the form
+// and selected profile survive an in-place chat refresh.
+pub(super) fn invalidate_draft() {
+    if let Some(note) = element("chat-profile-result") {
+        note.set_text_content(None);
+        if let Some(button) = element("chat-profile-check") {
+            let _ = button.remove_attribute("aria-disabled");
         }
     }
 }
@@ -25,8 +38,12 @@ pub(super) fn start(button: Element) {
     let Some(note) = button.next_element_sibling() else {
         return;
     };
+    let draft = button.id() == "chat-profile-check";
     let scope = move || {
         SESSION.with_borrow(|s| {
+            if draft {
+                return s.composer_profile_query(&id);
+            }
             (s.paired && s.inspect && s.panel == Panel::Profiles && !s.start_stale)
                 .then(|| s.profile_query(&id).ok())
                 .flatten()
@@ -38,7 +55,13 @@ pub(super) fn start(button: Element) {
     };
     let _ = button.set_attribute("aria-disabled", "true");
     note.set_text_content(Some("Checking this saved version…"));
-    let panel = element("detail-content").map(|el| (el.scroll_top(), el));
+    let pending = note.first_child();
+    let panel = element(if draft {
+        "chat-controls"
+    } else {
+        "detail-content"
+    })
+    .map(|el| (el.scroll_top(), el));
     let pairing = PAIRING.get();
     spawn_local(async move {
         let body = json!({"projectId":query["projectId"],"expectedRevision":query["expectedRevision"],
@@ -48,6 +71,9 @@ pub(super) fn start(button: Element) {
             return editor_dom::denied(pairing, status);
         }
         if PAIRING.get() != pairing || !button.is_connected() || !note.is_connected() {
+            return;
+        }
+        if draft && pending != note.first_child() {
             return;
         }
         let _ = button.remove_attribute("aria-disabled");
@@ -62,6 +88,11 @@ pub(super) fn start(button: Element) {
                 Err(429) => "Other checks are running. Try again shortly.".into(),
                 Err(_) => FAILED.into(),
             }
+        };
+        let message = if draft {
+            format!("Last check: {message}")
+        } else {
+            message
         };
         note.set_text_content(Some(&message));
         if let Some((top, panel)) = panel {

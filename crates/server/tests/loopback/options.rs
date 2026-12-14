@@ -297,10 +297,10 @@ async fn desktop_check_never_grants_launch_or_leaks_pinned_material() {
     let before = check(q.clone()).await;
     assert_eq!(before.0, 200);
     assert_eq!(before.2["desktopProfile"]["status"], "blocked");
-    assert!(before.2["desktopProfile"]["reason"]
-        .as_str()
-        .unwrap()
-        .contains("skill unavailable"));
+    let reason = before.2["desktopProfile"]["reason"].as_str().unwrap();
+    assert!(reason.contains("skill unavailable"));
+    assert!(reason.contains("matching file you trust"));
+    assert!(reason.contains("Project → Install Markdown skill"));
     let folder = d.path().join("data/skills");
     fs::create_dir(&folder).unwrap();
     let file = folder.join(format!("{}.md", &digest[7..]));

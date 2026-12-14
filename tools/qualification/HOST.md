@@ -7,6 +7,14 @@ listed probe must pass. Probe count, assertions, variants, reruns and every
 unmapped test are not additional behaviors. Do not add this subtotal to other
 ledgers without reconciling IDs and overlapping behavior on the same candidate.
 
+The default **core** collection covers checkout, missions, profiles, adapter
+contracts, mailbox and router state. The independent **service** collection,
+[service_cases.tsv](service_cases.tsv), covers API decisions in an in-process
+router, restart, archive and record lineage. It compiles the desktop feature
+for the preview denial probe: an absent compile-time feature would be a weaker
+check. This is not WebView2 or live HTTP evidence. Unmapped tests, including
+repeated profile and Stop checks, stay in the suite results without credit.
+
 ## Run
 
 Use Linux, Python 3.11+, Git, the pinned Rust toolchain, an offline Cargo cache
@@ -21,6 +29,12 @@ python3 -m unittest test_host_matrix
 private=$(mktemp -d)
 export CARGO_TARGET_DIR="$private/target"
 python3 host_matrix.py --checkout /absolute/path/to/trusted-checkout "$private/receipt"
+```
+
+To run only the service collection, use a fresh destination:
+
+```sh
+python3 host_matrix.py --collection service --checkout /absolute/path/to/trusted-checkout "$private/service"
 ```
 
 The output line contains the **local** candidate commit, grouped verdicts
@@ -43,6 +57,10 @@ Any failed suite makes the runner exit nonzero, even for an unmapped failure.
 ```sh
 python3 host_matrix.py --verify "$expected_report_sha256" "$private/receipt"
 ```
+
+Verification uses the collection in the report. To require the service
+collection explicitly, add `--collection service`. Use the runner revision
+recorded under `harness.commit` for older reports as well.
 
 Keep all raw files private; build diagnostics can contain paths. The same
 runner and plan recompute every case and total from the retained logs.

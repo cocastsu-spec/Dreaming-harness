@@ -1,7 +1,8 @@
 """Negative controls for the Linux-only receipt. Run from this directory."""
+import json
 import unittest
 
-from host_matrix import CASES, SUITES, build, outcomes, plan
+from host_matrix import CASES, SUITES, TRACKS, args_for, build, outcomes, plan, targets
 
 
 GREEN = """running 2 tests
@@ -35,6 +36,34 @@ class Integrity(unittest.TestCase):
         for changed in [lines + [lines[0]], lines + [alias], lines[1:] + [lines[0].replace("6.3", "8.4")]]:
             with self.assertRaises(ValueError):
                 plan(changed)
+
+    def test_collections_do_not_reuse_or_exchange_claims(self):
+        old = plan(CASES.read_text().splitlines())
+        suites, file = TRACKS["service"]
+        lines = file.read_text().splitlines()
+        other = plan(lines, suites)
+        self.assertTrue(set(suites).isdisjoint(SUITES))
+        self.assertTrue({c["id"] for c in old}.isdisjoint(c["id"] for c in other))
+        self.assertTrue({p for c in old for p in c["oracle"]}.isdisjoint(p for c in other for p in c["oracle"]))
+        with self.assertRaises(ValueError):
+            plan(lines)
+        with self.assertRaises(ValueError):
+            plan(lines + [lines[0].replace(".pair", ".renamed")], suites)
+        evidence = {s: dict(probes={}) for s in suites}
+        with self.assertRaises(ValueError):
+            build({"collection": "core"}, evidence)
+        self.assertEqual(build({"collection": "service"}, evidence)["verdicts"], {"NOT_RUN": len(other)})
+        with self.assertRaises(ValueError):
+            build({"collection": "service"}, dict(evidence, checkout={"probes": {}}))
+
+    def test_preview_denial_needs_a_build_with_private_routes(self):
+        target = dict(reason="compiler-artifact", target=dict(kind=["test"], name="loopback"),
+                      profile=dict(test=True), executable="unused", features=[])
+        self.assertIn("desktop", args_for("loopback"))
+        with self.assertRaises(ValueError):
+            list(targets(json.dumps(target), "loopback"))
+        target["features"] = ["desktop"]
+        self.assertEqual(list(targets(json.dumps(target), "loopback")), [target])
 
     def test_group_verdict_and_unmapped_probe(self):
         data = {s: dict(probes={}) for s in SUITES}

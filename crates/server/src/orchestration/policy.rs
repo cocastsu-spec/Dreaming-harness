@@ -100,7 +100,7 @@ pub(crate) fn skill_bodies(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !skill.required => continue,
             Ok(meta) if meta.is_file() && path.canonicalize().ok().as_ref() == Some(&path) => {}
             _ => return Err(
-                "Pinned skill unavailable. Install its SHA-256 file in the host skills directory.",
+                "Pinned skill unavailable. For a matching file you trust, use Project → Install Markdown skill… in the desktop app.",
             ),
         }
         let mut bytes = vec![];

@@ -459,7 +459,17 @@
 .chat-state strong { color: var(--text); }
 #command-report { display: flex; align-items: center; gap: 4px 10px; flex: 1 0 100%; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
 #command-report .failure { color: var(--danger); font-weight: 550; }
-#chat-failure, #chat-patch { color: var(--focus); padding: 2px 6px; min-height: 26px; font-size: inherit; }
+#chat-failure, #chat-patch, #chat-review { color: var(--focus); padding: 2px 6px; min-height: 26px; font-size: inherit; }
+/* Only the editor and its submit row fold. Keep the access statement,
+   grant controls, reports and all live state visible. */
+#chat-controls:has(#chat-review[aria-expanded=false]) > form.chat-composer {
+  padding: 3px 0;
+  background: transparent;
+  border-color: transparent;
+}
+#chat-controls:has(#chat-review[aria-expanded=false]) > form.chat-composer > :is(#message, .chat-options) {
+  display: none;
+}
 .chat-state .status { text-transform: capitalize; }
 .chat-state .status { margin-left: auto; }
 :is(.row i, .status)[data-state=approval] { color: var(--warning); }
@@ -468,6 +478,11 @@
 .chat-access small { flex: 1 1 16rem; color: var(--muted); }
 .chat-access .access-note { flex-basis: 100%; }
 .chat-access #chat-access { margin-inline-start: auto; color: var(--focus); min-height: 32px; }
+.chat-access :is(#chat-profile-check, #chat-profile-details) { color: var(--focus); min-height: 32px; }
+.chat-access #chat-profile-check[aria-disabled] { color: var(--muted); cursor: progress; }
+.chat-access #chat-profile-result { order: 1; overflow-wrap: anywhere; color: var(--text); }
+.chat-access #chat-profile-details { order: 2; }
+#chat-profile-result:empty, #chat-profile-result:empty + #chat-profile-details { display: none; }
 .request-recovery { display: grid; gap: 8px; padding-block: 8px; }
 .request-recovery small { color: var(--muted); line-height: 1.4; }
 .request-recovery .run-controls { flex-wrap: wrap; justify-content: flex-end; }
@@ -516,6 +531,12 @@
 .tool[data-kind=diff] code { white-space: pre; outline-offset: -2px; }
 .tool[data-kind=diff] small { display: block; margin: 6px 0 10px; }
 .tool[data-kind=diff] summary { padding-block: 5px; white-space: normal; overflow-wrap: anywhere; }
+.diff-find { display: flex; align-items: center; gap: 10px; margin: 4px 0 10px; }
+.diff-find input { min-width: 0; flex: 1; padding: 6px 8px; color: var(--text); }
+.diff-find output { white-space: nowrap; font-variant-numeric: tabular-nums; }
+@container (width < 440px) {
+  .diff-find kbd { display: none; }
+}
 .diff-file { border-top: 1px solid var(--line); }
 .diff-file summary { color: var(--text); line-height: 22px; }
 .diff-file summary:hover { background: var(--hover); }

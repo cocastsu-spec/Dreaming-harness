@@ -93,6 +93,9 @@ pub(super) fn view(chat: &Chat, w: &Workspace, t: &Thread) -> Html {
                 }
             }
             p { "Context " @if pin["sent"]==true { "sent to the CLI" } @else { "delivery not confirmed" } }
+            @if supported && pin["injection"]=="additional_context" {
+                p { "Instructions and skills: request context, not system policy." }
+            }
             @if let (Some(loaded),Some(omitted))=(pin["loadedSkills"].as_u64(),pin["omittedOptional"].as_u64()) {
                 p { "Skills prepared: " (loaded) " · Optional omitted: " (omitted) }
             }
@@ -204,5 +207,16 @@ mod tests {
             assert!(html.matches(">Unknown<").count() >= 3 && !html.contains("private-payload"));
             assert!(!html.contains("sent to the CLI"));
         }
+    }
+
+    #[test]
+    fn distinguish_recorded_injection_from_an_inference() {
+        let mut pin = sample();
+        assert!(!render(pin.clone(), "workspace", None).contains("request context"));
+        pin["injection"] = json!("private-alternative");
+        let html = render(pin.clone(), "workspace", None);
+        assert!(!html.contains("request context") && !html.contains("private-alternative"));
+        pin["injection"] = json!("additional_context");
+        assert!(render(pin, "workspace", None).contains("request context, not system policy"));
     }
 }

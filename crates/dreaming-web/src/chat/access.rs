@@ -104,6 +104,20 @@ impl Chat {
                 .is_some_and(|s| s.project_id == w.project_id)
     }
 
+    // This action can only query the selected, current version. Never
+    // substitute a newer profile for an older conversation or draft.
+    pub(crate) fn checkable_profile<'a>(&self, w: &'a Workspace) -> Option<&'a ProfileRow> {
+        if !self.open
+            || self.error.is_some()
+            || !self.can_choose_profile(w)
+            || !w.capabilities.iter().any(|v| v == "profile.detail")
+        {
+            return None;
+        }
+        let row = self.pinned(w)?;
+        (w.profiles.iter().filter(|p| p.id == row.id).count() == 1).then_some(row)
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn choose_profile(&mut self, w: &Workspace, id: &str) {
         if !self.can_choose_profile(w) {
@@ -168,6 +182,7 @@ pub(super) fn access(chat: &Chat, w: &Workspace) -> Html {
     let writing = t.map_or(chat.choice != Choice::Read, |t| t.mode == "workspace-write");
     let local = chat.snapshot.as_ref().is_some_and(|s| s.local);
     let enabled = chat.edits_available();
+    let checkable = chat.checkable_profile(w);
     if !writing
         && (!local
             || t.is_some()
@@ -207,6 +222,14 @@ pub(super) fn access(chat: &Chat, w: &Workspace) -> Html {
                 @if !enabled {
                     small { "Select a project folder, then choose Project → Allow project edits…" }
                 }
+                @if let Some(row)=checkable {
+                    button #chat-profile-check type="button" data-action="profile.check-desktop" data-id=(row.id)
+                        aria-controls="chat-profile-result" title="Check saved settings and installed skills without starting a CLI or sending a message." {
+                        "Check profile"
+                    }
+                    small #chat-profile-result role="status" {}
+                    button #chat-profile-details type="button" data-action="profiles" {"Open Profiles"}
+                }
                 button #chat-access type="button" data-action="chat.refresh" disabled[chat.pending] { "Check access" }
             } @else {
                 small { "Editing is available only in the desktop app. Open this project there to continue." }
@@ -215,6 +238,9 @@ pub(super) fn access(chat: &Chat, w: &Workspace) -> Html {
                 small.access-note {
                     @if enabled {
                         "Codex can run commands and edit this project without further prompts. It can read files accessible to your account. Tool network access is off."
+                        @if checkable.is_some() {
+                            " Profile instructions and skills are request context, not system policy."
+                        }
                     } @else {
                         "No current edit grant. This conversation won't switch modes automatically."
                     }
@@ -226,6 +252,112 @@ pub(super) fn access(chat: &Chat, w: &Workspace) -> Html {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+impl Session {
+    pub(crate) fn composer_profile_query(&self, id: &str) -> Option<Value> {
+        if !self.desktop || !self.paired || self.start_stale || self.pending_revision.is_some() {
+            return None;
+        }
+        let row = self.chat.checkable_profile(self.data.as_ref()?)?;
+        (row.id == id)
+            .then(|| self.profile_query(id).ok())
+            .flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selected() -> Session {
+        let mut s: Snapshot = serde_json::from_value(json!({
+            "projectId":"p","workspaceWriteAvailable":true,
+            "providers":[{"provider":"codex","available":true,"detail":"configured"}],"threads":[]
+        }))
+        .unwrap();
+        s.local = true;
+        Session {
+            paired: true,
+            desktop: true,
+            data: Some(Workspace {
+                project_id: "p".into(),
+                revision: 5,
+                capabilities: vec!["profile.detail".into()],
+                profiles: vec![ProfileRow {
+                    id: "eng".into(),
+                    name: "Pinned engineer".into(),
+                    version: 2,
+                    chat_writable: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            chat: Chat {
+                snapshot: Some(s),
+                open: true,
+                choice: Choice::Edit,
+                profile: Some(("eng".into(), 2)),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn optional_profile_check_only_on_active_new_desktop_draft() {
+        let mut s = selected();
+        let pane = |s: &Session| access(&s.chat, s.data.as_ref().unwrap()).into_string();
+        assert!(pane(&s).contains("Check profile"));
+        assert!(pane(&s).contains("request context") && !pane(&s).contains("Profile v2 matches"));
+        assert_eq!(pane(&s).matches("profile.check-desktop").count(), 1);
+        for alter in [
+            (|s: &mut Session| s.chat.choice = Choice::Read) as fn(&mut Session),
+            |s| s.chat.choice = Choice::Confirm,
+            |s| s.chat.selected = Some("other".to_owned()),
+            |s| s.chat.profile = None,
+            |s| s.chat.route = Some("router".into()),
+            |s| s.chat.pending = true,
+            |s| s.chat.error = Some("uncertain".into()),
+            |s| s.chat.snapshot.as_mut().unwrap().local = false,
+            |s| s.chat.snapshot.as_mut().unwrap().workspace_write_available = false,
+            |s| s.data.as_mut().unwrap().capabilities.clear(),
+            |s| s.data.as_mut().unwrap().project_id = "changed".into(),
+            |s| s.data.as_mut().unwrap().profiles[0].version = 3,
+            |s| s.data.as_mut().unwrap().profiles[0].chat_writable = false,
+        ] {
+            alter(&mut s);
+            assert!(!pane(&s).contains("Check profile"));
+            s = selected();
+        }
+    }
+
+    #[test]
+    fn stale_or_unpaired_drafts_cannot_request_history_or_start_work() {
+        let mut s = selected();
+        assert_eq!(
+            s.composer_profile_query("eng"),
+            Some(json!({"projectId":"p","expectedRevision":5,"id":"eng","profileVersion":2}))
+        );
+        assert!(s.composer_profile_query("another").is_none());
+        for alter in [
+            (|s: &mut Session| s.desktop = false) as fn(&mut Session),
+            |s| s.chat.open = false,
+            |s| s.paired = false,
+            |s| s.start_stale = true,
+            |s| s.pending_revision = Some(6),
+            |s| {
+                let w = s.data.as_mut().unwrap();
+                w.profiles.push(w.profiles[0].clone())
+            },
+            |s| s.chat.profile = Some(("eng".into(), 1)),
+        ] {
+            alter(&mut s);
+            assert!(s.composer_profile_query("eng").is_none());
+            s = selected();
         }
     }
 }

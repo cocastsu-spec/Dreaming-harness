@@ -5,6 +5,8 @@ use super::*;
 
 const MAX_BYTES: usize = 32_768; // Codex receipt body limit, before the truncation marker.
 const MAX_FILES: usize = 64;
+// Keep short lists a single Tab away. Longer reviews can span several screens.
+const FIND_FILES: usize = 8;
 const MAX_LINES: usize = 2_048;
 
 impl Thread {
@@ -198,6 +200,15 @@ pub(super) fn render(body: &str) -> Html {
             @match files.as_deref() {
                 Some([file]) => { (code(file.text, true)) }
                 Some(list) => {
+                    @if list.len() >= FIND_FILES {
+                        div.diff-find {
+                            input type="search" dir="ltr" placeholder="Find a file in this diff"
+                                aria-label="Find a file in this diff" maxlength="512"
+                                autocomplete="off" autocapitalize="off" spellcheck="false";
+                            output aria-live="polite" { (list.len()) " files" }
+                            kbd { "↑ ↓ · Enter" }
+                        }
+                    }
                     @for file in list {
                         details.diff-file {
                             summary { (title(file)) }
@@ -268,6 +279,27 @@ mod tests {
             assert!(!html.contains("class=\"diff-file\""));
             assert!(html.contains("Raw patch") || html.contains("Truncated · raw patch"));
             assert!(html.contains("diff --git a/a b/c.rs b/a b/c.rs"));
+        }
+    }
+
+    #[test]
+    fn only_search_complete_long_lists_of_validated_filenames() {
+        let section = |n: usize| CREATE.replace("a b/c.rs", &format!("file <tag>{n}.rs"));
+        let mut patch = (0..FIND_FILES - 1).map(section).collect::<String>();
+        assert!(!render(&patch).into_string().contains("diff-find"));
+        patch.push_str(&section(FIND_FILES - 1));
+        let html = render(&patch).into_string();
+        assert_eq!(html.matches("class=\"diff-find\"").count(), 1);
+        assert_eq!(html.matches("class=\"diff-file\"").count(), FIND_FILES);
+        assert!(html.contains("file &lt;tag&gt;0.rs"));
+        assert!(!html.contains("<tag>"));
+        for invalid in [
+            section(0),
+            section(99).replace("file", "../file"),
+            "[truncated]".into(),
+        ] {
+            let raw = render(&format!("{patch}{invalid}")).into_string();
+            assert!(!raw.contains("diff-find") && !raw.contains("diff-file"));
         }
     }
 

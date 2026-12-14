@@ -45,7 +45,27 @@ index c05eda1..0000000
 const PROMPT: &str = "Audit the fixture";
 const SKILL: &str = "Give a verifiable answer";
 const LONG: &str = "Review the synthetic tool output first";
+const WIDE: &str = "Review the wide synthetic tool output first";
 const SESSION: &str = "opaque-fixture-session";
+
+// Same 43-section, 24,829-byte payload as the C4 reader pilot. Nothing
+// in the generated diff is a path to resolve or a project to modify.
+fn patch(wide: bool) -> String {
+    let mut body = String::from(PATCH);
+    if wide {
+        for file in 0..40 {
+            let path = format!("src/unit{file:02}.rs");
+            body.push_str(&format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,18 +1,18 @@\n"
+            ));
+            for line in 0..18 {
+                body.push_str(&format!("-let a{line:02} = 0;\n+let a{line:02} = 1;\n"));
+            }
+        }
+        assert_eq!((body.len(), body.lines().count()), (24_829, 1_626));
+    }
+    body
+}
 
 fn read() -> Value {
     let mut buf = String::new();
@@ -121,7 +141,7 @@ fn fixture() {
                     "environment":{"private-key":"private-value"}}}}),
             );
         }
-        if prompt.ends_with(LONG) {
+        if prompt.ends_with(LONG) || prompt.ends_with(WIDE) {
             // Distinct scripted items (not chunks, which may be coalesced)
             // give a reader several screens of stable history to return to.
             for n in 1..=36 {
@@ -138,7 +158,7 @@ fn fixture() {
         }
         send(
             json!({"method":"turn/diff/updated","params":{"threadId":SESSION,"turnId":"work",
-            "diff":PATCH}}),
+            "diff":patch(prompt.ends_with(WIDE))}}),
         );
         let sample = json!({"inputTokens":682,"cachedInputTokens":300,"outputTokens":34,
             "reasoningOutputTokens":10,"totalTokens":716});
@@ -244,6 +264,7 @@ async fn main() {
     let review = env::args().nth(1);
     let initial = match review.as_deref() {
         Some("--review-long-diff") => LONG,
+        Some("--review-wide-diff") => WIDE,
         _ => "first",
     };
     let mut req = json!({"requestId":"one","projectId":id,"provider":"codex","mode":"workspace-write",
@@ -260,7 +281,7 @@ async fn main() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|m| m["text"] == format!("Diff\n{PATCH}")));
+        .any(|m| m["text"] == format!("Diff\n{}", patch(initial == WIDE))));
     for expected in [
         "Command\n#1 · check fixture\ncwd: .",
         "Result\n#1 · failed · exit 1 · 32 ms\ncwd: .\nfixture error",
@@ -306,7 +327,7 @@ async fn main() {
     // No path, patch, credentials or CLI arguments are accepted as input.
     if matches!(
         review.as_deref(),
-        Some("--review-diff" | "--review-long-diff")
+        Some("--review-diff" | "--review-long-diff" | "--review-wide-diff")
     ) {
         drop(app);
         println!("{}", json!({"review":tmp.keep()}));

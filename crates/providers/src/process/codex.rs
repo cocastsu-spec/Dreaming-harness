@@ -297,6 +297,9 @@ pub(super) async fn run(
     // Snapshots replace, never add. Publish at most once on success. A
     // missing or malformed latest report must not resurrect a prior one.
     let mut usage = None;
+    // v2 item/completed and deprecated thread/compacted can describe
+    // the same operation. Report presence once, never an inferred count.
+    let mut compacted = false;
     let mut stopping = false;
     let mut deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -497,6 +500,9 @@ pub(super) async fn run(
                 Some("completed") if p["turn"]["error"].is_null() => {
                     if !stopping {
                         if acknowledged == Some(true) && !t.no_tools && route.is_none() {
+                            if compacted {
+                                emit(NativeEvent::ContextCompacted)?;
+                            }
                             if let Some(model) = start_model.take() {
                                 emit(NativeEvent::StartModel(model))?;
                             }
@@ -514,6 +520,24 @@ pub(super) async fn run(
         }
         if p["turnId"] != *id || stopping {
             continue;
+        }
+        // This point has matched both the active native thread and turn.
+        // A start alone is not completion. Never retain any provider summary.
+        if !compacted
+            && matches!(method, "thread/compacted" | "item/completed")
+            && !t.no_tools
+            && route.is_none()
+            && frame.get("id").is_none()
+            && frame.get("error").is_none()
+            && p["error"].is_null()
+            && p.get("status").is_none_or(|s| s == "completed")
+        {
+            let item = &p["item"];
+            compacted = method == "thread/compacted"
+                || method == "item/completed"
+                    && item["type"] == "contextCompaction"
+                    && item["error"].is_null()
+                    && item.get("status").is_none_or(|s| s == "completed");
         }
         match method {
             "thread/tokenUsage/updated" if !t.no_tools && route.is_none() => {

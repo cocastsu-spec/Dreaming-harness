@@ -609,7 +609,14 @@ fn launch(
     let worker = host.clone();
     tokio::spawn(async move {
         let emit = |event| {
-            if !direct && matches!(event, NativeEvent::Usage(_) | NativeEvent::StartModel(_)) {
+            if !direct
+                && matches!(
+                    event,
+                    NativeEvent::Usage(_)
+                        | NativeEvent::StartModel(_)
+                        | NativeEvent::ContextCompacted
+                )
+            {
                 return Ok(());
             }
             observe(&worker, &turn_id, event)
@@ -732,6 +739,17 @@ fn observe(host: &Host, turn_id: &str, event: NativeEvent) -> Result<(), String>
         }
         // The terminal receipt handles persistence and projection. These
         // observations never change the requested model or wake a tool feed.
+        NativeEvent::ContextCompacted => {
+            if direct_report {
+                // Inert owner history, not an assistant reply, a tool, or a
+                // prompt. The report does not say what context was retained.
+                t.message(
+                    "context",
+                    "Codex reported that it compacted the conversation context.".into(),
+                );
+            }
+            return Ok(());
+        }
         NativeEvent::StartModel(model) => {
             if direct_report {
                 t.start_model = Some(model);

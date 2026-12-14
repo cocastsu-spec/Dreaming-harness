@@ -25,6 +25,7 @@ pub(super) fn sync() {
 // Never replay a command or clear its error.
 pub(super) fn invalidated() {
     if SESSION.with_borrow(|s| s.desktop) {
+        profile_check::invalidate_draft();
         changes::clear();
     }
     if !SESSION.with_borrow(|s| s.paired && s.chat.error.is_none()) {
@@ -69,6 +70,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
                 action("chat.open", thread);
             }
         }
+        "chat.review" => patch::review(id.as_deref()),
         "chat.patch" => patch::toggle(patch::Destination::Patch, id.as_deref()),
         "chat.failure" => patch::toggle(patch::Destination::Failure, id.as_deref()),
         "chat.reuse" => {
@@ -370,6 +372,10 @@ async fn exchange(path: &str, body: Option<String>) -> Result<chat::Snapshot, (u
 }
 
 pub(super) fn request(action: &str) {
+    // A draft set aside for review is not a sendable form.
+    if action == "chat.send" && patch::reviewing() {
+        return;
+    }
     let refresh = action == "chat.refresh";
     let relay_action = action.starts_with("relay.");
     let configure = matches!(action, "relay.configure" | "relay.disable");

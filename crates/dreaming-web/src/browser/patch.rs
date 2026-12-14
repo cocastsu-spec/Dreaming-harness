@@ -87,6 +87,7 @@ impl Target {
 
     fn back(&self, top: i32) {
         self.restore();
+        show_draft();
         focus(self.kind.id());
         self.feed.set_scroll_top(top);
     }
@@ -101,23 +102,68 @@ fn current() -> Option<(Target, i32)> {
     None
 }
 
-/// Escape is local only when focusing the jumped-to row or its control.
-/// Never override another editor or the navigation/inspector dismissal path.
+// This opt-in lives on one settled patch control, never on the session.
+// Replacing the controls (grant, new turn, project or navigation) restores
+// composition automatically. The live textarea and its selection stay intact.
+pub(super) fn reviewing() -> bool {
+    element("chat-review")
+        .and_then(|button| button.get_attribute("aria-expanded"))
+        .as_deref()
+        == Some("false")
+}
+
+fn show_draft() {
+    if let Some(button) = element("chat-review").filter(|_| reviewing()) {
+        let _ = button.set_attribute("aria-expanded", "true");
+        button.set_text_content(Some("Focus review"));
+    }
+}
+
+pub(super) fn review(id: Option<&str>) {
+    let Some(button) = element("chat-review") else {
+        return;
+    };
+    if id.is_none() || button.get_attribute("data-id").as_deref() != id || drawer::covering() {
+        return;
+    }
+    if reviewing() {
+        show_draft();
+        focus("message");
+    } else if SESSION.with_borrow(|s| {
+        !s.chat.pending
+            && s.chat.selected.as_deref() == id
+            && s.chat
+                .thread()
+                .is_some_and(|t| t.status == "completed" && t.approval.is_none())
+    }) && Patch.target().is_some()
+    {
+        let _ = button.set_attribute("aria-expanded", "false");
+        button.set_text_content(Some("Show draft"));
+    }
+}
+
+/// Never take Escape from another editor, modal, inspector or navigation.
 pub(super) fn escape() -> bool {
-    if drawer::covering() {
+    if drawer::covering() || SESSION.with_borrow(|s| s.nav || s.menu) {
         return false;
     }
-    let Some((target, top)) = current() else {
+    let Some(active) = document().active_element() else {
         return false;
     };
-    if !document()
-        .active_element()
-        .is_some_and(|el| el == target.button || target.row.contains(Some(&el)))
-    {
-        return false;
+    if let Some((target, top)) = current() {
+        if active == target.button || target.row.contains(Some(&active)) {
+            target.back(top);
+            return true;
+        }
     }
-    target.back(top);
-    true
+    if reviewing()
+        && (active.id() == "chat-review" || active.closest("#feed").ok().flatten().is_some())
+    {
+        show_draft();
+        focus("message");
+        return true;
+    }
+    false
 }
 
 pub(super) fn toggle(kind: Destination, id: Option<&str>) {

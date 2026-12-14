@@ -4,8 +4,10 @@ Build cargo test -p dreaming-server --features desktop --test embedded_chat
 --release --no-run. Set DREAMING_HISTORY_FIXTURE to that test executable,
 then run as for core_journey.py. Set DREAMING_DIFF_CASE=navigate for a long
 transcript and the jump / return journey, pending for a held send,
-or outcomes to review reported results separately from turn completion. No direct store writes or mocked HTTP.
+outcomes for reported results, wide for a 43-path keyboard search,
+or focus for narrow transcript review. No direct store writes or mocked HTTP.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -266,13 +268,224 @@ def outcomes(page, origin, case):
          writes=len(writes))
 
 
+def wide(page, origin, case):
+    # The path picker deliberately adds a keyboard stop before file 1;
+    # C4-v2 takes five Tabs from the patch summary to unit00, not four.
+    writes = []
+    page.on("request", lambda req: writes.append(True) if req.method != "GET" else None)
+    page.goto(origin, wait_until="domcontentloaded")
+    expect(page.locator("#chat-list .row")).to_have_count(1)
+    page.keyboard.press("Alt+c")
+    draft = "Nháp β chưa gửi"
+    page.locator("#message").fill(draft)
+    page.locator("#chat-list .row").click()
+    anchor = page.locator("#chat-history [data-kind=command]").nth(17)
+    anchor.locator("summary").click()
+    visible(anchor.locator("code"))
+    feed = page.locator("#feed")
+    before = feed.evaluate("e => e.scrollTop")
+    jump = page.locator("#chat-patch")
+    jump.focus()
+    page.keyboard.press("Enter")
+    patch = page.locator("#chat-history [data-kind=diff]")
+    expect(patch.locator(":scope > summary")).to_be_focused()
+    files = patch.locator(".diff-file")
+    expect(files).to_have_count(43)
+    raw = "".join(files.locator("code").all_text_contents())
+    require(hashlib.sha256(raw.encode()).hexdigest() ==
+            "fbd4e7f3f4e253290738373679325748690d99cfab69d20fa7fdf0dc17dfe65e", "C4 fixture drift")
+    expect(files.nth(3).locator("summary")).to_be_in_viewport(ratio=0.98)
+    expect(files.last).not_to_be_in_viewport()
+    page.wait_for_timeout(650)
+    page.keyboard.press("Tab")
+    find = patch.get_by_role("searchbox", name="Find a file in this diff")
+    expect(find).to_be_focused(timeout=1400)
+    for _ in range(4):
+        page.keyboard.press("Tab")
+    first = files.nth(3)
+    expect(first.locator("summary")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(first.locator("code .add").last).to_have_text("+let a17 = 1;\n")
+    visible(first.locator("code"))
+    page.wait_for_timeout(550)
+    page.keyboard.press("Enter")
+    page.keyboard.press("Escape")
+    expect(jump).to_be_focused()
+    require(abs(feed.evaluate("e => e.scrollTop") - before) <= 1, "Reader moved")
+    case("diff-wide-reader", "Latest diff, Tab through Find and four files, inspect unit00, fold and Escape",
+         "Same C4 patch, file visible and focus returns to the exact command", files=43,
+         bytes=len(raw.encode()), focusSteps=5)
+
+    page.keyboard.press("Enter")
+    page.keyboard.press("Tab")
+    find.fill("UNIT3")
+    expect(patch.locator("output")).to_have_text("10 of 43")
+    expect(patch.locator(".diff-file:visible")).to_have_count(10)
+    page.wait_for_timeout(500)
+    page.keyboard.press("Shift+Enter")
+    expect(files.last.locator("summary")).to_be_focused()
+    expect(files.last.locator("code")).to_be_visible()
+    expect(files.last.locator("code")).to_contain_text("src/unit39.rs")
+    visible(files.last.locator("code"))
+    expect(patch.locator(".diff-file[open]")).to_have_count(1)
+    page.wait_for_timeout(700)
+    page.keyboard.press("ArrowUp")
+    expect(files.nth(41).locator("summary")).to_be_focused()
+    page.keyboard.press("ArrowDown")
+    expect(files.last.locator("summary")).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(find).to_be_focused()
+    expect(find).to_have_value("UNIT3")
+    case("diff-wide-file", "Find UNIT3, Shift+Enter for last match, move between neighbors, Escape",
+         "File 43 opens directly, only matching summaries participate and the query is preserved",
+         match="src/unit39.rs", matches=10)
+
+    find.fill("<mark>empty β</mark>")
+    expect(patch.locator("output")).to_have_text("No matches")
+    expect(patch.locator(".diff-file:visible")).to_have_count(0)
+    page.keyboard.press("Enter")
+    expect(find).to_be_focused()
+    page.wait_for_timeout(500)
+    page.keyboard.press("Escape")
+    expect(find).to_have_value("")
+    expect(patch.locator(".diff-file:visible")).to_have_count(43)
+    expect(files.last.locator("code")).to_be_visible()
+    require("".join(files.locator("code").all_text_contents()) == raw, "Source modified")
+    expect(patch.locator("mark,a")).to_have_count(0)
+    case("diff-wide-clear", "Search a line of patch source, clear the unmatched path with Escape",
+         "Only names match; all files and their disclosure states return unchanged", files=43)
+
+    page.set_viewport_size({"width": 340, "height": 650})
+    find.fill("empty input")
+    page.keyboard.press("Enter")
+    expect(files.nth(1).locator("summary")).to_be_focused()
+    visible(files.nth(1).locator("code"))
+    expect(files.nth(1).locator("code")).to_contain_text("<mark>empty β</mark>")
+    require(patch.evaluate("d => d.scrollWidth <= d.clientWidth"), "Horizontal overflow")
+    page.wait_for_timeout(850)
+    page.keyboard.press("Escape")
+    page.keyboard.press("Escape")
+    page.keyboard.press("Escape")
+    expect(jump).to_be_focused()
+    page.keyboard.press("Alt+c")
+    expect(page.locator("#message")).to_have_value(draft)
+    expect(page.locator(".diff-find")).to_have_count(0)
+    require(not writes, "A local review sent a command")
+    case("diff-wide-narrow", "Search a path with spaces from 340px, open, back out, return to New chat",
+         "File and literal source are legible. No stale filter, modified draft or commands.",
+         width=340, writes=len(writes))
+
+
+def focus_review(page, origin, case):
+    writes = []
+    page.on("request", lambda req: writes.append(True) if req.method != "GET" else None)
+    page.goto(origin, wait_until="domcontentloaded")
+    row = page.locator("#chat-list .row")
+    row.click()
+    draft = "\nXem lại dòng cuối β trước khi gửi."
+    message = page.locator("#message")
+    message.fill(draft)
+    message.evaluate("""el => {
+        window.firstDraft = el;
+        el.setSelectionRange(1, 12, 'backward');
+    }""")
+
+    def preserved():
+        expect(message).to_have_value(draft)
+        require(message.evaluate("""e => [e === window.firstDraft, e.selectionStart,
+            e.selectionEnd, e.selectionDirection]""") == [True, 1, 12, "backward"], "Lost caret")
+
+    page.set_viewport_size({"width": 340, "height": 650})
+    feed = page.locator("#feed")
+    jump = page.locator("#chat-patch")
+    review = page.locator("#chat-review")
+    anchor = page.locator("#chat-history [data-kind=command]").nth(17)
+    anchor.locator("summary").click()
+    visible(anchor.locator("code"))
+    page.wait_for_timeout(400)
+    before, height = feed.evaluate("f=>[f.scrollTop, f.clientHeight]")
+    jump.focus()
+    page.keyboard.press("Enter")
+    page.keyboard.press("Tab")
+    page.keyboard.press("Tab")
+    page.keyboard.press("Enter")
+    file = page.locator("#chat-history .diff-file").nth(1)
+    line = file.locator("code .add").last
+    expect(file.locator("code")).to_be_visible()
+    expect(line).to_have_text("+}\n")
+    page.wait_for_timeout(450)
+    unexpanded = line.evaluate("l=>l.getBoundingClientRect().bottom")
+    expect(review).to_have_accessible_name("Focus review", timeout=1400)
+    review.focus()
+    page.keyboard.press("Enter")
+    expect(review).to_have_accessible_name("Show draft")
+    expect(message).to_be_hidden()
+    expect(page.get_by_role("button", name="Send message")).to_have_count(0)
+    expect(page.locator(".chat-access")).to_contain_text("only in the desktop app")
+    visible(page.locator(".chat-access"))
+    visible(page.locator("#command-report .failure"))
+    expect(line).to_be_in_viewport(ratio=0.98)
+    expect(file.locator("code .add").first).to_be_in_viewport(ratio=0.98)
+    preserved()
+    new_height = feed.evaluate("f=>f.clientHeight")
+    require(new_height > height, "No additional reading space")
+    page.wait_for_timeout(850)
+    case("review-space", "Jump to an added file at 340 × 650, then choose Focus review",
+         "Last added line visible, failed command and access limits still visible, caret retained",
+         heightBefore=height, heightAfter=new_height, priorLastLineBottom=unexpanded)
+
+    page.keyboard.press("Control+k")
+    expect(page.locator("#mission-search")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("#mission-search")).to_have_count(0)
+    expect(review).to_have_accessible_name("Show draft")
+    file.locator("code").focus()
+    page.keyboard.press("Escape")
+    expect(jump).to_be_focused()
+    expect(review).to_have_accessible_name("Focus review")
+    expect(message).to_be_visible()
+    preserved()
+    require(abs(feed.evaluate("e=>e.scrollTop") - before) <= 1, "Lost command position")
+    page.wait_for_timeout(500)
+    case("review-return", "Escape the palette, then Escape the expanded patch",
+         "Palette dismissed before review. Earlier reader position and draft selection restored",
+         before=before, after=feed.evaluate("e=>e.scrollTop"))
+
+    review.click()
+    expect(message).to_be_hidden()
+    review.click()
+    expect(message).to_be_focused()
+    preserved()
+    review.click()
+    page.keyboard.press("Alt+c")
+    expect(review).to_have_count(0)
+    expect(message).to_be_visible()
+    expect(message).to_have_value("")
+    page.set_viewport_size({"width": 1370, "height": 900})
+    row.click()
+    expect(review).to_have_accessible_name("Focus review")
+    expect(message).to_have_value(draft)
+    review.click()
+    page.context.clear_cookies()
+    page.locator('header [data-action="refresh"]').click()
+    visible(page.locator("#token"))
+    expect(page.locator("#chat-controls,#chat-history,#message")).to_have_count(0)
+    require(not writes, "Review sent a command")
+    page.wait_for_timeout(550)
+    case("review-retire", "Restore the draft, switch chats and expire pairing during review",
+         "Review state does not travel to another chat. Pairing loss retires the transcript", writes=0)
+
+
 def main():
     args = options()
     require(re.fullmatch("[0-9a-f]{40}", args.revision), "Use a full revision")
     scenario = os.environ.get("DREAMING_DIFF_CASE", "paths")
-    runs = {"paths": exercise, "navigate": navigate, "pending": pending, "outcomes": outcomes}
+    runs = {"paths": exercise, "navigate": navigate, "pending": pending, "outcomes": outcomes, "wide": wide,
+            "focus": focus_review}
     require(scenario in runs, "Unknown diff scenario")
-    mode = "--review-long-diff" if scenario in ("navigate", "outcomes") else "--review-diff"
+    mode = "--review-long-diff" if scenario in ("navigate", "outcomes", "focus") else "--review-diff"
+    if scenario == "wide":
+        mode = "--review-wide-diff"
     fixture = Path(os.environ["DREAMING_HISTORY_FIXTURE"]).resolve(strict=True)
     require(fixture.stem.startswith("embedded_chat-"), "Use cargo's embedded_chat test executable")
     report = dict(scenario=scenario, candidate=args.revision, profile=args.profile, platform=platform.platform(),

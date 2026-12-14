@@ -381,6 +381,7 @@ pub(crate) fn history_from(chat: &Chat, skip: usize) -> Html {
                 @match m.role.as_str() {
                     "user" => { p.objective dir="auto" { (m.text) } }
                     "assistant" => { div.answer { strong { (name(&t.provider)) } p dir="auto" { (m.text) } } }
+                    "context" => { small.context-note role="note" dir="auto" { (m.text) } }
                     "peer" => { (relay::peer_message(chat,&m.text)) }
                     "tool" => { (activity(&m.text)) }
                     "system" => { (approval::decision(&m.text)) }
@@ -466,6 +467,11 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 @if let Some(effort)=&t.effort { span { (effort) } }
                 @if t.latest_patch().is_some() {
                     button #chat-patch type="button" data-action="chat.patch" data-id=(t.id) { "Latest diff" }
+                    @if t.status=="completed" && t.approval.is_none() && !chat.pending
+                        && chat.snapshot.as_ref().is_some_and(|v| v.project_id == w.project_id) {
+                        button #chat-review type="button" data-action="chat.review" data-id=(t.id)
+                            aria-controls="message" aria-expanded="true" { "Focus review" }
+                    }
                 }
                 span.status data-state=(t.status) role="status" {
                     @if t.stopping {"Stopping…"}
@@ -660,6 +666,37 @@ mod tests {
             "approval":{"id":"exact","description":"<img>"} }]
         })).unwrap()),..Default::default()}
     }
+    #[test]
+    fn focus_review_never_replaces_permission_approval_or_inflight_controls() {
+        let mut c = active();
+        c.selected = Some("t%3Aβ".into());
+        let t = &mut c.snapshot.as_mut().unwrap().threads[0];
+        t.mode = "workspace-write".into();
+        t.messages.push(Message {
+            role: "tool".into(),
+            text: "Diff\n+old".to_string().into(),
+        });
+        let view = |c: &Chat| controls(c, &workspace()).into_string();
+        for status in ["approval", "running", "failed", "interrupted", "completed"] {
+            c.snapshot.as_mut().unwrap().threads[0].status = status.into();
+            assert!(!view(&c).contains("chat.review"));
+        }
+        c.snapshot.as_mut().unwrap().threads[0].approval = None;
+        assert!(view(&c).contains("chat.review") && view(&c).contains("only in the desktop app"));
+        c.pending = true;
+        assert!(!view(&c).contains("chat.review"));
+        c.pending = false;
+        c.snapshot.as_mut().unwrap().local = true;
+        assert!(view(&c).contains("chat.review") && view(&c).contains("No current edit grant"));
+        c.snapshot.as_mut().unwrap().project_id = "another".into();
+        assert!(!view(&c).contains("chat.review"));
+        c.snapshot.as_mut().unwrap().project_id = "p".into();
+        for status in ["running", "approval", "failed", "interrupted"] {
+            c.snapshot.as_mut().unwrap().threads[0].status = status.into();
+            assert!(!view(&c).contains("chat.review"));
+        }
+    }
+
     #[test]
     fn patch_jump_only_targets_the_last_report_in_this_settled_direct_thread() {
         let mut c = active();

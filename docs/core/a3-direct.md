@@ -46,7 +46,13 @@ a saved editing thread.
 
 When the provider asks for approval, read the command, working folder and
 request details. **Approve once** and **Decline** record a decision for
-that request, not whether the command actually ran.
+that request, not whether the command actually ran. If Codex changes or
+withdraws a pending file proposal, do not rely on the old approval prompt.
+Dreaming declines stale proposals. Ask for a fresh one to review.
+
+A context note after a direct Codex reply means the provider reported
+compacting the conversation. It does not say which details the model
+retained. Without a note, compaction status is unknown.
 
 ## Review results before you commit
 

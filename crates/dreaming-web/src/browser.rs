@@ -1,5 +1,6 @@
 mod changes;
 mod chatting;
+mod diff_find;
 mod drawer;
 mod editor_dom;
 mod events;
@@ -872,6 +873,9 @@ pub fn mount() -> Result<(), JsValue> {
     })?;
     on("input", |ev| {
         if let Some(target) = ev.target().and_then(|e| e.dyn_into::<Element>().ok()) {
+            if target.matches(".diff-find input").unwrap_or(false) {
+                return diff_find::input(&target);
+            }
             chatting::input(&target);
             skills::input(&target);
         }
@@ -928,6 +932,10 @@ pub fn mount() -> Result<(), JsValue> {
                     focus("nav-cockpit");
                 }
             }
+        }
+        if diff_find::key(key) {
+            ev.prevent_default();
+            return;
         }
         let name = match key.key().as_str() {
             "k" | "K" if key.meta_key() || key.ctrl_key() => "palette",
