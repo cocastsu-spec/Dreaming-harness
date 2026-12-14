@@ -99,6 +99,9 @@ fn choose(row: Option<&Element>) {
     if let Some(row) = row {
         let _ = input.set_attribute("aria-activedescendant", &row.id());
         let _ = row.set_attribute("aria-selected", "true");
+        if let Some(list) = element("matches") {
+            reveal_row(&list, row);
+        }
     } else {
         let _ = input.remove_attribute("aria-activedescendant");
     }
@@ -118,13 +121,7 @@ fn search_key(text: &str) -> String {
 
 pub(super) fn filter(query: &str) {
     let query = search_key(query.trim());
-    let Some(list) = element("matches") else {
-        return;
-    };
-    // Filtering always selects the first visible row. Reset before changing
-    // visibility so we don't have to measure the entire list after each edit.
-    list.set_scroll_top(0);
-    let mut row = list.first_element_child();
+    let mut row = element("matches").and_then(|e| e.first_element_child());
     let mut first = None;
     // The menu and its options are always rendered together from this exact
     // readback. Match the projection, not inlined icons, hints or DOM labels.
@@ -231,7 +228,6 @@ pub(super) fn key(key: &KeyboardEvent) {
         let Some(row) = next else { break };
         if !row.has_attribute("hidden") {
             choose(Some(&row));
-            reveal_row(&list, &row);
             break;
         }
         cursor = row;
