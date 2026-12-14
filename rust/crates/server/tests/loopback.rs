@@ -454,6 +454,12 @@ async fn three_advisors_keep_separate_identity_through_stop_restart_and_profile_
             .unwrap()
             .to_owned()
     };
+    for scope in [&ws, a, b] {
+        assert_eq!(
+            scope["supervisor"]["availableProfileIds"],
+            json!(["local-supervisor"])
+        );
+    }
     let identities = [descriptor(&ws), descriptor(a), descriptor(b)];
     assert_eq!(
         identities
@@ -499,6 +505,7 @@ async fn three_advisors_keep_separate_identity_through_stop_restart_and_profile_
     {
         let panel = &scope["supervisor"];
         assert_eq!(descriptor(scope), identities[n]);
+        assert_eq!(panel["availableProfileIds"], json!([]));
         assert_eq!(panel["enabled"], false);
         assert_eq!(panel["profileAvailable"], false);
         for key in ["ceiling", "grants", "observations", "history"] {

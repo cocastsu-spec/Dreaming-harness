@@ -131,12 +131,30 @@ impl Advisor {
         }
     }
 
-    pub(crate) fn workspace(
+    // Only the eligible profile list is common to this immutable snapshot.
+    // Resolve attachment identity, grants and observations per chat as before.
+    pub(crate) fn projection<'a>(
+        &'a self,
+        owner: &'a str,
+        project: &'a str,
+        profiles: &'a ProfileService,
+    ) -> impl Fn(Option<&Mission>) -> Result<Value, Error> + 'a {
+        let available: Vec<_> = profiles
+            .rows()
+            .into_iter()
+            .filter(|row| row.role == "supervisor" && pin(profiles, &row.id, row.version).is_some())
+            .map(|row| row.id)
+            .collect();
+        move |mission| self.panel_view(owner, project, profiles, mission, &available)
+    }
+
+    fn panel_view(
         &self,
         owner: &str,
         project: &str,
         profiles: &ProfileService,
         mission: Option<&Mission>,
+        available: &[String],
     ) -> Result<Value, Error> {
         let thread_id = thread(mission);
         let ctx = self.context(owner, project, profiles, &thread_id, mission);
@@ -145,12 +163,6 @@ impl Advisor {
                 .workspace(authorized(&ctx, &thread_id), None, 25)
                 .map_err(reject)?,
         )?;
-        let available: Vec<_> = profiles
-            .rows()
-            .into_iter()
-            .filter(|row| row.role == "supervisor" && pin(profiles, &row.id, row.version).is_some())
-            .map(|row| row.id)
-            .collect();
         if let Some(m) = mission {
             value["missionId"] = json!(m.id());
             value["canObserveMission"] = json!(ctx.approved_profile.is_some());
@@ -337,6 +349,18 @@ impl Advisor {
 mod tests {
     use super::*;
     use dreaming_slp::{LOCAL_PLANNING, LOCAL_SUPERVISOR};
+
+    impl Advisor {
+        fn workspace(
+            &self,
+            owner: &str,
+            project: &str,
+            profiles: &ProfileService,
+            mission: Option<&Mission>,
+        ) -> Result<Value, Error> {
+            self.projection(owner, project, profiles)(mission)
+        }
+    }
 
     fn command(action: &str, generation: u64) -> Command {
         let mut payload = json!({"threadId":PRIMARY});
