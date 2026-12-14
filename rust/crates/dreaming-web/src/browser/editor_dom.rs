@@ -183,6 +183,17 @@ pub(super) fn show(action: &str, row: &ProfileRow, details: &Value) {
     }
 }
 
+// Denials invalidate the pairing even if this dialog has been closed or
+// superseded. Conversely, an old reply must not sign out a new pairing.
+pub(super) fn denied(pairing: u32, status: u16) {
+    if pairing == PAIRING.get() {
+        SEQUENCE.set(SEQUENCE.get().wrapping_add(1));
+        BUSY.set(false);
+        SESSION.with_borrow_mut(|s| s.deny_access("refresh", status));
+        draw();
+    }
+}
+
 pub(super) fn open(action: &str, id: &str) {
     if BUSY.get() {
         return;
@@ -220,8 +231,12 @@ pub(super) fn open(action: &str, id: &str) {
     }
     let seq = SEQUENCE.get().wrapping_add(1);
     SEQUENCE.set(seq);
+    let pairing = PAIRING.get();
     spawn_local(async move {
         let result = details(&query).await;
+        if let Err(status @ (401 | 403)) = result {
+            return denied(pairing, status);
+        }
         if seq != SEQUENCE.get() {
             return;
         }
@@ -246,13 +261,8 @@ pub(super) fn open(action: &str, id: &str) {
                     if status == 409 {
                         s.start_stale = true;
                     }
-                    if matches!(status, 401 | 403) {
-                        s.deny_access("refresh", status)
-                    } else {
-                        s.notice = Some(
-                            "Could not open the current profile. Refresh and try again.".into(),
-                        );
-                    }
+                    s.notice =
+                        Some("Could not open the current profile. Refresh and try again.".into());
                 });
                 draw();
             }

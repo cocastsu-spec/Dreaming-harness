@@ -92,6 +92,32 @@ def exercise(page, project, env, origin):
         expect(prompt).to_have_value("Keep this second draft")
     finally:
         peer.close()
+
+    # Closing the editor before the server's denial arrives must not
+    # leave the previous owner's projection visible in the workspace.
+    page.keyboard.press("Escape")
+    page.locator('header [data-action="refresh"]').click()
+    expect(page.locator("#updates[data-pending]")).to_have_count(0)
+    page.locator("nav [data-action=profiles]").click()
+    held.clear()
+    session = page.context.new_cdp_session(page)
+    session.on("Fetch.requestPaused", lambda e: held.append((e["requestId"], e["responseStatusCode"])))
+    try:
+        hold("profile-options")
+        page.context.clear_cookies()
+        add.click()
+        settle(page, lambda: len(held) == 1)
+        request, status = held.pop()
+        assert status == 401
+        expect(save).to_be_disabled()
+        page.keyboard.press("Escape")
+        expect(editor).to_have_count(0)
+        session.send("Fetch.continueResponse", {"requestId": request})
+        expect(page.locator("#token")).to_be_visible()
+        expect(page.locator("#workspace")).to_have_count(0)
+    finally:
+        session.send("Fetch.disable")
+        session.detach()
     return sent
 
 
@@ -117,7 +143,8 @@ def main():
                 assert not errors, errors
             result = dict(candidate=args.revision, browser=browser.version, profile=args.profile,
                           server=digest(args.server), wasm=digest(args.dist / "dreaming_web_bg.wasm"),
-                          editorPosts=posts, cases=["lost create response", "reopened editor", "peer revision"])
+                          editorPosts=posts, cases=["lost create response", "reopened editor", "peer revision",
+                                                  "closed editor receives 401"])
             (args.out / "cases.json").write_text(json.dumps(result, indent=2) + "\n")
             print("PASS", result)
         finally:
