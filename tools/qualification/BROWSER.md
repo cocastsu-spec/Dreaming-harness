@@ -135,3 +135,27 @@ that switch in a shared working directory.
    review begin. Its video is a readback, not a recording of native actions.
    Keep `cases.json` and the film together. Do not count runner checks as
    extra user workflows or call this an autonomous coding success.
+## Check the historical paired recording packet
+
+For the owner-held packet corresponding to public commit `5de71fd7` only,
+set `PACKET` to that local ZIP and run (Python 3.11+, no network or extraction):
+
+```sh
+python3 tools/qualification/films.py "$PACKET"
+python3 tools/qualification/check_films.py "$PACKET"
+```
+
+The first command accepts only the independently reviewed archive. Its pins
+bind the local build, matching published Git tree, reviewed group map, driver
+time ranges and every media/receipt pair. The second command also checks
+rejection of eleven altered inputs. Neither command invokes a media player.
+The commands verify evidence integrity, not correctness of the original
+judgments. Do not replace a pin to accept regenerated evidence.
+
+There are 18 Linux Chromium films and 66 marked observations: 47 UI groups,
+17 additional variants, one setup and one API denial. Seven recordings have
+inline driver digests; the other eleven refer to the pinned source only. A
+driver's final timestamp can exceed the last frame (100 ms for one film);
+the bound is 200 ms. Marks are navigation aids, not latency measurements.
+These counts are not additive with other builds or host tests. This is not
+native Windows, live provider or service authorization qualification.
