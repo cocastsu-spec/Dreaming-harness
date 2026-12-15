@@ -34,6 +34,7 @@ pub struct Snapshot {
     pub(crate) local: bool,
     #[serde(default)]
     pub workspace_write_available: bool,
+    edit_scope_v1: Option<String>,
     pub(crate) workspace_status_supported: Option<bool>,
     pub(crate) workspace_status_scope: Option<String>,
     pub project_id: String,
@@ -291,11 +292,23 @@ impl Chat {
             }
             let mut old = self.retry.clone().unwrap_or(Value::Null);
             let previous_id = old.as_object_mut().and_then(|v| v.remove("requestId"));
+            // A refreshed edit epoch or completed turn is a precondition,
+            // not a new intent. Preserve the ID across lost acknowledgments.
+            if let Some(old) = old.as_object_mut() {
+                old.remove("expectedEditV1");
+            }
             body["requestId"] = if old == body {
                 previous_id?
             } else {
                 json!(request_id)
             };
+            if self.choice == Choice::Edit {
+                if let Some(scope) = &self.snapshot.as_ref()?.edit_scope_v1 {
+                    body["expectedEditV1"] = json!({
+                        "scope":scope, "previousTurnId":t.map(|thread| &thread.turn_id)
+                    });
+                }
+            }
             self.retry = Some(body.clone());
             return Some(body);
         }
@@ -987,6 +1000,47 @@ mod tests {
         c.snapshot.as_mut().unwrap().providers[0].available = true;
         assert!(controls(&c, &w).into_string().contains("Host guidance"));
     }
+    #[test]
+    fn direct_edit_guard_tracks_the_displayed_turn_without_duplicating_a_lost_send() {
+        let mut c = active();
+        let w = workspace();
+        let snapshot = c.snapshot.as_mut().unwrap();
+        snapshot.local = true;
+        snapshot.workspace_write_available = true;
+        snapshot.edit_scope_v1 = Some("epoch-one".into());
+        let thread = &mut snapshot.threads[0];
+        thread.mode = "workspace-write".into();
+        thread.approval = None;
+        thread.status = "completed".into();
+        let send = |c: &mut Chat, id, prompt| c.command(&w, "chat.send", prompt, id).unwrap();
+        assert!(send(&mut c, "read", "query")
+            .get("expectedEditV1")
+            .is_none());
+        c.choose_mode("workspace-write");
+        let new = send(&mut c, "new", "initial");
+        assert_eq!(
+            new["expectedEditV1"],
+            json!({"scope":"epoch-one","previousTurnId":null})
+        );
+        c.selected = Some("t%3Aβ".into());
+        let request = send(&mut c, "followup", "continue");
+        assert_eq!(
+            request["expectedEditV1"],
+            json!({"scope":"epoch-one","previousTurnId":"turn1"})
+        );
+        let snapshot = c.snapshot.as_mut().unwrap();
+        snapshot.edit_scope_v1 = Some("epoch-two".into());
+        snapshot.threads[0].turn_id = "turn2".into();
+        let retry = send(&mut c, "ignored", "continue");
+        assert_eq!(
+            retry["expectedEditV1"],
+            json!({"scope":"epoch-two","previousTurnId":"turn2"})
+        );
+        assert_eq!(retry["requestId"], "followup");
+        assert_eq!(send(&mut c, "fresh", "another")["requestId"], "fresh");
+        assert!(!controls(&c, &w).into_string().contains("epoch-two"));
+    }
+
     #[test]
     fn native_mode_needs_both_local_transport_and_current_grant() {
         let mut c = active();

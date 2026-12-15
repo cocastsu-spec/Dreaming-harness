@@ -1,5 +1,5 @@
 //! End-to-end test for a fixed controller-owned project, never a live model.
-//! The scripted actor executes two real, hard-coded local test runs. No
+//! The scripted actor executes fixed local tests, including a post-restart rerun. No
 //! caller-provided roots, commands, binaries, Git remotes or provider homes.
 use axum::http::{header, Request};
 use dreaming_server::{
@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::{env, fs, path::Path, process::Command, time::Duration};
 
 const START: &str = include_str!("pricing.py");
+const FIXED: &str = "from decimal import Decimal, ROUND_HALF_EVEN\n\n\ndef line_cents(price: str, quantity: int) -> int:\n    cents = Decimal(price) * 100 * quantity\n    return int(cents.to_integral_value(rounding=ROUND_HALF_EVEN))\n";
 const TEST: &str = include_str!("check.py");
 const PROMPT: &str = "Fix the invoice total and add a regression.";
 const INSTRUCTIONS: &str = "Respect the rounding convention.";
@@ -64,7 +65,23 @@ fn seed(root: &Path, project: &Path) {
             "Seed",
         ],
     );
-    let owner = json!([project.metadata().unwrap().ino(), hashes]);
+    let mut fixed = hashes.clone();
+    for (name, text) in [
+        ("pricing.py", FIXED),
+        (
+            "suite.json",
+            "[\"basic.json\", \"bulk.json\", \"tie.json\"]\n",
+        ),
+        ("tie.json", "[\"0.125\", 5, 62]\n"),
+        (NOTE, "QA only, edited\n"),
+        (PRIVATE, "private-qa-only\n"),
+    ] {
+        fixed.insert(
+            name.into(),
+            json!(&dreaming_slp::sha256(text.as_bytes())[7..]),
+        );
+    }
+    let owner = json!([project.metadata().unwrap().ino(), hashes, fixed]);
     let source = include_str!("actor.py").replace("__OWNED_FIXTURE__", &owner.to_string());
     let bin = root.join("bin");
     fs::create_dir(&bin).unwrap();
@@ -127,8 +144,7 @@ fn inspect(project: &Path, outside: bool) -> Value {
         "[\"basic.json\", \"bulk.json\", \"tie.json\"]\n"
     );
     assert_eq!(read("tie.json"), "[\"0.125\", 5, 62]\n");
-    let fixed = "from decimal import Decimal, ROUND_HALF_EVEN\n\n\ndef line_cents(price: str, quantity: int) -> int:\n    cents = Decimal(price) * 100 * quantity\n    return int(cents.to_integral_value(rounding=ROUND_HALF_EVEN))\n";
-    assert_eq!(read("pricing.py"), fixed);
+    assert_eq!(read("pricing.py"), FIXED);
     let mut hashes = serde_json::Map::new();
     for name in ["pricing.py", "suite.json", "tie.json"] {
         hashes.insert(
@@ -313,10 +329,37 @@ pub(super) async fn run() {
     call(&app, "chat/send", Some(&req), 422).await;
     clean(&project);
     assert!(app.set_project_edits(true));
-    assert_eq!(
-        call(&app, "chat", None, 200).await["workspaceWriteAvailable"],
-        true
-    );
+    let granted = call(&app, "chat", None, 200).await;
+    assert_eq!(granted["workspaceWriteAvailable"], true);
+    let scope = granted["editScopeV1"].as_str().unwrap();
+    assert!(scope.starts_with("sha256:"));
+    req["expectedEditV1"] = json!({"scope":scope,"previousTurnId":null});
+    // A wrong-mode guard must not downgrade an edit into an ordinary chat.
+    let mut wrong = req.clone();
+    wrong["mode"] = json!("read-only");
+    call(&app, "chat/send", Some(&wrong), 409).await;
+    wrong = req.clone();
+    wrong["provider"] = json!("claude");
+    call(&app, "chat/send", Some(&wrong), 422).await;
+    wrong = req.clone();
+    wrong["expectedEditV1"]["previousTurnId"] = json!("no-prior-on-new");
+    call(&app, "chat/send", Some(&wrong), 409).await;
+    let review = env::args().nth(1).as_deref() == Some("--review-fixture");
+    if !review {
+        assert!(app.set_project_edits(false));
+        assert!(call(&app, "chat", None, 200)
+            .await
+            .get("editScopeV1")
+            .is_none());
+        assert!(app.set_project_edits(true));
+        call(&app, "chat/send", Some(&req), 409).await;
+    }
+    clean(&project);
+    let granted_again = call(&app, "chat", None, 200).await;
+    assert_eq!(granted_again["threads"], json!([]));
+    let initial_scope = &granted_again["editScopeV1"];
+    assert_eq!(initial_scope == scope, review);
+    req["expectedEditV1"]["scope"] = initial_scope.clone();
     let admitted = call(&app, "chat/send", Some(&req), 200).await;
     let thread = settled(&app).await;
     assert_eq!(admitted["selectedThreadId"], thread["id"]);
@@ -342,6 +385,7 @@ pub(super) async fn run() {
     let app = open();
     let restored = call(&app, "chat", None, 200).await;
     assert_eq!(restored["workspaceWriteAvailable"], false);
+    assert!(restored.get("editScopeV1").is_none());
     call(&app, "chat/changes", Some(&observed), 409).await;
     assert_eq!(restored["threads"], json!([thread]));
     req["requestId"] = json!("no-replay");
@@ -352,12 +396,75 @@ pub(super) async fn run() {
         restored["threads"]
     );
     assert_eq!(inspect(&project, true), hashes);
-    drop(app);
     let mut report = json!({"driver":"controlled-edit", "nativeModel":false,
         "localObservation":{"reported":3,"before":3,"after":4,"omitted":1,"statusOnlySend":422,"staleScope":409,"attribution":"unknown"},
         "beforeGrant":422,"afterRestart":422,"grants":[false,true,false],"exitCodes":[1,0],"edited":hashes});
-    if env::args().nth(1).as_deref() == Some("--review-fixture") {
+    if review {
+        // Preserve the browser qualification fixture's original one-turn history.
+        drop(app);
         report["review"] = json!(tmp.keep());
+    } else {
+        assert!(app.set_project_edits(true));
+        let granted = call(&app, "chat", None, 200).await;
+        let epoch = &granted["editScopeV1"];
+        assert_ne!(epoch, initial_scope);
+        req["prompt"] = json!("Recheck the invoice without editing.");
+        req["expectedEditV1"]["previousTurnId"] = thread["turnId"].clone();
+        // Even after regrant, a pre-restart scope is stale.
+        call(&app, "chat/send", Some(&req), 409).await;
+        req["expectedEditV1"] = json!({"scope":epoch});
+        call(&app, "chat/send", Some(&req), 409).await;
+        req["expectedEditV1"]["previousTurnId"] = thread["turnId"].clone();
+        assert_eq!(
+            call(&app, "chat", None, 200).await["threads"],
+            restored["threads"]
+        );
+        let accepted = call(&app, "chat/send", Some(&req), 200).await;
+        assert_eq!(accepted["selectedThreadId"], thread["id"]);
+        let second = settled(&app).await;
+        assert_eq!(second["id"], thread["id"]);
+        assert_ne!(second["turnId"], thread["turnId"]);
+        let messages = second["messages"].as_array().unwrap();
+        let original = thread["messages"].as_array().unwrap();
+        assert_eq!(&messages[..original.len()], original);
+        let new = &messages[original.len()..];
+        assert_eq!(new[0]["text"], req["prompt"]);
+        assert_eq!(new.iter().filter(|m| m["role"] == "user").count(), 1);
+        assert!(new.iter().any(|m| m["role"] == "tool"
+            && m["text"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("Result\n#1 · completed · exit 0 ·")
+                    && s.contains("PASS tie.json: 62 cents"))));
+        assert!(!second.to_string().contains("simulated-session"));
+        assert!(!second.to_string().contains(epoch.as_str().unwrap()));
+        assert_eq!(inspect(&project, true), hashes);
+        // A different operation on the old tip must not run. An acknowledged
+        // operation retried with a refreshed guard returns the saved selection.
+        let mut stale = req.clone();
+        stale["requestId"] = json!("stale-window");
+        call(&app, "chat/send", Some(&stale), 409).await;
+        req["expectedEditV1"]["previousTurnId"] = second["turnId"].clone();
+        let retry = call(&app, "chat/send", Some(&req), 200).await;
+        assert_eq!(retry["selectedThreadId"], thread["id"]);
+        assert_eq!(retry["threads"], json!([second]));
+        req["prompt"] = json!("Another intent with a recycled ID");
+        call(&app, "chat/send", Some(&req), 409).await;
+        assert!(app.set_project_edits(false));
+        drop(app);
+        let final_app = open();
+        let persisted = call(&final_app, "chat", None, 200).await;
+        assert_eq!(persisted["threads"], retry["threads"]);
+        assert!(persisted.get("editScopeV1").is_none());
+        assert_eq!(
+            call(&final_app, "workspace", None, 200).await["missions"],
+            json!([])
+        );
+        assert_eq!(inspect(&project, true), hashes);
+        report["grants"] = json!([false, true, false, true, false, false, true, false, false]);
+        report["exitCodes"] = json!([1, 0, 0]);
+        report["resumeV1"] = json!({"staleGrant":409,"staleTurn":409,"afterRegrant":200,
+            "exitCode":0,"sameThread":true,"newTurn":true,"replayed":false,"persisted":true,
+            "unchangedFiles":true,"missions":0});
     }
     println!("{report}");
 }

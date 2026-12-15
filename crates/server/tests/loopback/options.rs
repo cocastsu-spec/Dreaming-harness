@@ -360,6 +360,7 @@ async fn paired_preview_has_no_desktop_working_tree_route_or_scope() {
     assert_eq!(chat.0, 200);
     for key in [
         "workspaceEditScope",
+        "editScopeV1",
         "workspaceStatusSupported",
         "workspaceStatusScope",
     ] {

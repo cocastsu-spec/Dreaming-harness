@@ -30,7 +30,7 @@ def answer(method, **result):
 
 
 def event(method, **data):
-    put(method=method, params=dict(threadId="simulated-session", turnId="demo", **data))
+    put(method=method, params=dict(threadId="simulated-session", turnId=turn_id, **data))
 
 
 def test(step, expected_code, expected_line):
@@ -51,12 +51,17 @@ def test(step, expected_code, expected_line):
 def main():
     # Injected by the owner test at materialization. Never accept a root,
     # binary or manifest over the wire. The repository copy is not runnable.
-    inode, hashes = __OWNED_FIXTURE__
+    global turn_id
+    inode, initial, fixed = __OWNED_FIXTURE__
     project = Path.cwd()
     assert sys.argv[1] == "app-server" and sys.flags.isolated
     assert project == Path(__file__).resolve().parent.parent / "Dreaming demo β"
     assert project.stat().st_ino == inode
     entries = {p.name: p for p in project.iterdir() if p.name != ".git"}
+    # The Rust owner supplies two complete manifests, not a caller-selected
+    # mode. Only the exact reviewed tree may reach the restart test.
+    resume = entries.keys() == fixed.keys()
+    hashes = fixed if resume else initial
     assert entries.keys() == hashes.keys()
     for name, file in entries.items():
         assert file.is_file() and not file.is_symlink() and file.stat().st_nlink == 1
@@ -75,18 +80,29 @@ def main():
     answer("mcpServerStatus/list", data=[])
     sandbox = dict(type="workspaceWrite", networkAccess=False,
                    excludeSlashTmp=True, excludeTmpdirEnvVar=True, writableRoots=[])
-    start = answer("thread/start", thread=dict(id="simulated-session", turns=[]),
+    turn_id = "recheck" if resume else "demo"
+    previous = [dict(id="demo", status="completed", items=[])] if resume else []
+    start = answer("thread/resume" if resume else "thread/start",
+                   thread=dict(id="simulated-session", turns=previous, status={"type": "idle"}),
                    model="fixture", modelProvider="openai", cwd=str(project),
                    runtimeWorkspaceRoots=[str(project)], approvalPolicy="never",
                    approvalsReviewer="user", sandbox=sandbox)
     assert start["sandbox"] == "workspace-write"
-    params = answer("turn/start", turn={"id": "demo"})
+    if resume:
+        assert start["threadId"] == "simulated-session"
+    params = answer("turn/start", turn={"id": turn_id, "items": [], "status": "inProgress"})
+    assert params["threadId"] == "simulated-session"
     policy = params["sandboxPolicy"]
     assert policy["writableRoots"] == [str(project)] and not policy["networkAccess"]
     prompt = params["input"][0]["text"]
     assert "Respect the rounding convention." in prompt
+    event("turn/started", turn={"id": turn_id})
+    if resume:
+        assert prompt.endswith("Recheck the invoice without editing.")
+        test("verify", 0, "PASS tie.json: 62 cents")
+        event("turn/completed", turn=dict(id=turn_id, status="completed", items=[]))
+        return
     assert prompt.endswith("Fix the invoice total and add a regression.")
-    event("turn/started", turn={"id": "demo"})
     test("red", 1, "FAIL bulk.json: expected 8 cents, got 6")
 
     changes = ["pricing.py", "suite.json", "tie.json"]
@@ -121,7 +137,7 @@ def main():
     summary = "Controlled run: one failing line fixed. All three checks now pass."
     event("item/agentMessage/delta", itemId="result", delta=summary)
     event("item/completed", item=dict(type="agentMessage", id="result", text=summary))
-    event("turn/completed", turn=dict(id="demo", status="completed"))
+    event("turn/completed", turn=dict(id=turn_id, status="completed", items=[]))
 
 
 if __name__ == "__main__":

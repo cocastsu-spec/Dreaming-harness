@@ -189,6 +189,17 @@ impl Chat {
         self.same_project(h.edits.as_deref())
     }
 
+    // A display precondition, never a permission. The host has independently
+    // checked its native edit grant under the history lock before calling this.
+    // A service restart replaces prefix_scope; status/edit changes and private
+    // view rotation advance read_generation. Never reuse a saturated epoch.
+    fn edit_scope_v1(&self) -> Option<String> {
+        let epoch = self.read_generation.load(Ordering::Relaxed);
+        (epoch != u64::MAX).then(|| {
+            dreaming_slp::sha256(format!("direct-edit-v1:{}:{epoch}", self.prefix_scope).as_bytes())
+        })
+    }
+
     fn same_project(&self, grant: Option<&same_file::Handle>) -> bool {
         grant.is_some_and(|granted| {
             self.cwd.canonicalize().as_ref().ok() == Some(&self.cwd)
@@ -240,7 +251,11 @@ impl Chat {
     }
 
     fn snapshot_with_prefix(&self, h: &History, prior: Option<(&str, u64)>) -> Value {
-        let edits_allowed = self.edits_allowed(h);
+        let edit_scope = self
+            .edits_allowed(h)
+            .then(|| self.edit_scope_v1())
+            .flatten();
+        let edits_allowed = edit_scope.is_some();
         let prefix = prior.and_then(|(key, revision)| {
             let generation = self.read_generation.load(Ordering::Relaxed);
             if generation == u64::MAX {
@@ -297,6 +312,9 @@ impl Chat {
         let mut view = json!({"projectId":self.project,"workspaceWriteAvailable":edits_allowed,"providers":providers,"threads":threads,
             "externalAvailable":self.peer.as_ref().is_some_and(|peer|peer.available()),
             "supervisors":h.relay.snapshot(h), "inbox":h.relay.inbox()});
+        if let Some(scope) = edit_scope {
+            view["editScopeV1"] = json!(scope);
+        }
         #[cfg(feature = "desktop")]
         if let Some(supported) = h.status_supported {
             view["workspaceStatusSupported"] = json!(supported);
@@ -383,9 +401,33 @@ async fn read(State(host): State<Host>, headers: axum::http::HeaderMap) -> Respo
     .await
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExpectedEditV1 {
+    scope: String,
+    previous_turn_id: Option<String>,
+}
+
+impl ExpectedEditV1 {
+    // An absent field is a legacy client. An explicit null or malformed
+    // envelope is not a request to turn off concurrency checks.
+    fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
+        Self::deserialize(d).map(Some)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SendRequest {
+    // The precondition is not part of the operation's identity. If an
+    // acknowledgment was lost, a refreshed retry must find the existing
+    // receipt even if the turn or scope advanced. Never dispatch it twice.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "ExpectedEditV1::present"
+    )]
+    expected_edit_v1: Option<ExpectedEditV1>,
     request_id: String,
     project_id: String,
     thread_id: Option<String>,
@@ -400,6 +442,29 @@ struct SendRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<profile::Selection>,
 }
+
+#[test]
+fn edit_precondition_is_not_a_second_identity_or_a_provider_selector() {
+    let mut wire = json!({"requestId":"one", "projectId":"p", "threadId":"t",
+        "provider":"codex", "mode":"workspace-write", "prompt":"fix"});
+    let parse = |v: &Value| serde_json::from_value::<SendRequest>(v.clone());
+    let legacy = serde_json::to_vec(&parse(&wire).unwrap()).unwrap();
+    for bad in [
+        Value::Null,
+        json!({}),
+        json!({"scope":false}),
+        json!({"scope":"a","previousTurnId":1}),
+        json!({"scope":"a","session":"never"}),
+    ] {
+        wire["expectedEditV1"] = bad;
+        assert!(parse(&wire).is_err());
+    }
+    wire["expectedEditV1"] = json!({"scope":"a","previousTurnId":"last"});
+    let guarded = parse(&wire).unwrap();
+    assert!(guarded.expected_edit_v1.is_some());
+    assert_eq!(legacy, serde_json::to_vec(&guarded).unwrap());
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Interrupt {
@@ -478,6 +543,9 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             "Invalid prompt, model, effort or request ID.",
         ));
     }
+    if request.expected_edit_v1.is_some() && request.mode != Some(Mode::WorkspaceWrite) {
+        return Err(Error::Conflict);
+    }
     let digest = dreaming_slp::sha256(&serde_json::to_vec(&request)?);
     if let Some(prior) = data.receipts.get(&request.request_id) {
         if prior == &digest {
@@ -549,6 +617,15 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
     } else {
         None
     };
+    // Compare the user's observed host turn, not the provider's session
+    // ID. A second window may already have finished a newer turn here.
+    if let Some(expected) = &request.expected_edit_v1 {
+        if chat.edit_scope_v1().as_ref() != Some(&expected.scope)
+            || prior.as_ref().map(|(_, t)| &t.turn_id) != expected.previous_turn_id.as_ref()
+        {
+            return Err(Error::Conflict);
+        }
+    }
     let mut t = match &prior {
         Some((_, t)) => t.clone(),
         None => Thread {
