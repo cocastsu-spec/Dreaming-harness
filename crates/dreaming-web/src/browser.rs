@@ -851,6 +851,13 @@ pub fn mount() -> Result<(), JsValue> {
         true,
     )?;
     disclose.forget();
+    let close_quote = Closure::wrap(Box::new(find_text::quote::closed) as Box<dyn FnMut(Event)>);
+    document().add_event_listener_with_callback_and_bool(
+        "close",
+        close_quote.as_ref().unchecked_ref(),
+        true,
+    )?;
+    close_quote.forget();
     // Capture the non-bubbling scroll on the current feed, not an older
     // detached transcript or an independently scrollable command receipt.
     let scroll = Closure::wrap(Box::new(|ev: Event| {
@@ -884,7 +891,11 @@ pub fn mount() -> Result<(), JsValue> {
         if let Ok(Some(button)) = target.closest("button[data-action]") {
             if let Some(name) = button.get_attribute("data-action") {
                 ev.prevent_default();
-                if name == "worktree.create" {
+                if name.starts_with("quote.") {
+                    if ev.is_trusted() {
+                        find_text::quote::click(&button);
+                    }
+                } else if name == "worktree.create" {
                     picker::create();
                 } else if name == "profile.check-desktop" {
                     profile_check::start(button);
@@ -970,6 +981,13 @@ pub fn mount() -> Result<(), JsValue> {
         let Some(key) = ev.dyn_ref::<KeyboardEvent>() else {
             return;
         };
+        if find_text::quote::modal() {
+            if key.key() == "Escape" && !key.is_composing() {
+                ev.prevent_default();
+                find_text::cancel_quote();
+            }
+            return;
+        }
         if key.is_composing()
             || (key.repeat() && key.key() != "Tab")
             || !SESSION.with_borrow(|s| s.paired)

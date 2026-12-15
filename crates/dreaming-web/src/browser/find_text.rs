@@ -4,6 +4,9 @@ use super::*;
 use crate::view::icon;
 use maud::html;
 
+pub(super) mod quote;
+pub(super) use quote::dismiss as cancel_quote;
+
 const PANEL: &str = "thread-search";
 const QUERY: &str = "thread-query";
 
@@ -29,6 +32,7 @@ fn clear_hit() {
 // Discard before any new turn or identity change. Automatic teardown
 // cannot move the current view or focus the outgoing owner's controls.
 pub(super) fn retire() {
+    cancel_quote();
     if let Some(panel) = element(PANEL) {
         clear_hit();
         panel.remove();
@@ -72,6 +76,10 @@ fn open() -> Option<()> {
                 output #thread-count aria-label="Matches" {}
                 button type="button" data-action="chat.before" disabled title="Previous match (Shift+Enter)" aria-label="Previous match" { (icon("M5 15l7-7 7 7")) }
                 button type="button" data-action="chat.after" disabled title="Next match (Enter)" aria-label="Next match" { (icon("M5 9l7 7 7-7")) }
+                button #thread-quote type="button" data-action="quote.open" aria-label="Quote matching line"
+                    title="Quote matching line" aria-haspopup="dialog" hidden {
+                    (icon("M10 6l-6 6 6 6M4 12h10a6 6 0 0 1 6 6"))
+                }
                 button type="button" data-action="chat.close-find" title="Return to reading position (Esc)" aria-label="Close search and return" { (icon("M6 6l12 12M6 18 18 6")) }
             }
         };
@@ -183,6 +191,11 @@ fn search(step: i32) -> Option<()> {
             b.remove_attribute("disabled").ok()?;
         }
     }
+    quote::offer(
+        selected
+            .as_ref()
+            .map(|(p, text, span)| (p.as_ref(), text.as_str(), *span)),
+    );
     if let Some((p, text, span)) = selected {
         reveal(&p, &text, span)?;
     }

@@ -678,3 +678,19 @@
 }
 #awaiting-commands > * { flex-shrink: 0; }
 #awaiting-commands button { padding: 4px 8px; color: var(--text); font-variant-numeric: tabular-nums; }
+#thread-quote { color: var(--focus); }
+#thread-quote-dialog {
+  box-sizing: border-box; width: min(28rem, 100% - 24px); max-height: 90dvh;
+  background: var(--card); color: var(--text); border: 1px solid var(--line);
+  border-radius: 14px; padding: 18px; box-shadow: var(--shadow-pop);
+}
+#thread-quote-dialog::backdrop { background: #09090b55; }
+#thread-quote-dialog h2 { margin: 0; font-size: 16px; font-weight: 600; }
+#thread-quote-dialog pre {
+  font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto;
+  max-height: 35dvh; padding: 10px 12px; margin: 14px 0 10px;
+  border-inline-start: 3px solid var(--focus); background: var(--subtle);
+}
+#thread-quote-dialog p { color: var(--muted); font-size: 13px; margin: 0 0 16px; }
+#thread-quote-dialog > div { display: flex; gap: 8px; justify-content: end; flex-wrap: wrap; }
+#thread-quote-dialog button { padding: 6px 12px; width: auto; min-height: 40px; }

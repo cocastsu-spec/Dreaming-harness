@@ -13,10 +13,16 @@ pub(super) fn preparing() -> bool {
     PREPARING.get().is_some() || SWITCHING.get()
 }
 
+// Top-layer dialogs escape inert ancestors. Require the owner to close or
+// finish the preview before a native menu can prepare a replacement host.
+fn modal_editor_open() -> bool {
+    element("profile-editor").is_some() || element("thread-quote-dialog").is_some()
+}
+
 fn capture() -> Option<Held> {
     if BUSY.get()
         || insert::pending()
-        || element("profile-editor").is_some()
+        || modal_editor_open()
         || ["question", "objective"]
             .into_iter()
             .any(|id| input_text(id).is_some_and(|el| !el.value().is_empty()))
@@ -134,7 +140,7 @@ fn before_switch() {
         || BUSY.get()
         || insert::pending()
         || STOPS.with_borrow(|s| !s.0.is_empty())
-        || element("profile-editor").is_some()
+        || modal_editor_open()
         || SESSION.with_borrow(|s| {
             s.chat.pending
                 || s.chat.local.pending.is_some()

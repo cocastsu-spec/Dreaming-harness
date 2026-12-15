@@ -34,3 +34,37 @@ revision, output and process_loopback fixture arguments as core_journey.py.
 The controlled case uses a 49,606-byte user message, a synthetic CLI reply,
 both viewport widths, a backward text selection, thread exit, and actual
 loss of browser pairing. It does not certify a native window or live model.
+
+## Quote an answer without leaving the reader
+
+1. In a completed direct chat, find a phrase in an answer. Choose the
+   reply arrow **Quote matching line** in the search bar.
+2. Check the exact line in the preview. **Cancel** or **Esc** returns to that
+   match. **Insert in draft** adds the line at the caret, or just after
+   your selection without replacing it. The original position in the
+   conversation is restored.
+3. The text is editable and not sent. **Undo** or Ctrl+Z reverses this
+   insertion before the next draft change. Only a regular, explicit Send
+   hands the visible draft to the provider.
+
+This is a plain-text reference with an assistant label and an untrusted
+text boundary, not an authority grant. It does not attach a hidden
+transcript, file, internal identifier or clipboard payload. It quotes the
+source line, not just its wrapped portion. Only nonblank lines up to
+2,048 UTF-8 bytes without hidden directional controls are eligible.
+The combined draft and quote must fit in 64 KiB. No silent truncation.
+The source must still be the displayed assistant message. A revised
+draft, changed selection, replacement editor, withdrawn access or a
+different conversation cannot receive a stale insertion.
+
+T3's [reply control](https://github.com/pingdotgg/t3code/blob/bc0f04da94f64b5e487c598761a43b4cf06b2ac9/apps/web/src/components/chat/TimelineAssistantRows.tsx)
+was also present in pre-port Dreaming ec6317f6 (blob cf3796d7). Instead
+of a structured citation about the whole response, this Rust path
+deliberately previews and inserts just the line the reader found. It
+does not implement thread forks, side chats or sending by citation.
+
+Run ui/tests/chat_quote.py with the same arguments as chat_find.py.
+The paired browser checks both roles, explicit activation, cancel and
+native close, narrow-screen keyboard insertion after a Unicode selection,
+undo, changed editor value and loss of browser authorization. The process
+is scripted and no native Windows or live model result is implied.

@@ -6,7 +6,7 @@ const STALE: &str = "Draft or access changed. No text inserted.";
 const FAILED: &str = "Couldn’t read this file. Choose a local text file.";
 
 #[derive(PartialEq)]
-struct Draft {
+pub(super) struct Draft {
     field: HtmlTextAreaElement,
     value: String,
     cursor: (u32, u32, String),
@@ -100,6 +100,7 @@ pub(super) fn pending() -> bool {
 }
 
 pub(super) fn clear() {
+    find_text::cancel_quote();
     if SLOT.take().is_some() {
         render("", false);
     }
@@ -122,6 +123,57 @@ fn apply(draft: &Draft, text: &str, cursor: &(u32, u32, String)) {
     let _ = field.focus();
     let _ = field.set_selection_range_with_direction(cursor.0, cursor.1, &cursor.2);
     chatting::remember_selection();
+}
+
+pub(super) fn may_quote() -> bool {
+    !pending()
+        && !patch::reviewing()
+        && !rebind::preparing()
+        && SESSION.with_borrow(|s| {
+            !s.start_stale
+                && s.pending_revision.is_none()
+                && s.data.as_ref().is_some_and(|w| s.chat.can_send(w))
+        })
+}
+
+// The preview is bound to the actual editor, authority epoch, thread,
+// revision, profile and selection. Never replace the selected text.
+pub(super) fn quote_target() -> Option<Draft> {
+    if !may_quote() {
+        return None;
+    }
+    let draft = current()?;
+    let field = &draft.field;
+    (draft.thread.is_some()
+        && !field.read_only()
+        && !field.disabled()
+        && field
+            .matches("form[data-action='chat.send'] > #message")
+            .unwrap_or(false)
+        && field.offset_height() > 0)
+        .then_some(draft)
+}
+
+pub(super) fn quote(before: Draft, line: &str) {
+    if quote_target().as_ref() != Some(&before) {
+        return;
+    }
+    match chat::insert::quote(line, &before.value, before.cursor.1) {
+        Ok((text, end)) => {
+            apply_edit(before, text, end, "Quote added to draft. Not sent.");
+        }
+        Err(why) => status(why, false),
+    }
+}
+
+fn apply_edit(before: Draft, text: String, end: u32, note: &str) {
+    let mut cursor = before.cursor.clone();
+    if cursor.0 == cursor.1 {
+        cursor = (end, end, String::from("none"));
+    }
+    apply(&before, &text, &cursor);
+    SLOT.set(Some(Slot::Undo(before, text)));
+    status(note, true);
 }
 
 pub(super) fn undo() -> bool {
@@ -198,18 +250,12 @@ pub(super) fn picked(field: &HtmlInputElement) {
         }
         match result {
             Err(message) => status(message, false),
-            Ok((text, end)) => {
-                let mut cursor = before.cursor.clone();
-                if cursor.0 == cursor.1 {
-                    cursor = (end, end, String::from("none"));
-                }
-                apply(&before, &text, &cursor);
-                SLOT.set(Some(Slot::Undo(before, text)));
-                status(
-                    "Not sent. Check for secrets before sharing this text with your provider.",
-                    true,
-                );
-            }
+            Ok((text, end)) => apply_edit(
+                before,
+                text,
+                end,
+                "Not sent. Check for secrets before sharing this text with your provider.",
+            ),
         }
     });
 }
