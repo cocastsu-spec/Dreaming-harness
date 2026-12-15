@@ -270,7 +270,7 @@ impl Choices {
         if self.cli_configured {
             self.worktree.push(Item::option(
                 "project",
-                "Open project · direct desktop chat",
+                "Current project · direct desktop chat",
                 false,
             ));
             self.worktree.push(Item::option(
@@ -364,16 +364,17 @@ impl Choices {
             .iter()
             .find(|row| row.selected && !row.disabled && row.id != "none")
         {
-            self.worktree_note = if created {
-                format!(
-                    "Created and selected: {}. Save the profile to keep this choice.",
+            self.worktree_note = match row.id.as_str() {
+                "project" => "Direct desktop chat uses the current project. Edit access is separate.".into(),
+                "mission" => "Mission only. Each role requests an isolated worktree. Direct chat stays in the current project.".into(),
+                _ if created => format!(
+                    "Created and selected: {}. Profile only. Save to keep this choice. Direct chat stays in the current project.",
                     row.label
-                )
-            } else {
-                format!(
-                    "Requested: {}. A selection does not grant checkout access.",
+                ),
+                _ => format!(
+                    "Profile only: {}. This does not switch the project or grant access.",
                     row.label
-                )
+                ),
             };
             return;
         }
@@ -597,6 +598,34 @@ mod tests {
         c.finish_discovery(&local_reply(), "p", 3);
         assert!(c.local.is_none() && c.local_note.is_empty() && !c.local_pending);
         assert!(!c.begin_discovery());
+    }
+
+    #[test]
+    fn scope_notices_separate_named_profile_checkouts_from_direct_projects() {
+        let mut c = Choices::loading(&profile());
+        let mut r = live();
+        r["runtimes"][1] =
+            json!({"id":"codex","label":"Codex","available":true,"status":"cli_configured"});
+        r["worktrees"] = json!([{"id":"wt-opaque","label":"team/feature"}]);
+        r["createdWorktree"] = json!("wt-opaque");
+        c.apply(&r);
+        assert!(c.worktree_note.contains("Profile only"));
+        assert!(c.worktree_note.contains("team/feature"));
+        assert!(!c.worktree_note.contains("wt-opaque"));
+        let html = crate::editor_view::launch_fields(&c).into_string();
+        assert!(
+            html.contains("In the desktop app")
+                && html.contains("Ctrl+O")
+                && html.contains("Canceling")
+        );
+        assert!(c.workspace_preset());
+        assert!(c.worktree_note.contains("current project"));
+        assert!(!c.worktree_note.contains("team/feature"));
+        assert!(c.choose("worktree", "mission"));
+        assert!(c.worktree_note.contains("Mission only"));
+        assert!(c.choose("worktree", "wt-opaque"));
+        assert!(c.worktree_note.contains("Profile only"));
+        assert!(!c.worktree_note.contains("Created"));
     }
 
     #[test]

@@ -16,6 +16,19 @@ With Microsoft Edge WebView2 Runtime installed, extract the **entire** trusted b
 
 The grant permits editing, creating and deleting project files and running local commands under the provider's workspace sandbox. It **does not isolate reads to the project**: files accessible to your account may be read and their contents may be sent to the provider. Use a dedicated, trusted workspace. Command network access and requests for higher sandbox privileges are denied. No write grant is supplied to browser preview, Claude, Cockpit, Supervisor or peer exchanges through this flow.
 
+## Which folder does chat use?
+
+Direct chat uses the folder open in the desktop app. A direct workspace profile
+must use **Current project · direct desktop chat**, not a named worktree.
+Changing a profile choice never switches the open folder or grants access.
+
+**New profile worktree…** → **Create worktree** creates a separate Git checkout under Dreaming’s
+private storage. You cannot open that checkout with **Ctrl+O**. To code
+directly in a different checkout, save your work first, then use **Ctrl+O**
+to open a trusted project folder outside the app’s storage. Review the new
+folder and authorize it separately. A mission role’s isolated worktree is
+another, separate option.
+
 ## Check local changes without granting project edits
 
 1. Use **Ctrl+O** to open a trusted folder with its own ordinary Git checkout. Choose **Project → Allow local status…** and confirm the exact folder. This does not enable an agent, sign in to a provider, grant edits or start a scan.

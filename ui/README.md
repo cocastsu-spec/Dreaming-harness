@@ -42,9 +42,12 @@ This build serves only the local Dreaming interface.
 In **Profiles**, choose a runtime, then select a model and reasoning level
 from the current Cockpit catalog when available. The standalone host has
 no configured router, so an empty list is expected. An unavailable saved
-choice is not silently replaced. **New worktree** opens a confirmation;
-**Create worktree** creates a Git branch and checkout before the profile is
-saved. Canceling the editor does not remove them.
+choice is not silently replaced. **New profile worktree** opens a
+confirmation. **Create worktree** creates a real Git branch and linked checkout
+from HEAD beside the host’s data directory before the profile is saved. In the
+desktop app, this is private storage and **Ctrl+O** cannot open that checkout.
+Canceling the editor does not remove either. A profile selection does not switch the project
+in direct chat, confer permissions or make an isolated role checkout active.
 
 For a saved Codex or Claude Lead, select its profile in **New mission**
 and click **Check Lead setup**. This records a diagnostic for the exact

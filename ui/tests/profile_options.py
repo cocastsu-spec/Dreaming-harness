@@ -70,12 +70,19 @@ def exercise(page, root):
     known = choices["worktrees"][0]["id"]
     tree.select_option(known)
     expect(tree).to_have_value(known)
+    expect(editor.locator("#worktree-note")).to_contain_text("Profile only")
     # The full managed branch name often does not fit in a native select
     # on a phone. Show it in a wrapping receipt, not a hover-only tooltip.
     wide = page.viewport_size
     page.set_viewport_size({"width": 320, "height": 568})
     editor.locator("#new-worktree summary").click()
-    expect(editor.locator("#checkout-effect")).to_be_visible()
+    effect = editor.locator("#checkout-effect")
+    expect(effect).to_be_visible()
+    expect(effect).to_contain_text("In the desktop app")
+    expect(effect).to_contain_text("Ctrl+O")
+    expect(effect).to_contain_text("Canceling")
+    assert effect.evaluate("e => e.scrollWidth <= e.clientWidth")
+    assert str(root) not in effect.inner_text()
     assert writes == [] and base_state() == before
     with page.expect_response(lambda r: urlparse(r.url).path == "/api/v1/worktrees") as call:
         editor.locator("#create-worktree").click()
@@ -90,6 +97,8 @@ def exercise(page, root):
     label = next(item["label"] for item in result["worktrees"] if item["id"] == created)
     note = editor.locator("#worktree-note")
     expect(note).to_contain_text(label, timeout=1000)
+    expect(note).to_contain_text("Profile only")
+    assert str(root) not in note.inner_text() and created not in note.inner_text()
     assert note.evaluate("e => e.scrollWidth <= e.clientWidth")
     assert tree.evaluate("""e => {
         const box = e.closest('label').getBoundingClientRect();
@@ -105,6 +114,7 @@ def exercise(page, root):
     expect(tree).to_have_value(created)
     expect(editor.locator("#profile-prompt")).to_have_value("Keep this draft β")
     expect(note).to_contain_text(label)
+    expect(note).to_contain_text("Profile only")
     tree.select_option(known)
     expect(note).not_to_contain_text(label)
     page.keyboard.press("Escape")

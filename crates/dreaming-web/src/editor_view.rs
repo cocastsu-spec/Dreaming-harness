@@ -123,9 +123,10 @@ pub(crate) fn launch_fields(c: &Choices) -> Html {
             p.meta #worktree-note role="status" hidden[c.worktree_note.is_empty()] { (c.worktree_note) }
             @if c.can_create || c.create_pending {
                 details #new-worktree open[c.create_pending] {
-                    summary { "New worktree…" }
+                    summary { "New profile worktree…" }
                     p.meta #checkout-effect {
-                        "This creates a branch and checkout from HEAD now. Canceling the profile won’t remove them."
+                        "Creates a branch and checkout from HEAD now. Canceling the profile won’t remove them. "
+                        "In the desktop app, this checkout is private. Ctrl+O can’t open it for direct chat."
                     }
                     button #create-worktree type="button" data-action="worktree.create"
                         disabled[c.create_pending] aria-describedby="checkout-effect" {

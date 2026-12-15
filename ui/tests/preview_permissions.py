@@ -46,6 +46,7 @@ def exercise(page, origin, case):
                   "#profile-prompt": prompt, "#provider_instance": "codex", "#environment": "project"}
         for field, value in fields.items():
             expect(editor.locator(field)).to_have_value(value)
+        expect(editor.locator("#worktree-note")).to_contain_text("current project")
         expect(grants.locator("[data-field=grant-type]")).to_have_count(3)
         actual = []
         for index, resource in enumerate(["host-readable", "project", "sandbox"]):
