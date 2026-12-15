@@ -6,6 +6,7 @@ mod diagnostic;
 pub(super) mod plan;
 mod proposals;
 mod routed_home;
+pub(super) mod tip;
 pub(super) mod usage;
 mod workspace;
 use super::*;
@@ -119,6 +120,7 @@ async fn prepare(
     pipe: &mut Pipe,
     system: Option<&str>,
     route: Option<&CodexRoute>,
+    previous: Option<DirectTip>,
 ) -> Result<(String, Value)> {
     let init = rpc(
         pipe,
@@ -204,6 +206,9 @@ async fn prepare(
         "thread/start"
     };
     let result = rpc(pipe, method, params).await?;
+    if previous.is_some_and(|tip| !tip.matches(&result["thread"])) {
+        return Err(tip::CHANGED.into());
+    }
     let session = identity(&result["thread"]["id"])?;
     if t.writable {
         workspace::check_thread(t, &result)?;
@@ -267,17 +272,21 @@ pub(super) async fn run(
     route: Option<&CodexRoute>,
     purpose: Purpose<'_, '_>,
 ) -> Result<NativeEvent> {
+    let previous = match &purpose {
+        Purpose::Direct(previous) => *previous,
+        _ => None,
+    };
     let (thread, mut start) = tokio::select! {
         biased;
         _=controls.recv()=>return Ok(NativeEvent::Interrupted),
-        result=timeout(Duration::from_secs(60),prepare(t,pipe,system,route))=>result.map_err(|_|"Codex initialization timed out.")??,
+        result=timeout(Duration::from_secs(60),prepare(t,pipe,system,route,previous))=>result.map_err(|_|"Codex initialization timed out.")??,
     };
     emit(NativeEvent::Session(thread.clone()))?;
     if t.writable {
         emit(NativeEvent::Tool(workspace::receipt("Policy",
           "Codex · project writes and local commands · network and escalation denied · host-readable files may be read.")))?;
     }
-    let mut answers = matches!(purpose, Purpose::Direct).then(answers::Answers::default);
+    let mut answers = matches!(purpose, Purpose::Direct(_)).then(answers::Answers::default);
     let question = match purpose {
         Purpose::Mission(claim) => claim(&thread),
         _ => None,
@@ -539,6 +548,17 @@ pub(super) async fn run(
                 Some("completed") if p["turn"]["error"].is_null() => {
                     if !stopping {
                         if acknowledged == Some(true) && !t.no_tools && route.is_none() {
+                            if answers.is_some() && approval.is_none() && p["turn"]["items"].is_array()
+                                && frame.get("id").is_none() && frame.get("error").is_none()
+                                && frame.get("result").is_none() && p["error"].is_null()
+                                && p.get("turnId").is_none_or(|v|v==id)
+                                && p["turn"].get("threadId").is_none_or(|v|v==&thread)
+                            {
+                                let tip=DirectTip::observed(&thread,id).ok_or(INVALID)?;
+                                if Some(tip) != previous {
+                                    emit(NativeEvent::ConfirmedTip(tip))?;
+                                }
+                            }
                             if compacted {
                                 emit(NativeEvent::ContextCompacted)?;
                             }

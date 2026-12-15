@@ -1,4 +1,4 @@
-"""Deterministic stdio workload for core_p20.py. Never connects or runs tools."""
+"""C1.2 synthetic stdio workload. Previously recorded timings keep their original fixture hash."""
 import json
 import os
 import time
@@ -29,6 +29,24 @@ def emit(**body):
     print(json.dumps(body), flush=True)
 
 
+def last_turn(home, thread):
+    # The labels describe workloads, not thread IDs. Both foreground and
+    # background can follow alpha in one chat, or run in different chats.
+    stamps = []
+    for label in ("alpha", "beta", "foreground", "background"):
+        path = home / (label + ".json")
+        if not path.exists():
+            continue
+        record = json.loads(path.read_text())
+        if record["threadId"] == thread:
+            if record["turnId"] != "turn-" + label:
+                raise ValueError("Invalid fixture turn")
+            stamps.append(record)
+    if not stamps:
+        raise ValueError("Unknown fixture thread")
+    return max(stamps, key=lambda record: record["turnReceived"])["turnId"]
+
+
 def main():
     home = Path.home()
     if not (home / "p20-sandbox").is_file() or Path.cwd() != home / "Dreaming demo β":
@@ -39,14 +57,16 @@ def main():
     emit(id=read("account/read")["id"], result={"account": {"type": "chatgpt"}})
     request = json.loads(input())
     params = request["params"]
+    turns = []
     if request["method"] == "thread/resume":
         thread = params["threadId"]
+        turns.append({"id": last_turn(home, thread), "status": "completed", "items": []})
     elif request["method"] != "thread/start":
         raise ValueError("Expected start or resume")
     if params["sandbox"] != "read-only" or params["model"] != "fixture":
         raise ValueError("Expected isolated fixture")
     emit(id=request["id"], result={
-        "thread": {"id": thread, "turns": [{"status": "completed"}]},
+        "thread": {"id": thread, "status": {"type": "idle"}, "turns": turns},
         "model": "fixture", "cwd": str(Path.cwd()), "approvalPolicy": "untrusted",
         "approvalsReviewer": "user", "sandbox": {"type": "readOnly", "networkAccess": False},
     })
@@ -56,9 +76,10 @@ def main():
     if label not in {"alpha", "beta", "foreground", "background"}:
         raise ValueError("Unknown workload")
     turn = "turn-" + label
-    emit(id=start["id"], result={"turn": {"id": turn}})
+    active = {"id": turn, "items": [], "status": "inProgress"}
+    emit(id=start["id"], result={"turn": active})
     common = {"threadId": thread, "turnId": turn}
-    emit(method="turn/started", params={"threadId": thread, "turn": {"id": turn}})
+    emit(method="turn/started", params={"threadId": thread, "turn": active})
     stamps = []
     if label in {"alpha", "beta"}:
         diff = ("--- a/x\n+++ b/x\n@@ -1 +1 @@\n" + "-before\n+after\n" * 1024)[:12288]
@@ -76,8 +97,8 @@ def main():
         "type": "agentMessage", "id": "text", "text": "".join(chunks),
     }})
     with (home / (label + ".json")).open("x") as f:
-        json.dump({"turnReceived": received, "preWrite": stamps}, f)
-    emit(method="turn/completed", params={"threadId": thread, "turn": {"id": turn, "status": "completed"}})
+        json.dump({"turnReceived": received, "preWrite": stamps, "threadId": thread, "turnId": turn}, f)
+    emit(method="turn/completed", params={"threadId": thread, "turn": dict(active, status="completed")})
 
 
 if __name__ == "__main__":

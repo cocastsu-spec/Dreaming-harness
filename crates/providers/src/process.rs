@@ -7,6 +7,7 @@ mod codex;
 pub use codex::{
     catalog::LocalCatalog,
     plan::ReportedPlan,
+    tip::DirectTip,
     usage::{codex_model_label, TokenUsage},
 };
 pub mod peer;
@@ -56,6 +57,7 @@ pub enum NativeEvent {
     Sending,
     Sent,
     Started(String),
+    ConfirmedTip(DirectTip),
     Text(String),
     /// Only extends the current visible answer; the host rechecks stop
     /// and ownership under its thread lock before appending this text.
@@ -93,7 +95,7 @@ const IO_LIMIT: Duration = Duration::from_secs(15);
 
 enum Purpose<'a, 'b> {
     Standard,
-    Direct,
+    Direct(Option<DirectTip>),
     Mission(&'a mut Question<'b>),
 }
 
@@ -172,11 +174,17 @@ impl NativeRuntime {
         turn: NativeTurn,
         controls: Receiver<NativeControl>,
         emit: impl FnMut(NativeEvent) -> Result<()> + Send,
+        previous: Option<DirectTip>,
     ) -> Result<()> {
         if turn.provider != Provider::Codex || turn.no_tools {
             return Err(INVALID.into());
         }
-        self.execute(turn, controls, emit, None, None, Purpose::Direct)
+        // No launch and no implicit new conversation when history was
+        // created by an older build or lacks an authenticated previous tip.
+        if turn.resume.is_some() != previous.is_some() {
+            return Err(codex::tip::UNKNOWN.into());
+        }
+        self.execute(turn, controls, emit, None, None, Purpose::Direct(previous))
             .await
     }
 

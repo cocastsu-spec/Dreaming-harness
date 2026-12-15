@@ -114,7 +114,7 @@ fn fixture() {
     }
     assert_eq!(req["params"]["sandbox"], "workspace-write");
     send(
-        json!({"id":req["id"],"result":{"thread":{"id":SESSION,"turns":[{"status":"completed"}]},
+        json!({"id":req["id"],"result":{"thread":{"id":SESSION,"status":{"type":"idle"},"turns":[{"id":"work","status":"completed","items":[]}]},
         "model":"fixture","modelProvider":"openai","cwd":cwd,"runtimeWorkspaceRoots":[cwd],
         "approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"workspaceWrite",
         "writableRoots":[],"networkAccess":false,"excludeSlashTmp":true,"excludeTmpdirEnvVar":true}}}),
@@ -185,7 +185,7 @@ fn fixture() {
         "completed"
     };
     send(
-        json!({"method":"turn/completed","params":{"threadId":SESSION,"turn":{"id":"work","status":status}}}),
+        json!({"method":"turn/completed","params":{"threadId":SESSION,"turn":{"id":"work","items":[],"status":status}}}),
     );
 }
 

@@ -9,12 +9,18 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+#[path = "process_loopback/sequence.rs"]
+mod sequence;
+
 fn receive() -> Value {
     let mut line = String::new();
     io::stdin().read_line(&mut line).unwrap();
-    serde_json::from_str(&line).unwrap()
+    let mut frame = serde_json::from_str(&line).unwrap();
+    sequence::map(&mut frame, false);
+    frame
 }
-fn send(v: Value) {
+fn send(mut v: Value) {
+    sequence::map(&mut v, true);
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{v}").unwrap();
     stdout.flush().unwrap();
@@ -212,7 +218,7 @@ fn answer_fixture(prompt: &str) {
         _ => panic!("unknown answer fixture"),
     }
     send(
-        json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"completed"}}}),
+        json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"completed","items":[]}}}),
     );
 }
 
@@ -236,6 +242,7 @@ fn codex() {
         assert_eq!(req["params"]["approvalPolicy"], "never");
     }
     assert_eq!(req["params"]["sandbox"], "read-only");
+    sequence::bind(&mut req);
     if req["method"] == "thread/resume" {
         assert_eq!(req["params"]["threadId"], THREAD);
     } else {
@@ -246,11 +253,25 @@ fn codex() {
         None if req["method"] == "thread/resume" => "fixture-resumed",
         None => "fixture-default",
     };
+    let turns = if req["method"] == "thread/resume" {
+        json!([{"id":if model=="fixture-tip-change" {"different"} else {TURN},"status":"completed","items":[]}])
+    } else {
+        json!([])
+    };
     send(
-        json!({"id":req["id"],"result":{"thread":{"id":THREAD,"turns":[{"status":"completed"}]},
+        json!({"id":req["id"],"result":{"thread":{"id":THREAD,"status":{"type":"idle"},"turns":turns},
         "model":model,"cwd":env::current_dir().unwrap(),"approvalPolicy":req["params"]["approvalPolicy"],
         "approvalsReviewer":"user","sandbox":{"type":"readOnly","networkAccess":false}}}),
     );
+    if model == "fixture-tip-change" && req["method"] == "thread/resume" {
+        let mut line = String::new();
+        assert_eq!(
+            io::stdin().read_line(&mut line).unwrap(),
+            0,
+            "must not receive follow-up"
+        );
+        return;
+    }
     let start = receive();
     assert_eq!(start["method"], "turn/start");
     assert_eq!(start["params"]["threadId"], THREAD);
@@ -529,7 +550,7 @@ fn codex() {
         json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":TURN,"item":{"type":"agentMessage","id":"text","text":"OK 字"}}}),
     );
     send(
-        json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"completed"}}}),
+        json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"completed","items":[]}}}),
     );
 }
 
@@ -571,6 +592,8 @@ async fn main() {
     }
     let runtime = NativeRuntime::from_env();
     let cases = [
+        (Provider::Codex, "tip-unknown", Some(THREAD)),
+        (Provider::Codex, "tip-changed", Some(THREAD)),
         (Provider::Codex, "answer-empty", None),
         (Provider::Codex, "answer-tail", Some(THREAD)),
         (Provider::Codex, "answer-terminal", None),
@@ -626,7 +649,13 @@ async fn main() {
             provider,
             prompt: prompt.into(),
             cwd: cwd.clone(),
-            model: (prompt != "default").then(|| "fixture".into()),
+            model: (prompt != "default").then(|| {
+                if prompt == "tip-changed" {
+                    "fixture-tip-change".into()
+                } else {
+                    "fixture".into()
+                }
+            }),
             effort: None,
             resume: resume.map(Into::into),
             writable: false,
@@ -662,13 +691,47 @@ async fn main() {
                 Ok(())
             };
             if provider == Provider::Codex && !turn.no_tools {
-                runtime.run_direct_codex(turn, rx, emit).await
+                let prior = resume
+                    .filter(|_| prompt != "tip-unknown")
+                    .and_then(|thread| {
+                        dreaming_providers::process::DirectTip::observed(thread, TURN)
+                    });
+                runtime.run_direct_codex(turn, rx, emit, prior).await
             } else {
                 runtime.run(turn, rx, emit).await
             }
         })
         .await
         .expect("transport timed out");
+        if prompt.starts_with("tip-") {
+            let reason = result.unwrap_err();
+            assert!(
+                events.is_empty()
+                    && reason.contains("Draft with Codex")
+                    && !reason.contains(THREAD)
+            );
+            continue;
+        }
+        if matches!(
+            prompt,
+            "answer-empty"
+                | "answer-tail"
+                | "no-ack"
+                | "minimal-ack"
+                | "duplicate-ack"
+                | "bad-ack"
+                | "isolated"
+        ) {
+            // Resumed standalone fixture repeats TURN and must not mint a second witness.
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| matches!(e, NativeEvent::ConfirmedTip(_)))
+                    .count(),
+                usize::from(prompt == "answer-empty"),
+                "{prompt}"
+            );
+        }
         if prompt.starts_with("answer-") {
             let (successful, expected): (_, &[&str]) = match prompt {
                 "answer-empty" => (true, &["OK β"]),

@@ -16,7 +16,9 @@ use axum::{
     Json, Router,
 };
 use dreaming_providers::{
-    process::{NativeControl, NativeEvent, NativeRuntime, NativeTurn, ReportedPlan, TokenUsage},
+    process::{
+        DirectTip, NativeControl, NativeEvent, NativeRuntime, NativeTurn, ReportedPlan, TokenUsage,
+    },
     Provider,
 };
 use dreaming_store::Error;
@@ -93,6 +95,9 @@ struct Thread {
     messages: Vec<Message>,
     approval: Option<Approval>,
     session: Option<String>,
+    // Host-only, never part of the public snapshot or accepted from an owner request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_tip: Option<DirectTip>,
     #[serde(default)]
     usage: Option<TokenUsage>,
     #[serde(default)]
@@ -149,6 +154,7 @@ impl Thread {
         self.reported_plan = None;
         self.retry_reported = false;
         self.status = "failed".into();
+        self.direct_tip = None;
         self.approval = None;
         self.stopping = false;
         self.message("system", why);
@@ -556,6 +562,7 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             messages: vec![],
             approval: None,
             session: None,
+            direct_tip: None,
             usage: None,
             start_model: None,
             reported_plan: None,
@@ -651,6 +658,13 @@ fn launch(
 ) {
     let (tx, rx) = mpsc::channel(4);
     data.active.insert(turn_id.clone(), tx);
+    // A relay turn also retires this proof: its policy cannot grant a
+    // direct-chat continuation by reusing the same native session.
+    let previous = data
+        .threads
+        .iter_mut()
+        .find(|t| t.turn_id == turn_id)
+        .and_then(|t| t.direct_tip.take());
     let worker = host.clone();
     tokio::spawn(async move {
         // Do not warn about an unconfirmed remote stop if the request
@@ -683,7 +697,7 @@ fn launch(
             (None, None)
                 if matches!(reports, Reports::Direct(_)) && turn.provider == Provider::Codex =>
             {
-                runtime.run_direct_codex(turn, rx, emit).await
+                runtime.run_direct_codex(turn, rx, emit, previous).await
             }
             (None, route) => runtime.run_routed(turn, rx, emit, None, route).await,
         };
@@ -796,6 +810,16 @@ fn observe(
             }
             return Ok(());
         }
+        NativeEvent::ConfirmedTip(tip) => {
+            if direct_report
+                && matches!(reports, Reports::Direct(_))
+                && t.status == "running"
+                && t.approval.is_none()
+            {
+                t.direct_tip = Some(tip);
+            }
+            return Ok(());
+        }
         NativeEvent::Sent if t.profile.is_some() => profile::sent(t),
         NativeEvent::Sent | NativeEvent::Started(_) => return Ok(()),
         NativeEvent::Text(text) | NativeEvent::Tool(text) if text.is_empty() => return Ok(()),
@@ -880,6 +904,10 @@ fn observe(
             t.status = "running".into();
         }
         NativeEvent::Completed | NativeEvent::Interrupted => {
+            if !success {
+                // A Stop can arrive between the native tip and terminal persistence.
+                t.direct_tip = None;
+            }
             t.reported_plan = None;
             t.retry_reported = false;
             if success && direct_report {

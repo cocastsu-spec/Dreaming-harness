@@ -11,12 +11,16 @@ use std::{
     env, fs,
     io::{self, Write},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tower::ServiceExt;
 
 const SESSION: &str = "fedcba98-0123-4567-89ab-cdef01234567";
 const THREAD: &str = "codex%3Athread";
+const BUSY: &str = "Controlled Codex recipient is holding this turn.";
+const RELEASE: &str = "fixture-release-busy";
+const TURNS: &str = "fixture-completed-turns.json";
+const STARTS: &str = "fixture-started-turns.log";
 const CONFIG: &str = "supervisor/configure";
 const ASK: &str = "supervisor/send";
 const SEND: &str = "messages/send";
@@ -44,7 +48,7 @@ fn answer(prompt: &str) -> &'static str {
 }
 fn codex() {
     let init = receive();
-    send(json!({"id":init["id"],"result":{"userAgent":"codex-cli/0.177.0 (test)"}}));
+    send(json!({"id":init["id"],"result":{"userAgent":"codex-cli/0.177.4 (test)"}}));
     assert_eq!(receive()["method"], "initialized");
     send(json!({"id":receive()["id"],"result":{"account":{"type":"chatgpt"}}}));
     let mut request = receive();
@@ -58,17 +62,52 @@ fn codex() {
             .contains("Pinned guidance"));
         assert_eq!(request["params"]["environments"], json!([]));
     }
-    if request["method"] == "thread/resume" {
-        assert_eq!(request["params"]["threadId"], THREAD)
-    }
+    // Model only the v2 fields the host uses. The non-isolated fixture
+    // subprocesses share this test's private, disposable CODEX_HOME, never a
+    // real login. On resume read actual fixture completions, not a guessed tip.
+    let home = Path::new(&env::var_os("CODEX_HOME").unwrap()).to_path_buf();
+    let thread = if isolated {
+        "fixture-supervisor"
+    } else {
+        THREAD
+    };
+    let mut turns: Vec<Value> = match request["method"].as_str() {
+        Some("thread/start") => {
+            assert!(isolated || !home.join(TURNS).exists());
+            vec![]
+        }
+        Some("thread/resume") => {
+            assert!(!isolated);
+            assert_eq!(request["params"]["threadId"], thread);
+            assert_ne!(request["params"]["excludeTurns"], true);
+            serde_json::from_slice(&fs::read(home.join(TURNS)).unwrap()).unwrap()
+        }
+        _ => panic!("expected thread/start or thread/resume"),
+    };
     send(
-        json!({"id":request["id"],"result":{"thread":{"id":THREAD,"turns":[{"status":"completed"}]},
-        "model":"fixture","cwd":env::current_dir().unwrap(),"approvalPolicy":request["params"]["approvalPolicy"],
+        json!({"id":request["id"],"result":{"thread":{"id":thread,"status":{"type":"idle"},"turns":turns},
+        "model":"fixture","modelProvider":"openai","cwd":env::current_dir().unwrap(),"approvalPolicy":request["params"]["approvalPolicy"],
         "approvalsReviewer":"user","sandbox":{"type":"readOnly","networkAccess":false}}}),
     );
     let turn = receive();
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["threadId"], thread);
     let text = turn["params"]["input"][0]["text"].as_str().unwrap();
-    send(json!({"id":turn["id"],"result":{"turn":{"id":"turn"}}}));
+    let id = format!("fixture-turn-{}", turns.len() + 1);
+    if !isolated {
+        // A start is evidence of receipt by the fixture; record no prompt bytes.
+        writeln!(
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(home.join(STARTS))
+                .unwrap(),
+            "{id}"
+        )
+        .unwrap();
+    }
+    let snapshot = |status| json!({"id":id,"status":status,"items":[],"itemsView":"notLoaded"});
+    send(json!({"id":turn["id"],"result":{"turn":snapshot("inProgress")}}));
     if isolated {
         assert!(!text.contains("other-thread-canary"));
         assert!(!text.contains("never-export-this"));
@@ -83,27 +122,41 @@ fn codex() {
         if text.contains("hold-supervisor") {
             assert_eq!(receive()["method"], "turn/interrupt");
             send(
-                json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":"turn","status":"interrupted"}}}),
+                json!({"method":"turn/completed","params":{"threadId":thread,"turn":snapshot("interrupted")}}),
             );
             return;
         }
     } else {
-        for (kind, id) in [("fileChange", "change"), ("commandExecution", "tool")] {
+        for (kind, item_id) in [("fileChange", "change"), ("commandExecution", "tool")] {
             send(
-                json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":"turn",
-                "item":{"type":kind,"id":id,"changes":[{"path":"safe.rs"}]}}}),
+                json!({"method":"item/completed","params":{"threadId":thread,"turnId":id,
+                "item":{"type":kind,"id":item_id,"changes":[{"path":"safe.rs"}]}}}),
             );
         }
     }
     if text == "stay-busy" {
-        std::thread::sleep(Duration::from_millis(900));
+        send(
+            json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"turnId":id,"itemId":"out","delta":BUSY}}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !home.join(RELEASE).is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "test did not release the busy turn"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    } else {
+        send(
+            json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"turnId":id,"itemId":"out","delta":answer(text)}}),
+        );
     }
-    send(
-        json!({"method":"item/agentMessage/delta","params":{"threadId":THREAD,"turnId":"turn","itemId":"out","delta":answer(text)}}),
-    );
-    send(
-        json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":"turn","status":"completed"}}}),
-    );
+    let completed = snapshot("completed");
+    if !isolated {
+        turns.push(completed.clone());
+        fs::write(home.join(TURNS), serde_json::to_vec(&turns).unwrap()).unwrap();
+    }
+    send(json!({"method":"turn/completed","params":{"threadId":thread,"turn":completed}}));
 }
 fn claude() {
     let args = env::args().collect::<Vec<_>>();
@@ -389,6 +442,28 @@ async fn main() {
         .call(SEND, Some(peer(&supervisor, &a, "forbidden")), 409)
         .await;
     client.post("chat/send",json!({"projectId":project,"threadId":a,"requestId":"busy","provider":"codex","prompt":"stay-busy"})).await;
+    // The HTTP POST alone can return 200 before the native resume fails.
+    // Wait for a correlated provider event before exercising the busy queue.
+    let running = client
+        .until(|s| {
+            let t = find(s, &a);
+            t["status"] != "running"
+                || t["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "assistant" && m["text"] == BUSY)
+        })
+        .await;
+    assert_eq!(find(&running, &a)["status"], "running", "{running}");
+    let home = path.join("CODEX_HOME");
+    assert_eq!(
+        fs::read_to_string(home.join(STARTS))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
     let inbound = peer(&b, &a, "inbound");
     client.post(SEND, inbound.clone()).await;
     client.post(SEND, inbound.clone()).await;
@@ -396,6 +471,7 @@ async fn main() {
         .until(|s| s["inbox"][0]["stage"] == "persisted")
         .await;
     assert_eq!(find(&queued, &a)["status"], "running");
+    fs::write(home.join(RELEASE), b"").unwrap();
     let state = client.settled().await;
     assert_eq!(state["inbox"][0]["stage"], "replied", "{state}");
     assert_eq!(state["inbox"][1]["stage"], "consumed");
@@ -481,11 +557,39 @@ async fn main() {
     client.post(ASK,json!({"projectId":project,"requestId":"ask-mission","threadId":m["supervisor"]["threadId"],"generation":1,"prompt":"Which Mission?"})).await;
     let state = client.settled().await;
     assert_eq!(find(&state, &identity)["status"], "completed", "{state}");
+    // Peer turns intentionally retire the direct tip. A later visible
+    // completion from the relay must not grant direct continuation.
+    assert_eq!(find(&state, &a)["status"], "completed");
+    let before = fs::read(home.join(STARTS)).unwrap();
+    client
+        .post(
+            "chat/send",
+            json!({"projectId":project,"threadId":a,"requestId":"after-relay",
+            "provider":"codex","prompt":"Do not send without a direct tip."}),
+        )
+        .await;
+    let after = client.settled().await;
+    let thread = find(&after, &a);
+    assert_eq!(thread["status"], "failed");
+    let messages = thread["messages"].as_array().unwrap();
+    let reason = messages.last().unwrap()["text"].as_str().unwrap();
+    assert!(
+        reason.contains("previous Codex turn can’t be verified")
+            && reason.contains("Nothing was sent")
+    );
+    assert!(messages
+        .iter()
+        .any(|m| m["role"] == "assistant" && m["text"] == BUSY));
+    assert_eq!(fs::read(home.join(STARTS)).unwrap(), before);
     drop(client);
     let client = Client::open(path).await;
     let reopened = client.view().await;
     assert_eq!(find(&reopened, &identity)["status"], "completed");
+    assert_eq!(find(&reopened, &a)["status"], "failed");
     assert!(path.join("project").read_dir().unwrap().next().is_none());
+    println!(
+        "PASS direct resume reached controlled busy turn; post-relay direct retry sent no turn"
+    );
     let mut residue = vec![];
     for entry in cache.read_dir().unwrap() {
         let dir = entry.unwrap().path();

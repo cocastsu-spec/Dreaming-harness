@@ -407,6 +407,7 @@ async fn configure(State(host): State<Host>, Json(mut c): Json<Config>) -> Respo
                 messages: vec![],
                 approval: None,
                 session: None,
+                direct_tip: None,
                 usage: None,
                 start_model: None,
                 reported_plan: None,

@@ -41,6 +41,17 @@ def service(args, root, *, process_fixture=None, terminal=None, cockpit=None, pe
     env = isolated(root)
     if process_fixture:
         env.update(DREAMING_CODEX_BIN=str(process_fixture), DREAMING_CLAUDE_BIN=str(process_fixture))
+        if Path(process_fixture).stem.replace("-", "_").startswith("process_loopback_"):
+            # Only the isolated browser fixture uses empty per-turn markers.
+            # They never enter the project or the application's store.
+            history = root / "codex-loopback-history"
+            history.mkdir(exist_ok=True)
+            env.update(CODEX_HOME=str(history))
+        elif Path(process_fixture).stem.replace("-", "_").startswith("supervisor_loopback_"):
+            # This fixture records its own completed turns for later resume.
+            history = root / "supervisor-loopback-history"
+            history.mkdir(exist_ok=True)
+            env.update(CODEX_HOME=str(history))
     if catalog_case is not None:
         assert process_fixture is not None and process_fixture.stem.replace("-", "_").startswith("catalog_loopback_")
         assert catalog_case in ("ok", "empty", "signed-out", "wrong-id")
