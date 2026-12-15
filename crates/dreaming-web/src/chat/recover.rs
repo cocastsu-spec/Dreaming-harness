@@ -18,9 +18,56 @@ fn valid(value: &str) -> bool {
 }
 
 impl Chat {
+    // A completed thread cannot change its pin. Offer a *new* destination
+    // only on the same currently admitted router, never a direct fallback.
+    // This is a UI veto, not permission to send or a new grant.
+    pub(super) fn withdrawn_pin(&self, w: &Workspace) -> bool {
+        let (Some(s), Some(t), Some(r)) = (&self.snapshot, self.thread(), &w.router) else {
+            return false;
+        };
+        let (Some(pin), Some(model)) = (&t.cockpit_pin, &t.model) else {
+            return false;
+        };
+        self.open
+            && !s.local
+            && !w.project_id.is_empty()
+            && s.project_id == w.project_id
+            && t.status == "completed"
+            && t.mode == "read-only"
+            && t.provider == "codex"
+            && !t.stopping
+            && t.approval.is_none()
+            && t.profile.is_none()
+            && !t.id.is_empty()
+            && !t.turn_id.is_empty()
+            && s.threads
+                .iter()
+                .filter(|row| row.turn_id == t.turn_id)
+                .count()
+                == 1
+            && s.threads.iter().filter(|row| row.id == t.id).count() == 1
+            && pin["execution"] == "native_codex"
+            && pin["instanceId"].as_str().is_some_and(valid)
+            && pin["instanceId"] == r["instanceId"]
+            && pin["requested"] == *model
+            && pin["effective"] == *model
+            && pin.get("reasoning") == Some(&json!(t.effort))
+            && pin["observedAt"].as_u64().is_some_and(|n| n > 0)
+            && r["schemaVersion"] == 1
+            && r["source"] == "cockpit-tools"
+            && matches!(r["status"].as_str(), Some("available" | "partial"))
+            && r["catalog"]["error"].is_null()
+            && r["quota"]["error"].is_null()
+            && route_models(w).any(|row| row["id"].as_str().is_some_and(valid))
+            && !route_valid(self, w)
+    }
+
     fn destination(&self, w: &Workspace) -> Result<Destination<'_>, &'static str> {
         if self.held_new() || self.drafts.get(&None).is_some_and(|s| !s.is_empty()) {
             return Err("New chat already has a draft. Review or clear it before copying.");
+        }
+        if self.confirm_provider {
+            return Err("Choose a provider in New chat first, then return to copy this draft.");
         }
         if self.pending || self.retry.is_some() || self.relay_retry.is_some() {
             return Err("Check delivery of the earlier request before copying.");
@@ -28,6 +75,7 @@ impl Chat {
         let s = self.snapshot.as_ref().ok_or(UNAVAILABLE)?;
         let t = self.thread().ok_or(UNAVAILABLE)?;
         let mut providers = s.providers.iter().filter(|p| p.provider == t.provider);
+        let withdrawn = self.withdrawn_pin(w);
         if !self.open
             || self.error.is_some()
             || s.project_id != w.project_id
@@ -35,6 +83,7 @@ impl Chat {
             || t.stopping
             || t.approval.is_some()
             || !(matches!(t.status.as_str(), "interrupted" | "failed")
+                || withdrawn
                 || self.profile_block(w) == Some(access::Block::Archived) && t.model.is_some())
             || !matches!(t.provider.as_str(), "codex" | "claude")
             || !matches!(t.mode.as_str(), "read-only" | "workspace-write")
@@ -68,7 +117,7 @@ impl Chat {
                 || pin["requested"] != requested
                 || pin["effective"] != requested
                 || pin["reasoning"] != json!(t.effort)
-                || !route_valid(self, w)
+                || !withdrawn && !route_valid(self, w)
             {
                 return Err(UNAVAILABLE);
             }
@@ -82,19 +131,38 @@ impl Chat {
     pub(crate) fn can_recover(&self, w: &Workspace) -> bool {
         self.drafts
             .get(&self.selected)
-            .is_some_and(|d| !d.is_empty())
+            .is_some_and(|d| !d.is_empty() && (!d.trim().is_empty() || !self.withdrawn_pin(w)))
             && self.destination(w).is_ok()
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn copy_to_new(&mut self, w: &Workspace, source: Option<&str>) -> bool {
-        if source.is_none() || self.selected.as_deref() != source {
+        if source.is_none() || self.selected.as_deref() != source || self.withdrawn_pin(w) {
             return false;
         }
+        self.copy_draft(w, false)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn copy_with_reselection(&mut self, w: &Workspace, turn: Option<&str>) -> bool {
+        // A delayed click from the old turn must not act on a new turn of
+        // the same thread, even if its model also vanished.
+        if !self.withdrawn_pin(w)
+            || self
+                .thread()
+                .is_none_or(|t| Some(t.turn_id.as_str()) != turn)
+        {
+            return false;
+        }
+        self.copy_draft(w, true)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn copy_draft(&mut self, w: &Workspace, reselect: bool) -> bool {
         let Some(draft) = self
             .drafts
             .get(&self.selected)
-            .filter(|d| !d.is_empty())
+            .filter(|d| !d.is_empty() && (!reselect || !d.trim().is_empty()))
             .cloned()
         else {
             return false;
@@ -110,8 +178,13 @@ impl Chat {
         );
         self.provider = provider;
         self.route = route;
-        self.model = model;
-        self.effort = effort;
+        if reselect {
+            self.model.clear();
+            self.effort.clear();
+        } else {
+            self.model = model;
+            self.effort = effort;
+        }
         self.local = Local::default();
         self.profile = None;
         self.choice = Choice::Read;
@@ -122,6 +195,21 @@ impl Chat {
             self.draft_positions.insert(None, position);
         }
         true
+    }
+}
+
+pub(super) fn followup(chat: &Chat, w: &Workspace, t: &Thread) -> Html {
+    html! {
+        div #route-followup.title.run-controls {
+            small #draft-recipient {
+                @match chat.destination(w) {
+                    Ok(_) => { "This chat’s model or effort is no longer listed. Copy only your draft, then choose a model on the same Cockpit. No history or automatic send." }
+                    Err(why) => { (why) }
+                }
+            }
+            button #copy-draft type="button" data-action="chat.reselect-route" data-id=(t.turn_id)
+                aria-describedby="draft-recipient" disabled[!chat.can_recover(w)] { "Copy to new Cockpit chat" }
+        }
     }
 }
 
@@ -281,6 +369,108 @@ mod tests {
             assert_eq!(c.provider, "claude");
             assert_eq!(c.model, "unrelated-model");
             assert!(!c.drafts.contains_key(&None));
+        }
+    }
+
+    fn replaced() -> (Chat, Workspace) {
+        let (mut c, mut w) = fixture();
+        let t = &mut c.snapshot.as_mut().unwrap().threads[0];
+        t.mode = "read-only".into();
+        t.status = "completed".into();
+        t.profile = None;
+        t.cockpit_pin = Some(json!({"instanceId":"verified","requested":"selected",
+            "effective":"selected","execution":"native_codex","reasoning":"high","observedAt":42}));
+        w.router = Some(
+            json!({"execution":"native_codex","instanceId":"verified","status":"available",
+            "source":"cockpit-tools","schemaVersion":1,"quota":{"stale":false,"error":null},
+            "catalog":{"stale":false,"error":null,
+            "data":[{"id":"other","capabilities":["completion","tools"],"reasoningEfforts":["low"]}]}}),
+        );
+        (c, w)
+    }
+
+    #[test]
+    fn withdrawn_followup_is_never_a_resume_or_direct_fallback() {
+        let (mut c, w) = replaced();
+        assert!(c.can_recover(&w));
+        assert!(c.command(&w, "chat.send", "unsent", "old").is_none());
+        assert!(
+            !c.copy_to_new(&w, Some("t")),
+            "ordinary recovery is a different decision"
+        );
+        assert!(!c.copy_with_reselection(&w, Some("previous")));
+        assert!(c.copy_with_reselection(&w, Some("ended")));
+        assert_eq!(c.thread().unwrap().model.as_deref(), Some("selected"));
+        assert_eq!(c.drafts[&c.selected], "unsent");
+        assert_eq!(c.drafts[&None], "unsent");
+        c.selected = None;
+        assert!(c.model.is_empty() && c.effort.is_empty());
+        assert!(c.profile.is_none() && c.choice == Choice::Read);
+        assert!(c.command(&w, "chat.send", "unsent", "blocked").is_none());
+        c.model = "other".into();
+        let body = c.command(&w, "chat.send", "unsent", "new").unwrap();
+        assert_eq!(
+            body,
+            json!({"projectId":"p","provider":"codex","prompt":"unsent",
+            "requestId":"new","model":"other","routerInstanceId":"verified"})
+        );
+    }
+
+    #[test]
+    fn unresolved_new_recipient_blocks_copy_without_silently_choosing_a_provider() {
+        let (mut c, w) = replaced();
+        c.confirm_provider = true;
+        assert!(!c.can_recover(&w));
+        assert!(!c.copy_with_reselection(&w, Some("ended")));
+        assert!(c.confirm_provider && !c.drafts.contains_key(&None));
+        assert_eq!(c.drafts[&c.selected], "unsent");
+        assert!(controls(&c, &w)
+            .into_string()
+            .contains("Choose a provider in New chat"));
+        c.confirm_provider = false;
+        assert!(c.copy_with_reselection(&w, Some("ended")));
+
+        let (mut ordinary, w) = fixture();
+        ordinary.confirm_provider = true;
+        assert!(!ordinary.copy_to_new(&w, Some("t")));
+        assert!(!ordinary.drafts.contains_key(&None));
+    }
+
+    #[test]
+    fn withdrawn_followup_needs_a_known_eligible_route_and_an_empty_draft() {
+        for issue in 0..18 {
+            let (mut c, mut w) = replaced();
+            let s = c.snapshot.as_mut().unwrap();
+            let r = w.router.as_mut().unwrap();
+            match issue {
+                0 => r["instanceId"] = json!("other"),
+                1 => r["status"] = json!("authorization_required"),
+                2 => r["status"] = json!("unverified"),
+                3 => r["quota"]["stale"] = json!(true),
+                4 => r["catalog"]["data"] = json!([]),
+                5 => r["source"] = json!("other"),
+                6 => r["catalog"]["error"] = json!("unauthorized"),
+                7 => r["launchError"] = json!("quota_exhausted"),
+                8 => w.router = None,
+                9 => s.local = true,
+                10 => s.threads[0].cockpit_pin.as_mut().unwrap()["effective"] = json!("other"),
+                11 => s.threads[0].cockpit_pin.as_mut().unwrap()["observedAt"] = json!(null),
+                12 => s.threads[0].status = "running".into(),
+                13 => s.threads[0].profile = Some(json!({"id":"old","version":1})),
+                14 => s.project_id = "other".into(),
+                15 => {
+                    c.drafts.insert(None, "occupied".into());
+                }
+                16 => c.retry = Some(json!({"requestId":"unconfirmed"})),
+                _ => c.pending = true,
+            }
+            assert!(!c.copy_with_reselection(&w, Some("ended")), "issue {issue}");
+            assert_eq!(c.drafts[&c.selected], "unsent");
+            assert_eq!(
+                c.drafts.get(&None).map(String::as_str),
+                (issue == 15).then_some("occupied")
+            );
+            assert_eq!(c.provider, "claude");
         }
     }
 

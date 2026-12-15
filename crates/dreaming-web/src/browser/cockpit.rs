@@ -194,6 +194,14 @@ fn retire(replacement: &Value) {
         }
     }
     if routed {
+        if let Some(button) = element("copy-draft") {
+            let _ = button.set_attribute("disabled", "");
+        }
+        if let Some(note) = element("draft-recipient") {
+            note.set_text_content(Some(
+                "Cockpit unavailable. Refresh before copying this draft.",
+            ));
+        }
         for id in ["chat-model", "chat-effort"] {
             if let Some(select) = element(id) {
                 let _ = select.set_attribute("disabled", "");

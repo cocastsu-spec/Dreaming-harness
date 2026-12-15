@@ -621,8 +621,12 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
             }
             @if thread.is_none() && chat.confirm_provider {
                 small.warning role="alert" { "Destination changed. Choose the provider again and review the model before sending. Nothing was sent." }
+            } @else if let Some(t)=thread.filter(|_|chat.withdrawn_pin(w)) {
+                (recover::followup(chat,w,t))
             } @else if !route_valid(chat,w) {
-                @if !offers_route(w) {
+                @if thread.is_some() {
+                    small.warning { "This chat is pinned to its original Cockpit settings. Check that route before continuing." }
+                } @else if !offers_route(w) {
                     small.warning { "Cockpit unavailable. Check the current connection before sending." }
                 } @else if withdrawn {
                     small.warning #effort-withdrawn role="status" {

@@ -139,16 +139,26 @@ pub(super) fn action(name: &str, id: Option<String>) {
             render_controls();
             focus("chat-model");
         }
-        "chat.recover" => {
+        "chat.recover" | "chat.reselect-route" => {
+            cockpit::check();
+            let reselect = name == "chat.reselect-route";
             remember_selection();
             if SESSION.with_borrow_mut(|s| {
                 !s.start_stale
                     && s.pending_revision.is_none()
-                    && s.data
-                        .as_ref()
-                        .is_some_and(|w| s.chat.copy_to_new(w, id.as_deref()))
+                    && s.paired
+                    && s.data.as_ref().is_some_and(|w| {
+                        if reselect {
+                            !s.desktop && s.chat.copy_with_reselection(w, id.as_deref())
+                        } else {
+                            s.chat.copy_to_new(w, id.as_deref())
+                        }
+                    })
             }) {
                 action("chat.new", None);
+                if reselect {
+                    focus("chat-model");
+                }
             } else if let Some(note) = element("draft-recipient") {
                 note.set_text_content(Some("The draft or destination changed. Refresh the workspace and review before copying."));
             }

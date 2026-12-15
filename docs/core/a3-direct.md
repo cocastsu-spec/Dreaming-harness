@@ -58,9 +58,21 @@ that request, not whether the command actually ran. If Codex changes or
 withdraws a pending file proposal, do not rely on the old approval prompt.
 Dreaming declines stale proposals. Ask for a fresh one to review.
 
-A context note after a direct Codex reply means the provider reported
-compacting the conversation. It does not say which details the model
-retained. Without a note, compaction status is unknown.
+In direct Codex chat, **Stop turn** requests an interruption. The message
+**Interrupt requested.** is not confirmation. Check the final status before resending:
+
+- **interrupted** after delivery means Codex reported an interruption.
+  Dreaming can also stop a request locally before sending it.
+- **completed** can arrive after Stop. Codex reported completion, not
+  cancellation.
+- **failed** after a disconnect does not confirm cancellation. Read the
+  failure message and inspect the working tree before trying again.
+
+Stopping does not undo commands or file changes.
+
+The note “Codex reported that it compacted the conversation context.”
+does not say which details the model retained. Without this specific
+note, compaction status is unknown.
 
 ## Review results before you commit
 
@@ -169,3 +181,21 @@ Exercise `ui/tests/cockpit_revocation.py` with the same isolated fixtures as
 case holds an earlier authorized read and releases it unchanged only after
 a real loopback denial. The recipient cases delay the event or deliberately
 drop it and intercept proposed sends before any command leaves the browser.
+
+### If a conversation's pinned model or effort disappears
+
+A completed Codex chat keeps its original settings. When that combination
+is no longer offered but the **same** Cockpit instance still offers a valid
+route in paired mode, type the follow-up and choose **Copy to new Cockpit
+chat**. Only the unsent text is copied. Your original conversation and
+draft stay intact. Choose a current model and review the reasoning setting
+before sending. This does not continue the old session or give the new one
+a profile, tools permission or edit access.
+
+An occupied New chat draft is not replaced. If a provider choice is
+unresolved, choose a provider in **New chat** before returning to copy.
+If the connection has expired
+or a different instance is active, check Cockpit rather than sending to a
+substitute. The paired fixture in `ui/tests/cockpit_followup.py` uses
+`DREAMING_FOLLOWUP_CASE=model|effort|occupied|revoked|ambiguous`. Its second proposed
+send is intercepted before delivery, not counted as a provider run.
