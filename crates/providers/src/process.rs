@@ -57,6 +57,9 @@ pub enum NativeEvent {
     Sent,
     Started(String),
     Text(String),
+    /// Only extends the current visible answer; the host rechecks stop
+    /// and ownership under its thread lock before appending this text.
+    AnswerTail(String),
     Tool(String),
     StartModel(String),
     /// At least one confirmed provider compaction in this turn. No summary
@@ -87,6 +90,12 @@ const DISCONNECTED: &str =
     "Native provider disconnected. Delivery is uncertain. No automatic retry.";
 const INVALID: &str = "Invalid or uncorrelated native provider response.";
 const IO_LIMIT: Duration = Duration::from_secs(15);
+
+enum Purpose<'a, 'b> {
+    Standard,
+    Direct,
+    Mission(&'a mut Question<'b>),
+}
 
 struct Pin {
     path: PathBuf,
@@ -152,7 +161,22 @@ impl NativeRuntime {
         system: Option<&str>,
         route: Option<&CodexRoute>,
     ) -> Result<()> {
-        self.execute(turn, controls, emit, system, route, None)
+        self.execute(turn, controls, emit, system, route, Purpose::Standard)
+            .await
+    }
+
+    /// Same native policy and send fence, with direct-chat answer
+    /// reconciliation. Relay, Supervisor, Mission and Cockpit stay separate.
+    pub async fn run_direct_codex(
+        &self,
+        turn: NativeTurn,
+        controls: Receiver<NativeControl>,
+        emit: impl FnMut(NativeEvent) -> Result<()> + Send,
+    ) -> Result<()> {
+        if turn.provider != Provider::Codex || turn.no_tools {
+            return Err(INVALID.into());
+        }
+        self.execute(turn, controls, emit, None, None, Purpose::Direct)
             .await
     }
 
@@ -168,7 +192,7 @@ impl NativeRuntime {
         if turn.provider != Provider::Codex || !turn.no_tools || turn.resume.is_some() {
             return Err(INVALID.into());
         }
-        self.execute(turn, controls, emit, None, None, Some(question))
+        self.execute(turn, controls, emit, None, None, Purpose::Mission(question))
             .await
     }
 
@@ -179,7 +203,7 @@ impl NativeRuntime {
         mut emit: impl FnMut(NativeEvent) -> Result<()> + Send,
         system: Option<&str>,
         route: Option<&CodexRoute>,
-        question: Option<&mut Question<'_>>,
+        purpose: Purpose<'_, '_>,
     ) -> Result<()> {
         if route.is_some()
             && (turn.provider != Provider::Codex
@@ -299,7 +323,7 @@ impl NativeRuntime {
                         &mut emit,
                         system,
                         route,
-                        question,
+                        purpose,
                     )
                     .await
                 }

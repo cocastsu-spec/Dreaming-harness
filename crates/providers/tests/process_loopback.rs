@@ -143,6 +143,79 @@ fn challenge_consent(case: &str) {
     send(event("item/completed", "new"));
 }
 
+fn answer_fixture(prompt: &str) {
+    let delta = |id: &str, text: &str| {
+        json!({"method":"item/agentMessage/delta",
+        "params":{"threadId":THREAD,"turnId":TURN,"itemId":id,"delta":text}})
+    };
+    let complete = |id: &str, text: &str| {
+        json!({"method":"item/completed",
+        "params":{"threadId":THREAD,"turnId":TURN,"item":{"type":"agentMessage","id":id,"text":text}}})
+    };
+    match prompt {
+        "answer-empty" => {
+            send(delta("a", ""));
+            send(complete("a", "OK β"));
+        }
+        "answer-tail" => {
+            send(delta("a", "Hoàn "));
+            let mut foreign = delta("a", "PRIVATE-WRONG");
+            foreign["params"]["threadId"] = json!("other");
+            send(foreign);
+            let mut old = complete("a", "PRIVATE-WRONG");
+            old["params"]["turnId"] = json!("previous");
+            send(old);
+            send(delta("a", "t"));
+            send(complete("a", "Hoàn tất β"));
+        }
+        "answer-terminal" => {
+            send(delta("a", "đồng "));
+            send(
+                json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{
+                "id":TURN,"status":"completed","itemsView":"full","items":[
+                    {"type":"agentMessage","phase":"final_answer","id":"a","text":"đồng bộ 👋"}
+                ]}}}),
+            );
+            return;
+        }
+        "answer-repeat" => {
+            send(complete("a", "Once"));
+            send(complete("a", "Once"));
+        }
+        "answer-distinct" => {
+            send(delta("a", "A"));
+            send(delta("a", "A"));
+            send(complete("a", "AA"));
+            send(complete("b", "AA"));
+        }
+        "answer-conflict" => {
+            send(delta("a", "visible"));
+            send(complete("a", "PRIVATE-WRONG"));
+        }
+        "answer-late" => {
+            send(complete("a", "visible"));
+            send(delta("a", "PRIVATE-LATE"));
+        }
+        "answer-interleaved" => {
+            send(delta("a", "1"));
+            send(delta("b", "2"));
+            send(complete("a", "1PRIVATE-LATE"));
+        }
+        "answer-tool-boundary" => {
+            send(delta("a", "visible"));
+            send(
+                json!({"method":"item/started","params":{"threadId":THREAD,"turnId":TURN,
+                "item":{"type":"reasoning","id":"other","summary":[]}}}),
+            );
+            send(complete("a", "visiblePRIVATE-LATE"));
+        }
+        _ => panic!("unknown answer fixture"),
+    }
+    send(
+        json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"completed"}}}),
+    );
+}
+
 fn codex() {
     assert!(env::var_os("DREAMING_PRIVATE_TEST_TOKEN").is_none());
     respond(
@@ -206,6 +279,9 @@ fn codex() {
         send(ack);
     }
     send(json!({"method":"turn/started","params":{"threadId":THREAD,"turn":{"id":TURN}}}));
+    if let Some(name) = prompt.as_str().filter(|p| p.starts_with("answer-")) {
+        return answer_fixture(name);
+    }
     let retry = |th: &str, tu: &str, yes: bool| {
         json!({"method":"error","params":{
         "threadId":th,"turnId":tu,"willRetry":yes,
@@ -235,6 +311,28 @@ fn codex() {
         send(
             json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"interrupted"}}}),
         );
+        return;
+    }
+    if matches!(
+        prompt.as_str(),
+        Some("stop-race" | "stop-confirmed" | "stop-uncertain")
+    ) {
+        send(json!({"method":"item/agentMessage/delta","params":{
+            "threadId":THREAD,"turnId":TURN,"itemId":"first","delta":"Before Stop"}}));
+        let action = receive();
+        assert_eq!(action["method"], "turn/interrupt");
+        assert_eq!(action["params"], json!({"threadId":THREAD,"turnId":TURN}));
+        // A receipt for the request is not the turn's terminal outcome.
+        send(json!({"id":action["id"],"result":{}}));
+        if prompt != "stop-uncertain" {
+            let status = if prompt == "stop-confirmed" {
+                "interrupted"
+            } else {
+                "completed"
+            };
+            send(json!({"method":"turn/completed","params":{
+                "threadId":THREAD,"turn":{"id":TURN,"status":status}}}));
+        }
         return;
     }
     let plan = |thread: &str, turn: &str, status: &str| {
@@ -473,6 +571,15 @@ async fn main() {
     }
     let runtime = NativeRuntime::from_env();
     let cases = [
+        (Provider::Codex, "answer-empty", None),
+        (Provider::Codex, "answer-tail", Some(THREAD)),
+        (Provider::Codex, "answer-terminal", None),
+        (Provider::Codex, "answer-repeat", None),
+        (Provider::Codex, "answer-distinct", None),
+        (Provider::Codex, "answer-conflict", None),
+        (Provider::Codex, "answer-late", None),
+        (Provider::Codex, "answer-interleaved", None),
+        (Provider::Codex, "answer-tool-boundary", None),
         (Provider::Codex, "allow", None),
         (Provider::Codex, "deny", Some(THREAD)),
         (Provider::Codex, "command-scope", None),
@@ -526,9 +633,8 @@ async fn main() {
             no_tools: prompt == "isolated",
         };
         let mut events = vec![];
-        let result = tokio::time::timeout(
-            Duration::from_secs(12),
-            runtime.run(turn, rx, |event| {
+        let result = tokio::time::timeout(Duration::from_secs(12), async {
+            let emit = |event| {
                 if prompt == "cancel-at-send" && event == NativeEvent::Sending {
                     tx.try_send(NativeControl::Interrupt).unwrap();
                     return Err("Cancelled before send.".into());
@@ -554,10 +660,44 @@ async fn main() {
                 }
                 events.push(event);
                 Ok(())
-            }),
-        )
+            };
+            if provider == Provider::Codex && !turn.no_tools {
+                runtime.run_direct_codex(turn, rx, emit).await
+            } else {
+                runtime.run(turn, rx, emit).await
+            }
+        })
         .await
         .expect("transport timed out");
+        if prompt.starts_with("answer-") {
+            let (successful, expected): (_, &[&str]) = match prompt {
+                "answer-empty" => (true, &["OK β"]),
+                "answer-tail" => (true, &["Hoàn ", "t", "ất β"]),
+                "answer-terminal" => (true, &["đồng ", "bộ 👋"]),
+                "answer-repeat" => (true, &["Once"]),
+                "answer-distinct" => (true, &["A", "A", "AA"]),
+                "answer-interleaved" => (false, &["1", "2"]),
+                _ => (false, &["visible"]),
+            };
+            let delivered: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    NativeEvent::AnswerTail(t) => {
+                        assert_eq!(prompt, "answer-terminal");
+                        Some(t.as_str())
+                    }
+                    NativeEvent::Text(t) => Some(t.as_str()),
+                    NativeEvent::Tool(_) | NativeEvent::Approval { .. } => {
+                        panic!("unexpected action")
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(delivered, expected, "{prompt}");
+            assert_eq!(result.is_ok(), successful, "{prompt}");
+            assert_eq!(events.contains(&NativeEvent::Completed), successful);
+            continue;
+        }
         let start_models: Vec<_> = events
             .iter()
             .filter_map(|e| match e {

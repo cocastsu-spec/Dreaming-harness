@@ -653,7 +653,11 @@ fn launch(
     data.active.insert(turn_id.clone(), tx);
     let worker = host.clone();
     tokio::spawn(async move {
+        // Do not warn about an unconfirmed remote stop if the request
+        // was cancelled locally before its provider write.
+        let mut sent = false;
         let emit = |event| {
+            sent |= event == NativeEvent::Sent;
             if matches!(reports, Reports::Relay)
                 && matches!(
                     event,
@@ -676,12 +680,21 @@ fn launch(
                     .run_supervisor(turn, rx, emit, instructions, &worker.native.scratch)
                     .await
             }
+            (None, None)
+                if matches!(reports, Reports::Direct(_)) && turn.provider == Provider::Codex =>
+            {
+                runtime.run_direct_codex(turn, rx, emit).await
+            }
             (None, route) => runtime.run_routed(turn, rx, emit, None, route).await,
         };
         if let Err(reason) = result {
             if let Ok(mut h) = worker.native.state.lock() {
                 if let Some(t) = h.threads.iter_mut().find(|t| t.turn_id == turn_id) {
+                    let note = sent.then(|| reports.stop_note(t, Some(&reason))).flatten();
                     t.fail(reason);
+                    if let Some(text) = note {
+                        t.message("context", text.into());
+                    }
                     h.active.remove(&turn_id);
                     relay::finish(&worker, &mut h, &turn_id, false);
                 }
@@ -748,7 +761,8 @@ fn observe(
         .lock()
         .map_err(|_| "Chat state unavailable.")?;
     relay::progress(host, &mut data, turn_id, &event)?;
-    let edits_allowed = !matches!(event, NativeEvent::Sending) || host.native.edits_allowed(&data);
+    let edits_allowed = !matches!(event, NativeEvent::Sending | NativeEvent::AnswerTail(_))
+        || host.native.edits_allowed(&data);
     let t = data
         .threads
         .iter_mut()
@@ -785,7 +799,20 @@ fn observe(
         NativeEvent::Sent if t.profile.is_some() => profile::sent(t),
         NativeEvent::Sent | NativeEvent::Started(_) => return Ok(()),
         NativeEvent::Text(text) | NativeEvent::Tool(text) if text.is_empty() => return Ok(()),
-        NativeEvent::Text(text) => {
+        NativeEvent::AnswerTail(_)
+            if !direct_report
+                || !matches!(reports, Reports::Direct(_))
+                || t.status != "running"
+                || t.approval.is_some()
+                || t.mode == Mode::WorkspaceWrite && !edits_allowed
+                || !t
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.role == "assistant" && !m.text.trim().is_empty()) =>
+        {
+            return Ok(())
+        }
+        NativeEvent::Text(text) | NativeEvent::AnswerTail(text) => {
             t.message("assistant", text);
             host.native.changes.send_replace(());
             return Ok(());
@@ -861,6 +888,9 @@ fn observe(
                 }
             }
             t.status = if event == NativeEvent::Completed {
+                if let Some(note) = reports.stop_note(t, None) {
+                    t.message("context", note.into());
+                }
                 "completed"
             } else {
                 "interrupted"

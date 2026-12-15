@@ -1,4 +1,4 @@
-//! Keep the immediately preceding default setting only inside the worker.
+//! Worker-scoped reports, never provider instructions.
 //! It must never be used to choose a model or added to a provider prompt.
 use super::{Provider, Thread};
 use dreaming_providers::process::codex_model_label;
@@ -40,6 +40,25 @@ impl Reports {
         ))
     }
 
+    /// Only after dispatch, on a completed or failed turn. A Stop
+    /// request (even an acknowledged RPC) is not a terminal interruption.
+    pub(super) fn stop_note(&self, t: &Thread, failure: Option<&str>) -> Option<&'static str> {
+        if !t.stopping
+            || !matches!(self, Self::Direct(_))
+            || t.provider != Provider::Codex
+            || t.supervisor_for.is_some()
+            || t.cockpit_pin.is_some()
+        {
+            return None;
+        }
+        match failure {
+            // A native timeout already says exactly this.
+            Some(reason) if reason.starts_with("Native interrupt unconfirmed.") => None,
+            Some(_) => Some("Stop was requested. Cancellation was not confirmed."),
+            None => Some("Stop was requested, but Codex reported this turn completed. Cancellation was not confirmed."),
+        }
+    }
+
     // Called only upon successful terminal delivery. Unknown on either
     // side breaks the comparison; never search back for an older slug.
     pub(super) fn change(&self, t: &Thread) -> Option<String> {
@@ -64,6 +83,29 @@ mod tests {
     fn thread(model: &str) -> Thread {
         serde_json::from_value(json!({"id":"a","provider":"codex","title":"demo","turnId":"one",
           "status":"completed","messages":[],"session":"private","startModel":model,"stopping":false})).unwrap()
+    }
+
+    #[test]
+    fn cancellation_notice_needs_a_requested_direct_codex_stop() {
+        let mut t = thread("fixture");
+        let reports = Reports::direct(&t);
+        assert!(reports.stop_note(&t, None).is_none());
+        t.stopping = true;
+        assert!(reports.stop_note(&t, None).unwrap().contains("completed"));
+        let failed = reports.stop_note(&t, Some("PRIVATE-FAILURE")).unwrap();
+        assert!(!failed.contains("completed") && !failed.contains("PRIVATE"));
+        assert!(reports
+            .stop_note(
+                &t,
+                Some("Native interrupt unconfirmed. The local process was closed.")
+            )
+            .is_none());
+        assert!(Reports::Relay.stop_note(&t, None).is_none());
+        t.supervisor_for = Some("another".into());
+        assert!(reports.stop_note(&t, None).is_none());
+        t.supervisor_for = None;
+        t.provider = Provider::Claude;
+        assert!(reports.stop_note(&t, None).is_none());
     }
 
     #[test]
