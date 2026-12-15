@@ -288,7 +288,8 @@ pub(super) async fn run(
     }
     let mut start_model = usage::start_model(&start["model"]);
     let mut acknowledged = None;
-    let mut plan_scope = false;
+    let mut live_report_scope = false;
+    let mut retry_reported = false;
     pipe.write(json!({"method":"turn/start","id":"turn","params":start}))
         .await?;
     emit(NativeEvent::Sent)?;
@@ -380,11 +381,14 @@ pub(super) async fn run(
                     && frame["result"]
                         .get("threadId")
                         .is_none_or(|id| id == &thread);
-                if plan_scope {
+                if live_report_scope {
                     // A duplicate or contradictory reply retires the live display.
                     emit(NativeEvent::ReportedPlan(None))?;
+                    if std::mem::take(&mut retry_reported) {
+                        emit(NativeEvent::RetryReported(false))?;
+                    }
                 }
-                plan_scope =
+                live_report_scope =
                     matches && !t.no_tools && route.is_none() && response["status"] == "inProgress";
                 acknowledged = Some(matches);
                 identity(&frame["result"]["turn"]["id"])?
@@ -416,6 +420,9 @@ pub(super) async fn run(
             }
             if p["threadId"] != thread || turn.as_ref().is_none_or(|id| p["turnId"] != *id) {
                 return Err(INVALID.into());
+            }
+            if std::mem::take(&mut retry_reported) {
+                emit(NativeEvent::RetryReported(false))?;
             }
             if t.writable
                 && matches!(
@@ -530,6 +537,31 @@ pub(super) async fn run(
         if p["turnId"] != *id || stopping {
             continue;
         }
+        // v2 ErrorNotification reports intent, not a second request or a
+        // successful attempt. Only an in-progress turn/start acknowledgment
+        // admits this signal. Never forward or save the provider's message.
+        if method == "error" && live_report_scope && approval.is_none() {
+            let shown = frame.get("id").is_none()
+                && frame.get("result").is_none()
+                && frame.get("error").is_none()
+                && p["willRetry"] == true
+                && p["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if shown != retry_reported {
+                retry_reported = shown;
+                emit(NativeEvent::RetryReported(shown))?;
+            }
+            continue;
+        }
+        // A later item, text stream or plan supersedes the waiting hint.
+        if retry_reported
+            && (method.starts_with("item/")
+                || matches!(method, "turn/diff/updated" | "turn/plan/updated"))
+        {
+            retry_reported = false;
+            emit(NativeEvent::RetryReported(false))?;
+        }
         // This point has matched both the active native thread and turn.
         // A start alone is not completion. Never retain any provider summary.
         if !compacted
@@ -549,7 +581,7 @@ pub(super) async fn run(
                     && item.get("status").is_none_or(|s| s == "completed");
         }
         match method {
-            "turn/plan/updated" if plan_scope => {
+            "turn/plan/updated" if live_report_scope => {
                 let report = if frame.get("id").is_none()
                     && frame.get("error").is_none()
                     && p["error"].is_null()

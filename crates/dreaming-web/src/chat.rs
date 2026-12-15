@@ -8,6 +8,7 @@ pub(crate) mod held;
 pub(crate) mod insert;
 mod local;
 mod outcomes;
+pub(crate) use outcomes::awaiting;
 pub(crate) mod plan;
 mod prefix;
 mod receipt;
@@ -76,6 +77,8 @@ pub struct Thread {
     pub usage: Option<Value>,
     pub start_model: Option<String>,
     pub reported_plan: Option<Value>,
+    #[serde(default)]
+    pub retry_reported: bool,
     pub messages: Vec<Message>,
     pub approval: Option<Approval>,
 }
@@ -495,6 +498,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
             }
             (receipt::view(chat, w, t))
             (usage::view(t))
+            (awaiting::view(chat, w))
             (plan::view(chat, w))
             @if let Some(pin)=&t.cockpit_pin {
                 details.identities {

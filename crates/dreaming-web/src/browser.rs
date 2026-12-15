@@ -1,3 +1,4 @@
+mod awaiting;
 mod changes;
 mod chatting;
 mod diff_find;

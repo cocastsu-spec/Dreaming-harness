@@ -10,7 +10,7 @@ thread_local! {
 }
 
 pub(super) fn preparing() -> bool {
-    PREPARING.get().is_some()
+    PREPARING.get().is_some() || SWITCHING.get()
 }
 
 fn capture() -> Option<Held> {
@@ -110,6 +110,8 @@ pub(super) fn listen() -> Result<(), JsValue> {
         ("dreaming:provider-preflight", prepare as fn()),
         ("dreaming:provider-cancel", release),
         ("dreaming:provider-committed", committed),
+        ("dreaming:project-preflight", before_switch),
+        ("dreaming:project-cancel", cancel_switch),
     ] {
         let listener = Closure::wrap(Box::new(handler) as Box<dyn FnMut()>);
         web_sys::window()
@@ -118,4 +120,61 @@ pub(super) fn listen() -> Result<(), JsValue> {
         listener.forget();
     }
     Ok(())
+}
+
+// Project switches never carry drafts into a different project. The native
+// owner gets one warning category; no text, digest or destination is supplied.
+thread_local! {
+    static SWITCHING: Cell<bool> = const { Cell::new(false) };
+}
+fn before_switch() {
+    let Some(root) = element("app") else { return };
+    let _ = root.set_attribute("data-project-change", "blocked");
+    if preparing()
+        || BUSY.get()
+        || insert::pending()
+        || STOPS.with_borrow(|s| !s.0.is_empty())
+        || element("profile-editor").is_some()
+        || SESSION.with_borrow(|s| {
+            s.chat.pending
+                || s.chat.local.pending.is_some()
+                || s.chat
+                    .threads()
+                    .iter()
+                    .any(|t| t.active() || t.stopping || t.approval.is_some())
+        })
+    {
+        return;
+    }
+    let Ok(areas) = root.query_selector_all("textarea") else {
+        return;
+    };
+    let visible = (0..areas.length()).any(|i| {
+        areas
+            .item(i)
+            .and_then(|item| item.dyn_into::<HtmlTextAreaElement>().ok())
+            .is_none_or(|field| !field.value().is_empty())
+    });
+    let unsent = visible
+        || SESSION.with_borrow(|s| {
+            !s.chat.held.empty()
+                || s.chat.drafts.values().any(|draft| !draft.is_empty())
+                || s.chat.retry.is_some()
+                || s.chat.relay_retry.is_some()
+        });
+    if root.set_attribute("inert", "").is_ok() {
+        SWITCHING.set(true);
+        let _ = root.set_attribute(
+            "data-project-change",
+            if unsent { "draft" } else { "eligible" },
+        );
+    }
+}
+
+fn cancel_switch() {
+    let Some(root) = element("app") else { return };
+    let _ = root.remove_attribute("data-project-change");
+    if SWITCHING.take() {
+        let _ = root.remove_attribute("inert");
+    }
 }

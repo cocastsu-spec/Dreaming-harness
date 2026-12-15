@@ -65,6 +65,8 @@ pub enum NativeEvent {
     Usage(TokenUsage),
     /// Ephemeral direct-turn display. None withdraws an obsolete list.
     ReportedPlan(Option<ReportedPlan>),
+    /// Temporary retry intention reported by the provider, never a resend.
+    RetryReported(bool),
     Approval {
         id: String,
         description: String,

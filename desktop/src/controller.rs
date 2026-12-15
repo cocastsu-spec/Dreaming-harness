@@ -1,4 +1,5 @@
 use crate::local::{
+    navigation::{Destination, Origin},
     provider::{Change, Scope},
     unavailable, Desktop,
 };
@@ -109,6 +110,19 @@ impl Controller {
         })
     }
 
+    pub fn origin(&self) -> Option<Origin> {
+        self.owner.try_read().ok()?.as_ref()?.origin()
+    }
+
+    pub fn navigate(&self, origin: &Origin, next: &Destination) -> bool {
+        self.owner.try_write().is_ok_and(|owner| {
+            owner
+                .as_ref()
+                .is_some_and(|desktop| desktop.navigate(origin, next))
+        })
+    }
+
+    #[cfg(test)]
     pub fn select(&self, folder: Option<PathBuf>) -> bool {
         self.owner.try_write().ok().is_some_and(|owner| {
             owner.as_ref().is_some_and(|desktop| {
@@ -422,5 +436,72 @@ mod tests {
             200
         );
         assert!(!next.unwrap().has_changed().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod switch_guard {
+    use super::*;
+    use crate::local::provider::Preflight;
+    use std::fs;
+
+    fn open() -> (tempfile::TempDir, Controller) {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = Controller::new(tmp.path().join("Dreaming"));
+        *app.owner.try_write().unwrap() = Some(Desktop::new(&app.root).unwrap());
+        (tmp, app)
+    }
+    #[test]
+    fn confirmed_for_one_source_and_destination_only() {
+        let (tmp, app) = open();
+        let project = tmp.path().join("Dự án");
+        let another = tmp.path().join("B");
+        let moved = tmp.path().join("C");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&another).unwrap();
+        let a = app.origin().unwrap();
+        assert!(!a.unavailable() && a.choose(None).unwrap().is_none());
+        assert!(a.choose(Some(app.root.clone())).is_err());
+        assert!(a.choose(Some(app.root.join("Stores"))).is_err());
+        let b = a.choose(Some(project.clone())).unwrap().unwrap();
+        assert!(b.prompt(Preflight::Draft).contains("Unsent"));
+        assert!(b.prompt(Preflight::Clear).contains("saved"));
+        assert!(app.navigate(&a, &b));
+        let b1 = app.origin().unwrap();
+        assert!(b1.choose(Some(project.clone())).unwrap().is_none());
+        let target = b1.choose(Some(another.clone())).unwrap().unwrap();
+        assert!(app.select(None));
+        assert!(app.select(Some(project.clone())));
+        assert!(!app.navigate(&b1, &target));
+        let b2 = app.origin().unwrap();
+        fs::rename(&another, &moved).unwrap();
+        fs::create_dir(&another).unwrap();
+        assert!(!app.navigate(&b2, &target));
+        assert!(b2.same(&app.origin().unwrap()));
+        let current = b2.choose(Some(another.clone())).unwrap().unwrap();
+        let _reader = app.owner.try_read().unwrap();
+        assert!(!app.navigate(&b2, &current));
+        drop(_reader);
+        assert!(app.navigate(&b2, &current));
+        assert!(!app.navigate(&b2, &current));
+    }
+    #[test]
+    fn unavailable_owner_can_select_a_fresh_root_without_old_authority() {
+        let (tmp, app) = open();
+        let missing = tmp.path().join("absent");
+        let other = tmp.path().join("other");
+        fs::create_dir(&missing).unwrap();
+        assert!(app.select(Some(missing.clone())));
+        let root = app.root.clone();
+        drop(app);
+        fs::rename(&missing, &other).unwrap();
+        let app = Controller::new(root);
+        *app.owner.try_write().unwrap() = Some(Desktop::new(&app.root).unwrap());
+        let origin = app.origin().unwrap();
+        assert!(origin.unavailable());
+        let home = origin.choose(None).unwrap().unwrap();
+        assert!(app.navigate(&origin, &home));
+        assert!(!app.origin().unwrap().unavailable());
+        assert!(!app.navigate(&origin, &home));
     }
 }

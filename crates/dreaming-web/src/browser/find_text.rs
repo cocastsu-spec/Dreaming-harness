@@ -131,9 +131,9 @@ fn search(step: i32) -> Option<()> {
     } else {
         (number("data-current") + step).rem_euclid(count) as usize
     };
-    clear_hit();
-    let mut total = 0;
-    let mut selected = None;
+    // Read visibility before clearing the old mark. Reading offsetHeight on a
+    // just-cleared paragraph would lay out the entire long answer twice.
+    let mut visible = Vec::new();
     if !needle.is_empty() {
         // history_from renders plain, escaped text only in these two paragraphs.
         let rows = element("chat-history")?
@@ -141,17 +141,25 @@ fn search(step: i32) -> Option<()> {
             .ok()?;
         for i in 0..rows.length() {
             let p = rows.item(i)?.dyn_into::<HtmlElement>().ok()?;
-            if p.child_element_count() != 0 || p.offset_height() == 0 {
-                continue;
+            if p.offset_height() != 0 {
+                visible.push(p);
             }
-            let txt = p.text_content()?;
-            let (n, span) =
-                chat::find::locate(&txt, &needle, next.checked_sub(total).unwrap_or(usize::MAX));
-            if let Some(span) = span {
-                selected = Some((p, txt, span));
-            }
-            total += n;
         }
+    }
+    clear_hit();
+    let mut total = 0;
+    let mut selected = None;
+    for p in visible {
+        if p.child_element_count() != 0 {
+            continue;
+        }
+        let txt = p.text_content()?;
+        let (n, span) =
+            chat::find::locate(&txt, &needle, next.checked_sub(total).unwrap_or(usize::MAX));
+        if let Some(span) = span {
+            selected = Some((p, txt, span));
+        }
+        total += n;
     }
     panel.set_attribute("data-total", &total.to_string()).ok()?;
     panel

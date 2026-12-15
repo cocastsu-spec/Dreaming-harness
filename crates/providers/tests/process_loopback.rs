@@ -206,6 +206,37 @@ fn codex() {
         send(ack);
     }
     send(json!({"method":"turn/started","params":{"threadId":THREAD,"turn":{"id":TURN}}}));
+    let retry = |th: &str, tu: &str, yes: bool| {
+        json!({"method":"error","params":{
+        "threadId":th,"turnId":tu,"willRetry":yes,
+        "error":{"message":"PRIVATE-RETRY","additionalDetails":"PRIVATE-EXTRA"}}})
+    };
+    if prompt == "retry-series"
+        || prompt == "retry-pause"
+        || isolated
+        || prompt.as_str().is_some_and(|text| text.ends_with("-ack"))
+    {
+        send(retry("other", TURN, true));
+        send(retry(THREAD, "older", true));
+        let mut malformed = retry(THREAD, TURN, true);
+        malformed["params"]["willRetry"] = json!("true");
+        send(malformed);
+        let mut wrapped = retry(THREAD, TURN, true);
+        wrapped["id"] = Value::Null;
+        send(wrapped);
+        send(retry(THREAD, TURN, true));
+        send(retry(THREAD, TURN, true));
+        send(retry("other", TURN, false));
+    }
+    if prompt == "retry-pause" {
+        let action = receive();
+        assert_eq!(action["method"], "turn/interrupt");
+        send(retry(THREAD, TURN, true));
+        send(
+            json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"interrupted"}}}),
+        );
+        return;
+    }
     let plan = |thread: &str, turn: &str, status: &str| {
         json!({"method":"turn/plan/updated","params":{
         "threadId":thread,"turnId":turn,"explanation":"PRIVATE-REASON","plan":[
@@ -245,7 +276,15 @@ fn codex() {
         );
         return;
     }
-    if prompt == "plan-series" {
+    if prompt == "retry-series" {
+        send(retry(THREAD, TURN, false));
+        send(retry(THREAD, TURN, true));
+        let mut missing = retry(THREAD, TURN, true);
+        missing["params"]["error"] = Value::Null;
+        send(missing);
+        send(retry(THREAD, TURN, true));
+        // The real assistant delta below retires this final temporary hint.
+    } else if prompt == "plan-series" {
         send(plan(THREAD, TURN, "completed"));
         send(plan(THREAD, TURN, "broken"));
         send(plan(THREAD, TURN, "pending"));
@@ -443,6 +482,8 @@ async fn main() {
         (Provider::Codex, "compact-start", Some(THREAD)),
         (Provider::Codex, "compact-error", None),
         (Provider::Codex, "plan-series", Some(THREAD)),
+        (Provider::Codex, "retry-series", None),
+        (Provider::Codex, "retry-series", Some(THREAD)),
         (Provider::Codex, "proposal-ended", None),
         (Provider::Codex, "proposal-extended", None),
         (Provider::Codex, "proposal-queued-kind", None),
@@ -524,6 +565,25 @@ async fn main() {
                 _ => None,
             })
             .collect();
+        let retries: Vec<bool> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                NativeEvent::RetryReported(shown) => Some(*shown),
+                _ => None,
+            })
+            .collect();
+        if prompt == "retry-series" {
+            assert_eq!(retries, [true, false, true, false, true, false]);
+            assert!(
+                result.is_ok()
+                    && !events
+                        .iter()
+                        .any(|e| matches!(e, NativeEvent::Tool(_) | NativeEvent::Approval { .. }))
+            );
+            assert!(!format!("{events:?}").contains("PRIVATE-RETRY"));
+        } else {
+            assert!(retries.is_empty(), "{prompt}");
+        }
         let notices = events
             .iter()
             .filter(|e| matches!(e, NativeEvent::ContextCompacted))
@@ -628,7 +688,7 @@ async fn main() {
                     .iter()
                     .any(|e| matches!(e,NativeEvent::Tool(t) if t.contains("PRIVATE-FUTURE"))));
             }
-            ("allow" | "deny" | "file-accept" | "file-decline", _) => {
+            ("allow" | "deny" | "file-accept" | "file-decline" | "retry-series", _) => {
                 assert_eq!(start_models, ["fixture"])
             }
             ("observations", _) => {

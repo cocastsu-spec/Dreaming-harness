@@ -2,6 +2,7 @@
 //! Only display the provider adapter's numbered Result headers for the last
 //! direct turn. No guessing from shell output, the assistant, or older turns.
 use super::*;
+pub(crate) mod awaiting;
 
 #[derive(Debug, PartialEq)]
 enum Outcome {

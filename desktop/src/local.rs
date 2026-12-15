@@ -121,6 +121,7 @@ struct Project {
     reconnect: Option<same_file::Handle>,
 }
 
+pub(crate) mod navigation;
 pub(crate) mod provider;
 pub(crate) mod skill;
 
@@ -355,7 +356,7 @@ pub fn unavailable() -> Response<Vec<u8>> {
         .header("content-type", "text/html; charset=utf-8")
         .header("cache-control", "no-store")
         .header("content-security-policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-        .body(br#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>Dreaming</title><main><h1>Workspace unavailable</h1><p role="alert">Check the project folder and close any other Dreaming window. Your previous selection is preserved.</p><p><a href="/">Try again</a> or choose a folder from the Project menu.</p></main></html>"#.to_vec()).expect("static response")
+        .body(br#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark light"><title>Dreaming</title><main id="workspace-unavailable"><h1>Workspace unavailable</h1><p role="alert">Check the project folder and close any other Dreaming window. Your previous selection is preserved.</p><p><a href="/">Try again</a> or choose a folder from the Project menu.</p></main></html>"#.to_vec()).expect("static response")
 }
 
 #[cfg(test)]

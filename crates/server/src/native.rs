@@ -100,6 +100,8 @@ struct Thread {
     // Current direct run only. Never replay a stale plan on restart.
     #[serde(skip)]
     reported_plan: Option<ReportedPlan>,
+    #[serde(skip)]
+    retry_reported: bool,
     model: Option<String>,
     effort: Option<String>,
     stopping: bool,
@@ -145,6 +147,7 @@ impl Thread {
     }
     fn fail(&mut self, why: String) {
         self.reported_plan = None;
+        self.retry_reported = false;
         self.status = "failed".into();
         self.approval = None;
         self.stopping = false;
@@ -244,8 +247,9 @@ impl Chat {
             );
             prefix::Prefix::for_view(&scope, &self.project, h, key)
         });
+        let codex_available = self.runtime.available(Provider::Codex);
         let providers=[Provider::Codex,Provider::Claude].map(|provider|{
-            let available=self.runtime.available(provider);
+            let available = if provider == Provider::Codex { codex_available } else { self.runtime.available(provider) };
             let detail=match (provider,available) {
                 (Provider::Codex,false)=>"Configure DREAMING_CODEX_BIN with an absolute native executable path.",
                 (Provider::Claude,false)=>"Configure DREAMING_CLAUDE_BIN with an absolute native executable path.",
@@ -268,6 +272,13 @@ impl Chat {
             "usage":t.usage.as_ref().filter(|_| direct_report),
             "startModel":t.start_model.as_ref().filter(|_| direct_report),
             "model":t.model,"effort":t.effort,"cockpitPin":t.cockpit_pin,"stopping":t.stopping,"supervisorFor":t.supervisor_for});
+                if t.retry_reported && t.provider == Provider::Codex
+                    && t.supervisor_for.is_none() && t.cockpit_pin.is_none()
+                    && t.status=="running" && !t.stopping && t.approval.is_none()
+                    && (t.mode != Mode::WorkspaceWrite || edits_allowed)
+                    && codex_available {
+                    row["retryReported"]=json!(true);
+                }
                 if let Some(plan) = t.reported_plan.as_ref().filter(|_| {
                     t.provider==Provider::Codex && t.supervisor_for.is_none() && t.cockpit_pin.is_none()
                         && t.status=="running" && !t.stopping && t.approval.is_none()
@@ -548,6 +559,7 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             usage: None,
             start_model: None,
             reported_plan: None,
+            retry_reported: false,
             model: request.model,
             effort: request.effort,
             stopping: false,
@@ -603,6 +615,7 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
     t.usage = None;
     t.start_model = None;
     t.reported_plan = None;
+    t.retry_reported = false;
     t.status = "running".into();
     t.message("user", request.prompt);
     if let Some((index, _)) = &prior {
@@ -646,6 +659,7 @@ fn launch(
                     event,
                     NativeEvent::Usage(_)
                         | NativeEvent::ReportedPlan(_)
+                        | NativeEvent::RetryReported(_)
                         | NativeEvent::StartModel(_)
                         | NativeEvent::ContextCompacted
                 )
@@ -708,6 +722,7 @@ fn control(
         NativeControl::Decide { id, allow }
     } else {
         t.stopping = true;
+        t.retry_reported = false;
         t.message("system", "Interrupt requested.".into());
         NativeControl::Interrupt
     };
@@ -775,6 +790,17 @@ fn observe(
             host.native.changes.send_replace(());
             return Ok(());
         }
+        NativeEvent::RetryReported(value) => {
+            if direct_report
+                && t.status == "running"
+                && t.approval.is_none()
+                && t.retry_reported != value
+            {
+                t.retry_reported = value;
+                host.native.changes.send_replace(());
+            }
+            return Ok(());
+        }
         // Wake only the local readback path. The list is never a transcript row.
         NativeEvent::ReportedPlan(plan) => {
             if direct_report && t.reported_plan != plan {
@@ -828,6 +854,7 @@ fn observe(
         }
         NativeEvent::Completed | NativeEvent::Interrupted => {
             t.reported_plan = None;
+            t.retry_reported = false;
             if success && direct_report {
                 if let Some(note) = reports.change(t) {
                     t.message("context", note);

@@ -63,12 +63,25 @@ pub(crate) fn display(chat: &Chat, w: &Workspace) -> Option<Display> {
     })
 }
 
+/// A report about the current request, never a retry button or delivery promise.
+pub(crate) fn retry(chat: &Chat, w: &Workspace) -> Option<&'static str> {
+    live(chat, w)?;
+    let t = chat.thread()?;
+    (t.retry_reported
+        && !chat.pending
+        && chat.error.is_none()
+        && chat.provider()?.available
+        && (t.mode == "read-only" || chat.edits_available()))
+    .then_some("Codex says it will retry.")
+}
+
 pub(super) fn view(chat: &Chat, w: &Workspace) -> Html {
     if live(chat, w).is_none() {
         return html! {};
     }
     let info = display(chat, w);
     html! {
+        small #reported-retry role="status" { (retry(chat, w).unwrap_or_default()) }
         details #reported-plan .identities hidden[info.is_none()] {
             summary #reported-plan-label aria-live="polite" {
                 @if let Some(report)=&info { (report.label) }
@@ -84,6 +97,36 @@ pub(super) fn view(chat: &Chat, w: &Workspace) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_notice_requires_current_direct_available_turn() {
+        for i in 0..12 {
+            let (mut c, mut w) = active();
+            let s = c.snapshot.as_mut().unwrap();
+            s.providers.push(Provider {
+                provider: "codex".into(),
+                available: true,
+                detail: "local".into(),
+            });
+            let t = &mut s.threads[0];
+            t.retry_reported = true;
+            match i {
+                0 => {}
+                1 => t.status = "completed".into(),
+                2 => t.stopping = true,
+                3 => t.status = "approval".into(),
+                4 => t.cockpit_pin = Some(json!({})),
+                5 => t.supervisor_for = Some("other".into()),
+                6 => w.project_id = "another".into(),
+                7 => s.providers[0].available = false,
+                8 => c.pending = true,
+                9 => c.error = Some("stale".into()),
+                10 => t.mode = "workspace-write".into(),
+                _ => t.retry_reported = false,
+            }
+            assert_eq!(retry(&c, &w).is_some(), i == 0);
+        }
+    }
 
     fn active() -> (Chat, Workspace) {
         let c = Chat {

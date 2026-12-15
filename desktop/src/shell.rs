@@ -1,3 +1,4 @@
+mod navigation;
 use crate::{
     controller::Controller,
     local::provider::{Pending, Preflight},
@@ -136,32 +137,6 @@ impl Controller {
                 MessageBoxW(Some(hwnd), w!("Access was not changed. Finish or interrupt live turns, verify the folder and try again."), w!("Dreaming"), MB_ICONERROR | MB_OK);
             }
         }
-    }
-
-    fn switch(&self, hwnd: HWND, open: bool) -> bool {
-        let folder = if open {
-            let Ok(path) = picker(hwnd, Pick::Folder) else {
-                return false;
-            };
-            Some(path)
-        } else {
-            None
-        };
-        // SAFETY: the window is live; all text is compile-time UTF-16.
-        if unsafe {
-            MessageBoxW(Some(hwnd), w!("Switch project? Saved work stays in its own workspace. Unsaved drafts in this window will be discarded."), w!("Dreaming"), MB_OKCANCEL)
-        } != IDOK
-        {
-            return false;
-        }
-        let ok = self.select(folder);
-        if !ok {
-            // SAFETY: same live window and static text as above.
-            unsafe {
-                MessageBoxW(Some(hwnd), w!("Could not switch projects. Wait for pending actions, then choose a local folder outside Dreaming’s private data."), w!("Dreaming"), MB_ICONERROR | MB_OK);
-            }
-        }
-        ok
     }
 }
 
@@ -543,13 +518,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if !matches!(event.id().as_ref(), "choose" | "home") {
                     return;
                 }
-                if let (Ok(hwnd), Some(view)) = (window.hwnd(), window.get_webview_window(WINDOW)) {
-                    if controller.switch(hwnd, event.id().as_ref() == "choose")
-                        && view.reload().is_err()
-                    {
-                        let _ = view.close();
-                    }
-                }
+                navigation::menu(window, controller.clone(), event.id().as_ref() == "choose");
             })
             .inner_size(1280.0, 840.0)
             .min_inner_size(480.0, 450.0)

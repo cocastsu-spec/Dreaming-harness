@@ -410,6 +410,7 @@ async fn configure(State(host): State<Host>, Json(mut c): Json<Config>) -> Respo
                 usage: None,
                 start_model: None,
                 reported_plan: None,
+                retry_reported: false,
                 model: c.model.clone(),
                 effort: None,
                 stopping: false,
@@ -588,6 +589,7 @@ fn prepare(host: &Host, h: &mut History, id: &str, text: String, role: &str) -> 
     t.usage = None;
     t.start_model = None;
     t.reported_plan = None;
+    t.retry_reported = false;
     t.status = "running".into();
     t.message(role, text);
     Ok(Job {

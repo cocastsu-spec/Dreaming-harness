@@ -89,6 +89,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
         "chat.discover" => discover(),
         "chat.latest" => tail::jump(),
         "chat.find" | "chat.before" | "chat.after" | "chat.close-find" => find_text::action(name),
+        "chat.awaiting" => awaiting::jump(id.as_deref()),
         "chat.changes" => changes::check(),
         "chat.reopen" => {
             let thread = SESSION.with_borrow(|s| s.reopen_id(id.as_deref()));
@@ -329,6 +330,13 @@ fn render_recent() {
 
 // Keep the disclosure itself, open state, focus, scroll and every other
 // control intact while a provider replaces its live checklist.
+fn refresh_retry() {
+    if let Some(node) = element("reported-retry") {
+        let text = SESSION.with_borrow(|s| chat::plan::retry(&s.chat, s.data.as_ref()?));
+        node.set_text_content(text);
+    }
+}
+
 fn refresh_plan() {
     let (Some(panel), Some(label), Some(rows)) = (
         element("reported-plan"),
@@ -532,6 +540,8 @@ pub(super) fn request(action: &str) {
         }
     } else if !refresh {
         render_recent();
+        awaiting::refresh();
+        refresh_retry();
         error(None);
         if let Some(node) = element("chat-pending") {
             node.set_text_content(Some(if sending {
@@ -590,6 +600,7 @@ pub(super) fn request(action: &str) {
         LOADING.set(false);
         let mut changed = false;
         let mut plan_changed = false;
+        let mut retry_changed = false;
         let mut replace = false;
         let mut retained = 0;
         let mut new_content = false;
@@ -601,6 +612,7 @@ pub(super) fn request(action: &str) {
             let c = &mut s.chat;
             decisions |= c.error.is_some();
             plan_changed = c.error.is_some();
+            retry_changed = c.error.is_some();
             c.pending = false;
             let mut snapshot = match reply {
                 Ok(data) if data.project_id == project => data,
@@ -680,6 +692,7 @@ pub(super) fn request(action: &str) {
                 || old.as_ref().map(|v| &v.providers) != c.snapshot.as_ref().map(|v| &v.providers);
             plan_changed |= prev.and_then(|t| t.reported_plan.as_ref())
                 != now.and_then(|t| t.reported_plan.as_ref());
+            retry_changed |= prev.map(|t| t.retry_reported) != now.map(|t| t.retry_reported);
             changed = prev != now;
             if changed {
                 // The host appends immutable tool events and revises the
@@ -764,8 +777,15 @@ pub(super) fn request(action: &str) {
             if controls {
                 render_controls();
             } else {
-                if plan_changed || SESSION.with_borrow(|s| s.chat.error.is_some()) {
+                let failed = SESSION.with_borrow(|s| s.chat.error.is_some());
+                if changed || plan_changed || failed {
+                    awaiting::refresh();
+                }
+                if plan_changed || failed {
                     refresh_plan();
+                }
+                if retry_changed || SESSION.with_borrow(|s| s.chat.error.is_some()) {
+                    refresh_retry();
                 }
                 render_recent();
             }
