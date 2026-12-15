@@ -29,6 +29,12 @@ to open a trusted project folder outside the app’s storage. Review the new
 folder and authorize it separately. A mission role’s isolated worktree is
 another, separate option.
 
+## Return to a folder during this session
+
+After opening an external folder with **Ctrl+O**, use **Project → Recent projects** to return to one of the last five folders you opened in this window. The list shows folder names only. Check the full path at the confirmation, especially if two projects share a name. A switch discards unsent text and ends the old edit and local status permissions. Cancel to copy a draft first. For a moved or replaced folder, verify its location and choose it again with **Ctrl+O**.
+
+**Clear recent list** forgets these shortcuts only. Closing Dreaming also forgets them. Neither action deletes projects, saved conversations or the last-project preference. The browser has no access to this list.
+
 ## Check local changes without granting project edits
 
 1. Use **Ctrl+O** to open a trusted folder with its own ordinary Git checkout. Choose **Project → Allow local status…** and confirm the exact folder. This does not enable an agent, sign in to a provider, grant edits or start a scan.

@@ -17,7 +17,12 @@ fn busy(hwnd: HWND) {
         MessageBoxW(Some(hwnd),w!("Project unchanged. Finish pending work or close open editors. Check the selected folder and try again."),w!("Dreaming"),MB_ICONWARNING|MB_OK);
     }
 }
-pub(super) fn menu(window: &tauri::Window, controller: Arc<Controller>, open: bool) {
+pub(super) fn menu(
+    window: &tauri::Window,
+    controller: Arc<Controller>,
+    projects: Arc<recent::Projects>,
+    id: &str,
+) {
     if window.label() != WINDOW {
         return;
     }
@@ -31,7 +36,7 @@ pub(super) fn menu(window: &tauri::Window, controller: Arc<Controller>, open: bo
     let Some(pending) = Pending::begin(origin.clone()) else {
         return;
     };
-    let folder = if open {
+    let folder = if id == "choose" {
         let Ok(path) = picker(hwnd, Pick::Folder) else {
             return;
         };
@@ -53,7 +58,11 @@ pub(super) fn menu(window: &tauri::Window, controller: Arc<Controller>, open: bo
         busy(hwnd);
         return;
     }
-    let next = match origin.choose(folder) {
+    let selection = match id {
+        "choose" | "home" => origin.choose(folder),
+        _ => projects.select(&origin, id),
+    };
+    let next = match selection {
         Ok(Some(next)) => Arc::new(next),
         Ok(None) => return, // Reopening the same folder must not discard any draft.
         Err(_) => {
@@ -72,6 +81,7 @@ pub(super) fn menu(window: &tauri::Window, controller: Arc<Controller>, open: bo
         let choice = choice.clone();
         let next = next.clone();
         let controller = controller.clone();
+        let projects = projects.clone();
         let app = callback.clone();
         let _ = callback.run_on_main_thread(move || {
             let Some((source, _hold)) = choice.take() else {
@@ -114,8 +124,11 @@ pub(super) fn menu(window: &tauri::Window, controller: Arc<Controller>, open: bo
             if !controller.navigate(&source, &next) {
                 cancel();
                 busy(hwnd);
-            } else if view.reload().is_err() {
-                let _ = view.close();
+            } else {
+                projects.visited(next);
+                if view.reload().is_err() {
+                    let _ = view.close();
+                }
             }
         });
     });

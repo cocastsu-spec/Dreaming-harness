@@ -80,6 +80,9 @@ note, compaction status is unknown.
 Codex editing chat, check the reported command counts separately. An early
 failure can remain in the record even after a successful rerun.
 **Show last failure** jumps to the reported exit code and output.
+For several failures in that turn, use **Previous** or **Next** beside
+the result, in the order the results arrived. Press **Tab** to reach
+these controls. **Esc** returns to where you started reading.
 When one short, single-line command in this turn matches the failed
 command number, Dreaming shows its text beside the result. Reading it
 does not run it again.

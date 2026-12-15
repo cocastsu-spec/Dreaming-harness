@@ -4,6 +4,7 @@ use super::*;
 use crate::view::icon;
 use maud::html;
 
+mod anchor;
 pub(super) mod quote;
 pub(super) use quote::dismiss as cancel_quote;
 
@@ -32,28 +33,39 @@ fn clear_hit() {
 // Discard before any new turn or identity change. Automatic teardown
 // cannot move the current view or focus the outgoing owner's controls.
 pub(super) fn retire() {
+    let _ = detach();
+}
+
+fn detach() -> Option<anchor::Point> {
     cancel_quote();
+    let mut point = None;
     if let Some(panel) = element(PANEL) {
         clear_hit();
+        point = anchor::take();
         panel.remove();
         if let Some(b) = element("thread-find") {
             let _ = b.set_attribute("aria-expanded", "false");
             let _ = b.remove_attribute("aria-controls");
         }
     }
+    point
 }
 
 fn close() -> Option<()> {
     let panel = element(PANEL)?;
     let origin = panel.get_attribute("data-origin")?;
     let scroll = panel.get_attribute("data-scroll")?.parse::<i32>().ok()?;
-    retire();
+    let point = detach();
     focus(if origin == "feed" {
         "feed"
     } else {
         "thread-find"
     });
-    element("feed")?.set_scroll_top(scroll);
+    let feed = element("feed")?;
+    let target = point
+        .and_then(|point| point.destination(&feed))
+        .unwrap_or(scroll);
+    feed.set_scroll_top(target);
     Some(())
 }
 
@@ -69,6 +81,7 @@ fn open() -> Option<()> {
         } else {
             "thread-find"
         };
+        let point = anchor::capture(&feed);
         let markup = html! {
             div #thread-search role="search" aria-label="Conversation text" data-origin=(origin) data-scroll=(feed.scroll_top()) {
                 input #thread-query type="text" autocomplete="off" maxlength="200" spellcheck="false"
@@ -85,6 +98,9 @@ fn open() -> Option<()> {
         };
         feed.insert_adjacent_html("beforebegin", &markup.into_string())
             .ok()?;
+        if let Some(point) = point {
+            point.mark();
+        }
         button.set_attribute("aria-controls", PANEL).ok()?;
         button.set_attribute("aria-expanded", "true").ok()?;
     }
@@ -111,7 +127,7 @@ fn reveal(p: &Element, text: &str, (a, b): (usize, usize)) -> Option<()> {
     let pos = hit.get_bounding_client_rect();
     if pos.top() < bounds.top() || pos.bottom() > bounds.bottom() {
         let delta = pos.top() - bounds.top() - (bounds.height() - pos.height()).max(0.) / 2.;
-        feed.set_scroll_top(feed.scroll_top() + delta.round() as i32);
+        feed.set_scroll_top(feed.scroll_top().saturating_add(scroll_units(&feed, delta)));
     }
     Some(())
 }

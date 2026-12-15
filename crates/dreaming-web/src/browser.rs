@@ -47,6 +47,17 @@ fn focus(id: &str) {
         let _ = el.focus();
     }
 }
+// Client rects include CSS zoom; scrollTop is in the feed's own units.
+// Ordinary browser page zoom, in contrast, does not change this ratio.
+fn scroll_units(feed: &Element, delta: f64) -> i32 {
+    let zoom = js_sys::Reflect::get(feed, &"currentCSSZoom".into())
+        .ok()
+        .and_then(|value| value.as_f64())
+        .filter(|value| value.is_finite() && *value > 0.)
+        .unwrap_or(1.);
+    (delta / zoom).round() as i32
+}
+
 fn mark(name: &str) {
     if let Some(perf) = web_sys::window().and_then(|w| w.performance()) {
         // Polling readers need only the latest mark. Clearing the timeline

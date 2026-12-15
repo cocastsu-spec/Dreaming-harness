@@ -53,9 +53,10 @@ fn parse(body: &str) -> Option<(usize, Outcome)> {
 #[derive(Default)]
 pub(crate) struct Report {
     succeeded: usize,
-    failed: usize,
     unknown: usize,
-    pub(crate) last_failure: Option<usize>,
+    // Newest result first. Store only positions from the validated turn
+    // (at most 1024); ordinary success-only reports allocate nothing.
+    pub(crate) failures: Vec<usize>,
 }
 
 impl Thread {
@@ -79,7 +80,8 @@ impl Thread {
         // each turn. Without a boundary don't present incomplete counts.
         for (index, message) in self.messages.iter().enumerate().rev().take(2048) {
             if message.role == "user" {
-                return (result.succeeded + result.failed + result.unknown > 0).then_some(result);
+                return (result.succeeded + result.failures.len() + result.unknown > 0)
+                    .then_some(result);
             }
             if message.role != "tool" {
                 continue;
@@ -96,26 +98,48 @@ impl Thread {
             *slot |= bit;
             match outcome {
                 Outcome::Succeeded => result.succeeded += 1,
-                Outcome::Failed => {
-                    result.failed += 1;
-                    result.last_failure.get_or_insert(index);
-                }
+                Outcome::Failed => result.failures.push(index),
                 Outcome::Unknown => result.unknown += 1,
             }
         }
         None
     }
+    /// Build the reading controls for one explicit jump, never for live
+    /// updates. Offsets count actual failures only, not raw tool events.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn failure_review(&self, offset: usize) -> Option<Html> {
+        if self.approval.is_some() {
+            return None;
+        }
+        let positions = self.commands()?.failures;
+        let target = *positions.get(offset)?;
+        let total = positions.len();
+        Some(html! {
+            @if total>1 {
+                div #failure-nav role="group" aria-label="Reported failures in this turn" {
+                    span role="status" { "Failure " (total-offset) " of " (total) }
+                    button type="button" aria-label="Previous failure" data-action="chat.previous-failure"
+                        data-id=(self.turn_id) disabled[offset+1==total] { "Previous" }
+                    button type="button" aria-label="Next failure" data-action="chat.next-failure"
+                        data-id=(self.turn_id) disabled[offset==0] { "Next" }
+                }
+            }
+            @if let Some(origin)=self.failure_origin(target) { (origin) }
+        })
+    }
+
     /// A receipt can be separated from its command by many other messages.
     /// Never use "nearest command": numbers are local to a single turn, and
     /// a completion can be observed without a corresponding start.
     #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn failure_origin(&self) -> Option<Html> {
+    fn failure_origin(&self, index: usize) -> Option<Html> {
         if self.approval.is_some() {
             return None;
         }
-        let index = self.commands()?.last_failure?;
-        let result = self.messages[index].text.strip_prefix("Result\n")?;
-        let (id, _) = parse(result)?;
+        let result = self.messages.get(index)?.text.strip_prefix("Result\n")?;
+        let (id, Outcome::Failed) = parse(result)? else {
+            return None;
+        };
         let mut command = None;
         for (i, m) in self.messages.iter().enumerate().rev().take(2048) {
             if m.role == "user" {
@@ -168,10 +192,10 @@ impl Report {
             div #command-report {
                 span { "Reported commands" }
                 @if self.succeeded != 0 { span { (self.succeeded) " succeeded" } }
-                @if self.failed != 0 { span.failure { (self.failed) " failed" } }
+                @if !self.failures.is_empty() { span.failure { (self.failures.len()) " failed" } }
                 @if self.unknown != 0 { span { (self.unknown) " uncertain" } }
-                @if self.last_failure.is_some() {
-                    button #chat-failure type="button" data-action="chat.failure" data-id=(thread.id) { "Show last failure" }
+                @if !self.failures.is_empty() {
+                    button #chat-failure type="button" data-action="chat.failure" data-id=(thread.turn_id) { "Show last failure" }
                 }
             }
         }
@@ -219,7 +243,10 @@ mod tests {
         t.messages
             .insert(5, start("tool", "#100 · unrelated\ncwd: ."));
         t.messages.insert(0, start("tool", "#8 · old turn\ncwd: ."));
-        let display = t.failure_origin().unwrap().into_string();
+        let display = t
+            .failure_origin(t.commands().unwrap().failures[0])
+            .unwrap()
+            .into_string();
         assert!(display.contains("Reported command #8") && display.contains("cargo test"));
         assert!(display.contains("&lt;mark&gt;β") && display.contains("\\u{202e}"));
         for wrong in [
@@ -234,11 +261,21 @@ mod tests {
             assert!(!display.contains(wrong), "{wrong}");
         }
         t.messages.push(start("tool", "#8 · duplicate\ncwd: ."));
-        assert!(t.failure_origin().is_none());
+        assert!(t
+            .failure_origin(t.commands().unwrap().failures[0])
+            .is_none());
         t.messages.remove(4);
-        assert!(t.failure_origin().is_none(), "a start after a result");
+        assert!(
+            t.failure_origin(t.commands().unwrap().failures[0])
+                .is_none(),
+            "a start after a result"
+        );
         t.messages.pop();
-        assert!(t.failure_origin().is_none(), "missing in this turn");
+        assert!(
+            t.failure_origin(t.commands().unwrap().failures[0])
+                .is_none(),
+            "missing in this turn"
+        );
     }
 
     #[test]
@@ -261,16 +298,69 @@ mod tests {
                     text: format!("Command\n{invalid}").into(),
                 },
             );
-            assert!(t.failure_origin().is_none());
-            assert_eq!(t.commands().unwrap().failed, 2);
+            assert!(t
+                .failure_origin(t.commands().unwrap().failures[0])
+                .is_none());
+            assert_eq!(t.commands().unwrap().failures.len(), 2);
         }
     }
+    #[test]
+    fn move_only_between_verified_failures_in_terminal_receipt_order() {
+        let mut t = thread();
+        t.messages.insert(
+            3,
+            Message {
+                role: "tool".into(),
+                text: "Command\n#1 · first change\ncwd: .".to_owned().into(),
+            },
+        );
+        t.messages.insert(
+            3,
+            Message {
+                role: "tool".into(),
+                text: "Command\n#8 · next change\ncwd: .".to_owned().into(),
+            },
+        );
+        let r = t.commands().unwrap();
+        assert_eq!(r.failures, [11, 9]);
+        let first = t.failure_review(1).unwrap().into_string();
+        let last = t.failure_review(0).unwrap().into_string();
+        assert!(first.contains("Failure 1 of 2") && first.contains("first change"));
+        assert!(last.contains("Failure 2 of 2") && last.contains("next change"));
+        assert!(!first.contains("next change") && !last.contains("first change"));
+        for offset in [2, usize::MAX] {
+            assert!(t.failure_review(offset).is_none());
+        }
+        t.messages.push(Message {
+            role: "tool".into(),
+            text: result("#1 · failed · exit 1 · 10 ms").into(),
+        });
+        assert!(
+            t.failure_review(1).is_none(),
+            "ambiguous number invalidates the set"
+        );
+        t.messages.pop();
+        t.messages.push(Message {
+            role: "user".into(),
+            text: "new".to_owned().into(),
+        });
+        assert!(
+            t.failure_review(0).is_none(),
+            "no jump across a user boundary"
+        );
+    }
+
     #[test]
     fn scope_and_boundary_prevent_stale_or_forged_outcomes() {
         let mut t = thread();
         let r = t.commands().unwrap();
         assert_eq!(
-            (r.succeeded, r.failed, r.unknown, r.last_failure),
+            (
+                r.succeeded,
+                r.failures.len(),
+                r.unknown,
+                r.failures.first().copied()
+            ),
             (2, 2, 1, Some(9))
         );
         let ui = r.view(&t).into_string();

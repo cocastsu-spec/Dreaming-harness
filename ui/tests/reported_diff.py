@@ -5,7 +5,8 @@ Build cargo test -p dreaming-server --features desktop --test embedded_chat
 then run as for core_journey.py. Set DREAMING_DIFF_CASE=navigate for a long
 transcript and the jump / return journey, pending for a held send,
 outcomes for reported results, wide for a 43-path keyboard search,
-focus for narrow transcript review or cause for a failed command. No direct store writes or mocked HTTP.
+focus for narrow transcript review, cause for a failed command or many for
+multiple failures. No direct store writes or mocked HTTP.
 """
 import hashlib
 import json
@@ -208,6 +209,139 @@ def pending(page, origin, case):
          "Local patch review works while the send is held; no second send, no lost draft",
          heldAndAborted=len(held))
 
+
+def many(page, origin, case):
+    posts = []
+    page.on("request", lambda request: posts.append(True) if request.method != "GET" else None)
+    page.goto(origin, wait_until="domcontentloaded")
+    page.locator("#chat-list .row").click()
+    feed = page.locator("#feed")
+    history = page.locator("#chat-history")
+    report = page.locator("#command-report")
+    expect(report).to_contain_text("54 succeeded")
+    expect(report).to_contain_text("4 failed")
+    expect(history.locator('[data-kind="result"]')).to_have_count(58)
+    expect(history.locator('[data-kind="command"]')).to_have_count(58)
+    failed = history.locator('[data-kind="result"]').filter(has=page.locator("summary", has_text="· failed ·"))
+    expect(failed).to_have_count(4)
+    positions = failed.evaluate_all("rs=>rs.map(r=>r.offsetTop)")
+    require(all(b - a > 800 for a, b in zip(positions, positions[1:])), "Failures are not separated")
+    expect(history.locator('[data-kind="result"] code', has_text="#999 · failed")).to_have_count(1)
+    message = page.locator("#message")
+    draft = "Bản nháp β\ncheck failure #1"
+    message.fill(draft)
+    message.evaluate("e=>e.setSelectionRange(1,8,'backward')")
+    jump = page.locator("#chat-failure")
+    previous = page.get_by_role("button", name="Previous failure", exact=True)
+    following = page.get_by_role("button", name="Next failure", exact=True)
+    position = page.locator("#failure-nav [role=status]")
+    page.set_viewport_size({"width": 340, "height": 650})
+    page.wait_for_timeout(330)
+    feed.focus()
+    initial = feed.evaluate("f=>f.scrollTop")
+    jump.focus()
+    page.keyboard.press("Enter")
+
+    def verify_failure(number):
+        row = failed.nth(number - 1)
+        receipt = [1, 11, 29, 47][number - 1]
+        expect(row.locator("summary")).to_be_focused()
+        expect(row.locator("summary")).to_contain_text(f"#{receipt} · failed")
+        expect(row.locator("#failure-origin")).to_contain_text(f"Reported command #{receipt}")
+        expect(row.locator("#failure-origin samp")).to_have_text(
+            "cargo test -- '<mark>β</mark>'" if number == 1 else f"Check fixture section {receipt-2}")
+        expect(row.locator("#failure-origin mark")).to_have_count(0)
+        expect(position).to_have_text(f"Failure {number} of 4")
+        expect(previous).to_be_in_viewport(ratio=.98)
+        expect(following).to_be_in_viewport(ratio=.98)
+        expect(row.locator("code")).to_be_in_viewport(ratio=.98)
+        expect(message).to_have_value(draft)
+        page.wait_for_timeout(360)
+
+    verify_failure(4)
+    expect(following).to_be_disabled()
+    for index in (3, 2, 1):
+        page.keyboard.press("Tab")
+        expect(previous).to_be_focused()
+        page.keyboard.press("Enter")
+        verify_failure(index)
+    expect(previous).to_be_disabled()
+    require(not posts, "Review resubmitted a tool")
+    case("older-failures", "Review all four failures among 58 receipts by keyboard",
+         "Exactly #47, #29, #11, #1; no lookalike output, no wrap or command", rowPositions=positions)
+    following.click()
+    verify_failure(2)
+    page.keyboard.press("Escape")
+    expect(jump).to_be_focused()
+    expect(page.locator("#failure-nav,#failure-origin")).to_have_count(0)
+    expect(history.locator("[data-kind=result][open]")).to_have_count(0)
+    require(abs(feed.evaluate("f=>f.scrollTop")-initial) <= 1, "Did not restore the reading position")
+    expect(message).to_have_value(draft)
+    require(message.evaluate("e=>[e.selectionStart,e.selectionEnd,e.selectionDirection]")
+            == [1, 8, "backward"], "Lost draft selection")
+    jump.click()
+    verify_failure(4)
+    page.keyboard.press("Escape")
+    require(not posts, "Review caused a write")
+    case("failure-return", "Advance to the next failure; Escape, reopen and Escape",
+         "The original reader and draft return; reviewing again starts from the latest failure")
+
+
+
+def many_zoom(page, origin, case):
+    writes = []
+    page.on("request", lambda request: writes.append(True) if request.method != "GET" else None)
+    page.goto(origin, wait_until="domcontentloaded")
+    page.locator("#chat-list .row").click()
+    feed = page.locator("#feed")
+    jump = page.locator("#chat-failure")
+    failures = page.locator('#chat-history [data-kind="result"]').filter(
+        has=page.locator("summary", has_text="· failed ·"))
+    expect(failures).to_have_count(4)
+    previous = page.get_by_role("button", name="Previous failure", exact=True)
+    following = page.get_by_role("button", name="Next failure", exact=True)
+    message = page.locator("#message")
+    draft = "Bản nháp β: xem lỗi"
+    message.fill(draft)
+    message.evaluate("e=>e.setSelectionRange(1,8,'backward')")
+
+    def row_position(index, receipt):
+        summary = failures.nth(index).locator(":scope > summary")
+        expect(summary).to_be_focused()
+        expect(summary).to_contain_text(f"#{receipt} · failed")
+        expect(page.locator("#failure-nav [role=status]")).to_have_text(f"Failure {index + 1} of 4")
+        apparent = summary.evaluate("""e=>{
+            const r=e.getBoundingClientRect(), f=document.getElementById('feed').getBoundingClientRect();
+            return {top:r.top-f.top, bottom:r.bottom-f.bottom};
+        }""")
+        require(-1 <= apparent["top"] <= 24 and apparent["bottom"] <= 0,
+                f"Failure #{receipt} not at the visible top of the feed: {apparent}")
+        return apparent["top"]
+
+    for zoom in ("1", "1.5", "0.8"):
+        page.evaluate("z=>document.documentElement.style.zoom=z", zoom)
+        feed.evaluate("e=>e.scrollTop=300")
+        origin_top = feed.evaluate("e=>e.scrollTop")
+        jump.click()
+        latest_top = row_position(3, 47)
+        page.keyboard.press("Tab")
+        expect(previous).to_be_focused()
+        page.keyboard.press("Enter")
+        older_top = row_position(2, 29)
+        expect(following).to_be_in_viewport(ratio=.98)
+        following.click()
+        next_top = row_position(3, 47)
+        page.keyboard.press("Escape")
+        expect(jump).to_be_focused()
+        expect(page.locator("#failure-nav,#failure-origin")).to_have_count(0)
+        require(abs(feed.evaluate("e=>e.scrollTop") - origin_top) <= 1, "Changed return scroll")
+        expect(message).to_have_value(draft)
+        require(message.evaluate("e=>[e.selectionStart,e.selectionEnd,e.selectionDirection]")
+                == [1, 8, "backward"], "Lost draft selection")
+        require(not writes, "Review sent a write")
+        case(f"failure-css-zoom-{zoom}", f"Jump, Previous, Next and Escape at CSS zoom {zoom}",
+             "Exact failure summaries stay visible; Escape restores reader, focus and draft",
+             summaryTop=[latest_top, older_top, next_top], cssZoom=zoom)
 
 def outcomes(page, origin, case):
     writes = []
@@ -553,13 +687,15 @@ def main():
     require(re.fullmatch("[0-9a-f]{40}", args.revision), "Use a full revision")
     scenario = os.environ.get("DREAMING_DIFF_CASE", "paths")
     runs = {"paths": exercise, "navigate": navigate, "pending": pending, "outcomes": outcomes, "wide": wide,
-            "focus": focus_review, "cause": failed_command}
+            "focus": focus_review, "cause": failed_command, "many": many, "many-zoom": many_zoom}
     require(scenario in runs, "Unknown diff scenario")
     mode = "--review-long-diff" if scenario in ("navigate", "outcomes", "focus") else "--review-diff"
     if scenario == "wide":
         mode = "--review-wide-diff"
     if scenario == "cause":
         mode = "--review-interleaved"
+    if scenario in ("many", "many-zoom"):
+        mode = "--review-many-failures"
     fixture = Path(os.environ["DREAMING_HISTORY_FIXTURE"]).resolve(strict=True)
     require(fixture.stem.startswith("embedded_chat-"), "Use cargo's embedded_chat test executable")
     report = dict(scenario=scenario, candidate=args.revision, profile=args.profile, platform=platform.platform(),

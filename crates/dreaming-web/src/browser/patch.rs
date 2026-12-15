@@ -4,6 +4,7 @@
 use super::*;
 
 const ORIGIN: &str = "data-reader-top";
+const OFFSET: &str = "data-failure-offset";
 const FOLDED: &str = "data-reader-folded";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -21,7 +22,7 @@ impl Destination {
         }
     }
 
-    fn target(self) -> Option<Target> {
+    fn target(self, offset: usize) -> Option<Target> {
         let button = element(self.id())?;
         let id = button.get_attribute("data-id")?;
         let (index, count) = SESSION.with_borrow(|s| {
@@ -31,14 +32,25 @@ impl Destination {
                 return None;
             }
             let thread = s.chat.thread()?;
-            if thread.id != id
-                || s.data.as_ref()?.project_id != s.chat.snapshot.as_ref()?.project_id
-            {
+            let snapshot = s.chat.snapshot.as_ref()?;
+            if s.data.as_ref()?.project_id != snapshot.project_id || id.is_empty() {
                 return None;
             }
             let index = match self {
-                Patch => thread.latest_patch()?,
-                Failure => thread.commands()?.last_failure?,
+                Patch if thread.id == id => thread.latest_patch()?,
+                Failure
+                    if thread.turn_id == id
+                        && thread.approval.is_none()
+                        && snapshot
+                            .threads
+                            .iter()
+                            .filter(|t| t.id == thread.id || t.turn_id == id)
+                            .count()
+                            == 1 =>
+                {
+                    *thread.commands()?.failures.get(offset)?
+                }
+                _ => return None,
             };
             Some((index, thread.messages.len()))
         })?;
@@ -58,6 +70,7 @@ impl Destination {
         }
         Some(Target {
             kind: self,
+            offset,
             button,
             feed: element("feed")?,
             row,
@@ -67,6 +80,7 @@ impl Destination {
 
 struct Target {
     kind: Destination,
+    offset: usize,
     button: Element,
     feed: Element,
     row: Element,
@@ -80,6 +94,7 @@ impl Target {
             let _ = self.button.remove_attribute(FOLDED);
         }
         let _ = self.button.remove_attribute(ORIGIN);
+        let _ = self.button.remove_attribute(OFFSET);
         self.button.set_text_content(Some(match self.kind {
             Patch => "Latest diff",
             Failure => "Show last failure",
@@ -96,8 +111,13 @@ impl Target {
 
 fn current() -> Option<(Target, i32)> {
     for kind in [Patch, Failure] {
-        if let Some(top) = element(kind.id()).and_then(|button| button.get_attribute(ORIGIN)) {
-            return Some((kind.target()?, top.parse().ok()?));
+        if let Some(button) = element(kind.id()).filter(|b| b.has_attribute(ORIGIN)) {
+            let top = button.get_attribute(ORIGIN)?.parse().ok()?;
+            let offset = match kind {
+                Patch => 0,
+                Failure => button.get_attribute(OFFSET)?.parse().ok()?,
+            };
+            return Some((kind.target(offset)?, top));
         }
     }
     None
@@ -136,7 +156,7 @@ pub(super) fn review(id: Option<&str>) {
             && s.chat
                 .thread()
                 .is_some_and(|t| t.status == "completed" && t.approval.is_none())
-    }) && Patch.target().is_some()
+    }) && Patch.target(0).is_some()
     {
         let _ = button.set_attribute("aria-expanded", "false");
         button.set_text_content(Some("Show draft"));
@@ -170,52 +190,93 @@ pub(super) fn escape() -> bool {
 // The extra label exists only for the explicit jump. Keep one direct
 // child per history row and never derive markup or a target from output.
 pub(super) fn clear_origin() {
-    if let Some(origin) = element("failure-origin") {
-        origin.remove();
+    for id in ["failure-origin", "failure-nav"] {
+        if let Some(origin) = element(id) {
+            origin.remove();
+        }
     }
 }
 
 pub(super) fn toggle(kind: Destination, id: Option<&str>) {
-    let Some(target) = kind.target() else {
-        return;
-    };
-    if target.button.get_attribute("data-id").as_deref() != id {
+    let Some(target) = kind.target(0) else { return };
+    if target.button.get_attribute("data-id").as_deref() != id || drawer::covering() {
         return;
     }
-    let Some(summary) = target
-        .row
-        .first_element_child()
-        .and_then(|e| e.dyn_into::<HtmlElement>().ok())
-    else {
-        return;
-    };
-    let origin = if let Some((prior, top)) = current() {
+    if let Some((prior, top)) = current() {
         if prior.kind == kind {
             return prior.back(top);
         }
-        // Move directly between the two targets. The first reading position
-        // remains the user's destination, without a transient focus bounce.
-        prior.restore();
-        top
+        target.show(Some(prior), top);
     } else {
-        target.feed.scroll_top()
+        target.show(None, target.feed.scroll_top());
+    }
+}
+
+// The transient controls belong to the actual open result, not to the
+// composer. Resolve the turn, both positions and the row again on each
+// step. Never use the text printed by a tool as a target.
+pub(super) fn step(id: Option<&str>, older: bool) {
+    let Some((prior, top)) = current() else {
+        return;
     };
-    let _ = target.button.set_attribute(ORIGIN, &origin.to_string());
-    if !target.row.has_attribute("open") {
-        let _ = target.button.set_attribute(FOLDED, "");
-        let _ = target.row.set_attribute("open", "");
+    if prior.kind != Failure
+        || drawer::covering()
+        || prior.button.get_attribute("data-id").as_deref() != id
+        || !prior.row.has_attribute("open")
+        || !element("failure-nav").is_some_and(|nav| prior.row.contains(Some(&nav)))
+    {
+        return;
     }
-    if kind == Failure {
-        let origin = SESSION.with_borrow(|s| s.chat.thread()?.failure_origin());
-        if let Some(html) = origin {
-            let _ = summary.insert_adjacent_html("afterend", &html.into_string());
+    let offset = if older {
+        prior.offset.checked_add(1)
+    } else {
+        prior.offset.checked_sub(1)
+    };
+    if let Some(target) = offset.and_then(|offset| Failure.target(offset)) {
+        target.show(Some(prior), top);
+    }
+}
+
+impl Target {
+    fn show(&self, prior: Option<Target>, origin: i32) {
+        let Some(summary) = self
+            .row
+            .first_element_child()
+            .and_then(|e| e.dyn_into::<HtmlElement>().ok())
+        else {
+            return;
+        };
+        let reading = if self.kind == Failure {
+            let Some(html) = SESSION.with_borrow(|s| s.chat.thread()?.failure_review(self.offset))
+            else {
+                return;
+            };
+            Some(html.into_string())
+        } else {
+            None
+        };
+        // The first reading position remains the return destination
+        // across every failure and diff hop.
+        if let Some(previous) = prior {
+            previous.restore();
         }
+        let _ = self.button.set_attribute(ORIGIN, &origin.to_string());
+        if !self.row.has_attribute("open") {
+            let _ = self.button.set_attribute(FOLDED, "");
+            let _ = self.row.set_attribute("open", "");
+        }
+        if let Some(html) = reading {
+            let _ = self.button.set_attribute(OFFSET, &self.offset.to_string());
+            let _ = summary.insert_adjacent_html("afterend", &html);
+        }
+        self.button.set_text_content(Some("Back · Esc"));
+        let _ = summary.focus();
+        let delta =
+            self.row.get_bounding_client_rect().top() - self.feed.get_bounding_client_rect().top();
+        self.feed.set_scroll_top(
+            self.feed
+                .scroll_top()
+                .saturating_add(scroll_units(&self.feed, delta)),
+        );
     }
-    target.button.set_text_content(Some("Back · Esc"));
-    let _ = summary.focus();
-    let delta =
-        target.row.get_bounding_client_rect().top() - target.feed.get_bounding_client_rect().top();
-    target
-        .feed
-        .set_scroll_top(target.feed.scroll_top() + delta.round() as i32);
 }

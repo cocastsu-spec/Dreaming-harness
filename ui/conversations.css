@@ -564,6 +564,8 @@
   overflow-wrap: anywhere;
   tab-size: 4;
 }
+#failure-nav { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; margin-top: 4px; font-variant-numeric: tabular-nums; }
+#failure-nav button { padding: 3px 5px; min-height: 26px; color: var(--focus); font-size: inherit; }
 #failure-origin { margin-block-start: 8px; }
 #failure-origin strong { font-size: 12px; font-weight: 500; }
 #failure-origin samp {

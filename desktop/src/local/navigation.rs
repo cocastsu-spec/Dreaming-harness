@@ -3,6 +3,7 @@
 use super::*;
 use same_file::Handle;
 use std::sync::Weak;
+pub mod recent;
 
 pub struct Origin {
     root: PathBuf,

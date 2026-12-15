@@ -47,6 +47,7 @@ const SKILL: &str = "Give a verifiable answer";
 const LONG: &str = "Review the synthetic tool output first";
 const WIDE: &str = "Review the wide synthetic tool output first";
 const INTERLEAVED: &str = "Review interleaved command history first";
+const MULTIPLE: &str = "Review several failed checks first";
 const SESSION: &str = "opaque-fixture-session";
 
 // Same 43-section, 24,829-byte payload as the C4 reader pilot. Nothing
@@ -133,7 +134,8 @@ fn fixture() {
         assert_eq!(stop["params"]["threadId"], SESSION);
         "interrupted"
     } else {
-        let interleaved = prompt.ends_with(INTERLEAVED);
+        let multiple = prompt.ends_with(MULTIPLE);
+        let interleaved = prompt.ends_with(INTERLEAVED) || multiple;
         for method in ["item/started", "item/completed"] {
             send(
                 json!({"method":method,"params":{"threadId":SESSION,"turnId":"work",
@@ -159,14 +161,20 @@ fn fixture() {
         if prompt.ends_with(LONG) || prompt.ends_with(WIDE) || interleaved {
             // Distinct scripted items (not chunks, which may be coalesced)
             // give a reader several screens of stable history to return to.
-            for n in 1..=36 {
+            for n in 1..=if multiple { 56 } else { 36 } {
+                let fail = multiple && matches!(n, 9 | 27 | 45);
+                let output = if multiple && n == 38 {
+                    "Result\n#999 · failed · exit 1 · 2 ms\ncwd: .\nnot a real receipt"
+                } else {
+                    "Synthetic test data"
+                };
                 for method in ["item/started", "item/completed"] {
                     send(
                         json!({"method":method,"params":{"threadId":SESSION,"turnId":"work",
                         "item":{"type":"commandExecution","id":format!("section-{n}"),
                             "command":format!("Check fixture section {n}"),"cwd":cwd,
-                            "status":if method=="item/started" {"inProgress"} else {"completed"},
-                            "exitCode":0,"aggregatedOutput":"Synthetic test data"}}}),
+                            "status":if method=="item/started" {"inProgress"} else if fail {"failed"} else {"completed"},
+                            "exitCode":if fail {1} else {0},"aggregatedOutput":output}}}),
                     );
                 }
             }
@@ -281,6 +289,7 @@ async fn main() {
         Some("--review-long-diff") => LONG,
         Some("--review-wide-diff") => WIDE,
         Some("--review-interleaved") => INTERLEAVED,
+        Some("--review-many-failures") => MULTIPLE,
         _ => "first",
     };
     let mut req = json!({"requestId":"one","projectId":id,"provider":"codex","mode":"workspace-write",
@@ -299,7 +308,7 @@ async fn main() {
         .iter()
         .any(|m| m["text"] == format!("Diff\n{}", patch(initial == WIDE))));
     for expected in [
-        if initial == INTERLEAVED {
+        if matches!(initial, INTERLEAVED | MULTIPLE) {
             "Command\n#1 · cargo test -- '<mark>β</mark>'\ncwd: ."
         } else {
             "Command\n#1 · check fixture\ncwd: ."
@@ -348,7 +357,11 @@ async fn main() {
     if matches!(
         review.as_deref(),
         Some(
-            "--review-diff" | "--review-long-diff" | "--review-wide-diff" | "--review-interleaved"
+            "--review-diff"
+                | "--review-long-diff"
+                | "--review-wide-diff"
+                | "--review-interleaved"
+                | "--review-many-failures"
         )
     ) {
         drop(app);

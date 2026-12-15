@@ -35,6 +35,30 @@ The controlled case uses a 49,606-byte user message, a synthetic CLI reply,
 both viewport widths, a backward text selection, thread exit, and actual
 loss of browser pairing. It does not certify a native window or live model.
 
+## Return after resizing
+
+When you close Find after resizing, the same pixel may no longer show
+the sentence you were reading. Dreaming remembers one visible text
+position near the top of a user message or answer and tries to return
+there. If the reader was over a tool or gap or the browser cannot
+locate the text, Find keeps its original pixel fallback. The reference
+point is relative to the visible top of the conversation, not any
+part clipped above the window. The ends of the scroll area still limit placement.
+
+The reference is [T3 reading position](https://github.com/pingdotgg/t3code/blob/bc0f04da94f64b5e487c598761a43b4cf06b2ac9/apps/web/src/lib/preserveReadingPosition.ts)
+and the same pre-port blob 1f8b2fdd in ec6317f6. Unlike a general resize
+observer, this point exists only while searching. It contains numbers
+on the original paragraph, not a copy of your text. Resizing does not
+trigger a jump. Closing Find consumes the point. A replacement transcript
+or a switch discards it without moving focus back. No new shortcut.
+
+Run ui/tests/find_return.py with the chat_find.py arguments. A real
+paired renderer searches another line in the same long message, narrows
+and widens the viewport, then checks the original passage after Esc and
+the Close button. One control applies 150% CSS scaling in Chromium;
+another disables browser caret hit-testing. Neither simulates a native
+Windows window, WebView2 zoom command or physical DPI setting.
+
 ## Quote an answer without leaving the reader
 
 1. In a completed direct chat, find a phrase in an answer. Choose the

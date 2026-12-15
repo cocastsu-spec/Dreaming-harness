@@ -1,4 +1,5 @@
 mod navigation;
+mod recent;
 use crate::{
     controller::Controller,
     local::provider::{Pending, Preflight},
@@ -442,11 +443,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 true,
                 None::<&str>,
             )?;
+            let projects = recent::Projects::new(app)?;
             let project = Submenu::with_items(
                 app,
                 "&Project",
                 true,
-                &[&choose, &home, &install, &status, &off, &allow, &disable],
+                &[
+                    &choose,
+                    &projects.menu,
+                    &home,
+                    &install,
+                    &status,
+                    &off,
+                    &allow,
+                    &disable,
+                ],
             )?;
             let codex = MenuItem::with_id(
                 app,
@@ -515,10 +526,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     controller.edit_access(window, event.id().as_ref() == "allow-edits");
                     return;
                 }
-                if !matches!(event.id().as_ref(), "choose" | "home") {
+                let id = event.id().as_ref();
+                if !matches!(id, "choose" | "home") && !id.starts_with("recent-") {
                     return;
                 }
-                navigation::menu(window, controller.clone(), event.id().as_ref() == "choose");
+                navigation::menu(window, controller.clone(), projects.clone(), id);
             })
             .inner_size(1280.0, 840.0)
             .min_inner_size(480.0, 450.0)
