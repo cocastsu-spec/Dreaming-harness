@@ -546,7 +546,10 @@ pub(crate) fn router(s: &Session, w: &Workspace) -> Html {
         @if let Some(reason)=w.router.as_ref().and_then(|r|r["launchError"].as_str()) {
             p.warning { "Routed chat unavailable · " (reason.replace('_'," ")) }
         }
-        @if w.router.as_ref().is_some_and(|r|r["execution"]=="native_codex" && r["launchError"].is_null()) && !s.desktop {
+        @if w.router.as_ref().is_some_and(|r|r["status"]=="unverified") {
+            p.warning role="status" { "Cockpit status needs a new check. Refresh the workspace before sending." }
+        }
+        @if crate::chat::offers_route(w) && !s.desktop {
             button data-action="cockpit.chat" { "New Codex chat via Cockpit" }
         }
         @if let Some(r)=w.router.as_ref().filter(|r|r["status"]!="unconfigured") {

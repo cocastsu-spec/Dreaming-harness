@@ -15,6 +15,8 @@ struct Entry {
     // Pin the direct thread generation when the draft has an existing target.
     #[cfg(any(test, target_arch = "wasm32"))]
     turn: Option<(String, String)>,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    review_settings: bool,
 }
 
 impl Held {
@@ -73,6 +75,7 @@ impl Held {
                 Entry {
                     text: text.clone(),
                     turn,
+                    review_settings: target.is_none() && c.review_settings,
                 },
             );
         }
@@ -168,6 +171,9 @@ impl Chat {
             return false;
         };
         if insert {
+            if self.selected.is_none() {
+                self.review_settings = entry.review_settings;
+            }
             self.drafts.insert(self.selected.clone(), entry.text);
             self.draft_positions.remove(&self.selected);
         }
@@ -272,7 +278,8 @@ mod tests {
 
     #[test]
     fn held_drafts_require_review_no_overwrite_or_provider_binding() {
-        let s = original();
+        let mut s = original();
+        s.chat.review_settings = true;
         let mut restored = blank();
         assert!(Held::capture(&s)
             .unwrap()
@@ -288,6 +295,7 @@ mod tests {
         assert_eq!(c.drafts[&None], "newer");
         c.drafts.remove(&None);
         assert!(c.recover_held(&w(), true));
+        assert!(c.review_settings && !c.can_send(&w()));
         assert_eq!(c.drafts[&None], "\nnew — β");
         assert!(!c.recover_held(&w(), true));
         c.selected = Some("a".into());

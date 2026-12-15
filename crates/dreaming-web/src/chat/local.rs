@@ -61,6 +61,24 @@ impl Chat {
             .filter(|(project, revision, _)| project == &w.project_id && *revision == w.revision)
             .map(|(_, _, catalog)| catalog)
     }
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn listed_request(&self, w: &Workspace, t: &Thread) -> bool {
+        if t.provider != "codex"
+            || self.provider != t.provider
+            || self.route.is_some()
+            || t.cockpit_pin.is_some()
+            || self.provider().is_none_or(|p| !p.available)
+        {
+            return false;
+        }
+        self.catalog(w)
+            .zip(t.model.as_ref())
+            .is_some_and(|(list, model)| {
+                list.models.iter().any(|m| {
+                    m.id == *model && t.effort.as_ref().is_none_or(|e| m.reasoning.contains(e))
+                })
+            })
+    }
     pub(crate) fn valid_model(&self, w: &Workspace) -> bool {
         if !self.direct() || self.local.manual() {
             return true;

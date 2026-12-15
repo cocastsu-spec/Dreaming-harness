@@ -115,6 +115,7 @@ impl Chat {
         self.local = Local::default();
         self.profile = None;
         self.choice = Choice::Read;
+        self.review_settings = false;
         self.drafts.insert(None, draft);
         self.draft_positions.remove(&None);
         if let Some(position) = self.draft_positions.get(&self.selected).cloned() {

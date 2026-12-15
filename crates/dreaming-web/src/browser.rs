@@ -1,6 +1,7 @@
 mod awaiting;
 mod changes;
 mod chatting;
+mod cockpit;
 mod diff_find;
 mod drawer;
 mod editor_dom;
@@ -61,6 +62,7 @@ fn draw() {
     insert::clear();
     picker::clear();
     if !SESSION.with_borrow(|s| s.paired) {
+        cockpit::reset();
         PAIRING.set(PAIRING.get().wrapping_add(1));
         STOPS.replace(PendingStops::default());
     }
@@ -349,7 +351,8 @@ fn submit(action: String, body: Option<String>) {
         }));
     }
     spawn_local(async move {
-        let (reply, uncertain) = recovery::request(sequence, &action, body).await;
+        let observation = cockpit::begin();
+        let (mut reply, uncertain) = recovery::request(sequence, &action, body).await;
         // Release even on transport errors and superseded responses. Only
         // the latest sequence can still affect the displayed workspace.
         if action == "stop" {
@@ -359,6 +362,15 @@ fn submit(action: String, body: Option<String>) {
             return;
         }
         BUSY.set(false);
+        if let Ok(snapshot) = reply.as_mut() {
+            if SESSION.with_borrow(|s| {
+                s.data.as_ref().is_none_or(|w| {
+                    w.project_id == snapshot.project_id && w.revision <= snapshot.revision
+                })
+            }) {
+                observation.observe(snapshot.router.get_or_insert(Value::Null), false);
+            }
+        }
         let refreshed = action == "refresh" && reply.is_ok();
         // Preserve open receipts, focus and the inspector only after the
         // authenticated GET returned the entire unchanged view. Still run
@@ -568,6 +580,14 @@ fn action(name: &str, id: Option<String>) {
         return chatting::refresh_router();
     }
     if name == "cockpit.chat" {
+        if !cockpit::check()
+            || element("router-result").is_none()
+            || !SESSION.with_borrow(|s| {
+                s.paired && !s.desktop && s.data.as_ref().is_some_and(chat::offers_route)
+            })
+        {
+            return;
+        }
         SESSION.with_borrow_mut(|s| {
             if !s.desktop {
                 s.chat.local = chat::Local::default();
@@ -580,6 +600,7 @@ fn action(name: &str, id: Option<String>) {
                 s.chat.model.clear();
                 s.chat.effort.clear();
                 s.chat.provider = "codex".into();
+                s.chat.confirm_provider = false;
             }
         });
         chatting::action("chat.new", None);

@@ -131,6 +131,19 @@ impl Choices {
         self.local_pending = false;
         self.local_note.clear();
     }
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn retire_catalog(&mut self) -> bool {
+        if self.efforts.is_empty() {
+            return false;
+        }
+        let model = self.model_id().to_owned();
+        let effort = selected(&self.reasoning).to_owned();
+        self.efforts.clear();
+        self.model.clear();
+        self.set_model(&model, &effort);
+        self.local.is_none() && !self.local_pending && self.local_note.is_empty()
+    }
+
     pub fn loading(p: &Value) -> Self {
         let mut c = Self {
             provider_instance: text(&p["provider_instance"]).into(),
@@ -668,6 +681,29 @@ mod tests {
             assert!(!c.choose("model", "legacy%3Aβ"));
             assert!(!c.choose("worktree", "old/path"));
         }
+    }
+
+    #[test]
+    fn expiry_removes_catalog_only_and_preserves_intent_and_local_discovery() {
+        let mut c = Choices::loading(&profile());
+        c.apply(&live());
+        assert!(
+            c.choose("runtime", "claude")
+                && c.choose("model", "m%3Aβ")
+                && c.choose("reasoning", "deep")
+        );
+        assert!(c.retire_catalog());
+        assert_eq!(c.model_id(), "m%3Aβ");
+        assert_eq!(selected(&c.reasoning), "deep");
+        assert!(!c.choose("model", "another") && !c.choose("reasoning", "light"));
+        assert!(c.model.iter().all(|m| m.disabled));
+        let mut c = direct();
+        assert!(c.begin_discovery());
+        c.finish_discovery(&local_reply(), "p", 3);
+        assert!(c.choose("model", "local") && c.choose("reasoning", "xhigh"));
+        let before = crate::editor_view::model_fields(&c).into_string();
+        assert!(!c.retire_catalog());
+        assert_eq!(before, crate::editor_view::model_fields(&c).into_string());
     }
 
     #[test]

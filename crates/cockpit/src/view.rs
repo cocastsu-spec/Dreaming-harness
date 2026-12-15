@@ -80,6 +80,10 @@ pub struct RouterView {
     execution: Option<Execution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     launch_error: Option<Error>,
+    /// Maximum remaining display time at host readback. Not authority; the
+    /// host rechecks every send. No endpoint, slot or credential on the wire.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_for_ms: Option<u64>,
 }
 
 impl ActiveModel<'_> {
@@ -103,10 +107,26 @@ impl RouterView {
             ..Self::unconfigured()
         }
     }
-    pub(crate) fn age(&mut self, now: u64, ttl: u64) {
+    pub(crate) fn age(&mut self, now: u64, ttl: u64, remaining_ms: u64) {
         if let Some(snapshot) = self.snapshot.as_mut() {
             snapshot.age(now, ttl);
             self.status = ViewStatus::from_snapshot(snapshot);
+            // Unix 'now' has second precision. Subtract one full second
+            // rather than letting an observation survive the next read.
+            let until = |at: u64| {
+                at.saturating_sub(now.saturating_add(1))
+                    .saturating_mul(1000)
+            };
+            let mut bound = remaining_ms.min(3_600_000);
+            if let Some(next) = snapshot.refresh_at {
+                bound = bound.min(until(next));
+            }
+            if !snapshot.quota.stale {
+                if let Some(updated) = snapshot.quota.data.as_ref().and_then(|q| q.updated_at) {
+                    bound = bound.min(until(updated.saturating_add(901)));
+                }
+            }
+            self.display_for_ms = Some(bound);
         }
     }
 
@@ -119,6 +139,7 @@ impl RouterView {
             pin: None,
             execution: None,
             launch_error: None,
+            display_for_ms: None,
         }
     }
 

@@ -66,6 +66,36 @@ thread_local! {
     static OPEN: RefCell<Option<Choices>> = const {RefCell::new(None)};
 }
 
+pub(super) fn retire_catalog() {
+    OPEN.with_borrow_mut(|open| {
+        if let Some(c) = open {
+            if c.retire_catalog() {
+                if c.native() {
+                    // Preserve the typed CLI ID and its selection. Only the
+                    // suggestions and reasoning levels came from Cockpit.
+                    if let Some(suggestions) = element("profile-models") {
+                        suggestions.remove();
+                    }
+                    if let Some(level) = element("reasoning") {
+                        level.set_inner_html(&editor_view::options(&c.reasoning).into_string());
+                        let _ = level.toggle_attribute_with_force(
+                            "disabled",
+                            editor_view::locked(&c.reasoning),
+                        );
+                    }
+                    if let Some(note) = element("model-note") {
+                        note.set_text_content(Some(
+                            "Cockpit suggestions expired. Your entry is unchanged.",
+                        ));
+                    }
+                } else if let Some(container) = element("model-options") {
+                    container.set_inner_html(&editor_view::model_fields(c).into_string());
+                }
+            }
+        }
+    });
+}
+
 pub(super) fn clear() {
     OPEN.replace(None);
 }
@@ -154,9 +184,21 @@ fn load(create: bool) {
     mark("dreaming:choices-request");
     let pairing = PAIRING.get();
     spawn_local(async move {
-        let reply = post(path, &query).await;
+        let observation = cockpit::begin();
+        let mut reply = post(path, &query).await;
         if let Err(status @ (401 | 403)) = reply {
             return editor_dom::denied(pairing, status);
+        }
+        if pairing != PAIRING.get() {
+            return;
+        }
+        if let Ok(data) = reply.as_mut() {
+            if data["projectId"] == query["projectId"]
+                && data["revision"] == query["expectedRevision"]
+                && data.get("router").is_some()
+            {
+                observation.observe(&mut data["router"], true);
+            }
         }
         // A closed/reopened editor is a new permission snapshot even if it
         // refers to the same profile/version. Never paint into a replacement.

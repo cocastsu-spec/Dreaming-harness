@@ -139,7 +139,10 @@ pub struct Chat {
     pub model: String,
     pub effort: String,
     pub route: Option<String>,
+    pub(crate) confirm_provider: bool,
     pub(crate) held: held::Held,
+    // Only for the unsent New chat draft. Other conversations stay usable.
+    pub(crate) review_settings: bool,
     pub drafts: BTreeMap<Option<String>, String>,
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) draft_positions: BTreeMap<Option<String>, (u32, u32, String)>,
@@ -201,7 +204,12 @@ impl Chat {
         self.thread().map_or("New chat", |t| &t.title)
     }
     pub fn can_send(&self, w: &Workspace) -> bool {
-        self.access_valid(w)
+        (self.selected.is_some() || !self.review_settings) && self.destination_ready(w)
+    }
+
+    fn destination_ready(&self, w: &Workspace) -> bool {
+        (self.selected.is_some() || !self.confirm_provider)
+            && self.access_valid(w)
             && self.valid_model(w)
             && !self.pending
             && self.provider().is_some_and(|p| p.available)
@@ -408,6 +416,10 @@ fn route_models(w: &Workspace) -> impl Iterator<Item = &Value> {
                 })
         })
 }
+pub(crate) fn offers_route(w: &Workspace) -> bool {
+    route_models(w).next().is_some()
+}
+
 fn efforts(model: &Value) -> impl Iterator<Item = &str> {
     model["reasoningEfforts"]
         .as_array()
@@ -547,19 +559,26 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 div.chat-options {
                     @if thread.is_none() {
                         select #chat-provider aria-label="Provider" disabled[chat.pending] {
-                            @if chat.route.is_none() && !chat.provider.is_empty() && provider.is_none() {
+                            @if chat.confirm_provider {
+                                option disabled selected value="" { "Choose provider" }
+                            } @else if chat.route.is_none() && !chat.provider.is_empty() && provider.is_none() {
                                 option disabled selected value=(chat.provider) { (name(&chat.provider)) " · Unavailable" }
                             }
                             @for p in chat.snapshot.iter().flat_map(|d| &d.providers) {
-                                option value=(p.provider) selected[chat.route.is_none() && provider==Some(p)] {
+                                option value=(p.provider) selected[!chat.confirm_provider && chat.route.is_none() && provider==Some(p)] {
                                     (name(&p.provider)) @if !p.available { " · Unavailable" }
                                 }
                             }
-                            @if chat.route.is_some() || route_models(w).next().is_some() {
-                                option value="cockpit" selected[chat.route.is_some()] { "Codex via Cockpit" }
+                            @if offers_route(w) {
+                                option value="cockpit" selected[!chat.confirm_provider && chat.route.is_some()] { "Codex via Cockpit" }
+                            } @else if chat.route.is_some() {
+                                option value="cockpit" selected[!chat.confirm_provider] disabled { "Cockpit · Unavailable" }
                             }
                         }
-                        @if chat.route.is_some() {
+                        @if chat.route.is_some() && !offers_route(w) {
+                            select #chat-model aria-label="Cockpit model" disabled {option disabled selected {"Unavailable"}}
+                            select #chat-effort aria-label="Reasoning effort" disabled {option disabled selected {"Unavailable"}}
+                        } @else if chat.route.is_some() {
                             select #chat-model aria-label="Cockpit model" required {
                                 option value="" disabled selected[chat.model.is_empty()] { "Choose model" }
                                 @if !chat.model.is_empty() && !route_models(w).any(|m|m["id"]==chat.model) {
@@ -595,9 +614,17 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                     }
                 }
             }
+            (reuse::settings(chat,w))
             (local::note(chat,w))
-            @if !route_valid(chat,w) {
-                @if withdrawn {
+            @if thread.map_or(chat.route.is_some(),|t|t.cockpit_pin.is_some()) {
+                small #chat-cockpit-state role="status" {}
+            }
+            @if thread.is_none() && chat.confirm_provider {
+                small.warning role="alert" { "Destination changed. Choose the provider again and review the model before sending. Nothing was sent." }
+            } @else if !route_valid(chat,w) {
+                @if !offers_route(w) {
+                    small.warning { "Cockpit unavailable. Check the current connection before sending." }
+                } @else if withdrawn {
                     small.warning #effort-withdrawn role="status" {
                         "Cockpit no longer lists " bdi { (chat.effort) } " for this model. Choose another effort or select Default effort."
                     }
@@ -1249,6 +1276,26 @@ mod tests {
         assert!(controls(&c, &workspace())
             .into_string()
             .contains("Sign in with your local Codex CLI"));
+    }
+
+    #[test]
+    fn conflicting_destination_stays_blocked_across_provider_refresh() {
+        let mut c = active();
+        let w = workspace();
+        c.selected = None;
+        c.provider = "codex".into();
+        c.confirm_provider = true;
+        let snap = c.snapshot.take().unwrap();
+        c.replace_snapshot(snap);
+        assert!(c.command(&w, "chat.send", "private", "one").is_none());
+        assert!(controls(&c, &w)
+            .into_string()
+            .contains("Choose the provider again"));
+        c.confirm_provider = false;
+        assert_eq!(
+            c.command(&w, "chat.send", "private", "two").unwrap()["provider"],
+            "codex"
+        );
     }
 
     #[test]

@@ -85,7 +85,14 @@ impl RouterReader {
         self.0.lease.now()?;
         let published = self.0.view.lock().map_err(|_| Error::Forbidden)?.clone();
         let mut view = (*published).clone();
-        view.age(self.0.lease.now()?, self.0.ttl);
+        let lease = &self.0.lease;
+        let now = lease.now()?;
+        let remaining = lease
+            .until
+            .duration_since(SystemTime::now())
+            .unwrap_or_default()
+            .min(lease.deadline.saturating_duration_since(Instant::now()));
+        view.age(now, self.0.ttl, remaining.as_millis().min(3_600_000) as u64);
         Ok(view)
     }
 }

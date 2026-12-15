@@ -103,9 +103,31 @@ pub(super) fn action(name: &str, id: Option<String>) {
         }
         "chat.patch" => patch::toggle(patch::Destination::Patch, id.as_deref()),
         "chat.failure" => patch::toggle(patch::Destination::Failure, id.as_deref()),
+        "chat.confirm-settings" => {
+            if SESSION.with_borrow_mut(|s| {
+                !s.start_stale
+                    && s.pending_revision.is_none()
+                    && s.data.as_ref().is_some_and(|w| s.chat.confirm_settings(w))
+            }) {
+                render_controls();
+                focus("message");
+            } else if let Some(note) = element("request-settings") {
+                note.set_text_content(Some("Workspace or destination changed. Refresh the workspace, then review these settings. Blank fields use provider defaults."));
+            }
+        }
         "chat.reuse" => {
-            if SESSION.with_borrow_mut(|s| s.chat.draft_last_request(id.as_deref())) {
+            if SESSION.with_borrow_mut(|s| {
+                !s.start_stale
+                    && s.pending_revision.is_none()
+                    && s.data
+                        .as_ref()
+                        .is_some_and(|w| s.chat.draft_last_request(w, id.as_deref()))
+            }) {
                 action("chat.new", None);
+            } else if let Some(note) = element("reuse-note") {
+                note.set_text_content(Some(
+                    "Chat or workspace changed. Refresh and review before drafting.",
+                ));
             }
         }
         "chat.manual" => {
@@ -236,6 +258,26 @@ pub(super) fn change(target: &Element) {
     let Some(el) = target.dyn_ref::<HtmlSelectElement>() else {
         return;
     };
+    // A change event may span the display deadline. Accept explicit
+    // direct choices even then. Never remove a just-selected Cockpit
+    // option before reading it: a native select would silently fall back
+    // to the first direct provider. Commit the choice before retiring it.
+    if !el.is_connected() || el.disabled() {
+        return;
+    }
+    if el.id() == "chat-provider"
+        && el.value() == "cockpit"
+        && !SESSION.with_borrow(|s| s.data.as_ref().is_some_and(chat::offers_route))
+    {
+        require_destination();
+        return;
+    }
+    if matches!(el.id().as_str(), "chat-model" | "chat-effort") {
+        cockpit::check();
+        if el.disabled() {
+            return;
+        }
+    }
     if el.id().starts_with("chat-") {
         insert::clear();
     }
@@ -252,6 +294,7 @@ pub(super) fn change(target: &Element) {
         }
         "chat-provider" => {
             SESSION.with_borrow_mut(|s| {
+                s.chat.confirm_provider = false;
                 s.chat.reset_access();
                 s.chat.local = chat::Local::default();
                 s.chat.route = if el.value() == "cockpit" {
@@ -271,6 +314,7 @@ pub(super) fn change(target: &Element) {
                 s.chat.model.clear();
                 s.chat.effort.clear();
             });
+            cockpit::check();
             render_choice(target);
         }
         "chat-model" => {
@@ -466,6 +510,38 @@ pub(super) async fn exchange(
     serde_json::from_str(&text).map_err(|_| unconfirmed())
 }
 
+// The host remains the authority. This is a final local veto against
+// presenting one recipient while serializing a different pending choice.
+// Resumes have no editable destination; they use the pinned thread ID.
+fn destination_visible(c: &chat::Chat) -> bool {
+    let value = |id| {
+        let node = element(id)?;
+        if let Some(select) = node.dyn_ref::<HtmlSelectElement>() {
+            return Some(select.value());
+        }
+        Some(node.dyn_ref::<HtmlInputElement>()?.value())
+    };
+    let provider = if c.route.is_some() {
+        "cockpit"
+    } else {
+        &c.provider
+    };
+    value("chat-provider").as_deref() == Some(provider)
+        && if let Some((id, _)) = &c.profile {
+            value("chat-profile").as_ref() == Some(id)
+        } else {
+            value("chat-model").as_ref() == Some(&c.model)
+                && value("chat-effort").as_ref() == Some(&c.effort)
+        }
+}
+
+fn require_destination() {
+    SESSION.with_borrow_mut(|s| s.chat.confirm_provider = true);
+    if let Some(target) = element("chat-provider") {
+        render_choice(&target);
+    }
+}
+
 pub(super) fn request(action: &str) {
     if rebind::preparing() {
         return;
@@ -473,6 +549,20 @@ pub(super) fn request(action: &str) {
     // A draft set aside for review is not a sendable form.
     if action == "chat.send" && patch::reviewing() {
         return;
+    }
+    if action == "chat.send" {
+        cockpit::check();
+        if SESSION.with_borrow(|s| {
+            s.chat.open
+                && s.chat.selected.is_none()
+                && s.data
+                    .as_ref()
+                    .is_some_and(|w| s.chat.can_send(w) && chat::route_valid(&s.chat, w))
+                && !destination_visible(&s.chat)
+        }) {
+            require_destination();
+            return;
+        }
     }
     let refresh = action == "chat.refresh";
     let relay_action = action.starts_with("relay.");
@@ -534,6 +624,12 @@ pub(super) fn request(action: &str) {
         find_text::retire();
     }
     let sending = action == "chat.send";
+    let routed = sending
+        && SESSION.with_borrow(|s| {
+            s.chat
+                .thread()
+                .map_or(s.chat.route.is_some(), |t| t.cockpit_pin.is_some())
+        });
     if relay_action {
         if let Some(el) = element("relay-error") {
             el.set_text_content(Some("Waiting for confirmation…"));
@@ -596,6 +692,11 @@ pub(super) fn request(action: &str) {
         }
         if REQUEST.get() != sequence || PAIRING.get() != pairing {
             return;
+        }
+        if routed && matches!(reply, Err((409 | 422, _))) {
+            // A rejected routed turn cannot reconfirm the displayed route.
+            // Keep the host's exact error and all draft text. No auto-retry.
+            cockpit::expire();
         }
         LOADING.set(false);
         let mut changed = false;
@@ -899,17 +1000,29 @@ pub(super) fn refresh_router() {
     note.set_text_content(Some("Refreshing Cockpit…"));
     let pairing = PAIRING.get();
     spawn_local(async move {
+        let observation = cockpit::begin();
         let reply = picker::post("/api/v1/cockpit/refresh", &json!({"projectId":project})).await;
         if let Err(status @ (401 | 403)) = reply {
             return editor_dom::denied(pairing, status);
         }
-        if PAIRING.get() != pairing || !note.is_connected() {
+        if PAIRING.get() != pairing
+            || !SESSION.with_borrow(|s| {
+                s.paired && s.data.as_ref().is_some_and(|w| w.project_id == project)
+            })
+        {
             return;
         }
-        let current = reply
-            .ok()
-            .filter(|r| r["schemaVersion"] == 1 && r["source"] == "cockpit-tools");
-        let success = current.is_some();
+        let mut data = reply.unwrap_or(Value::Null);
+        // A lost panel must not apply a new selection. Discard the old
+        // observation too: a real upstream denial can carry a positive
+        // display budget for its status, not for the withdrawn catalog.
+        if !note.is_connected() {
+            cockpit::invalidate();
+            return;
+        }
+        observation.observe(&mut data, false);
+        let success = data["status"] != "unverified";
+        let current = Some(data);
         SESSION.with_borrow_mut(|s| {
             if let Some(w) = s.data.as_mut().filter(|w| w.project_id == project) {
                 w.router = current;

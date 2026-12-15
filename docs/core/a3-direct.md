@@ -137,3 +137,35 @@ executable and export it as `DREAMING_CATALOG_FIXTURE`. Verify the model
 list, provider changes, retained drafts, approval decisions and absence
 of an automatic send. These tests exercise the browser and controlled
 subprocesses, not a live provider, native WebView2 or a latency guarantee.
+
+### When a Cockpit check expires
+
+A routed draft stays on its selected route. An old catalog or quota
+observation is not permission to send. If the choices disappear, use
+**Refresh workspace** to read the host's current observation. In paired
+browser mode you can also choose **Refresh Cockpit**. Recheck the choice
+before sending. A check neither switches to a local CLI nor starts a turn.
+Historical model pins describe earlier turns, not current permission.
+
+The optional host display budget (`displayForMs`) can only shorten the
+lifetime of an admitted snapshot. It is bounded by the read grant, refresh
+window and usable quota age. The renderer subtracts time spent waiting for
+the reply. It does not guess validity from workstation time, poll for a
+grant or treat a local timer as evidence that the upstream revoked anything.
+A missing/expired budget on a catalog, or a denial, removes live options.
+A revocation at the upstream becomes visible on the next host observation;
+the host remains responsible for authorization on every send.
+
+If Cockpit expires while you choose a direct provider or effort, the
+direct choice is not changed. Choosing an expiring route never falls back
+to a local provider. If the displayed destination and the pending request
+disagree, Dreaming keeps the draft and asks you to choose the provider
+again before you can send. A check that returns after leaving the panel
+may invalidate the older observation; check again to see current options.
+
+Exercise `ui/tests/cockpit_revocation.py` with the same isolated fixtures as
+`cockpit_effort.py`. Set `DREAMING_EXPIRY_CASE` to `expiry`, `profile`,
+`denial`, `detached`, `actor`, `effort`, `routed` or `mismatch`. The denial
+case holds an earlier authorized read and releases it unchanged only after
+a real loopback denial. The recipient cases delay the event or deliberately
+drop it and intercept proposed sends before any command leaves the browser.

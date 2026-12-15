@@ -132,11 +132,19 @@ mod tests {
         let (mut duplicate, second) = bind(OWNER, &initial.project_id);
         assert!(host.install_router(second).is_err());
         assert!(duplicate.refresh(None).is_err());
-        assert_eq!(host.view().unwrap().router.unwrap(), projected);
+        let mut second = host.view().unwrap().router.unwrap();
+        let budget = projected["displayForMs"].as_u64().unwrap();
+        assert!(budget > 0 && budget <= 3_600_000);
+        assert!(second["displayForMs"].as_u64().unwrap() <= budget);
+        // Time can only reduce the display window. Every other field,
+        // including the original observations and authority, is identical.
+        second["displayForMs"] = projected["displayForMs"].clone();
+        assert_eq!(second, projected);
         drop(writer);
         let revoked = host.view().unwrap().router.unwrap();
         assert_eq!(revoked["status"], "authorization_required");
         assert!(revoked.get("catalog").is_none());
+        assert!(revoked.get("displayForMs").is_none());
         host.clear_router();
         assert_eq!(host.view().unwrap().router, initial.router);
         let (mut writer, reader) = bind(OWNER, &initial.project_id);
