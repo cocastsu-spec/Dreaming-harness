@@ -10,7 +10,49 @@ pub(crate) enum Choice {
     Edit,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum Block {
+    Archived,
+    Unknown,
+}
+
 impl Chat {
+    // Only the desktop's archive witness for this turn can enable recovery.
+    // A newer saved revision does not invalidate the older pinned conversation.
+    pub(super) fn profile_block(&self, w: &Workspace) -> Option<Block> {
+        let t = self.thread()?;
+        let s = self.snapshot.as_ref()?;
+        if !s.local || t.status != "completed" || t.profile.is_none() {
+            return None;
+        }
+        let Some((id, version)) = self.profile_pin() else {
+            return Some(Block::Unknown);
+        };
+        if s.project_id != w.project_id
+            || w.project_id.is_empty()
+            || t.provider != "codex"
+            || t.mode != "workspace-write"
+            || t.cockpit_pin.is_some()
+            || t.turn_id.is_empty()
+            || id.trim().is_empty()
+            || version == 0
+            || t.stopping
+            || t.approval.is_some()
+        {
+            return Some(Block::Unknown);
+        }
+        let mut matches = w.profiles.iter().filter(|row| row.id == id);
+        match (
+            matches.next(),
+            s.archived_profile_turns.contains(&t.turn_id),
+        ) {
+            (Some(row), false) if row.version >= version && matches.next().is_none() => None,
+            (None, true) if s.threads.iter().filter(|x| x.turn_id == t.turn_id).count() == 1 => {
+                Some(Block::Archived)
+            }
+            _ => Some(Block::Unknown),
+        }
+    }
     pub(crate) fn edits_available(&self) -> bool {
         self.snapshot
             .as_ref()
@@ -57,7 +99,7 @@ impl Chat {
                 self.edits_available()
                     && (!assigned
                         || if t.is_some() {
-                            self.profile_pin().is_some()
+                            self.profile_pin().is_some() && self.profile_block(w).is_none()
                         } else {
                             self.pinned(w).is_some()
                         })

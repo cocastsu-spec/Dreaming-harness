@@ -88,6 +88,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
         }
         "chat.discover" => discover(),
         "chat.latest" => tail::jump(),
+        "chat.find" | "chat.before" | "chat.after" | "chat.close-find" => find_text::action(name),
         "chat.changes" => changes::check(),
         "chat.reopen" => {
             let thread = SESSION.with_borrow(|s| s.reopen_id(id.as_deref()));
@@ -326,6 +327,29 @@ fn render_recent() {
     }
 }
 
+// Keep the disclosure itself, open state, focus, scroll and every other
+// control intact while a provider replaces its live checklist.
+fn refresh_plan() {
+    let (Some(panel), Some(label), Some(rows)) = (
+        element("reported-plan"),
+        element("reported-plan-label"),
+        element("reported-plan-steps"),
+    ) else {
+        return;
+    };
+    let report = SESSION.with_borrow(|s| chat::plan::display(&s.chat, s.data.as_ref()?));
+    if let Some(report) = report {
+        label.set_text_content(Some(&report.label));
+        rows.set_inner_html(&report.steps.into_string());
+        let _ = panel.remove_attribute("hidden");
+    } else {
+        let _ = panel.set_attribute("hidden", "");
+        let _ = panel.remove_attribute("open");
+        label.set_text_content(None);
+        rows.set_text_content(None);
+    }
+}
+
 pub(super) fn render_controls() {
     insert::clear();
     patch::clear_origin();
@@ -499,6 +523,7 @@ pub(super) fn request(action: &str) {
         insert::clear();
         palette::decisions_changed();
         tail::clear();
+        find_text::retire();
     }
     let sending = action == "chat.send";
     if relay_action {
@@ -564,6 +589,7 @@ pub(super) fn request(action: &str) {
         }
         LOADING.set(false);
         let mut changed = false;
+        let mut plan_changed = false;
         let mut replace = false;
         let mut retained = 0;
         let mut new_content = false;
@@ -574,6 +600,7 @@ pub(super) fn request(action: &str) {
         SESSION.with_borrow_mut(|s| {
             let c = &mut s.chat;
             decisions |= c.error.is_some();
+            plan_changed = c.error.is_some();
             c.pending = false;
             let mut snapshot = match reply {
                 Ok(data) if data.project_id == project => data,
@@ -602,12 +629,14 @@ pub(super) fn request(action: &str) {
             snapshot.workspace_write_available &= s.desktop;
             if !s.desktop {
                 snapshot.workspace_status_supported = None;
+                snapshot.archived_profile_turns.clear();
             }
             if snapshot.workspace_status_supported != Some(true) {
                 snapshot.workspace_status_scope = None;
             }
             controls |= c.snapshot.as_ref().is_some_and(|old| {
                 old.workspace_write_available != snapshot.workspace_write_available
+                    || old.archived_profile_turns != snapshot.archived_profile_turns
             });
             if !snapshot.workspace_write_available && c.choice == chat::Choice::Edit {
                 c.choice = chat::Choice::Confirm;
@@ -649,6 +678,8 @@ pub(super) fn request(action: &str) {
                 || prev.and_then(|t| t.start_model.as_ref())
                     != now.and_then(|t| t.start_model.as_ref())
                 || old.as_ref().map(|v| &v.providers) != c.snapshot.as_ref().map(|v| &v.providers);
+            plan_changed |= prev.and_then(|t| t.reported_plan.as_ref())
+                != now.and_then(|t| t.reported_plan.as_ref());
             changed = prev != now;
             if changed {
                 // The host appends immutable tool events and revises the
@@ -685,6 +716,9 @@ pub(super) fn request(action: &str) {
             if let Some(node) = element("chat-list") {
                 SESSION.with_borrow(|s| node.set_inner_html(&chat::rail(&s.chat).into_string()));
             }
+        }
+        if changed || controls || SESSION.with_borrow(|s| s.chat.error.is_some()) {
+            find_text::retire();
         }
         let mut follow_tail = false;
         if replace {
@@ -730,6 +764,9 @@ pub(super) fn request(action: &str) {
             if controls {
                 render_controls();
             } else {
+                if plan_changed || SESSION.with_borrow(|s| s.chat.error.is_some()) {
+                    refresh_plan();
+                }
                 render_recent();
             }
             SESSION.with_borrow(|s| error(s.chat.error.as_deref()));

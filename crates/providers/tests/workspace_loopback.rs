@@ -337,6 +337,19 @@ fn provider() {
         json!({"id":"f","type":"fileChange","status":"completed",
         "changes":[{"path":"sample.toml","kind":{"type":"update"},"diff":"+value = 2"}]}),
     );
+    // The child reports display labels only; no files are read or changed.
+    emit(
+        "item/started",
+        json!({"id":"PRIVATE-change","type":"fileChange","status":"inProgress",
+        "changes":[
+            {"path":cwd.join("old β.txt"),"kind":{"type":"update","move_path":cwd.join("new β.txt")}},
+            {"path":cwd.parent().unwrap().join("PRIVATE-neighbor"),"kind":{"type":"delete"}},
+            {"path":"../PRIVATE-up","kind":{"type":"add"}},
+            {"path":"safe-name","kind":{"type":"update","move_path":"../PRIVATE-move"}},
+            {"path":"PRIVATE\nsecond","kind":{"type":"update"}},
+            {"path":"safe.toml","kind":{"type":"add"}}
+        ]}),
+    );
     for (turn, diff) in [
         (TURN, "obsolete"),
         ("other", "foreign"),
@@ -548,7 +561,12 @@ async fn scenario(runtime: &NativeRuntime, root: &Path, name: &str) {
             }
         })
         .collect::<Vec<_>>();
+    assert!(
+        !lines.iter().any(|text| text.contains("PRIVATE-")),
+        "unsafe Files metadata entered transcript"
+    );
     for text in [
+        "Files\ninProgress\nold β.txt → new β.txt\n[unknown file]\n[unknown file]\n[unknown file]\n[unknown file]\nsafe.toml",
         "Command\n#1 · validate sample\ncwd: unknown",
         "Output\n#1 · checking…",
         "Result\n#1 · failed · exit 1 · duration unknown\ncwd: unknown\nvalue missing",

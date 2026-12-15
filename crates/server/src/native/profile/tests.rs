@@ -323,3 +323,53 @@ fn profile_cannot_upgrade_an_existing_chat_or_override_host_scope() {
         assert!(changed.profile.is_none());
     }
 }
+
+#[cfg(feature = "desktop")]
+#[test]
+fn only_the_private_owner_sees_actual_archived_turns_without_history_rewrites() {
+    let (temp, mut host, mut t) = project_host();
+    bind(&host, &mut t, Some(&id()), true, "Task").unwrap();
+    t.status = "completed".into();
+    let pin = serde_json::to_value(&t.profile).unwrap();
+    let rows = std::slice::from_ref(&t);
+    host.origin = crate::embedded::ORIGIN.into();
+    let change = |action: &str, version: u64, payload: Value| {
+        let mut service = host.service.lock().unwrap();
+        let project_id = service.id.clone();
+        service
+            .command(dreaming_ui_contract::Command {
+                request_id: action.into(),
+                project_id,
+                expected_revision: Some(version),
+                action: action.into(),
+                payload,
+                generation: None,
+                mission_id: None,
+            })
+            .unwrap();
+    };
+    change(
+        "profile.edit",
+        1,
+        json!({"id":"build","name":"Newer","profileVersion":1,"profile":profile()}),
+    );
+    assert!(archived_turns(&host, rows).is_empty());
+    revalidate(&host, &t).unwrap();
+    change(
+        "profile.archive",
+        2,
+        json!({"id":"build","profileVersion":2}),
+    );
+    assert_eq!(archived_turns(&host, rows), vec!["turn"]);
+    assert!(revalidate(&host, &t).is_err());
+    assert_eq!(serde_json::to_value(&t.profile).unwrap(), pin);
+    host.origin = "local".into();
+    assert!(archived_turns(&host, rows).is_empty());
+    drop(host);
+    let service =
+        crate::service::Service::open(&temp.path().join("state"), &temp.path().join("repo"))
+            .unwrap();
+    assert!(service.archived_profile("build", 1) && service.archived_profile("build", 2));
+    assert!(!service.archived_profile("build", 0) && !service.archived_profile("build", 3));
+    assert!(!service.archived_profile("missing", 1));
+}

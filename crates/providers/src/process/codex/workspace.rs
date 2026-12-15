@@ -237,15 +237,73 @@ impl Commands {
             }
             Some("fileChange") => {
                 let mut text = status.to_owned();
-                for change in item["changes"].as_array().ok_or(INVALID)? {
-                    text.push('\n');
-                    text.push_str(change["path"].as_str().ok_or(INVALID)?);
+                let changes = item["changes"].as_array().ok_or(INVALID)?;
+                if changes.iter().any(|row| !row["path"].is_string()) {
+                    return Err(INVALID.into());
+                }
+                // Bound filesystem metadata checks. Never clip to a different
+                // looking path, or fall back to a raw host path on failure.
+                for (n, change) in changes.iter().enumerate() {
+                    let label = (n < 128).then(|| {
+                        change_label(project, change).unwrap_or_else(|| "[unknown file]".into())
+                    });
+                    match label {
+                        Some(line)
+                            if text.len() + line.len() + 1 + "\n[truncated]".len()
+                                <= RECEIPT_LIMIT =>
+                        {
+                            text.push('\n');
+                            text.push_str(&line);
+                        }
+                        _ => {
+                            text.push_str("\n[truncated]");
+                            break;
+                        }
+                    }
                 }
                 Ok(receipt("Files", &text))
             }
             _ => Err("Unexpected external tool in Codex workspace mode.".into()),
         }
     }
+}
+
+// The display-only read-only and workspace projections use the same
+// validation for both ends of a move. Neither grants access to a path.
+pub(super) fn change_paths<'a>(
+    project: &Path,
+    source: &'a Value,
+) -> Option<(&'a str, &'a str, Option<&'a str>)> {
+    let path = file(project, &source["path"])?;
+    let kind = &source["kind"];
+    let action = kind["type"]
+        .as_str()
+        .filter(|s| matches!(*s, "add" | "delete" | "update"))?;
+    let moved = if kind["move_path"].is_null() {
+        None
+    } else {
+        if action != "update" {
+            return None;
+        }
+        Some(file(project, &kind["move_path"])?)
+    };
+    Some((path, action, moved))
+}
+
+fn change_label(project: &Path, source: &Value) -> Option<String> {
+    let (path, _, moved) = change_paths(project, source)?;
+    // Do not let a file name masquerade as a move or another row.
+    for part in std::iter::once(path).chain(moved) {
+        if part.contains(['→', '\u{2028}', '\u{2029}'])
+            || matches!(part, "[truncated]" | "[unknown file]")
+        {
+            return None;
+        }
+    }
+    Some(match moved {
+        Some(new) => format!("{path} → {new}"),
+        None => path.to_owned(),
+    })
 }
 
 // The CLI supplies a directory, not a label. Do not expose host paths,
@@ -330,6 +388,45 @@ fn display_path<'a>(project: &Path, value: &'a Value, file: bool) -> Option<&'a 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_hide_ambiguous_moves_and_bound_path_probes_without_cutting_names() {
+        let project = std::env::current_dir().unwrap().canonicalize().unwrap();
+        for change in [
+            json!({"path":"name → spoof","kind":{"type":"update"}}),
+            json!({"path":"name\u{2028}spoof","kind":{"type":"add"}}),
+            json!({"path":"normal","kind":{"type":"update","move_path":project.parent()}}),
+            json!({"path":"normal","kind":{"type":"delete","move_path":"other"}}),
+            json!({"path":"normal","kind":{"type":"unknown"}}),
+        ] {
+            assert!(change_label(&project, &change).is_none());
+        }
+        let mut changes = vec![json!({"path":"demo β.txt","kind":{"type":"add"}}); 130];
+        let observed = Commands::default()
+            .item(
+                &project,
+                "item/completed",
+                &json!({
+                    "type":"fileChange","status":"completed","changes":changes
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            observed,
+            format!(
+                "Files\ncompleted{}\n[truncated]",
+                "\ndemo β.txt".repeat(128)
+            )
+        );
+        changes.push(json!({"path":false}));
+        assert!(Commands::default()
+            .item(
+                &project,
+                "item/started",
+                &json!({"type":"fileChange","changes":changes})
+            )
+            .is_err());
+    }
 
     #[test]
     fn unknown_and_late_output_is_never_attributed_to_another_command() {

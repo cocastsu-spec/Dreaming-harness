@@ -90,7 +90,12 @@ def main():
     test("red", 1, "FAIL bulk.json: expected 8 cents, got 6")
 
     changes = ["pricing.py", "suite.json", "tie.json"]
-    item = dict(type="fileChange", id="changed", changes=[{"path": name} for name in changes])
+    # Match v2 FileUpdateChange. No pending diff before the writes; completed
+    # changes carry the same observed hunks as the final turn patch.
+    item = dict(type="fileChange", id="changed", changes=[
+        dict(path=name, kind={"type": "add"} if name == "tie.json"
+             else {"type": "update", "move_path": None}, diff="") for name in changes
+    ])
     event("item/started", item=dict(item, status="inProgress"))
     before = {p: Path(p).read_text() for p in changes[:2]}
     price = before["pricing.py"].replace(" * 100", " * 100 * quantity").replace(
@@ -101,14 +106,16 @@ def main():
     suite = json.loads(before["suite.json"])
     suite.append("tie.json")
     Path("suite.json").write_text(json.dumps(suite) + "\n")
-    event("item/completed", item=dict(item, status="completed"))
     patch = ""
-    for path in changes:
+    for change in item["changes"]:
+        path = change["path"]
         old = before.get(path, "")
         new = Path(path).read_text()
         patch += f"diff --git a/{path} b/{path}\n"
-        patch += "".join(unified_diff(old.splitlines(True), new.splitlines(True),
-                                      f"a/{path}" if old else "/dev/null", f"b/{path}"))
+        change["diff"] = "".join(unified_diff(old.splitlines(True), new.splitlines(True),
+                                              f"a/{path}" if old else "/dev/null", f"b/{path}"))
+        patch += change["diff"]
+    event("item/completed", item=dict(item, status="completed"))
     event("turn/diff/updated", diff=patch)
     test("green", 0, "PASS tie.json: 62 cents")
     summary = "Controlled run: one failing line fixed. All three checks now pass."

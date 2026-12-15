@@ -3,10 +3,12 @@ mod access;
 mod approval;
 pub(crate) mod changes;
 mod diff;
+pub(crate) mod find;
 pub(crate) mod held;
 pub(crate) mod insert;
 mod local;
 mod outcomes;
+pub(crate) mod plan;
 mod prefix;
 mod receipt;
 pub(crate) mod recent;
@@ -36,6 +38,8 @@ pub struct Snapshot {
     pub project_id: String,
     pub selected_thread_id: Option<String>,
     recent_direct_turn: Option<String>,
+    #[serde(default)]
+    pub(crate) archived_profile_turns: std::collections::BTreeSet<String>,
     pub providers: Vec<Provider>,
     pub threads: Vec<Thread>,
     #[serde(default)]
@@ -71,6 +75,7 @@ pub struct Thread {
     pub effort: Option<String>,
     pub usage: Option<Value>,
     pub start_model: Option<String>,
+    pub reported_plan: Option<Value>,
     pub messages: Vec<Message>,
     pub approval: Option<Approval>,
 }
@@ -434,11 +439,24 @@ pub fn route_valid(chat: &Chat, w: &Workspace) -> bool {
         && route_models(w)
             .any(|m| m["id"] == model && (effort.is_empty() || efforts(m).any(|e| e == effort)))
 }
+// A refresh can withdraw an effort without removing its model. A select
+// without a selected option silently displays the first choice: it looks
+// like Default even though the draft still requests the withdrawn level.
+fn lost_effort(chat: &Chat, w: &Workspace) -> bool {
+    chat.selected.is_none()
+        && !chat.effort.is_empty()
+        && chat.route.is_some()
+        && chat.route.as_deref() == w.router.as_ref().and_then(|r| r["instanceId"].as_str())
+        && route_models(w).any(|m| m["id"] == chat.model)
+        && !route_valid(chat, w)
+}
+
 /// HTML consumes one leading LF immediately after a textarea start tag.
 /// Both live and unsent composers supply it so pasted code remains exact.
 pub fn controls(chat: &Chat, w: &Workspace) -> Html {
     let thread = chat.thread();
     let provider = chat.provider();
+    let withdrawn = lost_effort(chat, w);
     html! {
         @if let Some(t)=thread {
             @let commands = t.commands();
@@ -451,6 +469,12 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 } } }
                 @if let Some(model)=&t.model { span { (model) } }
                 @if let Some(effort)=&t.effort { span { (effort) } }
+                @if find::allowed(chat, w) {
+                    button #thread-find type="button" data-action="chat.find" aria-label="Find in chat"
+                        title="Find in chat" aria-expanded="false" {
+                        (icon("M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6"))
+                    }
+                }
                 @if t.latest_patch().is_some() {
                     button #chat-patch type="button" data-action="chat.patch" data-id=(t.id) { "Latest diff" }
                     @if t.status=="completed" && t.approval.is_none() && !chat.pending
@@ -471,12 +495,13 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
             }
             (receipt::view(chat, w, t))
             (usage::view(t))
+            (plan::view(chat, w))
             @if let Some(pin)=&t.cockpit_pin {
                 details.identities {
                     summary { "Cockpit · Native Codex" }
                     p { "Requested " code { (pin["requested"].as_str().unwrap_or("Unknown")) } }
                     p { "Effective " code { (pin["effective"].as_str().unwrap_or("Unknown")) } }
-                    @if let Some(at)=pin["observedAt"].as_u64() { small { "Pinned " (at) " UTC (s)" } }
+                    small { "Pinned · " (crate::view::cockpit_seconds(&pin["observedAt"])) }
                 }
             }
             @if let Some(a)=t.approval.as_ref().filter(|_| t.status=="approval" && !t.stopping) {
@@ -491,7 +516,22 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
             (chat.held_view(w))
             div #git-check { (changes::button(chat,w)) }
         }
-        @if chat.selected.is_none() || thread.is_some_and(|t|t.status=="completed") {
+        @if let Some(reason)=chat.profile_block(w) {
+            section.composer.chat-composer aria-label="Unsent draft" {
+                small #chat-draft-note role="status" {
+                    @match reason {
+                        access::Block::Archived => {"Profile archived. This chat can’t continue. Your draft stays here."}
+                        access::Block::Unknown => {"Pinned profile unavailable. Refresh to check whether this chat can continue."}
+                    }
+                }
+                textarea #message rows="3" maxlength="65536" aria-label="Unsent message" aria-describedby="chat-draft-note" { "\n" (chat.drafts.get(&chat.selected).map_or("",String::as_str)) }
+                @if reason == access::Block::Archived {
+                    (recover::view(chat,w))
+                } @else {
+                    button type="button" data-action="refresh" disabled[chat.pending] { "Refresh workspace" }
+                }
+            }
+        } @else if chat.selected.is_none() || thread.is_some_and(|t|t.status=="completed") {
             form.composer.chat-composer data-action="chat.send" {
                 textarea #message rows="3" required maxlength="65536" aria-label="Chat message"
                     placeholder="Ask a question or describe a change…" { "\n" (chat.drafts.get(&chat.selected).map_or("",String::as_str)) }
@@ -529,10 +569,15 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                                     }
                                 }
                             }
-                            select #chat-effort aria-label="Reasoning effort" {
-                                option value="" { "Default effort" }
+                            select #chat-effort aria-label="Reasoning effort"
+                                aria-describedby=[withdrawn.then_some("effort-withdrawn")]
+                                aria-invalid=[withdrawn.then_some("true")] {
+                                option value="" selected[chat.effort.is_empty()] { "Default effort" }
                                 @for level in route_models(w).filter(|m|m["id"]==chat.model).flat_map(efforts) {
                                     option value=(level) selected[level==chat.effort] { (level) }
+                                }
+                                @if withdrawn {
+                                    option disabled selected value=(chat.effort) { (chat.effort) " · Unavailable" }
                                 }
                             }
                         } @else if chat.profile.is_none() {
@@ -548,7 +593,13 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
             }
             (local::note(chat,w))
             @if !route_valid(chat,w) {
-                small.warning { "Choose a current Cockpit model and supported effort. Existing sessions keep their pinned route." }
+                @if withdrawn {
+                    small.warning #effort-withdrawn role="status" {
+                        "Cockpit no longer lists " bdi { (chat.effort) } " for this model. Choose another effort or select Default effort."
+                    }
+                } @else {
+                    small.warning { "Choose a current Cockpit model and supported effort. Existing sessions keep their pinned route." }
+                }
                 button data-action="router" { "Check Cockpit" }
             } @else if let Some(p)=provider {
                 @if !thread.map_or(chat.choice!=Choice::Read, |t| t.mode=="workspace-write") {
@@ -664,7 +715,16 @@ mod tests {
         );
         c.effort = "xhigh".into();
         assert!(!route_valid(&c, &w));
+        assert!(c.command(&w, "chat.send", "Hi", "2").is_none());
+        let html = controls(&c, &w).into_string();
+        assert!(html.contains("xhigh · Unavailable") && html.contains("effort-withdrawn"));
+        w.router.as_mut().unwrap()["instanceId"] = json!("other");
+        assert!(!lost_effort(&c, &w) && !route_valid(&c, &w));
+        w.router.as_mut().unwrap()["instanceId"] = json!("pool");
         c.effort.clear();
+        let default = c.command(&w, "chat.send", "Hi", "3").unwrap();
+        assert_eq!(default["routerInstanceId"], "pool");
+        assert!(default.get("effort").is_none());
         w.router.as_mut().unwrap()["catalog"]["data"] = json!([]);
         assert!(!route_valid(&c, &w));
         assert!(controls(&c, &w).into_string().contains("Unavailable"));

@@ -119,6 +119,13 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, Error> {
 }
 
 impl ProfileService {
+    /// Host-only archive evidence, independent of the current selectable rows.
+    /// An absent selector is never evidence of archival. Versions start at 1
+    /// and archived IDs cannot be reused.
+    pub fn archived_versions(&self) -> BTreeMap<String, u64> {
+        self.profiles.archived_versions()
+    }
+
     /// Safe index for the selector. No instruction bodies or grant resources.
     pub fn rows(&self) -> Vec<ProfileSummary> {
         self.names

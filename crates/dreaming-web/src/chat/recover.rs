@@ -34,7 +34,8 @@ impl Chat {
             || w.project_id.is_empty()
             || t.stopping
             || t.approval.is_some()
-            || !matches!(t.status.as_str(), "interrupted" | "failed")
+            || !(matches!(t.status.as_str(), "interrupted" | "failed")
+                || self.profile_block(w) == Some(access::Block::Archived) && t.model.is_some())
             || !matches!(t.provider.as_str(), "codex" | "claude")
             || !matches!(t.mode.as_str(), "read-only" | "workspace-write")
             || providers.next().is_none_or(|p| !p.available)
@@ -167,6 +168,73 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn absent_row_is_not_proof_and_only_a_confirmed_archived_turn_can_recover() {
+        let (mut c, mut w) = fixture();
+        c.snapshot.as_mut().unwrap().threads[0].status = "completed".into();
+        c.snapshot.as_mut().unwrap().local = true;
+        c.snapshot.as_mut().unwrap().workspace_write_available = true;
+        assert!(
+            !c.can_send(&w),
+            "cannot assume a missing pin is still active"
+        );
+        assert!(!c.can_recover(&w));
+        assert!(controls(&c, &w).into_string().contains("Refresh workspace"));
+        w.profiles.push(ProfileRow {
+            id: "engineer".into(),
+            version: 2,
+            ..Default::default()
+        });
+        assert!(
+            c.can_send(&w),
+            "a superseding edit does not revoke the v1 pin"
+        );
+        assert!(!c.can_recover(&w));
+        w.profiles.clear();
+        let mut projected = json!({
+            "projectId":"p","providers":[{"provider":"codex","available":true,"detail":"local"}],
+            "threads":[{"id":"t","turnId":"ended","title":"source","stopping":false,
+                "provider":"codex","model":"selected","effort":"high","status":"completed",
+                "messages":[],"mode":"workspace-write","profile":{"id":"engineer","version":1}}],
+            "archivedProfileTurns":["some-other-turn"]
+        });
+        c.snapshot = Some(serde_json::from_value(projected.clone()).unwrap());
+        c.snapshot.as_mut().unwrap().local = true;
+        assert!(!c.can_recover(&w));
+        projected["archivedProfileTurns"] = json!(["ended"]);
+        c.snapshot = Some(serde_json::from_value(projected).unwrap());
+        assert!(!c.can_recover(&w), "not admitted in a browser");
+        c.snapshot.as_mut().unwrap().local = true;
+        assert!(!c.can_send(&w));
+        assert!(c.can_recover(&w));
+        c.snapshot.as_mut().unwrap().workspace_write_available = true;
+        assert!(c.command(&w, "chat.send", "draft", "forbidden").is_none());
+        w.profiles.push(ProfileRow {
+            id: "engineer".into(),
+            version: 2,
+            ..Default::default()
+        });
+        assert!(
+            !c.can_recover(&w) && !c.can_send(&w),
+            "a stale contradictory index requires refresh"
+        );
+        w.profiles.clear();
+        c.snapshot.as_mut().unwrap().providers[0].available = false;
+        assert!(
+            !c.copy_to_new(&w, Some("t")),
+            "never substitute a different provider"
+        );
+        c.snapshot.as_mut().unwrap().providers[0].available = true;
+        c.drafts.insert(None, "pre-existing".into());
+        assert!(!c.copy_to_new(&w, Some("t")));
+        assert_eq!(c.drafts.remove(&None).unwrap(), "pre-existing");
+        let text = controls(&c, &w).into_string();
+        assert!(text.contains("Profile archived") && text.contains("Copy to new chat"));
+        assert!(c.copy_to_new(&w, Some("t")));
+        assert_eq!(c.drafts[&None], "unsent");
+        assert!(c.profile.is_none() && c.choice == Choice::Read && c.retry.is_none());
     }
 
     #[test]

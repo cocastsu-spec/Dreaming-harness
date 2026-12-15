@@ -206,16 +206,53 @@ fn codex() {
         send(ack);
     }
     send(json!({"method":"turn/started","params":{"threadId":THREAD,"turn":{"id":TURN}}}));
-    if prompt == "interrupt" {
+    let plan = |thread: &str, turn: &str, status: &str| {
+        json!({"method":"turn/plan/updated","params":{
+        "threadId":thread,"turnId":turn,"explanation":"PRIVATE-REASON","plan":[
+            {"step":"Review <b>β</b>","status":status,"private":"PRIVATE-EXTRA"},
+            {"step":"Compare totals","status":"pending"}
+        ]}})
+    };
+    if matches!(
+        prompt.as_str(),
+        Some(
+            "plan-series"
+                | "plan-progress"
+                | "plan-pending"
+                | "isolated"
+                | "minimal-ack"
+                | "no-ack"
+                | "duplicate-ack"
+        )
+    ) {
+        send(plan(THREAD, TURN, "inProgress"));
+        send(plan(THREAD, "unrelated", "completed"));
+        send(plan("foreign", TURN, "completed"));
+    }
+    if prompt == "plan-progress" {
+        // Give the paired Chromium exercise time to open the disclosure.
+        // Not used for the protocol assertion below.
+        std::thread::sleep(Duration::from_millis(2500));
+        send(plan(THREAD, TURN, "completed"));
+    }
+    if prompt == "interrupt" || prompt == "plan-progress" {
         let action = receive();
         assert_eq!(action["method"], "turn/interrupt");
         assert_eq!(action["params"], json!({"threadId":THREAD,"turnId":TURN}));
+        send(plan(THREAD, TURN, "completed"));
         send(
             json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"interrupted"}}}),
         );
         return;
     }
-    if prompt.as_str().is_some_and(|s| s.starts_with("compact-")) || isolated {
+    if prompt == "plan-series" {
+        send(plan(THREAD, TURN, "completed"));
+        send(plan(THREAD, TURN, "broken"));
+        send(plan(THREAD, TURN, "pending"));
+        let mut clear = plan(THREAD, TURN, "completed");
+        clear["params"]["plan"] = json!([]);
+        send(clear);
+    } else if prompt.as_str().is_some_and(|s| s.starts_with("compact-")) || isolated {
         let completed = json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":TURN,
             "item":{"type":"contextCompaction","id":"PRIVATE-ITEM","summary":"PRIVATE-SUMMARY"}}});
         let legacy =
@@ -405,6 +442,7 @@ async fn main() {
         (Provider::Codex, "compact-legacy", Some(THREAD)),
         (Provider::Codex, "compact-start", Some(THREAD)),
         (Provider::Codex, "compact-error", None),
+        (Provider::Codex, "plan-series", Some(THREAD)),
         (Provider::Codex, "proposal-ended", None),
         (Provider::Codex, "proposal-extended", None),
         (Provider::Codex, "proposal-queued-kind", None),
@@ -498,7 +536,40 @@ async fn main() {
             )),
             "{prompt}"
         );
+        let reports: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                NativeEvent::ReportedPlan(report) => Some(serde_json::to_value(report).unwrap()),
+                _ => None,
+            })
+            .collect();
+        if prompt == "duplicate-ack" {
+            assert_eq!(
+                reports,
+                [Value::Null],
+                "A contradictory acknowledgment retires all live steps."
+            );
+        } else if prompt != "plan-series" {
+            assert!(reports.is_empty(), "{prompt}");
+        }
         match (prompt, resume) {
+            ("plan-series", _) => {
+                let expected = |status: &str| json!([{"step":"Review <b>β</b>","status":status},{"step":"Compare totals","status":"pending"}]);
+                assert_eq!(
+                    reports,
+                    [
+                        expected("inProgress"),
+                        expected("completed"),
+                        Value::Null,
+                        expected("pending"),
+                        Value::Null
+                    ]
+                );
+                assert!(result.is_ok());
+                assert!(!events
+                    .iter()
+                    .any(|e| matches!(e, NativeEvent::Approval { .. } | NativeEvent::Tool(_))));
+            }
             ("command-scope", _) => {
                 assert_eq!(start_models, ["fixture"]);
                 let mut pending = None;

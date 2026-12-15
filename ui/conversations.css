@@ -278,6 +278,11 @@
 .profile-receipt :is(th,td) { text-align: start; padding: 4px 2px; border-bottom: 1px solid var(--line); }
 .profile-receipt th:first-child { width: 43%; }
 .profile-receipt tbody th { color: var(--text); font-weight: normal; }
+#reported-plan { margin-block: 2px 6px; }
+#reported-plan summary { padding: 4px 0; color: var(--text); cursor: pointer; }
+#reported-plan ol { margin: 4px 0; padding: 0; max-height: min(24dvh, 13rem); overflow: auto; }
+#reported-plan li { display: grid; grid-template-columns: 6.2em minmax(0, 1fr); gap: 8px; padding: 3px 0; }
+#reported-plan li bdi { color: var(--text); overflow-wrap: anywhere; }
 .provider-usage { margin-block: 2px 6px; }
 .provider-usage summary { padding-block: 3px; cursor: pointer; }
 .provider-usage summary:hover { color: var(--text); }
@@ -636,9 +641,29 @@
 .git-files table { table-layout: fixed; width: 100%; border-collapse: collapse; }
 .git-files th, .git-files td { padding: 4px 3px; text-align: left; overflow-wrap: anywhere; }
 .git-files thead th:not(:first-child) { width: min(29%, 7.5rem); }
+.git-files thead th[colspan="2"] { width: min(58%, 15rem); }
+.git-files th[colspan="2"], .git-files td[colspan="2"] { text-align: center; }
 .git-files tbody th { font-weight: 400; color: var(--text); }
 .git-files tr { border-bottom: 1px solid var(--line); }
 .git-files bdi { white-space: pre-wrap; font-family: ui-monospace, Consolas, monospace; }
 .git-help { margin-inline: 4px; }
 .git-help summary { cursor: pointer; padding-block: 4px; }
 .git-help p { margin: 0 0 6px; line-height: 1.5; overflow-wrap: anywhere; }
+
+/* The reader only takes vertical space while searching. It is outside the
+   transcript and does not cover messages, commands, or the draft. */
+#thread-find { color: var(--muted); padding: 4px; min-width: 30px; }
+#thread-search {
+  display: flex; align-items: center; gap: 4px;
+  width: min(100% - 16px, 736px); margin: 4px auto; padding: 4px;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--subtle);
+}
+#thread-query { min-width: 0; flex: 1; padding: 6px 8px; }
+#thread-search button { width: 32px; height: 32px; flex: none; padding: 4px; }
+#thread-count { padding-inline: 4px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+#thread-hit { color: #2c2108; background: #ffd86c; border-radius: 2px; }
+@media(max-width: 480px) {
+  #thread-search { gap: 1px; }
+  #thread-search button { width: 40px; height: 44px; }
+  #thread-query { padding-inline: 5px; }
+}

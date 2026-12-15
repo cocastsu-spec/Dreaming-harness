@@ -44,6 +44,36 @@ impl Pin {
     }
 }
 
+/// Only expose already-visible, completed direct turn IDs. A stale or
+/// unavailable index can never authorize a launch or suspend server checks.
+#[cfg(feature = "desktop")]
+pub(super) fn archived_turns(host: &Host, threads: &[Thread]) -> Vec<String> {
+    if host.origin != crate::embedded::ORIGIN || !threads.iter().any(|t| t.profile.is_some()) {
+        return Vec::new();
+    }
+    let Ok(service) = host.service.lock() else {
+        return Vec::new();
+    };
+    if service.id != host.native.project {
+        return Vec::new();
+    }
+    threads
+        .iter()
+        .filter(|t| {
+            t.status == "completed"
+                && t.mode == super::Mode::WorkspaceWrite
+                && t.provider == Provider::Codex
+                && t.supervisor_for.is_none()
+                && t.cockpit_pin.is_none()
+                && !t.turn_id.is_empty()
+                && t.profile
+                    .as_ref()
+                    .is_some_and(|p| service.archived_profile(&p.id, p.version))
+        })
+        .map(|t| t.turn_id.clone())
+        .collect()
+}
+
 // The local Codex workspace sandbox restricts writes, not all reads. Do
 // not widen a tracked-file grant or a project-only read into this contract.
 fn workspace_grants() -> BTreeSet<Grant> {

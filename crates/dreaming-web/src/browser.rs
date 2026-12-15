@@ -4,6 +4,7 @@ mod diff_find;
 mod drawer;
 mod editor_dom;
 mod events;
+mod find_text;
 mod insert;
 mod palette;
 mod patch;
@@ -921,6 +922,9 @@ pub fn mount() -> Result<(), JsValue> {
             if target.matches(".diff-find input").unwrap_or(false) {
                 return diff_find::input(&target);
             }
+            if target.id() == "thread-query" {
+                return find_text::action("input");
+            }
             chatting::input(&target);
             skills::input(&target);
         }
@@ -978,7 +982,7 @@ pub fn mount() -> Result<(), JsValue> {
                 }
             }
         }
-        if diff_find::key(key) {
+        if diff_find::key(key) || find_text::key(key) {
             ev.prevent_default();
             return;
         }

@@ -16,9 +16,12 @@ It does not require a Mission, SLP, or a Supervisor.
   effort before sending. A lookup never sends the draft or switches it to
   another provider.
 - **Codex via Cockpit** uses a different source: the current router instance
-  and its eligible models. A stale or missing route is not permission to
-  fall back to direct Codex. **Claude** uses its own CLI, not either model
-  list.
+  and its eligible models. In a paired browser, if a refresh withdraws the
+  selected reasoning effort on an unsent draft, choose **Default effort**
+  or one of the remaining levels. The old choice is marked **Unavailable**
+  while it is missing. The refresh does not submit the draft, switch routes
+  or repin an existing chat. Cockpit times are shown in UTC.
+- **Claude** uses its own CLI, not either model list.
 
 On Windows, choose a trusted executable under **Providers** for this
 project. Sign in separately. Alternatively, set `DREAMING_CODEX_BIN` or
@@ -43,6 +46,11 @@ Check the working tree and tests yourself: a displayed tool result or
 reported diff is not independent verification. Reopening the service or
 switching projects clears the grant. Reconfirm access before continuing
 a saved editing thread.
+
+While a direct Codex turn is running, open **Codex plan** if it appears.
+It shows the latest steps the CLI reported, not verified results or an
+approval request. The checklist is hidden during decisions and is not
+saved to the transcript. A turn can run without a checklist.
 
 When the provider asks for approval, read the command, working folder and
 request details. **Approve once** and **Decline** record a decision for

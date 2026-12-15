@@ -276,3 +276,73 @@ fn identity_requires_stable_canonical_metadata_even_for_detached_head() {
     fs::write(root.join(".git/HEAD.lock"), b"").unwrap();
     assert!(identity(root).is_none());
 }
+
+#[test]
+fn keep_every_unmerged_index_state_without_disclosing_filtered_paths() {
+    for xy in ["DD", "AU", "UD", "UA", "DU", "AA", "UU"] {
+        let raw = format!("{xy} conflict.rs\0{xy} .env\0");
+        assert_eq!(
+            report(raw.as_bytes()).unwrap(),
+            json!({
+                "files":[{"path":"conflict.rs","index":"conflict","worktree":"conflict","conflict":xy}],
+                "omitted":1
+            })
+        );
+    }
+    for invalid in [b"UM name\0", b"MU name\0", b"U  name\0", b" U name\0"] {
+        assert!(report(invalid).is_none());
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn preserve_real_unmerged_states_through_merge_and_rebase() {
+    for rebase in [false, true] {
+        let (p, d) = setup();
+        let root = p.path();
+        git(root, &["config", "user.email", "test@example.invalid"]);
+        git(root, &["config", "user.name", "QA"]);
+        git(root, &["switch", "-qc", "track-a"]);
+        for path in ["README.md", ".env", "both.md"] {
+            fs::write(root.join(path), "private-side-a\n").unwrap();
+        }
+        git(root, &["rm", "-q", "old"]);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "left"]);
+        git(root, &["switch", "-qc", "track-b", "HEAD^"]);
+        for path in ["README.md", ".env", "both.md", "old"] {
+            fs::write(root.join(path), "private-side-b\n").unwrap();
+        }
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "right"]);
+        let result = Command::new("/usr/bin/git")
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(root)
+            .args([if rebase { "rebase" } else { "merge" }, "track-a"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        let read = |p: &str| fs::read(root.join(p)).unwrap();
+        let before = (read(".git/index"), read(".git/HEAD"), read("README.md"));
+        let view = inspect(root, d.path()).unwrap();
+        assert_eq!(view["omitted"], 1);
+        let files = view["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        for (path, xy) in [
+            ("README.md", "UU"),
+            ("both.md", "AA"),
+            ("old", if rebase { "DU" } else { "UD" }),
+        ] {
+            let row = files.iter().find(|r| r["path"] == path).unwrap();
+            assert_eq!(row["conflict"], xy);
+        }
+        assert!(!view.to_string().contains("private-side") && !view.to_string().contains(".env"));
+        assert_eq!(
+            before,
+            (read(".git/index"), read(".git/HEAD"), read("README.md"))
+        );
+        assert!(!root.join(".git/index.lock").exists());
+    }
+}

@@ -48,6 +48,8 @@ pub(crate) struct ProfileQuery {
 }
 
 pub struct Service {
+    #[cfg(feature = "desktop")]
+    archived_profiles: std::collections::BTreeMap<String, u64>,
     revisions: tokio::sync::watch::Sender<u64>,
     pub(crate) store: Store,
     clients: dreaming_providers::NativeClients,
@@ -130,7 +132,9 @@ impl Service {
         let path = canonical.to_str().ok_or(Error::Invalid)?.to_owned();
         let id = sha256(path.as_bytes());
         let store = Store::open(root, &id, OWNER)?;
-        let service = Self {
+        let mut service = Self {
+            #[cfg(feature = "desktop")]
+            archived_profiles: Default::default(),
             revisions: tokio::sync::watch::Sender::new(0),
             store,
             data,
@@ -142,7 +146,8 @@ impl Service {
             probe: None,
             router: None,
         };
-        service.revisions.send_replace(service.view()?.revision);
+        let revision = service.refresh_archives()?.revision;
+        service.revisions.send_replace(revision);
         Ok(service)
     }
 
@@ -174,7 +179,30 @@ impl Service {
     }
 
     pub fn view(&self) -> Result<Workspace, Error> {
+        self.project_view(self.store.read::<Project>()?)
+    }
+
+    // Reuse the normal post-commit/startup read. Archival is irreversible;
+    // never deserialize a whole project on the streaming chat read path.
+    fn refresh_archives(&mut self) -> Result<Workspace, Error> {
         let snapshot = self.store.read::<Project>()?;
+        #[cfg(feature = "desktop")]
+        {
+            self.archived_profiles = snapshot.state.profiles.archived_versions();
+        }
+        self.project_view(snapshot)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn archived_profile(&self, id: &str, version: u64) -> bool {
+        version > 0
+            && self
+                .archived_profiles
+                .get(id)
+                .is_some_and(|&last| version <= last)
+    }
+
+    fn project_view(&self, snapshot: Snapshot<Project>) -> Result<Workspace, Error> {
         let profiles = snapshot
             .state
             .profiles
@@ -551,7 +579,11 @@ impl Service {
             }
             self.revisions.send_replace(revision);
         }
-        self.view()
+        if cmd.action == "profile.archive" {
+            self.refresh_archives()
+        } else {
+            self.view()
+        }
     }
 }
 

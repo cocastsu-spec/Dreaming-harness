@@ -144,6 +144,25 @@ fn comparison(
     })
 }
 
+// Git calls stage 2 "ours" and stage 3 "theirs". Those roles can reverse
+// during rebase; neither identifies the user, a branch name or an agent.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn conflict(row: &Value) -> Option<(&'static str, &'static str)> {
+    let Some(code) = row.get("conflict") else {
+        return Some(("Conflict", "Type unavailable"));
+    };
+    Some(match code.as_str()? {
+        "DD" => ("Conflict · DD", "Both deleted"),
+        "AU" => ("Conflict · AU", "Added on side 2"),
+        "UD" => ("Conflict · UD", "Deleted on side 3"),
+        "UA" => ("Conflict · UA", "Added on side 3"),
+        "DU" => ("Conflict · DU", "Deleted on side 2"),
+        "AA" => ("Conflict · AA", "Both added"),
+        "UU" => ("Conflict · UU", "Both modified"),
+        _ => return None,
+    })
+}
+
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Option<Html> {
     if reply["projectId"] != query["projectId"]
@@ -178,7 +197,14 @@ pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Op
             | (_, "untracked" | "conflict") => return None,
             _ => (),
         }
-        rows.push((path, state(index)?, state(work)?));
+        let detail = if index == "conflict" {
+            Some(conflict(row)?)
+        } else if row.get("conflict").is_some() {
+            return None;
+        } else {
+            None
+        };
+        rows.push((path, state(index)?, state(work)?, detail));
     }
     let mut labels = vec![None; rows.len()];
     let comparison = comparison(query, reply, omitted, &mut labels)?;
@@ -199,18 +225,35 @@ pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Op
                     @let matched = paths.iter().filter(|p| names.contains(**p)).count();
                     small { "Paths in common with the last turn’s reported diff: " (matched) ". Contents not compared." }
                 }
+                @if rows.iter().any(|row| row.3.is_some()) {
+                    small { "Conflict sides 2 and 3 refer to Git index stages, not authors. Their roles can reverse during rebase." }
+                }
                 div.git-files tabindex="0" role="region" aria-label="Local Git changes" {
                     table {
-                        thead { tr { th scope="col" { "File" } th scope="col" { "Staged" } th scope="col" { "Unstaged" } } }
+                        thead {
+                            tr {
+                                th scope="col" { "File" }
+                                @if rows.iter().all(|row| row.3.is_some()) {
+                                    th scope="col" colspan="2" { "Unmerged" }
+                                } @else {
+                                    th scope="col" { "Staged" }
+                                    th scope="col" { "Unstaged" }
+                                }
+                            }
+                        }
                         tbody {
-                            @for ((path,index,work),label) in rows.into_iter().zip(labels) {
+                            @for ((path,index,work,detail),label) in rows.into_iter().zip(labels) {
                                 tr {
                                     th scope="row" {
                                         bdi dir="ltr" { (path) }
                                         @if let Some(label) = label { small { (label) } }
                                     }
-                                    td { (index) }
-                                    td { (work) }
+                                    @if let Some((code,meaning))=detail {
+                                        td colspan="2" { strong { (code) } br; (meaning) }
+                                    } @else {
+                                        td { (index) }
+                                        td { (work) }
+                                    }
                                 }
                             }
                         }
@@ -368,6 +411,61 @@ mod tests {
         assert!(!render(&s, &data).contains("No changes"));
         data["changes"]["omitted"] = json!(0);
         assert!(render(&s, &data).contains("No changes listed"));
+    }
+
+    #[test]
+    fn conflict_sides_are_not_staged_changes_or_assumed_authors() {
+        let s = desktop();
+        let q = query(&s).unwrap();
+        let render = |v: &Value| receipt(&s.chat, &q, v, "now").map(Html::into_string);
+        let mut v = sample(&q);
+        let mixed = render(&v).unwrap();
+        assert!(
+            mixed.contains("Type unavailable")
+                && mixed.contains("Unstaged")
+                && !mixed.contains("Unmerged")
+        );
+        let mut conflicts = v.clone();
+        conflicts["changes"]["files"] = json!([v["changes"]["files"][2]]);
+        let unmerged = render(&conflicts).unwrap();
+        assert!(
+            unmerged.contains("Unmerged")
+                && !unmerged.contains("Staged")
+                && !unmerged.contains("Unstaged")
+        );
+        for (code, label) in [
+            ("DD", "Both deleted"),
+            ("AU", "Added on side 2"),
+            ("UD", "Deleted on side 3"),
+            ("UA", "Added on side 3"),
+            ("DU", "Deleted on side 2"),
+            ("AA", "Both added"),
+            ("UU", "Both modified"),
+        ] {
+            v["changes"]["files"][2]["conflict"] = json!(code);
+            let html = render(&v).unwrap();
+            assert!(
+                html.contains(&format!("Conflict · {code}"))
+                    && html.contains(label)
+                    && html.contains("rebase")
+            );
+            assert!(!html.contains("your changes") && !html.contains("data-action"));
+        }
+        for bad in [
+            json!("ZZ"),
+            json!("U"),
+            json!("AA <img>"),
+            json!(true),
+            Value::Null,
+        ] {
+            v["changes"]["files"][2]["conflict"] = bad;
+            assert!(render(&v).is_none());
+        }
+        let mut regular = sample(&q);
+        regular["changes"]["files"][0]["conflict"] = json!("UU");
+        assert!(render(&regular).is_none());
+        regular["changes"]["files"].as_array_mut().unwrap().clear();
+        assert!(!render(&regular).unwrap().contains("Conflict"));
     }
 
     #[test]

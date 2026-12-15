@@ -126,7 +126,13 @@ fn report(raw: &[u8]) -> Option<Value> {
             continue;
         }
         seen.insert(path, files.len());
-        files.push(json!({"path":path, "index":index, "worktree":worktree}));
+        let mut file = json!({"path":path, "index":index, "worktree":worktree});
+        // In unmerged porcelain-v1 rows XY describe the two merge sides,
+        // not staged/unstaged changes. Carry only the seven codes above.
+        if index == "conflict" {
+            file["conflict"] = json!(std::str::from_utf8(&row[..2]).ok()?);
+        }
+        files.push(file);
     }
     Some(json!({"files":files,"omitted":omitted}))
 }

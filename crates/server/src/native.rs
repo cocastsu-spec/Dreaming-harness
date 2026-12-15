@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
 };
 use dreaming_providers::{
-    process::{NativeControl, NativeEvent, NativeRuntime, NativeTurn, TokenUsage},
+    process::{NativeControl, NativeEvent, NativeRuntime, NativeTurn, ReportedPlan, TokenUsage},
     Provider,
 };
 use dreaming_store::Error;
@@ -97,6 +97,9 @@ struct Thread {
     usage: Option<TokenUsage>,
     #[serde(default)]
     start_model: Option<String>,
+    // Current direct run only. Never replay a stale plan on restart.
+    #[serde(skip)]
+    reported_plan: Option<ReportedPlan>,
     model: Option<String>,
     effort: Option<String>,
     stopping: bool,
@@ -141,6 +144,7 @@ impl Thread {
         });
     }
     fn fail(&mut self, why: String) {
+        self.reported_plan = None;
         self.status = "failed".into();
         self.approval = None;
         self.stopping = false;
@@ -259,11 +263,18 @@ impl Chat {
                 let start = prefix.as_ref().map_or(0, |p| p.skip(i));
                 let direct_report = t.status=="completed" && t.provider==Provider::Codex
                     && t.supervisor_for.is_none() && t.cockpit_pin.is_none();
-                json!({"id":t.id,"provider":t.provider,"title":t.title,
+                let mut row = json!({"id":t.id,"provider":t.provider,"title":t.title,
             "mode":t.mode,"profile":t.profile,"turnId":t.turn_id,"status":t.status,"messages":&t.messages[start..],"approval":t.approval,
             "usage":t.usage.as_ref().filter(|_| direct_report),
             "startModel":t.start_model.as_ref().filter(|_| direct_report),
-            "model":t.model,"effort":t.effort,"cockpitPin":t.cockpit_pin,"stopping":t.stopping,"supervisorFor":t.supervisor_for})
+            "model":t.model,"effort":t.effort,"cockpitPin":t.cockpit_pin,"stopping":t.stopping,"supervisorFor":t.supervisor_for});
+                if let Some(plan) = t.reported_plan.as_ref().filter(|_| {
+                    t.provider==Provider::Codex && t.supervisor_for.is_none() && t.cockpit_pin.is_none()
+                        && t.status=="running" && !t.stopping && t.approval.is_none()
+                }) {
+                    row["reportedPlan"]=json!({"turnId":t.turn_id,"steps":plan});
+                }
+                row
             })
             .collect::<Vec<_>>();
         let mut view = json!({"projectId":self.project,"workspaceWriteAvailable":edits_allowed,"providers":providers,"threads":threads,
@@ -318,6 +329,15 @@ async fn read(State(host): State<Host>, headers: axum::http::HeaderMap) -> Respo
     run(host, move |h, data| {
         let prior = prior.as_deref().map(|key| (key, *h.revisions.borrow()));
         let view = h.native.snapshot_with_prefix(data, prior);
+        #[cfg(feature = "desktop")]
+        let view = {
+            let archived = profile::archived_turns(h, &data.threads);
+            let mut view = view;
+            if !archived.is_empty() {
+                view["archivedProfileTurns"] = json!(archived);
+            }
+            view
+        };
         // Presentation only. Do not persist an extra pointer or disclose the
         // underlying provider session. A fresh read derives it from the newest
         // direct send in this store. Never silently fall back to an older chat.
@@ -527,6 +547,7 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             session: None,
             usage: None,
             start_model: None,
+            reported_plan: None,
             model: request.model,
             effort: request.effort,
             stopping: false,
@@ -581,6 +602,7 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
     t.turn_id = turn_id.clone();
     t.usage = None;
     t.start_model = None;
+    t.reported_plan = None;
     t.status = "running".into();
     t.message("user", request.prompt);
     if let Some((index, _)) = &prior {
@@ -623,6 +645,7 @@ fn launch(
                 && matches!(
                     event,
                     NativeEvent::Usage(_)
+                        | NativeEvent::ReportedPlan(_)
                         | NativeEvent::StartModel(_)
                         | NativeEvent::ContextCompacted
                 )
@@ -752,6 +775,14 @@ fn observe(
             host.native.changes.send_replace(());
             return Ok(());
         }
+        // Wake only the local readback path. The list is never a transcript row.
+        NativeEvent::ReportedPlan(plan) => {
+            if direct_report && t.reported_plan != plan {
+                t.reported_plan = plan;
+                host.native.changes.send_replace(());
+            }
+            return Ok(());
+        }
         // The terminal receipt handles persistence and projection. These
         // observations never change the requested model or wake a tool feed.
         NativeEvent::ContextCompacted => {
@@ -796,6 +827,7 @@ fn observe(
             t.status = "running".into();
         }
         NativeEvent::Completed | NativeEvent::Interrupted => {
+            t.reported_plan = None;
             if success && direct_report {
                 if let Some(note) = reports.change(t) {
                     t.message("context", note);

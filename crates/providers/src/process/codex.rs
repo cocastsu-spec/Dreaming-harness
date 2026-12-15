@@ -2,6 +2,7 @@ mod activity;
 pub(super) mod catalog;
 mod command;
 mod diagnostic;
+pub(super) mod plan;
 mod proposals;
 mod routed_home;
 pub(super) mod usage;
@@ -287,6 +288,7 @@ pub(super) async fn run(
     }
     let mut start_model = usage::start_model(&start["model"]);
     let mut acknowledged = None;
+    let mut plan_scope = false;
     pipe.write(json!({"method":"turn/start","id":"turn","params":start}))
         .await?;
     emit(NativeEvent::Sent)?;
@@ -378,6 +380,12 @@ pub(super) async fn run(
                     && frame["result"]
                         .get("threadId")
                         .is_none_or(|id| id == &thread);
+                if plan_scope {
+                    // A duplicate or contradictory reply retires the live display.
+                    emit(NativeEvent::ReportedPlan(None))?;
+                }
+                plan_scope =
+                    matches && !t.no_tools && route.is_none() && response["status"] == "inProgress";
                 acknowledged = Some(matches);
                 identity(&frame["result"]["turn"]["id"])?
             } else {
@@ -541,6 +549,17 @@ pub(super) async fn run(
                     && item.get("status").is_none_or(|s| s == "completed");
         }
         match method {
+            "turn/plan/updated" if plan_scope => {
+                let report = if frame.get("id").is_none()
+                    && frame.get("error").is_none()
+                    && p["error"].is_null()
+                {
+                    ReportedPlan::read(&p["plan"])
+                } else {
+                    None
+                };
+                emit(NativeEvent::ReportedPlan(report))?;
+            }
             "thread/tokenUsage/updated" if !t.no_tools && route.is_none() => {
                 usage = TokenUsage::read(&p["tokenUsage"]);
             }

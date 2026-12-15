@@ -97,6 +97,13 @@ pub struct Profiles {
     archived: Set<String>,
 }
 impl Profiles {
+    pub(super) fn archived_versions(&self) -> Map<String, u64> {
+        self.archived
+            .iter()
+            .filter_map(|id| Some((id.clone(), self.versions.get(id)?.len() as u64)))
+            .collect()
+    }
+
     pub fn current(&self, id: &str) -> Option<(u64, &Profile)> {
         if self.archived.contains(id) {
             return None;

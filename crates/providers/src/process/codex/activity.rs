@@ -55,17 +55,10 @@ pub(super) fn external(method: &str, kind: &str, item: &Value) -> String {
 // Keep proposal details in the separate consent channel. These display
 // rows must never supply the changes used to authorize a file operation.
 fn change(project: &Path, source: &Value, room: &mut usize) -> Option<Value> {
-    let path = workspace::file(project, &source["path"])?;
-    let kind = &source["kind"];
-    let action = kind["type"]
-        .as_str()
-        .filter(|s| matches!(*s, "add" | "delete" | "update"))?;
+    let (path, action, moved) = workspace::change_paths(project, source)?;
     let mut row = json!({"path":path,"kind":{"type":action}});
-    if !kind["move_path"].is_null() {
-        if action != "update" {
-            return None;
-        }
-        row["kind"]["move_path"] = workspace::file(project, &kind["move_path"])?.into();
+    if let Some(target) = moved {
+        row["kind"]["move_path"] = target.into();
     }
     // Reserve framing, commas and the excerpt's optional clipping marker.
     *room = room.checked_sub(row.to_string().len() + 32)?;

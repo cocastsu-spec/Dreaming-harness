@@ -72,6 +72,8 @@ pub(super) fn view(chat: &Chat, w: &Workspace, t: &Thread) -> Html {
                 @else { " · Version unknown" }
                 @if let Some(saved)=current {
                     @if Some(saved)!=version { " · saved v" (saved) }
+                } @else if chat.profile_block(w)==Some(access::Block::Archived) {
+                    " · Archived"
                 } @else { " · Current version unknown" }
             }
             p { "Policy for this turn, not current access or proof of enforcement." }

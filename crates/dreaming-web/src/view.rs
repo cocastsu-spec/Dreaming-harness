@@ -481,6 +481,59 @@ fn attached_supervisor(s: &Session, p: &Value, in_mission: bool) -> Html {
     }
 }
 
+// The grant and catalog use seconds; the usage ledger is in milliseconds.
+// Never infer units from a value or turn 0 into a real observation.
+pub(super) fn cockpit_seconds(raw: &Value) -> String {
+    let Some(at) = raw.as_u64().filter(|n| (1..=253_402_300_799).contains(n)) else {
+        return "Unknown".into();
+    };
+    #[cfg(target_arch = "wasm32")]
+    return cockpit_utc(at * 1000);
+    #[cfg(not(target_arch = "wasm32"))]
+    format!("{at} UTC (s)")
+}
+
+fn cockpit_millis(raw: &Value) -> String {
+    let Some(at) = raw
+        .as_u64()
+        .filter(|n| (1..=253_402_300_799_999).contains(n))
+    else {
+        return "Unknown".into();
+    };
+    #[cfg(target_arch = "wasm32")]
+    return cockpit_utc(at);
+    #[cfg(not(target_arch = "wasm32"))]
+    format!("{at} UTC (ms)")
+}
+
+// Both browser preview and desktop use the shared WebAssembly view.
+#[cfg(target_arch = "wasm32")]
+fn cockpit_utc(ms: u64) -> String {
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64));
+    String::from(date.to_iso_string())
+        .replace('T', " ")
+        .replace(".000Z", "Z")
+        .replace('Z', " UTC")
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_router_times_are_not_the_epoch_or_a_live_observation() {
+    for invalid in [
+        Value::Null,
+        json!(-1),
+        json!("42"),
+        json!(u64::MAX),
+        json!(0),
+        json!(1.2),
+    ] {
+        assert_eq!(cockpit_seconds(&invalid), "Unknown");
+        assert_eq!(cockpit_millis(&invalid), "Unknown");
+    }
+    assert_eq!(cockpit_seconds(&json!(253_402_300_800u64)), "Unknown");
+    assert_eq!(cockpit_millis(&json!(253_402_300_800_000u64)), "Unknown");
+}
+
 pub(crate) fn router(s: &Session, w: &Workspace) -> Html {
     html! {
         div.title {
@@ -508,10 +561,10 @@ pub(crate) fn router(s: &Session, w: &Workspace) -> Html {
                     p { "Requested · " (label(&run["requested"])) }
                     p { "Effective · " (label(&run["effective"])) }
                     @if let Some(e)=run["reasoning"].as_str() { p { "Reasoning · " (e) } }
-                    @if let Some(at)=run["observedAt"].as_u64() { small { "Pinned · " (at) " UTC (s)" } }
+                    small { "Pinned · " (cockpit_seconds(&run["observedAt"])) }
                 }
             }
-            @if let Some(at)=r["refreshAt"].as_u64(){small { "Next refresh · " (at) " UTC (s)" }}
+            small { "Next refresh · " (cockpit_seconds(&r["refreshAt"])) }
             @for (key,heading) in [("catalog","Models"),("quota","Remaining quota"),("usage","Usage")] {
                 @let section=&r[key];
                 article.router-section {
@@ -541,7 +594,7 @@ pub(crate) fn router(s: &Session, w: &Workspace) -> Html {
                         @for (field,caption) in [("accountCount","Accounts"),("availableAccountCount","Available"),("missingAccountCount","Missing accounts")] {
                             @if let Some(n)=data[field].as_u64(){small { (caption) ": " (n) }}
                         }
-                        @if let Some(at)=data["updatedAt"].as_u64(){small { "Updated · " (at) " UTC (s)" }}
+                        small { "Updated · " (cockpit_seconds(&data["updatedAt"])) }
                         @for (key,name) in [("fiveHour","5 hours"),("weekly","Week")] {
                             div.quota-window { span { (name) }
                                 @if let Some(basis)=data[key]["remainingBasisPoints"].as_u64().filter(|n|*n<=10000) {
@@ -557,13 +610,13 @@ pub(crate) fn router(s: &Session, w: &Workspace) -> Html {
                         small { "Pool reset time unavailable." }
                     } @else {
                         p.meta { (label(&data["scope"])) " · " (label(&data["range"])) }
-                        @if let Some(at)=data["updatedAtMs"].as_u64(){small { "Updated · " (at) " UTC (ms)" }}
+                        small { "Updated · " (cockpit_millis(&data["updatedAtMs"])) }
                         @for (field,caption) in [("requestCount","requests"),("totalTokens","tokens"),("inputTokens","input tokens"),("outputTokens","output tokens")] {
                             @if let Some(n)=data[field].as_u64(){p { (n) " " (caption) }}
                         }
                         @if let Some(usd)=data["estimatedCostUsd"].as_f64() { p { (format!("Estimated cost: ${usd:.2}")) } }
                     }
-                    @if let Some(at)=section["observedAt"].as_u64() { small { "Observed · " (at) " UTC (s)" } }
+                    small { "Observed · " (cockpit_seconds(&section["observedAt"])) }
                 }
             }
         } @else {

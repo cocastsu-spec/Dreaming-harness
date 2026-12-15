@@ -20,28 +20,43 @@ pub(super) struct Previous {
     id: String,
     revision: u64,
     anchor: crate::changes::Identity,
-    // Host-salted path digest and the two displayed status labels, in order.
-    rows: Option<Vec<(String, String, String)>>,
+    rows: Option<Vec<Observation>>,
+}
+
+// Store no branch, path or actor. A conflict can change form while both
+// compatibility labels still read "conflict".
+#[derive(PartialEq, Eq)]
+struct Observation {
+    path_digest: String,
+    index: String,
+    worktree: String,
+    conflict: Option<String>,
+}
+
+impl Observation {
+    fn from_row(salt: &str, row: &Value) -> Option<Self> {
+        let path = row["path"].as_str()?;
+        Some(Self {
+            path_digest: dreaming_slp::sha256(format!("git-row:{salt}:{path}").as_bytes()),
+            index: row["index"].as_str()?.to_owned(),
+            worktree: row["worktree"].as_str()?.to_owned(),
+            conflict: match row.get("conflict") {
+                Some(v) => Some(v.as_str()?.to_owned()),
+                None => None,
+            },
+        })
+    }
 }
 
 impl Previous {
-    fn rows(chat: &Chat, data: &Value) -> Option<Vec<(String, String, String)>> {
+    fn rows(chat: &Chat, data: &Value) -> Option<Vec<Observation>> {
         if data["omitted"] != 0 {
             return None;
         }
         data["files"]
             .as_array()?
             .iter()
-            .map(|row| {
-                let path = row["path"].as_str()?;
-                Some((
-                    dreaming_slp::sha256(
-                        format!("git-row:{}:{path}", chat.prefix_scope).as_bytes(),
-                    ),
-                    row["index"].as_str()?.to_owned(),
-                    row["worktree"].as_str()?.to_owned(),
-                ))
-            })
+            .map(|row| Observation::from_row(&chat.prefix_scope, row))
             .collect()
     }
 
@@ -54,7 +69,10 @@ impl Previous {
         let mut changed = Vec::new();
         let mut gone = old.len();
         for (i, row) in new.iter().enumerate() {
-            match old.iter().find(|entry| entry.0 == row.0) {
+            match old
+                .iter()
+                .find(|entry| entry.path_digest == row.path_digest)
+            {
                 Some(entry) => {
                     gone -= 1;
                     if entry != row {
@@ -338,5 +356,21 @@ mod tests {
             Ok(json!({"private":"discard"}))
         });
         assert!(matches!(result, Err(Error::Conflict)));
+    }
+
+    #[test]
+    fn reclassified_unmerged_path_is_a_status_change() {
+        let row = |code: &str| {
+            Observation::from_row(
+                "salt",
+                &json!({
+                    "path":"visible.rs", "index":"conflict","worktree":"conflict","conflict":code
+                }),
+            )
+            .unwrap()
+        };
+        assert!(row("UU") == row("UU"));
+        assert_eq!(row("UD").path_digest, row("DU").path_digest);
+        assert!(row("UD") != row("DU"));
     }
 }

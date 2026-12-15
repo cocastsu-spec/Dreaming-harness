@@ -6,6 +6,7 @@ pub use image::LocalImage;
 mod codex;
 pub use codex::{
     catalog::LocalCatalog,
+    plan::ReportedPlan,
     usage::{codex_model_label, TokenUsage},
 };
 pub mod peer;
@@ -62,6 +63,8 @@ pub enum NativeEvent {
     /// or token count is implied by the notification.
     ContextCompacted,
     Usage(TokenUsage),
+    /// Ephemeral direct-turn display. None withdraws an obsolete list.
+    ReportedPlan(Option<ReportedPlan>),
     Approval {
         id: String,
         description: String,

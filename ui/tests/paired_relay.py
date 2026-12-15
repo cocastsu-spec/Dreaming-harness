@@ -85,6 +85,7 @@ def supervisor(args, root, browser):
 
 
 class Router(BaseHTTPRequestHandler):
+    efforts = ["high"]
     model = "test%3Aλ"
 
     def log_message(self, *args):
@@ -97,7 +98,7 @@ class Router(BaseHTTPRequestHandler):
             "/v1/cockpit/connection": dict(product="cockpit-tools",protocolVersion=1,serviceId="test-service",status="active",
                 models=[self.model], capabilities=dict(responses=True,usage=True)),
             "/v1/models": dict(data=[dict(id=self.model, owned_by="configured-upstream", capabilities=["completion","tools"],
-                model_info=dict(supported_reasoning_efforts=["high"]))]),
+                model_info=dict(supported_reasoning_efforts=self.efforts))]),
             "/v1/cockpit/quota": dict(version=1, scope="api_key_account_pool", stale=False, updatedAt=now, accountCount=3,
                 availableAccountCount=2, weeklyRemainingPercent=175, weeklyCapacityPercent=300,
                 fiveHourRemainingPercent=125,fiveHourCapacityPercent=200),
