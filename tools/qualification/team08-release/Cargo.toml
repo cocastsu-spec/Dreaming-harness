@@ -1,0 +1,10 @@
+[package]
+name = "team08-release-evidence"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+sha2 = "=0.10.9"

@@ -128,6 +128,8 @@ def main():
         old = before.get(path, "")
         new = Path(path).read_text()
         patch += f"diff --git a/{path} b/{path}\n"
+        if path not in before:
+            patch += "new file mode 100644\n"
         change["diff"] = "".join(unified_diff(old.splitlines(True), new.splitlines(True),
                                               f"a/{path}" if old else "/dev/null", f"b/{path}"))
         patch += change["diff"]

@@ -85,6 +85,8 @@ fn fixture() {
     );
     let mut hidden = item("PRIVATE-FIXTURE");
     hidden["hidden"] = json!(true);
+    // Hidden records are skipped, not considered on a visible catalog.
+    hidden["defaultReasoningEffort"] = json!(false);
     if case == "empty" {
         reply(&req["id"], json!({"data":[hidden],"nextCursor":null}));
         return;
@@ -105,7 +107,20 @@ fn fixture() {
     assert_eq!(follow["params"]["cursor"], "opaque%3Acursor");
     assert_ne!(req["id"], follow["id"]);
     let mut second = item("beta");
-    second["supportedReasoningEfforts"] = json!([]);
+    match case {
+        "ok" => second["supportedReasoningEfforts"] = json!([]),
+        "future-default" => second["defaultReasoningEffort"] = json!("future"),
+        "missing-default" => {
+            second
+                .as_object_mut()
+                .unwrap()
+                .remove("defaultReasoningEffort");
+        }
+        "null-default" => second["defaultReasoningEffort"] = Value::Null,
+        "bad-default-type" => second["defaultReasoningEffort"] = json!({"effort":"medium"}),
+        "bad-default-label" => second["defaultReasoningEffort"] = json!(" medium "),
+        _ => {}
+    }
     match case {
         "duplicate" => reply(&follow["id"], json!({"data":[item("alpha")]})),
         "repeated-cursor" => reply(
@@ -114,7 +129,8 @@ fn fixture() {
         ),
         "wrong-id" => reply(&req["id"], json!({"data":[second]})),
         "broken" => {}
-        "ok" => reply(&follow["id"], json!({"data":[second],"nextCursor":null})),
+        "ok" | "future-default" | "missing-default" | "null-default" | "bad-default-type"
+        | "bad-default-label" => reply(&follow["id"], json!({"data":[second],"nextCursor":null})),
         _ => panic!("unexpected case"),
     }
 }
@@ -145,6 +161,11 @@ async fn main() {
         ("malformed", "unavailable"),
         ("broken", "unavailable"),
         ("custom-provider", "unavailable"),
+        ("future-default", "available"),
+        ("missing-default", "available"),
+        ("null-default", "available"),
+        ("bad-default-type", "unavailable"),
+        ("bad-default-label", "unavailable"),
     ] {
         let home = root.join(case);
         fs::create_dir(&home).unwrap();
@@ -155,12 +176,17 @@ async fn main() {
         assert!(v["observedAtMs"].as_u64().unwrap() > 0);
         assert!(!v.to_string().contains("PRIVATE-FIXTURE"));
         assert!(!v.to_string().contains("opaque"));
-        if case == "ok" {
+        if status == "available" {
+            let reasoning = if case == "ok" {
+                json!([])
+            } else {
+                json!(["medium", "high"])
+            };
             assert_eq!(
                 v["models"],
                 json!([
                     {"id":"alpha","displayName":"Example model","reasoning":["medium","high"],"defaultReasoning":"medium"},
-                    {"id":"beta","displayName":"Example model","reasoning":[],"defaultReasoning":null}
+                    {"id":"beta","displayName":"Example model","reasoning":reasoning,"defaultReasoning":null}
                 ])
             );
         } else {

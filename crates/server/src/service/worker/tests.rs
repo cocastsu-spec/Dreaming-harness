@@ -2,6 +2,9 @@
 use super::*;
 use tempfile::TempDir;
 
+mod budgets;
+mod recovery;
+
 fn fixture() -> (TempDir, Service, String) {
     fixture_mode("ask")
 }
@@ -85,7 +88,13 @@ fn stop_fences_live_turn_and_discards_late_success() {
     };
     let flag = Arc::new(AtomicBool::new(false));
     service.store.dispatch(&id, |_| ()).unwrap();
-    service.scheduler.active = Some(("work%3A1".into(), flag.clone()));
+    service.scheduler.active.insert(
+        "work%3A1".into(),
+        Active {
+            cancel: flag.clone(),
+            parallel: false,
+        },
+    );
     assert_eq!(stop(&mut service).missions[0].status, "stopping");
     assert!(flag.load(Ordering::Acquire));
     service
@@ -201,8 +210,20 @@ async fn approved_patch_survives_restart_decline_and_stop_are_terminal() {
         .unwrap()
         .canonicalize()
         .unwrap();
-    for decision in ["approve", "decline", "stop"] {
+    for decision in ["approve", "decline", "stop", "exact_budget"] {
         let (root, mut service, _) = fixture_mode("supervised");
+        if decision == "exact_budget" {
+            // Exactly the Lead and one Engineer. Replaying an approved patch
+            // must not charge the same turn twice, even across a restart.
+            budgets::configure(
+                &mut service,
+                json!({
+                    "version":1,"maxElapsedMs":60000,"maxTurns":2,"maxDepth":1,
+                    "cost":{"maxUnits":7,"lead":2,"engineer":5,"reviewer":4}
+                }),
+            )
+            .unwrap();
+        }
         let project = root.path().join("project");
         let git = |args: &[&str]| {
             let mut command = std::process::Command::new(&exe);
@@ -258,7 +279,8 @@ async fn approved_patch_survives_restart_decline_and_stop_are_terminal() {
         let mut stale = decision_command(&service, "stale-generation", true);
         stale.generation = Some(42);
         assert!(matches!(service.command(stale), Err(Error::Conflict)));
-        let action = decision_command(&service, "gate", decision == "approve");
+        let approve = matches!(decision, "approve" | "exact_budget");
+        let action = decision_command(&service, "gate", approve);
         drop(service);
         let mut service = Service::open(&root.path().join("data"), &project).unwrap();
         assert_eq!(
@@ -288,7 +310,7 @@ async fn approved_patch_survives_restart_decline_and_stop_are_terminal() {
             let mut replay = action;
             replay.request_id = "replay".into();
             assert!(matches!(service.command(replay), Err(Error::Conflict)));
-            if decision == "approve" {
+            if approve {
                 settle_fixture(&mut service, &exe, true).await;
                 assert_eq!(
                     service.view().unwrap().missions[0].tasks[0].status,
@@ -298,11 +320,23 @@ async fn approved_patch_survives_restart_decline_and_stop_are_terminal() {
                     std::fs::read(tree.join("sample.txt")).unwrap(),
                     b"changed\r\n"
                 );
+                if decision == "exact_budget" {
+                    let row = service
+                        .view()
+                        .unwrap()
+                        .missions
+                        .remove(0)
+                        .execution
+                        .unwrap();
+                    assert_eq!(row.phase, "blocked");
+                    assert!(row.error.unwrap().contains("turn budget"));
+                    assert!(service.store.next_queued(KIND).unwrap().is_none());
+                }
             } else {
                 assert_eq!(w.missions[0].execution.as_ref().unwrap().phase, "blocked");
             }
         }
-        if decision != "approve" {
+        if !approve {
             assert!(service.store.next_queued(KIND).unwrap().is_none());
             assert_eq!(std::fs::read(tree.join("sample.txt")).unwrap(), b"seed\r\n");
         }

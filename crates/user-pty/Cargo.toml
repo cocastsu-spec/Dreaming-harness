@@ -1,0 +1,13 @@
+[package]
+name = "dreaming-user-pty"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Standalone until the integration owner adopts the host authority contract.
+[workspace]
+resolver = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.191"

@@ -3,6 +3,8 @@
 //! direct turn. No guessing from shell output, the assistant, or older turns.
 use super::*;
 pub(crate) mod awaiting;
+#[cfg(any(target_arch = "wasm32", test))]
+mod evidence;
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
@@ -132,7 +134,7 @@ impl Thread {
     /// Never use "nearest command": numbers are local to a single turn, and
     /// a completion can be observed without a corresponding start.
     #[cfg(any(target_arch = "wasm32", test))]
-    fn failure_origin(&self, index: usize) -> Option<Html> {
+    fn failure_command(&self, index: usize) -> Option<(usize, &str)> {
         if self.approval.is_some() {
             return None;
         }
@@ -176,7 +178,13 @@ impl Thread {
             }
             command = Some(value);
         }
-        let text = approval::visible(command?);
+        Some((id, command?))
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn failure_origin(&self, index: usize) -> Option<Html> {
+        let (id, command) = self.failure_command(index)?;
+        let text = approval::visible(command);
         Some(html! {
             div #failure-origin {
                 strong { "Reported command #" (id) }

@@ -56,6 +56,17 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// All completed role turns plus the whole next batch. A pending patch
+    /// approval keeps its original job until its receipt replaces it, so it
+    /// counts once across an owner decision or restart, never twice.
+    pub(crate) fn reserved_roles(&self) -> impl Iterator<Item = Role> + '_ {
+        self.receipts
+            .iter()
+            .map(|(_, receipt)| receipt.scope.role)
+            .chain(self.jobs.iter().map(|job| job.manifest.snapshot().role))
+            .chain(self.jobs.is_empty().then_some(Role::Lead))
+    }
+
     pub(crate) fn phase(&self) -> &str {
         &self.phase
     }

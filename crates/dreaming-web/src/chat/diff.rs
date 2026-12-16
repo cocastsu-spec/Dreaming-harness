@@ -32,6 +32,32 @@ impl Thread {
         Some(files(body)?.into_iter().map(|file| file.path).collect())
     }
 
+    /// Evidence only: unlike Latest diff, require one complete patch within
+    /// the bounded newest user turn. Never reuse a prior turn's patch.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(super) fn evidence_patch(&self) -> Option<(usize, Vec<&str>)> {
+        let mut patch = None;
+        for (i, message) in self.messages.iter().enumerate().rev().take(2048) {
+            if message.role == "user" {
+                return patch;
+            }
+            if message.role != "tool" {
+                continue;
+            }
+            if let Some(body) = message.text.strip_prefix("Diff\n") {
+                if patch.is_some()
+                    || body.len() > MAX_BYTES
+                    || body.ends_with("\n[truncated]")
+                    || body.lines().take(MAX_LINES + 1).count() > MAX_LINES
+                {
+                    return None;
+                }
+                patch = Some((i, files(body)?.into_iter().map(|f| f.path).collect()));
+            }
+        }
+        None
+    }
+
     /// Only ordinary settled conversations. In the supported protocol a
     /// final patch is a terminal tool message. Look back only through recent
     /// receipts, without reading whole output strings or running during Stop.

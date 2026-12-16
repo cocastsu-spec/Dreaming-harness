@@ -13,6 +13,7 @@ pub struct Repository<'a> {
 pub struct Tree {
     pub path: PathBuf,
     pub branch: String,
+    registered_head: String,
 }
 
 fn git<'a>(executable: &'a Path, dir: &'a Path) -> Git<'a> {
@@ -115,7 +116,13 @@ impl Repository<'_> {
             return Err(ReadError::Scope);
         }
         let repo = git(self.executable, self.root);
-        // Neither content filters nor custom merge drivers are safe to run.
+        Self::check_config(&repo)?;
+        let head = repo.lines(&["rev-parse", "--verify", "HEAD"])?;
+        repo.object(head.trim_end(), "commit")
+    }
+
+    // Neither content filters nor custom merge drivers are safe to run.
+    fn check_config(repo: &Git<'_>) -> Result<()> {
         if repo
             .lines(&["config", "--list", "--name-only"])?
             .lines()
@@ -130,8 +137,7 @@ impl Repository<'_> {
         {
             return Err(ReadError::Unsupported);
         }
-        let head = repo.lines(&["rev-parse", "--verify", "HEAD"])?;
-        repo.object(head.trim_end(), "commit")
+        Ok(())
     }
 
     /// This function never resets or takes ownership of an existing unrelated tree.
@@ -182,7 +188,11 @@ impl Repository<'_> {
             return Err(ReadError::Scope);
         }
         repo.registered(&git(self.executable, &path), Some(&branch), head)?;
-        Ok(Tree { path, branch })
+        Ok(Tree {
+            path,
+            branch,
+            registered_head: head.to_owned(),
+        })
     }
 
     pub fn files<'a>(
@@ -277,12 +287,73 @@ impl Repository<'_> {
         })
     }
 
+    /// Build the complete ordered merge as unreferenced objects. A conflict
+    /// (even in the last input) cannot leave a partial merge in the checkout.
+    /// The host must retain the writer lease through the final fast-forward.
     pub fn merge(&self, tree: &Tree, heads: &[String]) -> Result<String> {
+        let repo = git(self.executable, self.root);
         let work = git(self.executable, &tree.path);
-        work.clean()?;
+        let verify = |expected: &str| {
+            Self::check_config(&work)?;
+            repo.registered(&work, Some(&tree.branch), expected)
+        };
+        verify(&tree.registered_head)?;
+        let mut candidate = tree.registered_head.clone();
         for head in heads {
-            if !oid(head) {
-                return Err(ReadError::Scope);
+            work.object(head, "commit")?;
+            // Like merge --no-ff, ignore an already integrated dependency.
+            if work.lines(&["merge-base", &candidate, head])?.trim_end() == head {
+                continue;
+            }
+            // A conflicting merge also prints a tree id. Require exit 0, as
+            // enforced by Git::lines, before treating stdout as a tree.
+            let merged = work.lines(&[
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                &candidate,
+                head,
+            ])?;
+            if !oid(merged.trim_end()) {
+                return Err(ReadError::Git);
+            }
+            let commit = work.lines(&[
+                "-c",
+                "user.name=Dreaming SLP",
+                "-c",
+                "user.email=slp@localhost",
+                "-c",
+                "commit.gpgSign=false",
+                "commit-tree",
+                merged.trim_end(),
+                "-p",
+                &candidate,
+                "-p",
+                head,
+                "--no-gpg-sign",
+                "-m",
+                "Integrate verified SLP input",
+            ])?;
+            candidate = work.object(commit.trim_end(), "commit")?;
+        }
+        verify(&tree.registered_head)?;
+        if candidate != tree.registered_head {
+            // Fast-forward can update index and files *before* locking HEAD
+            // and its referent. Refuse pre-existing locks, never remove them.
+            // This is not a replacement for the host's exclusive writer lease.
+            for name in [
+                "HEAD.lock",
+                "index.lock",
+                &format!("refs/heads/{}.lock", tree.branch),
+            ] {
+                let path =
+                    work.lines(&["rev-parse", "--path-format=absolute", "--git-path", name])?;
+                let path = Path::new(path.trim_end_matches(['\r', '\n']));
+                if !path.is_absolute()
+                    || !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Err(ReadError::Git);
+                }
             }
             work.run(
                 &[
@@ -297,20 +368,18 @@ impl Repository<'_> {
                     "-c",
                     "submodule.recurse=false",
                     "merge",
-                    "--no-ff",
+                    "--ff-only",
+                    "--no-overwrite-ignore",
                     "--no-edit",
                     "--no-gpg-sign",
                     "--no-stat",
-                    "-m",
-                    "Integrate verified SLP input",
-                    head,
+                    &candidate,
                 ],
                 METADATA,
             )?;
+            verify(&candidate)?;
         }
-        work.clean()?;
-        let head = work.lines(&["rev-parse", "--verify", "HEAD"])?;
-        work.object(head.trim_end(), "commit")
+        Ok(candidate)
     }
 
     /// Preview and execution share the same byte-exact patch encoder.

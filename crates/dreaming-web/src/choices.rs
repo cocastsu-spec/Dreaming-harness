@@ -250,6 +250,19 @@ impl Choices {
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
+    pub fn confirmed_worktree(snapshot: &Value) -> Option<&str> {
+        let id = snapshot["createdWorktree"].as_str()?;
+        if !usable(id) || matches!(id, "none" | "mission" | "project") {
+            return None;
+        }
+        let mut entries = rows(&snapshot["worktrees"])
+            .iter()
+            .filter(|row| row["id"] == id);
+        entries.next()?;
+        entries.next().is_none().then_some(id)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
     pub fn apply(&mut self, snapshot: &Value) {
         let (runtime, model, effort, tree) = (
             selected(&self.runtime).to_owned(),
@@ -345,14 +358,10 @@ impl Choices {
                 ));
             }
         }
-        let created = text(&snapshot["createdWorktree"]);
-        let new_tree = self
-            .worktree
-            .iter()
-            .any(|i| i.id == created && !matches!(i.id.as_str(), "none" | "mission" | "project"));
-        retain(&mut self.worktree, if new_tree { created } else { &tree });
+        let created = Self::confirmed_worktree(snapshot);
+        retain(&mut self.worktree, created.unwrap_or(&tree));
         self.can_create = snapshot["canCreateWorktree"] == true;
-        self.update_worktree_note(new_tree);
+        self.update_worktree_note(created.is_some());
     }
 
     // Native selects truncate long labels on narrow screens. Repeat the
@@ -733,6 +742,24 @@ mod tests {
         let before = crate::editor_view::model_fields(&c).into_string();
         assert!(!c.retire_catalog());
         assert_eq!(before, crate::editor_view::model_fields(&c).into_string());
+    }
+
+    #[test]
+    fn creation_receipt_names_exactly_one_selectable_worktree() {
+        let mut r = live();
+        assert_eq!(Choices::confirmed_worktree(&r), None);
+        for id in ["none", "mission", "project", "", " ", "bad\nname"] {
+            r["createdWorktree"] = json!(id);
+            r["worktrees"] = json!([{"id":id}]);
+            assert_eq!(Choices::confirmed_worktree(&r), None);
+        }
+        r["createdWorktree"] = json!("work-β");
+        r["worktrees"] = json!([{"id":"other"}]);
+        assert_eq!(Choices::confirmed_worktree(&r), None);
+        r["worktrees"] = json!([{"id":"work-β"},{"id":"work-β"}]);
+        assert_eq!(Choices::confirmed_worktree(&r), None);
+        r["worktrees"] = json!([{"id":"other"},{"id":"work-β"}]);
+        assert_eq!(Choices::confirmed_worktree(&r), Some("work-β"));
     }
 
     #[test]

@@ -2,6 +2,8 @@
 mod assets;
 #[cfg(feature = "desktop")]
 mod changes;
+#[allow(dead_code)]
+mod context;
 #[cfg(feature = "desktop")]
 pub mod embedded;
 mod events;

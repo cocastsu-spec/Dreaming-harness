@@ -1,5 +1,6 @@
 //! Details is docked on desktop and covers the workspace at narrower widths.
 //! Scope the keyboard trap to the overlay; native dialogs stay on top of it.
+mod reflow;
 use super::*;
 
 pub(super) fn covering() -> bool {
@@ -10,9 +11,11 @@ pub(super) fn covering() -> bool {
 /// The mobile project drawer owns its own shield and wins if it is open.
 pub(super) fn sync() {
     if SESSION.with_borrow(|s| s.nav) {
+        reflow::discard();
         return;
     }
     let overlay = covering();
+    let previous = document().active_element();
     for el in ["project-nav", "mission-workspace"]
         .into_iter()
         .filter_map(element)
@@ -26,17 +29,18 @@ pub(super) fn sync() {
             let _ = el.remove_attribute("inert");
         }
     }
-    if overlay
-        && !document().active_element().is_some_and(|el| {
-            el.closest("#inspector, dialog[open]")
-                .ok()
-                .flatten()
-                .is_some()
-        })
-    {
-        if let Ok(Some(tab)) = document().query_selector("#inspector .tabs [aria-pressed=true]") {
+    let Some(panel) = element("inspector") else {
+        reflow::discard();
+        return;
+    };
+    if !overlay {
+        reflow::restore(&panel);
+    } else if !previous.as_ref().is_some_and(|el| {
+        panel.contains(Some(el)) || el.closest("dialog[open]").ok().flatten().is_some()
+    }) {
+        if let Ok(Some(tab)) = panel.query_selector(".tabs [aria-pressed=true]") {
             if let Some(tab) = tab.dyn_ref::<HtmlElement>() {
-                let _ = tab.focus();
+                reflow::handoff(tab, previous);
             }
         }
     }

@@ -107,12 +107,17 @@ pub(super) fn open(profile: &Value) {
 
 pub(super) fn can_save() -> bool {
     OPEN.with_borrow(|state| {
-        state.as_ref().is_none_or(|c| {
-            !c.loading
-                && !c.create_pending
-                && !c.local_pending
-                && (c.native() || c.model.iter().any(|m| m.selected && !m.id.is_empty()))
-        })
+        // Duplicate/archive have no picker. An invalidated create/edit
+        // dialog still has its empty container and must remain unsavable.
+        state.as_ref().map_or_else(
+            || element("launch-options").is_none(),
+            |c| {
+                !c.loading
+                    && !c.create_pending
+                    && !c.local_pending
+                    && (c.native() || c.model.iter().any(|m| m.selected && !m.id.is_empty()))
+            },
+        )
     })
 }
 
@@ -210,25 +215,21 @@ fn load(create: bool) {
                 && data["revision"] == query["expectedRevision"]
                 && data["runtimes"].is_array()
                 && data["worktrees"].is_array()
+                && (!create || Choices::confirmed_worktree(data).is_some())
         });
         let Some(data) = current else {
             if matches!(reply, Err(409)) {
                 SESSION.with_borrow_mut(|s| s.start_stale = true);
                 update_start_info();
-            } else if create {
-                OPEN.with_borrow_mut(|state| {
-                    if let Some(c) = state {
-                        c.create_pending = false;
-                        container.set_inner_html(&editor_view::launch_fields(c).into_string());
-                    }
-                });
-                enable_save(can_save());
-            } else {
-                OPEN.take();
-                container.set_text_content(None);
             }
+            // Delivery may have failed *after* a real checkout was created.
+            // Retire the whole choice snapshot, not the owner's typed draft.
+            // Reopening reads fresh options. Never retry the write here.
+            OPEN.take();
+            container.set_text_content(None);
+            enable_save(false);
             editor_dom::report(if create {
-                "Worktree creation unconfirmed. Check the project before trying again."
+                "Worktree creation unconfirmed. Check the project and reopen this profile before trying again."
             } else {
                 "Could not load current options. Refresh the workspace and reopen this profile."
             });
@@ -250,19 +251,6 @@ fn load(create: bool) {
         enable_save(can_save());
         if let Some(id) = focus_id {
             focus(&id);
-        }
-        if create
-            && !data["createdWorktree"].as_str().is_some_and(|id| {
-                !id.is_empty()
-                    && id != "none"
-                    && data["worktrees"]
-                        .as_array()
-                        .is_some_and(|rows| rows.iter().any(|row| row["id"] == id))
-            })
-        {
-            editor_dom::report(
-                "Worktree creation unconfirmed. Check the project before trying again.",
-            );
         }
         mark("dreaming:choices-dom");
     });

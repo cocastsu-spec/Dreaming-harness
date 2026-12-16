@@ -1,0 +1,123 @@
+{
+  "version": 1,
+  "direct": {
+    "fixture": true,
+    "route": "controlled",
+    "plan": {
+      "task": "sha256:a0b3ab797d78c6b43759993022d2c7173270794fcc57189cf851e4838abdb0f5",
+      "seed": "sha256:6cb99c3015275b8864446bf164c64dee63805041406973cb50615c6fda22bc7c",
+      "build": "sha256:f8a2de539eba355a3807d7292ee66811d6134407552bac8e2b486b573864d0fa",
+      "model_policy": "sha256:e29e9b278aff5b6860db40812ec9acb97ee060d4588133facd61371c6cb26458",
+      "environment": "sha256:0c46eb879e765db9f64b8e7ade372fbf127314fa929e54b3abc230cfe0ec1494",
+      "tools_scope": "sha256:ea1075bc208d712142d434f5e57c67bf443ead5e26e7db03b442ae20678db4b1",
+      "oracle": "sha256:42b4f9b089fcb071472541610e36dab7f984bbfcb94f80fef44856cf2f67a836",
+      "budget": {
+        "wall_ms": 1100,
+        "tokens": 1100,
+        "micro_usd": 450,
+        "turns": 4,
+        "depth": 2
+      }
+    },
+    "run": {
+      "terminal": "submitted",
+      "host_receipt": "sha256:bb4e54372493eeb5cdc19edbcdad06d0c5b1ceda2fea9654f9f10bbe78079a6a",
+      "grant_receipt": "sha256:ed2183d10fb885a8e8e4cedce0aa69eacf11f59045915afcdc6b6cdd7aa0263d",
+      "wall_ms": 1000,
+      "observed_turn_count": 1,
+      "turns": [
+        {
+          "receipt": "sha256:cdd7bb475dc4e4ff85198dad6e745c4ce068b37d2d7e0a1d3abb9e5c20e98ff2",
+          "start_ms": 0,
+          "end_ms": 960,
+          "depth": 0,
+          "tokens": 880,
+          "micro_usd": 380,
+          "model_ms": 800,
+          "transport_ms": 110,
+          "local_ms": 32
+        }
+      ],
+      "candidate": "sha256:fcfc2cb0c399bc7f0e30ad49b60c7be505d807bc9a85226c8c71b2fbb1efc143",
+      "check": {
+        "receipt": "sha256:a78715232b65e7dbad2ea2a41b755be9181b96b887d9d575ef0c831e40bf24b2",
+        "artifact": "sha256:fcfc2cb0c399bc7f0e30ad49b60c7be505d807bc9a85226c8c71b2fbb1efc143",
+        "oracle": "sha256:42b4f9b089fcb071472541610e36dab7f984bbfcb94f80fef44856cf2f67a836",
+        "fixes_pass": true,
+        "regressions_pass": true
+      }
+    }
+  },
+  "mission": {
+    "fixture": true,
+    "route": "controlled",
+    "plan": {
+      "task": "sha256:a0b3ab797d78c6b43759993022d2c7173270794fcc57189cf851e4838abdb0f5",
+      "seed": "sha256:6cb99c3015275b8864446bf164c64dee63805041406973cb50615c6fda22bc7c",
+      "build": "sha256:f8a2de539eba355a3807d7292ee66811d6134407552bac8e2b486b573864d0fa",
+      "model_policy": "sha256:e29e9b278aff5b6860db40812ec9acb97ee060d4588133facd61371c6cb26458",
+      "environment": "sha256:0c46eb879e765db9f64b8e7ade372fbf127314fa929e54b3abc230cfe0ec1494",
+      "tools_scope": "sha256:ea1075bc208d712142d434f5e57c67bf443ead5e26e7db03b442ae20678db4b1",
+      "oracle": "sha256:42b4f9b089fcb071472541610e36dab7f984bbfcb94f80fef44856cf2f67a836",
+      "budget": {
+        "wall_ms": 1100,
+        "tokens": 1100,
+        "micro_usd": 450,
+        "turns": 4,
+        "depth": 2
+      }
+    },
+    "run": {
+      "terminal": "submitted",
+      "host_receipt": "sha256:cd5be5a6044d9b4f21b9dcf3a26cd227b1c1335df6b1261c9c0110e67dc53ccf",
+      "grant_receipt": "sha256:615fcf661c9258cbf006ff65b3a6746c19981237ed90cc8c584069089ca56d71",
+      "wall_ms": 860,
+      "observed_turn_count": 3,
+      "turns": [
+        {
+          "receipt": "sha256:7a56a62415c527fe632ca4939e16a70d783b0a80d85e7242b3b66ad07744617f",
+          "start_ms": 0,
+          "end_ms": 100,
+          "depth": 0,
+          "tokens": 100,
+          "micro_usd": 50,
+          "model_ms": 70,
+          "transport_ms": 15,
+          "local_ms": 7
+        },
+        {
+          "receipt": "sha256:71c88dcb67e5b227c3349530724637ea96bf43e9907cb1cc6a1933df28ab92bf",
+          "start_ms": 110,
+          "end_ms": 800,
+          "depth": 1,
+          "tokens": 450,
+          "micro_usd": 190,
+          "model_ms": 600,
+          "transport_ms": 63,
+          "local_ms": 15,
+          "parent": "sha256:7a56a62415c527fe632ca4939e16a70d783b0a80d85e7242b3b66ad07744617f"
+        },
+        {
+          "receipt": "sha256:61a078c07073e6f704fbe9138603658b570622f19b6ecbd4d8b3a98fff84cd7a",
+          "start_ms": 130,
+          "end_ms": 815,
+          "depth": 1,
+          "tokens": 400,
+          "micro_usd": 180,
+          "model_ms": 560,
+          "transport_ms": 64,
+          "local_ms": 11,
+          "parent": "sha256:7a56a62415c527fe632ca4939e16a70d783b0a80d85e7242b3b66ad07744617f"
+        }
+      ],
+      "candidate": "sha256:9c9154e344ad7755e7eebc267b0872368bda17d9e33737974b88a42531c09ee7",
+      "check": {
+        "receipt": "sha256:460f3e54182d678a5903ae22dfd1e568924ab84d21aefd281472499db150c768",
+        "artifact": "sha256:9c9154e344ad7755e7eebc267b0872368bda17d9e33737974b88a42531c09ee7",
+        "oracle": "sha256:42b4f9b089fcb071472541610e36dab7f984bbfcb94f80fef44856cf2f67a836",
+        "fixes_pass": true,
+        "regressions_pass": false
+      }
+    }
+  }
+}

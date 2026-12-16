@@ -200,6 +200,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
             restore_selection();
             request("chat.refresh");
         }
+        "chat.refresh" => request_inner(name, true),
         _ => request(name),
     }
 }
@@ -555,6 +556,10 @@ fn require_destination() {
 }
 
 pub(super) fn request(action: &str) {
+    request_inner(action, false);
+}
+
+fn request_inner(action: &str, explicit_refresh: bool) {
     if rebind::preparing() {
         return;
     }
@@ -584,7 +589,7 @@ pub(super) fn request(action: &str) {
         return;
     }
     let prompt = input_text("message").map(|e| e.value()).unwrap_or_default();
-    let Some((project, selection, body)) = SESSION.with_borrow_mut(|s| {
+    let Some((project, selection, body, stop, stop_refresh)) = SESSION.with_borrow_mut(|s| {
         let w = s.data.as_ref()?;
         if action == "chat.send" && !chat::route_valid(&s.chat, w) {
             return None;
@@ -593,6 +598,7 @@ pub(super) fn request(action: &str) {
         if !s.paired || s.chat.pending || (s.desktop && relay_action) {
             return None;
         }
+        let mut stop = None;
         let body = if refresh {
             None
         } else {
@@ -609,11 +615,23 @@ pub(super) fn request(action: &str) {
             } else {
                 s.chat.command(w, action, &prompt, &uuid)?
             };
+            if action == "chat.interrupt" {
+                stop = Some(s.chat.begin_stop()?);
+            }
             s.chat.pending = true;
             s.chat.error = None;
             Some(body.to_string())
         };
-        Some((project.clone(), s.chat.selected.clone(), body))
+        let stop_refresh = explicit_refresh
+            .then(|| s.chat.stop_refresh_target())
+            .flatten();
+        Some((
+            project.clone(),
+            s.chat.selected.clone(),
+            body,
+            stop,
+            stop_refresh,
+        ))
     }) else {
         return;
     };
@@ -652,11 +670,13 @@ pub(super) fn request(action: &str) {
         refresh_retry();
         error(None);
         if let Some(node) = element("chat-pending") {
-            node.set_text_content(Some(if sending {
-                "Sending…"
-            } else {
-                "Waiting for confirmation…"
-            }));
+            SESSION.with_borrow(|s| {
+                node.set_text_content(if sending {
+                    Some("Sending…")
+                } else {
+                    s.chat.pending_feedback()
+                });
+            });
         }
         // Keep the live textarea (including selection and IME) until the
         // host answers. The command guard also rejects repeated shortcuts.
@@ -730,13 +750,21 @@ pub(super) fn request(action: &str) {
             let mut snapshot = match reply {
                 Ok(data) if data.project_id == project => data,
                 Err((_, reason)) => {
-                    c.error = Some(reason);
+                    if let Some(target) = stop {
+                        c.stop_unconfirmed(target);
+                    } else {
+                        c.error = Some(reason);
+                    }
                     return;
                 }
                 _ => {
-                    c.error = Some(
-                        "Chat history belongs to another project. Reload to reconnect.".into(),
-                    );
+                    if let Some(target) = stop {
+                        c.stop_unconfirmed(target);
+                    } else {
+                        c.error = Some(
+                            "Chat history belongs to another project. Reload to reconnect.".into(),
+                        );
+                    }
                     return;
                 }
             };
@@ -744,12 +772,25 @@ pub(super) fn request(action: &str) {
                 if let Some(prior) = c.snapshot.as_mut() {
                     prior.forget_prefix();
                 }
-                c.error = Some(
-                    "Incomplete chat history. Refresh chats to reload the full conversation."
-                        .into(),
-                );
+                if let Some(target) = stop {
+                    c.stop_unconfirmed(target);
+                } else {
+                    c.error = Some(
+                        "Incomplete chat history. Refresh chats to reload the full conversation."
+                            .into(),
+                    );
+                }
                 return;
             }
+            let before_stop = c.stop_uncertain();
+            if let Some(target) = stop.as_ref() {
+                if !target.acknowledged(&snapshot) {
+                    c.stop_unconfirmed(target.clone());
+                    return;
+                }
+            }
+            c.reconcile_stop(&snapshot, stop_refresh.as_ref(), stop.is_some());
+            controls |= before_stop != c.stop_uncertain();
             snapshot.local = s.desktop;
             snapshot.workspace_write_available &= s.desktop;
             if !s.desktop {
@@ -902,7 +943,7 @@ pub(super) fn request(action: &str) {
                 }
                 render_recent();
             }
-            SESSION.with_borrow(|s| error(s.chat.error.as_deref()));
+            SESSION.with_borrow(|s| error(s.chat.feedback_error()));
         }
         if relay_changed || replace || SESSION.with_borrow(|s| s.chat.error.is_some()) {
             relay_dom::update(&action, relay_scope.as_deref(), configure);

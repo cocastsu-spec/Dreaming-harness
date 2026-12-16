@@ -325,6 +325,98 @@ fn detached_review_is_explicit_and_content_filter_configuration_is_refused() {
 
 #[path = "checkout/custody.rs"]
 mod custody;
+#[path = "checkout/turn_grant.rs"]
+mod turn_grant;
+
+fn merge_target<'a>(repo: &'a Repo, data: &'a Path) -> (mission::Repository<'a>, mission::Tree) {
+    fs::create_dir(data).unwrap();
+    let broker = mission::Repository {
+        root: &repo.main,
+        executable: &repo.git,
+        data,
+    };
+    let tree = broker
+        .tree(&format!("slp-{}", "b".repeat(64)), &repo.base, true)
+        .unwrap();
+    (broker, tree)
+}
+
+#[test]
+fn later_conflict_or_invalid_input_never_installs_the_first_merge() {
+    let repo = Repo::new();
+    let left = repo.commit(&repo.tree("left"), "seed", b"left\n");
+    let right = repo.commit(&repo.tree("right"), "seed", b"right\n");
+    let data = repo.root.join("data");
+    let (broker, tree) = merge_target(&repo, &data);
+    let index = repo.run(&tree.path, &["rev-parse", "--git-path", "index"]);
+    let before = fs::read(&index).unwrap();
+    for (last, error) in [(right, ReadError::Git), ("HEAD".into(), ReadError::Scope)] {
+        assert_eq!(broker.merge(&tree, &[left.clone(), last]), Err(error));
+        assert_eq!(repo.run(&tree.path, &["rev-parse", "HEAD"]), repo.base);
+        assert_eq!(fs::read(&index).unwrap(), before);
+        assert_eq!(fs::read(tree.path.join("seed")).unwrap(), b"base\n");
+        let marker = repo.run(&tree.path, &["rev-parse", "--git-path", "MERGE_HEAD"]);
+        assert!(!Path::new(&marker).exists());
+    }
+}
+
+#[test]
+fn clean_merge_keeps_ordered_parents_and_skips_duplicate_ancestors() {
+    let repo = Repo::new();
+    let left = repo.commit(&repo.tree("left"), "left", b"left\n");
+    let right = repo.commit(&repo.tree("right"), "right", b"right\n");
+    let data = repo.root.join("data");
+    let (broker, tree) = merge_target(&repo, &data);
+    let head = broker
+        .merge(&tree, &[left.clone(), right.clone(), left.clone()])
+        .unwrap();
+    let proof = repo
+        .scope(&tree.path, &tree.branch)
+        .capture(&repo.base, &head)
+        .unwrap();
+    assert_eq!(proof.parents[1], right);
+    assert_eq!(repo.run(&tree.path, &["rev-parse", "HEAD^1^2"]), left);
+    assert_eq!(repo.run(&tree.path, &["rev-parse", "HEAD^1^1"]), repo.base);
+    assert_eq!(
+        repo.run(&tree.path, &["log", "-1", "--format=%an <%ae> %s"]),
+        "Dreaming SLP <slp@localhost> Integrate verified SLP input"
+    );
+    assert_eq!(fs::read(tree.path.join("left")).unwrap(), b"left\n");
+    assert_eq!(fs::read(tree.path.join("right")).unwrap(), b"right\n");
+    assert_eq!(repo.run(&repo.main, &["rev-parse", "HEAD"]), repo.base);
+}
+
+#[test]
+fn merge_rechecks_dirty_worktree_index_and_clean_head_change_after_registration() {
+    let repo = Repo::new();
+    let input = repo.commit(&repo.tree("input"), "incoming", b"input\n");
+    let data = repo.root.join("data");
+    let (broker, tree) = merge_target(&repo, &data);
+    let attempt = || broker.merge(&tree, std::slice::from_ref(&input));
+    fs::write(tree.path.join("seed"), b"mine\n").unwrap();
+    assert_eq!(attempt(), Err(ReadError::Dirty));
+    repo.run(&tree.path, &["add", "seed"]);
+    assert_eq!(attempt(), Err(ReadError::Dirty));
+    let other = repo.commit(&tree.path, "seed", b"mine\n");
+    assert_eq!(attempt(), Err(ReadError::Changed));
+    assert_eq!(repo.run(&tree.path, &["rev-parse", "HEAD"]), other);
+    assert_eq!(fs::read(tree.path.join("seed")).unwrap(), b"mine\n");
+    assert!(!tree.path.join("incoming").exists());
+}
+
+#[test]
+fn merge_does_not_overwrite_local_ignored_files() {
+    let repo = Repo::new();
+    let input = repo.commit(&repo.tree("input"), "local", b"incoming\n");
+    let data = repo.root.join("data");
+    let (broker, tree) = merge_target(&repo, &data);
+    fs::create_dir_all(repo.main.join(".git/info")).unwrap();
+    fs::write(repo.main.join(".git/info/exclude"), b"local\n").unwrap();
+    fs::write(tree.path.join("local"), b"mine\n").unwrap();
+    assert_eq!(broker.merge(&tree, &[input]), Err(ReadError::Git));
+    assert_eq!(repo.run(&tree.path, &["rev-parse", "HEAD"]), repo.base);
+    assert_eq!(fs::read(tree.path.join("local")).unwrap(), b"mine\n");
+}
 
 #[test]
 fn mission_edits_preserve_crlf_without_accepting_lone_carriage_returns() {
@@ -381,3 +473,57 @@ fn mission_edits_preserve_crlf_without_accepting_lone_carriage_returns() {
         )
         .unwrap();
 }
+
+fn assert_merge_preserves_locked_tree(lock: &str) {
+    let repo = Repo::new();
+    let input = repo.commit(&repo.tree("input"), "seed", b"incoming\n");
+    let data = repo.root.join("data");
+    let (broker, tree) = merge_target(&repo, &data);
+    let branch_lock = format!("refs/heads/{}.lock", tree.branch);
+    let git_path = |name: &str| {
+        PathBuf::from(repo.run(
+            &tree.path,
+            &["rev-parse", "--path-format=absolute", "--git-path", name],
+        ))
+    };
+    let path = git_path(if lock == "branch" { &branch_lock } else { lock });
+    let index = git_path("index");
+    let before = fs::read(&index).unwrap();
+    fs::write(&path, b"held\n").unwrap();
+    assert_eq!(
+        broker.merge(&tree, std::slice::from_ref(&input)),
+        Err(ReadError::Git)
+    );
+    // Inspect the index before running any command which might refresh it.
+    let same_index = fs::read(&index).unwrap() == before;
+    let same_bytes = fs::read(tree.path.join("seed")).unwrap() == b"base\n";
+    let same_head = repo.run(&tree.path, &["rev-parse", "HEAD"]) == repo.base;
+    assert_eq!((same_index, same_bytes, same_head), (true, true, true));
+    assert_eq!(fs::read(&path).unwrap(), b"held\n");
+    assert!(!git_path("MERGE_HEAD").exists());
+    assert_eq!(fs::read(repo.main.join("seed")).unwrap(), b"base\n");
+    assert_eq!(repo.run(&repo.main, &["rev-parse", "HEAD"]), repo.base);
+    // Only the test owner releases its own lock. The same input then succeeds.
+    fs::remove_file(path).unwrap();
+    let installed = broker.merge(&tree, &[input]).unwrap();
+    assert_eq!(repo.run(&tree.path, &["rev-parse", "HEAD"]), installed);
+    assert_eq!(fs::read(tree.path.join("seed")).unwrap(), b"incoming\n");
+}
+
+#[test]
+fn merge_preserves_prelocked_branch() {
+    assert_merge_preserves_locked_tree("branch");
+}
+
+#[test]
+fn merge_preserves_prelocked_private_head() {
+    assert_merge_preserves_locked_tree("HEAD.lock");
+}
+
+#[test]
+fn merge_preserves_prelocked_private_index() {
+    assert_merge_preserves_locked_tree("index.lock");
+}
+
+#[path = "checkout/coordination_evidence.rs"]
+mod coordination_evidence;

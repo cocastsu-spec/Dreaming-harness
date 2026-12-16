@@ -1,0 +1,11 @@
+field35-v1
+scope	team08-synthetic-release-evidence
+class	receipt	DECLARED
+class	metrics	DECLARED
+class	log	WITHHELD
+class	video	WITHHELD
+class	audio	WITHHELD
+class	archive	WITHHELD
+class	other	WITHHELD
+entry	receipt	f35-receipt-01	64
+entry	metrics	f35-metrics-01	128

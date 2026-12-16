@@ -2,6 +2,7 @@ mod awaiting;
 mod changes;
 mod chatting;
 mod cockpit;
+mod composer_input;
 mod diff_find;
 mod drawer;
 mod editor_dom;
@@ -906,6 +907,8 @@ pub fn mount() -> Result<(), JsValue> {
                     if ev.is_trusted() {
                         find_text::quote::click(&button);
                     }
+                } else if name == "chat.send" {
+                    composer_input::send_button(&button);
                 } else if name == "worktree.create" {
                     picker::create();
                 } else if name == "profile.check-desktop" {
@@ -927,7 +930,9 @@ pub fn mount() -> Result<(), JsValue> {
         {
             if name.starts_with("profile.") {
                 editor_dom::save(&name);
-            } else {
+            } else if name != "chat.send" {
+                // A model-ID input is allowed to receive native Enter, not to
+                // implicitly activate Send (including when an IME commits).
                 action(&name, None);
             }
         }
@@ -1062,27 +1067,17 @@ pub fn mount() -> Result<(), JsValue> {
             }
             "n" | "N" if key.alt_key() => "new",
             "c" | "C" if key.alt_key() => "chat.new",
-            "Enter"
-                if (key.meta_key() || key.ctrl_key())
-                    && document()
-                        .active_element()
-                        .is_some_and(|e| e.id() == "message") =>
-            {
-                "chat.send"
+            "Enter" => {
+                let Some(intent) = composer_input::shortcut(key) else {
+                    return;
+                };
+                intent
             }
             "Escape" if patch::escape() => {
                 ev.prevent_default();
                 return;
             }
             "Escape" => "dismiss",
-            "Enter"
-                if (key.meta_key() || key.ctrl_key())
-                    && document()
-                        .active_element()
-                        .is_some_and(|e| e.id() == "objective") =>
-            {
-                "start"
-            }
             _ => return,
         };
         ev.prevent_default();

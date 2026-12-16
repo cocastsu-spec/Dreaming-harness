@@ -13,6 +13,8 @@ pub(super) struct Pending {
     pub question: Option<dreaming_providers::Message>,
     #[serde(default)]
     pub sender: Option<Endpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_turn_id: Option<String>,
 }
 
 pub(super) fn receive(
@@ -39,7 +41,13 @@ pub(super) fn receive(
         .missions
         .into_iter()
         .find(|row| row.id == m.id())?;
-    let current_task = h.relay.exchanges[i].mission.as_ref()?.task.as_deref();
+    let pending = h.relay.exchanges[i].mission.as_ref()?;
+    let current_task = pending.task.as_deref();
+    if pending.operator_turn_id.is_some()
+        && !roles::current_recipient(&current, current_task, actor)
+    {
+        return None;
+    }
     if current_task.is_some_and(|id| {
         !current
             .tasks
@@ -60,7 +68,11 @@ pub(super) fn receive(
     output
 }
 
-fn transition(h: &History, i: usize, event: Mail<'_>) -> Option<(History, Option<String>)> {
+pub(super) fn transition(
+    h: &History,
+    i: usize,
+    event: Mail<'_>,
+) -> Option<(History, Option<String>)> {
     let mut next = h.clone();
     let mut e = next.relay.exchanges[i].clone();
     if !e.authorized(h) {
@@ -68,6 +80,9 @@ fn transition(h: &History, i: usize, event: Mail<'_>) -> Option<(History, Option
     }
     let actor = e.recipient.clone();
     let pending = e.mission.as_ref()?;
+    if !roles::still_bound(h, &e, pending) {
+        return None;
+    }
     let mut output = None;
     if let Mail::Delivered(session) | Mail::Completed(session, _) | Mail::Failed(session) = &event {
         if e.delivery.as_ref()?.route.recipient.binding.session_id != *session {
@@ -206,6 +221,7 @@ mod tests {
                 task: Some("task".into()),
                 question: Some(question),
                 sender: Some(endpoint(&sender, 7).unwrap()),
+                operator_turn_id: None,
             }),
             turn: None,
             offset: 0,

@@ -14,6 +14,7 @@ mod preflight;
 pub(crate) mod router;
 pub(crate) mod worker;
 pub use preflight::{DiagnosticBinding, DiagnosticCheckout};
+pub use worker::{StopEvidence, StopTarget};
 
 const OWNER: &str = "local-owner";
 
@@ -36,6 +37,8 @@ struct Start {
     objective: String,
     profile_id: String,
     profile_version: u64,
+    #[serde(default)]
+    budget: Option<worker::Limits>,
 }
 
 #[derive(Deserialize)]
@@ -374,7 +377,7 @@ impl Service {
         // observation happens before the SQLite write lock; ordinary commands
         // (especially Stop) and the default unbound host never run Git here.
         let inspected = self.inspect_checkout(&cmd)?;
-        let mut interrupt = None;
+        let mut interrupts = Vec::new();
         let mut wake = false;
         let committed = self.store.mutate(
             OWNER,
@@ -401,7 +404,7 @@ impl Service {
                         return Err(Error::Conflict);
                     }
 
-                    let interrupts = mission
+                    let stop_intents = mission
                         .apply_as(Principal::Operator, expected, Action::Stop)
                         .map_err(decision)?;
                     if tx.fence(mission.id(), old)? {
@@ -414,12 +417,16 @@ impl Service {
                         mission
                             .apply_as(Principal::Reconciler, mission.revision(), ack)
                             .map_err(decision)?;
+                        // Removing an exclusive FIFO head may free a parallel
+                        // slot even if no active step is about to complete.
+                        // Wake only after this native Stop actually commits.
+                        wake = snap.state.executions.contains_key(mission.id());
                     } else if snap.state.executions.contains_key(mission.id()) {
                         // The only in-flight native handoff owns the cancellation
                         // flag. An abandoned one must stay quarantined.
-                        interrupt = Some(mission.id().to_owned());
+                        interrupts.push(mission.id().to_owned());
                     } else {
-                        for item in interrupts {
+                        for item in stop_intents {
                             tx.enqueue(
                                 mission.id(),
                                 item.generation,
@@ -482,6 +489,9 @@ impl Service {
                             .map_err(decision)?
                             .runtime
                             != "planning";
+                        if !native && body.budget.is_some() {
+                            return Err(Error::Rejected("Budget requires a native mission."));
+                        }
                         let mut mission =
                             Mission::new(id, body.objective, lead, if native { 2 } else { 1 })
                                 .map_err(decision)?;
@@ -504,7 +514,8 @@ impl Service {
                                 &self.data,
                             )
                             .map_err(Error::Rejected)?;
-                            let execution = worker::Execution::begin(tx, &mission, plan)?;
+                            let execution = worker::Execution::begin(tx, &mission, plan)?
+                                .with_limits(body.budget)?;
                             snap.state.executions.insert(mission.id().into(), execution);
                             snap.state.missions.push(mission);
                             wake = true;
@@ -550,7 +561,7 @@ impl Service {
                         // Unrelated chats keep their own generation and identity.
                         let state = &mut snap.state;
                         state.checks.retain_current(&state.profiles);
-                        interrupt = self.scheduler.revoked(state);
+                        interrupts = self.scheduler.revoked(state);
                         state
                             .advisor
                             .narrow(OWNER, &self.id, &state.profiles, None)?;
@@ -571,7 +582,7 @@ impl Service {
         // Signal from the durable commit receipt, not from the request.
         // Duplicates and rolled-back commands must not wake other clients.
         if let dreaming_store::Replay::New(revision) = committed {
-            if let Some(id) = interrupt {
+            for id in interrupts {
                 self.scheduler.interrupt(&id);
             }
             if wake {

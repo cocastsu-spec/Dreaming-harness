@@ -48,6 +48,10 @@ def exercise(page, project, env, origin):
         expect(tree).to_have_count(0)
         expect(save).to_be_disabled()
         expect(prompt).to_have_value("Kiểm thử cửa sổ Tauri")
+        expect(create).to_have_count(0)
+        # Even a programmatic submit must not send stale launch settings.
+        editor.locator("form").evaluate("el => el.dispatchEvent(new Event('submit', {bubbles:true, cancelable:true}))")
+        expect(save).to_be_disabled()
         assert sent == ["profile-options", "worktrees"]
         page.keyboard.press("Escape")
         session.send("Fetch.disable")

@@ -8,7 +8,17 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::mpsc,
+    task::{JoinHandle, JoinSet},
+    time::Instant,
+};
+
+mod parallel;
+mod recovery;
+pub(super) use parallel::Limits;
+use parallel::{Budget, TIME};
+pub use recovery::{StopEvidence, StopTarget};
 
 const KIND: &str = "native.slp.step.v1";
 const REVOKED: &str = "A pinned profile was revoked. No further turns will run.";
@@ -19,6 +29,8 @@ pub(super) struct Execution {
     plan: Plan,
     receipt: Option<String>,
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    budget: Option<Budget>,
 }
 
 impl Execution {
@@ -28,6 +40,7 @@ impl Execution {
             plan,
             receipt: None,
             error: None,
+            budget: None,
         })
     }
 }
@@ -39,15 +52,31 @@ fn enqueue(tx: &Mutation<'_>, m: &Mission) -> Result<(), Error> {
     tx.enqueue(m.id(), m.generation(), &key(m), KIND, &m.revision())
 }
 
+struct Active {
+    cancel: Arc<AtomicBool>,
+    parallel: bool,
+}
+
+const SLOTS: usize = 2;
+
 #[derive(Default)]
 pub(super) struct Scheduler {
     sender: Option<mpsc::Sender<()>>,
-    active: Option<(String, Arc<AtomicBool>)>,
+    active: std::collections::BTreeMap<String, Active>,
+    #[cfg(test)]
+    before_step: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 impl Scheduler {
     #[cfg(feature = "desktop")]
     pub(super) fn idle(&self) -> bool {
-        self.active.is_none()
+        self.active.is_empty()
+    }
+    fn is_active(&self, stream: &str) -> bool {
+        self.active.contains_key(stream)
+    }
+    fn admits(&self, parallel: bool) -> bool {
+        self.active.is_empty()
+            || (parallel && self.active.len() < SLOTS && self.active.values().all(|a| a.parallel))
     }
     pub(super) fn wake(&self) {
         if let Some(tx) = &self.sender {
@@ -55,19 +84,27 @@ impl Scheduler {
         }
     }
     pub(super) fn interrupt(&self, id: &str) {
-        if let Some((_, flag)) = self.active.as_ref().filter(|(stream, _)| stream == id) {
-            flag.store(true, Ordering::Release);
+        if let Some(active) = self.active.get(id) {
+            active.cancel.store(true, Ordering::Release);
         }
     }
-    pub(super) fn revoked(&self, project: &Project) -> Option<String> {
-        let (id, _) = self.active.as_ref()?;
-        (!project.executions.get(id)?.plan.current(&project.profiles)).then(|| id.clone())
+    pub(super) fn revoked(&self, project: &Project) -> Vec<String> {
+        self.active
+            .keys()
+            .filter(|id| {
+                !project
+                    .executions
+                    .get(*id)
+                    .is_some_and(|exec| exec.plan.current(&project.profiles))
+            })
+            .cloned()
+            .collect()
     }
 }
 impl Drop for Scheduler {
     fn drop(&mut self) {
-        if let Some((_, flag)) = &self.active {
-            flag.store(true, Ordering::Release);
+        for active in self.active.values() {
+            active.cancel.store(true, Ordering::Release);
         }
     }
 }
@@ -102,6 +139,9 @@ pub(super) fn approval(
     {
         return Err(Error::Conflict);
     }
+    if body.allow {
+        exec.deadline(m).map_err(Error::Rejected)?;
+    }
     exec.plan
         .decide(m, &body.id, body.allow)
         .map_err(|_| Error::Conflict)?;
@@ -122,6 +162,8 @@ struct Running {
     generation: u64,
     revision: u64,
     task: JoinHandle<Result<Outcome, &'static str>>,
+    cancel: Arc<AtomicBool>,
+    deadline: Option<Instant>,
 }
 
 impl Service {
@@ -133,18 +175,22 @@ impl Service {
         let Some(exec) = project.executions.get(m.id()) else {
             return Ok(None);
         };
-        let active = self
-            .scheduler
-            .active
-            .as_ref()
-            .is_some_and(|(id, _)| id == m.id());
+        let active = self.scheduler.is_active(m.id());
+        let expired = (exec.plan.phase() == "awaiting_approval")
+            .then(|| exec.deadline(m).err())
+            .flatten();
         let abandoned = !active && !self.store.outstanding(m.id())?.is_empty();
         let phase = match m.status() {
             Status::Stopped => "stopped",
             Status::Completed => "completed",
             _ if abandoned => "recovery",
             Status::Stopping => "stopping",
-            _ if exec.error.is_some() || !exec.plan.current(&project.profiles) => "blocked",
+            _ if exec.error.is_some()
+                || expired.is_some()
+                || !exec.plan.current(&project.profiles) =>
+            {
+                "blocked"
+            }
             _ => exec.plan.phase(),
         };
         Ok(Some(ExecutionRow {
@@ -159,7 +205,12 @@ impl Service {
             } else if phase == "blocked" && !exec.plan.current(&project.profiles) {
                 Some(REVOKED.into())
             } else {
-                exec.error.clone()
+                exec.error.clone().or_else(|| {
+                    (phase == "blocked")
+                        .then_some(expired)
+                        .flatten()
+                        .map(String::from)
+                })
             },
             receipt: exec.receipt.clone(),
         }))
@@ -176,9 +227,16 @@ impl Service {
             .find(|m| m.id() == stream)
             .ok_or(Error::Invalid)?;
         let exec = state.executions.remove(&stream).ok_or(Error::Invalid)?;
-        if key(&mission) != id || exec.error.is_some() || self.scheduler.active.is_some() {
+        if key(&mission) != id || exec.error.is_some() || self.scheduler.is_active(&stream) {
             return Err(Error::Invalid);
         }
+        // The FIFO head is a barrier, not a row to skip. A legacy Mission
+        // therefore still runs exclusively even beside opted-in Missions.
+        let parallel = exec.parallel();
+        if !self.scheduler.admits(parallel) {
+            return Ok(None);
+        }
+        let admission = exec.deadline(&mission);
         let generation = mission.generation();
         let revision = mission.revision();
         let path = self.path.clone();
@@ -186,6 +244,8 @@ impl Service {
         let runtime = self.runtime.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
+        #[cfg(test)]
+        let before_step = self.scheduler.before_step.clone();
         let task = self.store.dispatch(&id, |claim| {
             // Spawn under the same owner lock as dispatch and Stop. Blocking
             // checkout inspection does not occupy the HTTP runtime threads.
@@ -200,6 +260,13 @@ impl Service {
                 if !exec.plan.current(&state.profiles) {
                     return Err(REVOKED);
                 }
+                #[cfg(test)]
+                if let Some(wait) = before_step {
+                    wait();
+                }
+                if admission?.is_some_and(|limit| Instant::now() >= limit) {
+                    return Err(TIME);
+                }
                 tokio::runtime::Handle::current().block_on(orchestration::step(
                     mission,
                     exec.plan,
@@ -212,13 +279,21 @@ impl Service {
                 ))
             })
         })?;
-        self.scheduler.active = Some((stream.clone(), cancel));
+        self.scheduler.active.insert(
+            stream.clone(),
+            Active {
+                cancel: cancel.clone(),
+                parallel,
+            },
+        );
         Ok(Some(Running {
             id,
             stream,
             generation,
             revision,
             task,
+            cancel,
+            deadline: admission.ok().flatten(),
         }))
     }
 
@@ -230,7 +305,7 @@ impl Service {
         revision: u64,
         result: Result<Outcome, &'static str>,
     ) -> Result<(), Error> {
-        self.scheduler.active = None;
+        self.scheduler.active.remove(stream);
         let receipt = match &result {
             Ok(outcome) => outcome.receipt.clone(),
             Err(why) => sha256(why.as_bytes()),
@@ -278,8 +353,12 @@ impl Service {
                             *m = next.mission;
                             exec.plan = next.plan;
                             exec.receipt = Some(receipt.clone());
-                            if !next.done && exec.plan.approval(m).is_none() {
-                                enqueue(tx, m)?;
+                            if !next.done {
+                                if let Err(reason) = exec.deadline(m) {
+                                    exec.error = Some(reason.into());
+                                } else if exec.plan.approval(m).is_none() {
+                                    enqueue(tx, m)?;
+                                }
                             }
                         }
                     }
@@ -322,8 +401,17 @@ pub(crate) fn attach(
     }
     let weak = Arc::downgrade(service);
     tokio::spawn(async move {
-        while wake.recv().await.is_some() {
-            loop {
+        let mut jobs = JoinSet::new();
+        loop {
+            tokio::select! {
+                event = wake.recv() => if event.is_none() { return; },
+                done = jobs.join_next(), if !jobs.is_empty() => {
+                    if !matches!(done, Some(Ok(Ok(())))) {
+                        eprintln!("SLP settlement failed. The handoff requires recovery.");
+                    }
+                },
+            }
+            while jobs.len() < SLOTS {
                 let Some(owner) = weak.upgrade() else { return };
                 let read = owner.clone();
                 let observe = observe.clone();
@@ -337,21 +425,7 @@ pub(crate) fn attach(
                     }
                     break;
                 };
-                let outcome = job.task.await.unwrap_or(Err(UNCERTAIN));
-                let settled = tokio::task::spawn_blocking(move || {
-                    owner.lock().map_err(|_| Error::Invalid)?.finish_step(
-                        &job.id,
-                        &job.stream,
-                        job.generation,
-                        job.revision,
-                        outcome,
-                    )
-                })
-                .await;
-                if !matches!(settled, Ok(Ok(()))) {
-                    eprintln!("SLP settlement failed. The handoff requires recovery.");
-                    break;
-                }
+                jobs.spawn(job.settle(owner));
             }
         }
     });

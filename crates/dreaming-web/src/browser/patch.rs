@@ -2,6 +2,7 @@
 //! replacing the controls, changing thread or losing access drops it. No path,
 //! scroll target, message text or permission is taken from the provider.
 use super::*;
+mod evidence;
 
 const ORIGIN: &str = "data-reader-top";
 const OFFSET: &str = "data-failure-offset";
@@ -89,6 +90,9 @@ struct Target {
 impl Target {
     fn restore(&self) {
         clear_origin();
+        if self.kind == Patch {
+            evidence::restore_patch(self);
+        }
         if self.button.has_attribute(FOLDED) {
             let _ = self.row.remove_attribute("open");
             let _ = self.button.remove_attribute(FOLDED);
@@ -102,9 +106,10 @@ impl Target {
     }
 
     fn back(&self, top: i32) {
+        let origin = evidence::return_focus(self).unwrap_or(self.kind.id());
         self.restore();
         show_draft();
-        focus(self.kind.id());
+        focus(origin);
         self.feed.set_scroll_top(top);
     }
 }
@@ -117,7 +122,8 @@ fn current() -> Option<(Target, i32)> {
                 Patch => 0,
                 Failure => button.get_attribute(OFFSET)?.parse().ok()?,
             };
-            return Some((kind.target(offset)?, top));
+            let target = kind.target(offset)?;
+            return evidence::current_matches(&target).then_some((target, top));
         }
     }
     None
@@ -190,6 +196,7 @@ pub(super) fn escape() -> bool {
 // The extra label exists only for the explicit jump. Keep one direct
 // child per history row and never derive markup or a target from output.
 pub(super) fn clear_origin() {
+    evidence::clear();
     for id in ["failure-origin", "failure-nav"] {
         if let Some(origin) = element(id) {
             origin.remove();
@@ -198,6 +205,9 @@ pub(super) fn clear_origin() {
 }
 
 pub(super) fn toggle(kind: Destination, id: Option<&str>) {
+    if kind == Patch && evidence::click(id) {
+        return;
+    }
     let Some(target) = kind.target(0) else { return };
     if target.button.get_attribute("data-id").as_deref() != id || drawer::covering() {
         return;
@@ -239,8 +249,12 @@ pub(super) fn step(id: Option<&str>, older: bool) {
 
 impl Target {
     fn show(&self, prior: Option<Target>, origin: i32) {
-        let Some(summary) = self
-            .row
+        self.show_at(prior, origin, None);
+    }
+
+    fn show_at(&self, prior: Option<Target>, origin: i32, file: Option<&Element>) {
+        let focus_row = file.unwrap_or(&self.row);
+        let Some(summary) = focus_row
             .first_element_child()
             .and_then(|e| e.dyn_into::<HtmlElement>().ok())
         else {
@@ -269,10 +283,16 @@ impl Target {
             let _ = self.button.set_attribute(OFFSET, &self.offset.to_string());
             let _ = summary.insert_adjacent_html("afterend", &html);
         }
+        if self.kind == Failure {
+            evidence::show_failure(self);
+        }
+        if let Some(file) = file {
+            evidence::open_file(file);
+        }
         self.button.set_text_content(Some("Back · Esc"));
         let _ = summary.focus();
         let delta =
-            self.row.get_bounding_client_rect().top() - self.feed.get_bounding_client_rect().top();
+            focus_row.get_bounding_client_rect().top() - self.feed.get_bounding_client_rect().top();
         self.feed.set_scroll_top(
             self.feed
                 .scroll_top()

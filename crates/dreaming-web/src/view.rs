@@ -85,7 +85,7 @@ fn connect(s: &Session) -> Html {
 
 fn profile_select(s: &Session, w: &Workspace) -> Html {
     html! {
-        select #lead aria-label="Lead profile" {
+        select #lead aria-label="Lead profile" aria-describedby="start-info" {
             @if !w.profiles.iter().any(|p|p.role.eq_ignore_ascii_case("lead")) {
                 option disabled selected { "No Lead profile" }
             }
@@ -285,7 +285,8 @@ fn dock(s: &Session, w: &Workspace, mission: Option<&MissionRow>) -> Html {
                         }
                     }
                 }
-                div #start-info role="status" { (start_info(s)) }
+                // A rejected Start is already an alert inside this descriptive region.
+                div #start-info { (start_info(s)) }
             }
             p #busy role="status" aria-live="polite" {}
         }
@@ -324,7 +325,10 @@ fn profiles(s: &Session, w: &Workspace) -> Html {
                 }
             }
             @if w.profiles.is_empty() {
-                p.meta { "No configured profiles." }
+                p.meta {
+                    "No agent profiles yet."
+                    @if s.allowed("profile.create") { " Use New profile to choose a role and provider." }
+                }
             }
             @for (i,p) in w.profiles.iter().enumerate() {
                 @let title = format!("profile-name-{i}");
@@ -632,13 +636,19 @@ pub(crate) fn router(s: &Session, w: &Workspace) -> Html {
     }
 }
 fn panel(s: &Session, w: &Workspace) -> Html {
+    let active = match s.panel {
+        Panel::Tasks => "detail-tab-tasks",
+        Panel::Profiles => "detail-tab-profiles",
+        Panel::Supervisor => "detail-tab-supervisor",
+        Panel::Router => "detail-tab-router",
+    };
     html! {
         div.tabs role="group" aria-label="Detail views" {
             @for (id,name,choice) in [("tasks","Tasks",Panel::Tasks),("profiles","Profiles",Panel::Profiles),("supervisor","Supervisor",Panel::Supervisor),("router","Cockpit",Panel::Router)] {
-                button data-action=(id) aria-pressed=(s.panel==choice) aria-controls="detail-content" { (name) }
+                button id=(format!("detail-tab-{id}")) data-action=(id) aria-pressed=(s.panel==choice) aria-controls="detail-content" { (name) }
             }
         }
-        div.detail #detail-content {
+        div.detail #detail-content role="region" aria-labelledby=(active) {
             @match s.panel {
                 Panel::Tasks => {
                     @if let Some(m)=s.mission() {
@@ -667,9 +677,9 @@ fn panel(s: &Session, w: &Workspace) -> Html {
 pub(crate) fn inspector(s: &Session, w: &Workspace) -> Html {
     html! {
         @if s.inspect {
-            aside #inspector aria-label="Details" inert[s.nav] {
+            aside #inspector aria-labelledby="details-title" inert[s.nav] {
                 div.title {
-                    strong { "Details" }
+                    strong #details-title { "Details" }
                     button data-action="inspect" aria-label="Close details" title="Close details (Esc)" {
                         (icon("M6 6 18 18M6 18 18 6"))
                     }
@@ -691,7 +701,7 @@ pub fn page(s: &Session) -> Html {
         .unwrap_or(&w.project_id);
     html! {
         div.shell #workspace data-nav=(s.nav) data-inspect=(s.inspect) data-collapsed=(s.collapsed) {
-            nav #project-nav aria-label="Project and missions" {
+            nav #project-nav aria-label="Project, chats and missions" {
                 div.logo {
                     img.mark alt="" src="/brand.png";
                     "Dreaming"
@@ -744,7 +754,7 @@ pub fn page(s: &Session) -> Html {
                     }
                 }
             }
-            main #mission-workspace inert[s.nav] {
+            main #mission-workspace aria-labelledby="mission-title" inert[s.nav] {
                 header {
                     button.desktop #toggle-rail data-action="rail" aria-label="Toggle project sidebar"
                         title="Toggle project sidebar" aria-controls="project-nav" aria-expanded=(!s.collapsed) {

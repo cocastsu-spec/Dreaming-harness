@@ -66,10 +66,19 @@ fn row(v: &Value) -> Result<Option<Model>> {
         .into_iter()
         .filter(|val| offered.contains(val))
         .collect::<Vec<_>>();
+    // Keep absent/null and unrecognized names compatible with older and
+    // future providers. An explicit non-null default is typed metadata, not
+    // an absent default: reject malformed rows rather than publishing a
+    // partial or misleading catalog.
+    let advertised_default = v
+        .get("defaultReasoningEffort")
+        .filter(|value| !value.is_null())
+        .map(label)
+        .transpose()?;
     let default_reasoning = reasoning
         .iter()
         .copied()
-        .find(|e| v["defaultReasoningEffort"] == *e);
+        .find(|effort| Some(*effort) == advertised_default);
     Ok(Some(Model {
         id: id.into(),
         display_name: display_name.into(),

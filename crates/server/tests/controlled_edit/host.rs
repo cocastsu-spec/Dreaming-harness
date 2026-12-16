@@ -12,6 +12,19 @@ use std::{env, fs, path::Path, process::Command, time::Duration};
 const START: &str = include_str!("pricing.py");
 const FIXED: &str = "from decimal import Decimal, ROUND_HALF_EVEN\n\n\ndef line_cents(price: str, quantity: int) -> int:\n    cents = Decimal(price) * 100 * quantity\n    return int(cents.to_integral_value(rounding=ROUND_HALF_EVEN))\n";
 const TEST: &str = include_str!("check.py");
+const ACTOR_STARTS: &str = "actor-starts";
+const COUNTING_LAUNCHER: &str = r#"#!/usr/bin/python3 -I
+import os
+from pathlib import Path
+import sys
+
+bindir = Path(__file__).resolve().parent
+assert bindir.name == "bin" and sys.argv[1] == "app-server"
+actor = bindir / "actor"
+with (bindir.parent / "actor-starts").open("ab", buffering=0) as starts:
+    starts.write(b"+")
+os.execv(actor, [str(actor), *sys.argv[1:]])
+"#;
 const PROMPT: &str = "Fix the invoice total and add a regression.";
 const INSTRUCTIONS: &str = "Respect the rounding convention.";
 const INPUTS: &[(&str, &str)] = &[
@@ -40,7 +53,7 @@ fn git(project: &Path, args: &[&str]) -> String {
     String::from_utf8(result.stdout).unwrap()
 }
 
-fn seed(root: &Path, project: &Path) {
+fn seed(root: &Path, project: &Path, count_launches: bool) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     fs::create_dir(project).unwrap();
     let mut hashes = serde_json::Map::new();
@@ -88,10 +101,19 @@ fn seed(root: &Path, project: &Path) {
     let actor = bin.join("actor");
     fs::write(&actor, source).unwrap();
     fs::set_permissions(&actor, fs::Permissions::from_mode(0o700)).unwrap();
+    let executable = if count_launches {
+        let launcher = bin.join("counting-launcher");
+        fs::write(root.join(ACTOR_STARTS), b"").unwrap();
+        fs::write(&launcher, COUNTING_LAUNCHER).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        launcher
+    } else {
+        actor
+    };
     let home = root.join("isolated");
     fs::create_dir(&home).unwrap();
     env::set_var("CODEX_HOME", home);
-    env::set_var("DREAMING_CODEX_BIN", actor);
+    env::set_var("DREAMING_CODEX_BIN", executable);
     for name in [
         "DREAMING_CLAUDE_BIN",
         "DREAMING_COCKPIT_GRANT",
@@ -100,6 +122,14 @@ fn seed(root: &Path, project: &Path) {
     ] {
         env::remove_var(name);
     }
+}
+
+fn actor_starts(root: &Path) -> usize {
+    // Out-of-band witness: neither the host's HTTP response nor the actor's
+    // protocol output can increment this fixture-owned, outside-project file.
+    let bytes = fs::read(root.join(ACTOR_STARTS)).unwrap();
+    assert!(bytes.iter().all(|byte| *byte == b'+'));
+    bytes.len()
 }
 
 fn clean(project: &Path) {
@@ -302,7 +332,8 @@ pub(super) async fn run() {
     let root = tmp.path().canonicalize().unwrap();
     let project = root.join("Dreaming demo β");
     let data = root.join("data");
-    seed(&root, &project);
+    let review = env::args().nth(1).as_deref() == Some("--review-fixture");
+    seed(&root, &project, !review);
     let open = || {
         Embedded::new(Service::open(&data, &project).unwrap(), [b"asset"; 5])
             .unwrap()
@@ -344,7 +375,6 @@ pub(super) async fn run() {
     wrong = req.clone();
     wrong["expectedEditV1"]["previousTurnId"] = json!("no-prior-on-new");
     call(&app, "chat/send", Some(&wrong), 409).await;
-    let review = env::args().nth(1).as_deref() == Some("--review-fixture");
     if !review {
         assert!(app.set_project_edits(false));
         assert!(call(&app, "chat", None, 200)
@@ -362,6 +392,9 @@ pub(super) async fn run() {
     req["expectedEditV1"]["scope"] = initial_scope.clone();
     let admitted = call(&app, "chat/send", Some(&req), 200).await;
     let thread = settled(&app).await;
+    if !review {
+        assert_eq!(actor_starts(&root), 1);
+    }
     assert_eq!(admitted["selectedThreadId"], thread["id"]);
     receipts(&thread);
     let hashes = inspect(&project, false);
@@ -422,6 +455,8 @@ pub(super) async fn run() {
         let accepted = call(&app, "chat/send", Some(&req), 200).await;
         assert_eq!(accepted["selectedThreadId"], thread["id"]);
         let second = settled(&app).await;
+        let starts_before_retry = actor_starts(&root);
+        assert_eq!(starts_before_retry, 2);
         assert_eq!(second["id"], thread["id"]);
         assert_ne!(second["turnId"], thread["turnId"]);
         let messages = second["messages"].as_array().unwrap();
@@ -447,14 +482,46 @@ pub(super) async fn run() {
         let retry = call(&app, "chat/send", Some(&req), 200).await;
         assert_eq!(retry["selectedThreadId"], thread["id"]);
         assert_eq!(retry["threads"], json!([second]));
-        req["prompt"] = json!("Another intent with a recycled ID");
-        call(&app, "chat/send", Some(&req), 409).await;
+        let mut changed_intent = req.clone();
+        changed_intent["prompt"] = json!("Another intent with a recycled ID");
+        call(&app, "chat/send", Some(&changed_intent), 409).await;
         assert!(app.set_project_edits(false));
         drop(app);
         let final_app = open();
         let persisted = call(&final_app, "chat", None, 200).await;
         assert_eq!(persisted["threads"], retry["threads"]);
         assert!(persisted.get("editScopeV1").is_none());
+        // Explicitly retry the same intent after reopening the Embedded host.
+        // A persisted receipt is readback, not permission to start a turn.
+        let no_grant = call(&final_app, "chat/send", Some(&req), 200).await;
+        assert_eq!(no_grant["selectedThreadId"], thread["id"]);
+        assert_eq!(no_grant["threads"], persisted["threads"]);
+        assert_eq!(no_grant["workspaceWriteAvailable"], false);
+        assert!(no_grant.get("editScopeV1").is_none());
+
+        assert!(final_app.set_project_edits(true));
+        let fresh = call(&final_app, "chat", None, 200).await;
+        assert_eq!(fresh["workspaceWriteAvailable"], true);
+        assert!(fresh["editScopeV1"].is_string());
+        assert_ne!(fresh["editScopeV1"], req["expectedEditV1"]["scope"]);
+        req["expectedEditV1"]["scope"] = fresh["editScopeV1"].clone();
+        let with_grant = call(&final_app, "chat/send", Some(&req), 200).await;
+        assert_eq!(with_grant["selectedThreadId"], thread["id"]);
+        assert_eq!(with_grant["threads"], persisted["threads"]);
+        changed_intent["expectedEditV1"] = req["expectedEditV1"].clone();
+        call(&final_app, "chat/send", Some(&changed_intent), 409).await;
+        // Allow a mistakenly spawned asynchronous process to reach the
+        // launcher. This is a bounded observation, not a crash oracle.
+        const LAUNCH_OBSERVATION_MS: u64 = 250;
+        assert_eq!(actor_starts(&root), starts_before_retry);
+        tokio::time::sleep(Duration::from_millis(LAUNCH_OBSERVATION_MS)).await;
+        let starts_after_retry = actor_starts(&root);
+        assert_eq!(starts_after_retry, starts_before_retry);
+        assert!(final_app.set_project_edits(false));
+        assert_eq!(
+            call(&final_app, "chat", None, 200).await["threads"],
+            persisted["threads"]
+        );
         assert_eq!(
             call(&final_app, "workspace", None, 200).await["missions"],
             json!([])
@@ -465,6 +532,13 @@ pub(super) async fn run() {
         report["resumeV1"] = json!({"staleGrant":409,"staleTurn":409,"afterRegrant":200,
             "exitCode":0,"sameThread":true,"newTurn":true,"replayed":false,"persisted":true,
             "unchangedFiles":true,"missions":0});
+        report["sameIdAfterCleanReopen"] = json!({
+            "sameThread":with_grant["selectedThreadId"] == thread["id"],
+            "sameHistory":with_grant["threads"] == persisted["threads"],
+            "noGrantReadback":no_grant["workspaceWriteAvailable"] == false,
+            "actorStartsBefore":starts_before_retry,"actorStartsAfter":starts_after_retry,
+            "minimumObservationMs":LAUNCH_OBSERVATION_MS
+        });
     }
     println!("{report}");
 }

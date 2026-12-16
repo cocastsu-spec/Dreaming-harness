@@ -2,6 +2,7 @@
 mod access;
 mod approval;
 pub(crate) mod changes;
+mod composer;
 mod diff;
 pub(crate) mod find;
 pub(crate) mod held;
@@ -148,6 +149,7 @@ pub struct Chat {
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) draft_positions: BTreeMap<Option<String>, (u32, u32, String)>,
     pub pending: bool,
+    stop: composer::Stops,
     pub error: Option<String>,
     pub retry: Option<Value>,
     pub relay_retry: Option<Value>,
@@ -319,7 +321,7 @@ impl Chat {
                 body["id"] = json!(t.approval.as_ref()?.id);
                 body["allow"] = json!(action == "chat.allow");
             }
-            "chat.interrupt" => {}
+            "chat.interrupt" if self.stop_ready(w) => {}
             _ => return None,
         }
         Some(body)
@@ -518,7 +520,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 }
                 @if let Some(reported)=commands { (reported.view(t)) }
                 @if t.active() {
-                    button.stop data-action="chat.interrupt" disabled[t.stopping || chat.pending] { (icon("M6 6h12v12H6z")) "Stop turn" }
+                    button.stop data-action="chat.interrupt" disabled[chat.pending || !chat.stop_ready(w)] { (icon("M6 6h12v12H6z")) "Stop turn" }
                 }
             }
             (receipt::view(chat, w, t))
@@ -622,7 +624,8 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                     }
                     (insert::control(chat, w))
                     kbd aria-hidden="true" { "Ctrl + Enter" }
-                    button.primary aria-label="Send message" title="Send message (Ctrl or ⌘ + Enter)" disabled[!chat.can_send(w) || !route_valid(chat,w)] {
+                    button.primary type="button" data-action="chat.send" aria-label="Send message"
+                        aria-keyshortcuts="Control+Enter Meta+Enter" title="Send message (Ctrl or ⌘ + Enter)" disabled[!chat.can_send(w) || !route_valid(chat,w)] {
                         (icon("M12 20V4 M5 11l7-7 7 7"))
                     }
                 }
@@ -662,7 +665,11 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
             } @else if chat.error.is_none() {
                 small role="status" { "Checking providers…" }
             }
-        } @else if let Some(draft)=chat.unsent_text(w) {
+        } @else if let Some(draft)=chat.unsent_text(w).or_else(|| {
+            thread.filter(|t| t.active() && t.cockpit_pin.is_none())
+                .filter(|_| chat.snapshot.as_ref().is_some_and(|s| s.project_id == w.project_id))
+                .map(|_| "")
+        }) {
             section.composer.chat-composer aria-label="Unsent draft" {
                 small #chat-draft-note {
                     @if thread.is_some_and(Thread::active) { "Unsent draft · Not queued" }
@@ -705,10 +712,10 @@ pub fn conversation(s: &Session, w: &Workspace) -> Html {
             div #updates role="status" {}
             p #busy role="status" {}
             p #chat-pending role="status" {
-                @if chat.pending { "Waiting for confirmation…" }
+                @if let Some(status) = chat.pending_feedback() { (status) }
             }
             div #chat-error role="alert" {
-                @if let Some(m)=&chat.error { (m) " " button data-action="chat.refresh" { "Refresh chats" } }
+                @if let Some(m)=chat.feedback_error() { (m) " " button data-action="chat.refresh" { "Refresh chats" } }
             }
             div #chat-controls { (controls(chat,w)) }
         }

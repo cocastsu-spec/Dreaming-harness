@@ -6,6 +6,8 @@ mod diagnostic;
 pub(super) mod plan;
 mod proposals;
 mod routed_home;
+#[cfg(test)]
+mod stop05_tests;
 pub(super) mod tip;
 pub(super) mod usage;
 mod workspace;
@@ -256,6 +258,56 @@ async fn prepare(
     Ok((session, start))
 }
 
+const STOP_LIMIT: Duration = Duration::from_secs(5);
+const STOP_UNCONFIRMED: &str = "Native interrupt unconfirmed. The local process was closed.";
+
+async fn within_stop_deadline(
+    deadline: Instant,
+    write: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    // A cancelled write may have sent a prefix. Do not poll an expired
+    // write, retry it, or treat its deadline as proof of interruption.
+    if Instant::now() >= deadline {
+        return Err(STOP_UNCONFIRMED.into());
+    }
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => Err(STOP_UNCONFIRMED.into()),
+        result = write => result,
+    }
+}
+
+async fn send_interrupt(
+    pipe: &mut Pipe,
+    thread: &str,
+    turn: &str,
+    direct_deadline: Option<Instant>,
+) -> Result<()> {
+    let write = pipe.write(json!({"id":"interrupt","method":"turn/interrupt",
+        "params":{"threadId":thread,"turnId":turn}}));
+    if let Some(deadline) = direct_deadline {
+        within_stop_deadline(deadline, write).await
+    } else {
+        write.await
+    }
+}
+
+fn direct_stop_terminal(frame: &Value, thread: &str, turn: Option<&str>) -> bool {
+    let p = &frame["params"];
+    turn.is_some_and(|id| {
+        frame["method"] == "turn/completed"
+            && frame.get("id").is_none()
+            && frame.get("error").is_none()
+            && frame.get("result").is_none()
+            && p["threadId"] == thread
+            && p["error"].is_null()
+            && p.get("turnId").is_none_or(|v| v == id)
+            && p["turn"]["id"] == id
+            && p["turn"].get("threadId").is_none_or(|v| v == thread)
+            && (p["turn"]["status"] != "interrupted" || p["turn"]["error"].is_null())
+    })
+}
+
 struct Approval {
     id: String,
     request: Value,
@@ -286,7 +338,8 @@ pub(super) async fn run(
         emit(NativeEvent::Tool(workspace::receipt("Policy",
           "Codex · project writes and local commands · network and escalation denied · host-readable files may be read.")))?;
     }
-    let mut answers = matches!(purpose, Purpose::Direct(_)).then(answers::Answers::default);
+    let direct = matches!(&purpose, Purpose::Direct(_));
+    let mut answers = direct.then(answers::Answers::default);
     let question = match purpose {
         Purpose::Mission(claim) => claim(&thread),
         _ => None,
@@ -345,15 +398,15 @@ pub(super) async fn run(
                     }
                     Some(NativeControl::Interrupt)|None=>{
                         stopping=true;
-                        deadline=Instant::now()+Duration::from_secs(5);
+                        deadline=Instant::now()+STOP_LIMIT;
                         if let Some(turn)=&turn {
-                            pipe.write(json!({"id":"interrupt","method":"turn/interrupt","params":{"threadId":thread,"turnId":turn}})).await?;
+                            send_interrupt(pipe,&thread,turn,direct.then_some(deadline)).await?;
                         }
                     }
                 }
                 continue;
             },
-            _=tokio::time::sleep_until(deadline)=>return Err(if stopping {"Native interrupt unconfirmed. The local process was closed."}else{"Codex response timed out."}.into()),
+            _=tokio::time::sleep_until(deadline)=>return Err(if stopping {STOP_UNCONFIRMED}else{"Codex response timed out."}.into()),
             v=pipe.read()=>v?,
             // Lower priority than Stop, timeout and incoming notifications.
             // A partially received line cannot be assumed unrelated.
@@ -370,8 +423,9 @@ pub(super) async fn run(
         };
         let method = frame["method"].as_str().unwrap_or("");
         let p = &frame["params"];
-        if method.is_empty() && frame["id"] == "turn"
-            || method == "turn/started" && p["threadId"] == thread
+        if (!direct || !stopping || turn.is_none())
+            && (method.is_empty() && frame["id"] == "turn"
+                || method == "turn/started" && p["threadId"] == thread)
         {
             let id = if method.is_empty() {
                 if !frame["error"].is_null() {
@@ -417,12 +471,18 @@ pub(super) async fn run(
             } else {
                 emit(NativeEvent::Started(id.clone()))?;
                 if stopping {
-                    pipe.write(json!({"id":"interrupt","method":"turn/interrupt","params":{"threadId":thread,"turnId":id}})).await?;
+                    send_interrupt(pipe, &thread, &id, direct.then_some(deadline)).await?;
                 } else {
                     deadline = Instant::now() + Duration::from_secs(3600);
                 }
                 turn = Some(id);
             }
+            continue;
+        }
+        // Once Direct has requested Stop, consume only its terminal
+        // notification. In particular an RPC acknowledgment or late approval
+        // must not cause a new write, consume the Stop budget, or finish it.
+        if direct && stopping && !direct_stop_terminal(&frame, &thread, turn.as_deref()) {
             continue;
         }
         if !method.is_empty() && !frame["id"].is_null() {

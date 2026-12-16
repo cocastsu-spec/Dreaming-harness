@@ -1,0 +1,17 @@
+f36-v1
+workload=integrated
+platform=linux-chromium-headless
+evidence=fixture
+profile=release
+capture=none
+profiling=none
+EXPECTED
+cold100	cold-1	host-spawn-to-correct-frame-proxy
+warm50	warm-1	warm-reopen-to-correct-frame-proxy
+tab10	tab-1	trusted-tab-input-to-correct-frame-proxy
+ram100	ram-1	app-cgroup-v2-memory-peak
+OBSERVED
+cold100	cold-1	host-spawn-to-correct-frame-proxy	correct	99000000	100000000
+warm50	warm-1	warm-reopen-to-correct-frame-proxy	correct	49000000	50000000
+tab10	tab-1	trusted-tab-input-to-correct-frame-proxy	correct	9000000	10000000
+ram100	ram-1	app-cgroup-v2-memory-peak	correct	100000000	100000000

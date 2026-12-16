@@ -1,0 +1,288 @@
+//! Ephemeral, per-file postings over already admitted UTF-8. Declaration and
+//! import hints are lexical, not name resolution or proof of a dependency.
+//! No paths are opened and no import or rename expands the caller's scope.
+use super::scope::valid_path;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_FILES: usize = 24;
+const MAX_FILE_BYTES: usize = 64 * 1024;
+const MAX_TOTAL_BYTES: usize = 128 * 1024;
+const MAX_HITS: usize = 32;
+
+// Declaration order is the first ranking key.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Kind {
+    Symbol,
+    Dependency,
+    Text,
+    Literal,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Hit {
+    pub(super) path: String,
+    // One-based inclusive lines, using the same str::lines as the packer.
+    pub(super) line: usize,
+    pub(super) end_line: usize,
+    pub(super) kind: Kind,
+}
+
+struct Shard {
+    body: String,
+    postings: BTreeMap<String, Vec<(usize, Kind)>>,
+}
+
+#[derive(Default)]
+pub(super) struct Index {
+    files: BTreeMap<String, Shard>,
+}
+
+fn words(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| c != '_' && !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+}
+
+// Only classify a leading declaration, never an arbitrary occurrence of "fn".
+fn hints(line: &str) -> (Option<&str>, bool) {
+    let mut parts = line.split_whitespace().skip_while(|part| {
+        matches!(
+            *part,
+            "pub" | "pub(crate)" | "pub(super)" | "async" | "unsafe" | "export"
+        )
+    });
+    let keyword = parts.next().unwrap_or_default();
+    let dependency = matches!(keyword, "use" | "import" | "from" | "#include")
+        || (keyword == "extern" && parts.next() == Some("crate"))
+        || (keyword == "mod"
+            && line
+                .split_once(';')
+                .is_some_and(|(head, _)| !head.contains('{')));
+    if dependency {
+        return (None, true);
+    }
+    if matches!(
+        keyword,
+        "fn" | "struct"
+            | "enum"
+            | "trait"
+            | "type"
+            | "mod"
+            | "const"
+            | "static"
+            | "macro_rules!"
+            | "def"
+            | "class"
+            | "func"
+            | "function"
+            | "interface"
+    ) {
+        let name = parts.find(|p| !matches!(*p, "fn" | "mut"));
+        return (name.and_then(|s| words(s).next()), false);
+    }
+    (None, false)
+}
+
+impl Shard {
+    fn new(path: &str, text: &str) -> Self {
+        let code = matches!(
+            path.rsplit('.').next(),
+            Some("rs" | "py" | "js" | "ts" | "jsx" | "tsx" | "go" | "c" | "cpp" | "h")
+        );
+        let mut postings: BTreeMap<String, Vec<(usize, Kind)>> = BTreeMap::new();
+        for (n, line) in text.lines().enumerate() {
+            let (name, dependency) = if code { hints(line) } else { (None, false) };
+            for term in words(line) {
+                let rows = postings.entry(term.to_owned()).or_default();
+                if rows.last().is_some_and(|&(last, _)| last == n + 1) {
+                    continue;
+                }
+                let kind = if name == Some(term) {
+                    Kind::Symbol
+                } else if dependency {
+                    Kind::Dependency
+                } else {
+                    Kind::Text
+                };
+                rows.push((n + 1, kind));
+            }
+        }
+        Self {
+            body: text.to_owned(),
+            postings,
+        }
+    }
+}
+
+impl Index {
+    pub(super) fn body(&self, path: &str) -> Option<&str> {
+        self.files.get(path).map(|file| file.body.as_str())
+    }
+
+    pub(super) fn remove(&mut self, path: &str) -> bool {
+        self.files.remove(path).is_some()
+    }
+
+    // A rename is removal followed by independently admitted insertion. A
+    // rejected replacement must not leave the previous body searchable.
+    pub(super) fn upsert(&mut self, path: &str, text: &str) -> bool {
+        self.remove(path);
+        if !valid_path(path)
+            || self.files.len() >= MAX_FILES
+            || text.len() > MAX_FILE_BYTES
+            || text.contains('\0')
+            || self.files.values().map(|f| f.body.len()).sum::<usize>() + text.len()
+                > MAX_TOTAL_BYTES
+        {
+            return false;
+        }
+        self.files.insert(path.to_owned(), Shard::new(path, text));
+        true
+    }
+
+    // Case-sensitive OR. Rank by strongest kind, distinct query terms covered,
+    // then stable path and line. Repeated words cannot stuff the ranking.
+    pub(super) fn query(&self, query: &str, limit: usize) -> Vec<Hit> {
+        let limit = limit.min(MAX_HITS);
+        if limit == 0 || query.len() > 4096 || query.trim().is_empty() {
+            return Vec::new();
+        }
+        let query = query.trim();
+        let mut terms = BTreeSet::new();
+        for term in words(query) {
+            terms.insert(term);
+            if terms.len() == 16 {
+                break;
+            }
+        }
+        let mut best = BTreeSet::new();
+        for (path, file) in &self.files {
+            let mut lines = BTreeMap::new();
+            for &term in &terms {
+                if let Some(rows) = file.postings.get(term) {
+                    for &(line, kind) in rows {
+                        let row = lines.entry(line).or_insert((kind, 0u8));
+                        row.0 = row.0.min(kind);
+                        row.1 += 1;
+                    }
+                }
+            }
+            for (line, (kind, count)) in lines {
+                best.insert((kind, Reverse(count), path, line));
+                if best.len() > limit {
+                    best.pop_last();
+                }
+            }
+        }
+        // Literal-only queries (e.g. "=>") and partial identifiers can still
+        // match. Never interpret a pattern, open a file, or broaden the scope.
+        if best.is_empty() {
+            'files: for (path, file) in &self.files {
+                for (n, line) in file.body.lines().enumerate() {
+                    if line.contains(query) {
+                        best.insert((Kind::Literal, Reverse(0), path, n + 1));
+                        if best.len() == limit {
+                            break 'files;
+                        }
+                    }
+                }
+            }
+        }
+        best.into_iter()
+            .map(|(kind, _, path, line)| Hit {
+                path: path.clone(),
+                line,
+                end_line: line,
+                kind,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranks_declaration_import_and_text_without_duplicate_lines() {
+        let mut index = Index::default();
+        assert!(index.upsert("a.rs", "// fn decode\ndecode(decode(x));"));
+        assert!(index.upsert("b.rs", "    use crate::wire::decode;"));
+        assert!(index.upsert("z.rs", "// code\r\npub(crate) async fn decode() {}"));
+        let hits = index.query("decode", 10);
+        let rows: Vec<_> = hits
+            .iter()
+            .map(|h| (h.path.as_str(), h.line, h.kind))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("z.rs", 2, Kind::Symbol),
+                ("b.rs", 1, Kind::Dependency),
+                ("a.rs", 1, Kind::Text),
+                ("a.rs", 2, Kind::Text),
+            ]
+        );
+        assert_eq!(index.query("decode x decode", 3)[2].line, 2);
+    }
+
+    #[test]
+    fn incremental_rename_update_delete_matches_fresh_build() {
+        let mut index = Index::default();
+        assert!(index.upsert("old.rs", "fn old_name() {}"));
+        assert!(index.upsert("lib.rs", "use crate::old::old_name;"));
+        assert!(index.remove("old.rs"));
+        assert!(index.upsert("new.rs", "fn new_name() {}"));
+        assert!(index.upsert("lib.rs", "use crate::new::new_name;"));
+        let mut fresh = Index::default();
+        assert!(fresh.upsert("lib.rs", "use crate::new::new_name;"));
+        assert!(fresh.upsert("new.rs", "fn new_name() {}"));
+        for query in ["old_name", "old", "new_name", "new", "::", "_name"] {
+            assert_eq!(index.query(query, 32), fresh.query(query, 32));
+        }
+        assert!(index.body("old.rs").is_none());
+        assert!(!index.upsert("lib.rs", "invalid\0body"));
+        assert!(index.query("::", 1).is_empty());
+        assert!(index.remove("new.rs"));
+        assert!(index.query("new_name", 1).is_empty());
+    }
+
+    #[test]
+    fn literal_and_unicode_search_are_deterministic_and_bounded() {
+        let mut index = Index::default();
+        for path in ["z.txt", "a.txt"] {
+            assert!(index.upsert(path, &"đọc => giải_mã\n".repeat(40)));
+        }
+        for query in ["=>", "ải_m"] {
+            let hits = index.query(query, usize::MAX);
+            assert_eq!(hits.len(), MAX_HITS);
+            assert!(hits.iter().enumerate().all(|(i, h)| h.path == "a.txt"
+                && h.line == i + 1
+                && h.end_line == h.line
+                && h.kind == Kind::Literal));
+        }
+        assert_eq!(index.query("đọc", 1)[0].kind, Kind::Text);
+        assert!(index.query(".*", 1).is_empty());
+        assert!(index.query(" ", 1).is_empty());
+        assert!(index.query("đọc", 0).is_empty());
+        assert!(index.query(&"x".repeat(4097), 1).is_empty());
+    }
+
+    #[test]
+    fn rejected_updates_do_not_leave_stale_entries() {
+        let mut index = Index::default();
+        assert!(!index.upsert("../a.rs", "bad"));
+        let full = "x".repeat(MAX_FILE_BYTES);
+        assert!(index.upsert("a.rs", &full));
+        assert!(index.upsert("b.rs", &full));
+        assert!(!index.upsert("c.rs", "overflow"));
+        assert!(!index.upsert("b.rs", &(full + "x")));
+        assert!(index.body("b.rs").is_none());
+        for i in 1..MAX_FILES {
+            assert!(index.upsert(&format!("f{i}.rs"), "text"));
+        }
+        assert!(!index.upsert("extra.rs", "text"));
+        assert!(index.upsert("a.rs", "updated"));
+        assert_eq!(index.body("a.rs"), Some("updated"));
+    }
+}

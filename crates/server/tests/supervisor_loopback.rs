@@ -24,6 +24,7 @@ const STARTS: &str = "fixture-started-turns.log";
 const CONFIG: &str = "supervisor/configure";
 const ASK: &str = "supervisor/send";
 const SEND: &str = "messages/send";
+const ROLE: &str = "messages/role";
 
 fn receive() -> Value {
     let mut line = String::new();
@@ -202,6 +203,7 @@ impl Client {
             cookie: String::new(),
         };
         client.call(CONFIG, Some(json!({})), 401).await;
+        client.call(ROLE, Some(json!({})), 401).await;
         let (_, cookie) = client.call("pair", Some(json!({"token":token})), 200).await;
         client.cookie = cookie;
         client
@@ -425,6 +427,7 @@ async fn main() {
     let mut cfg = json!({"projectId":project,"threadId":a,"requestId":"attach","generation":0,
         "provider":"codex","model":"fixture","systemPrompt":"Pinned guidance","enabled":true,
         "observeTranscript":true,"observeTools":true,"observeFiles":false,"allowSend":false});
+    cfg["roleAliasesV1"] = json!([{"name":"coach","target":{"role":"supervisor"}}]);
     let state = client.post(CONFIG, cfg.clone()).await;
     let supervisor = state["supervisors"][0]["supervisorThreadId"].clone();
     let observed = state["supervisors"][0]["observations"].to_string();
@@ -437,6 +440,29 @@ async fn main() {
     client.post(ASK, ask("explain", 1)).await;
     let state = client.settled().await;
     assert_eq!(find(&state, &supervisor)["status"], "completed", "{state}");
+    // A direct, owner-authored escalation is private advice, not peer delivery.
+    let role = json!({"projectId":project,"threadId":a,"requestId":"role-advice",
+        "recipientThreadId":supervisor,"target":{"role":"alias","name":"coach"},
+        "generation":1,"purpose":"escalate","prompt":"Which assumption should we check?"});
+    let mut stale = role.clone();
+    stale["generation"] = json!(2);
+    client.call(ROLE, Some(stale), 409).await;
+    let mut wrong = role.clone();
+    wrong["recipientThreadId"] = b.clone();
+    client.call(ROLE, Some(wrong), 409).await;
+    client.post(ROLE, role.clone()).await;
+    let state = client.settled().await;
+    let turn = find(&state, &supervisor);
+    assert_eq!(turn["status"], "completed");
+    assert!(turn["messages"]
+        .to_string()
+        .contains("[operator escalation] Which assumption"));
+    assert_eq!(state["inbox"], json!([]));
+    let replay = client.post(ROLE, role.clone()).await;
+    assert_eq!(find(&replay, &supervisor)["turnId"], turn["turnId"]);
+    let mut changed = role.clone();
+    changed["purpose"] = json!("help");
+    client.call(ROLE, Some(changed), 409).await;
     let peer = |from: &Value, to: &Value, id: &str| json!({"projectId":project,"requestId":id,"senderThreadId":from,"recipientThreadId":to,"prompt":"Ask for a brief result."});
     client
         .call(SEND, Some(peer(&supervisor, &a, "forbidden")), 409)
@@ -512,6 +538,10 @@ async fn main() {
     cfg["generation"] = json!(2);
     cfg["enabled"] = json!(false);
     client.post(CONFIG, cfg.clone()).await;
+    let mut revoked = role;
+    revoked["requestId"] = json!("role-after-revoke");
+    revoked["generation"] = json!(3);
+    client.call(ROLE, Some(revoked), 409).await;
     let state = client.settled().await;
     assert!(state["supervisors"][0]["observations"]
         .as_array()
@@ -585,6 +615,25 @@ async fn main() {
     let client = Client::open(path).await;
     let reopened = client.view().await;
     assert_eq!(find(&reopened, &identity)["status"], "completed");
+    assert_eq!(
+        reopened["supervisors"][0]["roleAliasesV1"][0]["name"],
+        "coach"
+    );
+    client
+        .call(
+            ROLE,
+            Some(
+                json!({"projectId":project,"threadId":m["supervisor"]["threadId"],
+        "requestId":"no-grant","recipientThreadId":m["lead"],"target":{"role":"lead"},
+        "generation":1,"missionGeneration":m["generation"],"purpose":"help",
+        "senderTurnId":find(&reopened,&identity)["turnId"],"prompt":"Which item?"}),
+            ),
+            409,
+        )
+        .await;
+    println!(
+        "PASS scoped alias, private escalation, paired auth, dedup, generation, revoke and reopen"
+    );
     assert_eq!(find(&reopened, &a)["status"], "failed");
     assert!(path.join("project").read_dir().unwrap().next().is_none());
     println!(

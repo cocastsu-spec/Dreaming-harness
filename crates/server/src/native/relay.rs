@@ -2,6 +2,7 @@
 //! Native session bindings and mailbox stages never come from an HTTP body.
 mod external;
 mod mission;
+mod roles;
 use super::*;
 use dreaming_providers::{
     Activity, Binding, Delivery, Endpoint, Grant, Mailbox, Outcome, Payload, Route,
@@ -73,6 +74,8 @@ struct Config {
     generation: u64,
     #[serde(default)]
     actors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    role_aliases_v1: Vec<roles::Alias>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -285,6 +288,7 @@ pub(crate) fn routes() -> Router<Host> {
         .route("/api/v1/supervisor/configure", post(configure))
         .route("/api/v1/supervisor/send", post(ask))
         .route("/api/v1/messages/send", post(send_peer))
+        .route("/api/v1/messages/role", post(roles::send))
 }
 
 fn validate(
@@ -316,10 +320,12 @@ fn validate(
 }
 
 fn mission(host: &Host, c: &Config) -> Result<dreaming_ui_contract::MissionRow, Error> {
-    let mission = host
-        .service
-        .lock()
-        .map_err(|_| Error::Invalid)?
+    let service = host.service.lock().map_err(|_| Error::Invalid)?;
+    mission_row(&service, c)
+}
+
+fn mission_row(service: &Service, c: &Config) -> Result<dreaming_ui_contract::MissionRow, Error> {
+    let mission = service
         .view()?
         .missions
         .into_iter()
@@ -352,8 +358,12 @@ async fn configure(State(host): State<Host>, Json(mut c): Json<Config>) -> Respo
                 "Choose a valid model and a non-empty Supervisor prompt up to 8 KiB.",
             ));
         }
+        if !c.enabled {
+            c.role_aliases_v1.clear();
+        }
         if c.mission_id.is_some() {
             let m = mission(host, &c)?;
+            roles::validate_aliases(&c, Some(&m))?;
             if c.actors.len() > 64
                 || c.actors.iter().any(|id| {
                     id != &m.lead && !m.tasks.iter().any(|t| t.owner.as_ref() == Some(id))
@@ -366,6 +376,8 @@ async fn configure(State(host): State<Host>, Json(mut c): Json<Config>) -> Respo
             || !c.actors.is_empty()
         {
             return Err(Error::Conflict);
+        } else {
+            roles::validate_aliases(&c, None)?;
         }
         let prior = h
             .relay
@@ -515,6 +527,11 @@ fn prepare(host: &Host, h: &mut History, id: &str, text: String, role: &str) -> 
     if h.active.len() >= 4 {
         return Err(Error::Rejected("Wait for a native turn to finish."));
     }
+    if roles::reserved(h, id) {
+        return Err(Error::Rejected(
+            "A role question is pending. Wait for the reply or reconfigure to cancel.",
+        ));
+    }
     let source = thread(h, id)?;
     if source.mode != Mode::ReadOnly
         || h.active.contains_key(&source.turn_id)
@@ -627,7 +644,7 @@ async fn send_peer(State(host): State<Host>, Json(q): Json<SendPeer>) -> Respons
             }
             let task=m.tasks.iter().find(|t|t.owner.as_ref()==Some(&q.recipient_thread_id)).map(|t|t.id.clone());
             if m.lead!=q.recipient_thread_id && task.is_none(){return Err(Error::Conflict)}
-            pending=Some(mission::Pending{mission:m.id,generation:m.generation,task,question:None,sender:None});
+            pending=Some(mission::Pending{mission:m.id,generation:m.generation,task,question:None,sender:None,operator_turn_id:None});
         } else if q.recipient_thread_id=="external" {
             if !host.native.peer.as_ref().is_some_and(|peer|peer.available()) ||
                 h.relay.exchanges.iter().any(|e|!e.done && e.recipient=="external") {
