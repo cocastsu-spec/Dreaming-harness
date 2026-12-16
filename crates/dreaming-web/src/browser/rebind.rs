@@ -23,6 +23,7 @@ fn capture() -> Option<Held> {
     if BUSY.get()
         || insert::pending()
         || modal_editor_open()
+        || (input_text("objective").is_none() && mission_draft::unsent())
         || ["question", "objective"]
             .into_iter()
             .any(|id| input_text(id).is_some_and(|el| !el.value().is_empty()))
@@ -162,6 +163,7 @@ fn before_switch() {
             .is_none_or(|field| !field.value().is_empty())
     });
     let unsent = visible
+        || (input_text("objective").is_none() && mission_draft::unsent())
         || SESSION.with_borrow(|s| {
             !s.chat.held.empty()
                 || s.chat.drafts.values().any(|draft| !draft.is_empty())

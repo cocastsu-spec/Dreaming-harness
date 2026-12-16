@@ -101,7 +101,9 @@ pub(super) fn update() -> Option<()> {
         row.set_attribute("aria-current", "true").ok()?;
     }
     title.set_text_content(Some(&heading));
+    mission_draft::capture();
     thread.set_inner_html(&html);
+    mission_draft::restore(false);
     events::sync(false);
     if let Some(row) = next {
         palette::reveal_row(&list, &row);

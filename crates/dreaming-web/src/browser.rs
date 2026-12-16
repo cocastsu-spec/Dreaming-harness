@@ -9,6 +9,7 @@ mod editor_dom;
 mod events;
 mod find_text;
 mod insert;
+mod mission_draft;
 mod palette;
 mod patch;
 mod picker;
@@ -79,18 +80,10 @@ fn draw() {
         STOPS.replace(PendingStops::default());
     }
     let scroll = element("feed").map(|e| e.scroll_top()).unwrap_or_default();
-    let draft = input_text("objective").map(|e| {
-        let focused = document()
-            .active_element()
-            .is_some_and(|el| el.id() == "objective");
-        (
-            e.value(),
-            e.selection_start().ok().flatten(),
-            e.selection_end().ok().flatten(),
-            e.selection_direction().ok().flatten(),
-            focused,
-        )
-    });
+    let objective_focused = document()
+        .active_element()
+        .is_some_and(|el| el.id() == "objective");
+    mission_draft::capture();
     let question = input_text("question").map(|e| e.value());
     let root = element("app").unwrap_throw();
     SESSION.with_borrow(|s| root.set_inner_html(&s.render()));
@@ -100,19 +93,7 @@ fn draw() {
     if let Some(el) = element("feed") {
         el.set_scroll_top(scroll);
     }
-    if let (Some(el), Some((value, start, end, dir, focused))) = (input_text("objective"), draft) {
-        el.set_value(&value);
-        if focused && element("mission-search").is_none() {
-            focus("objective");
-        }
-        if let (Some(first), Some(last)) = (start, end) {
-            let _ = el.set_selection_range_with_direction(
-                first,
-                last,
-                dir.as_deref().unwrap_or("none"),
-            );
-        }
-    }
+    mission_draft::restore(objective_focused && element("mission-search").is_none());
     if let (Some(el), Some(value)) = (input_text("question"), question) {
         el.set_value(&value);
     }
@@ -344,6 +325,7 @@ fn submit(action: String, body: Option<String>) {
     let check_target = (action == "profile.preflight")
         .then(|| SESSION.with_borrow(|s| s.profile.clone()))
         .flatten();
+    let submitted_objective = (action == "start").then(mission_draft::submitted).flatten();
     let sequence = SEQUENCE.get().wrapping_add(1);
     // Check before advancing SEQUENCE: a duplicate must not take ownership
     // of the first Stop's pending indicator or its authenticated response.
@@ -400,6 +382,7 @@ fn submit(action: String, body: Option<String>) {
             && document()
                 .active_element()
                 .is_some_and(|el| el.id() == "check-lead" || el.tag_name() == "BODY");
+        let mut accepted_objective = false;
         SESSION.with_borrow_mut(|s| {
             let binding = s.private_binding();
             s.ready = true;
@@ -421,6 +404,7 @@ fn submit(action: String, body: Option<String>) {
                         if uncertain { s.notice=Some(recovery::warning(&action)); }
                         if editing { s.drafting=true; }
                         if let Some(id) = started {
+                            accepted_objective = true;
                             s.drafting=false;
                             s.chat.open=false;
                             s.supervisor_mission=None;
@@ -447,6 +431,9 @@ fn submit(action: String, body: Option<String>) {
                 if let Some(input)=input_text("question"){input.set_value("");}
             }
         });
+        if accepted_objective {
+            mission_draft::consume(submitted_objective);
+        }
         let problem = SESSION.with_borrow(|s| s.notice.clone().filter(|_| s.paired));
         if keep_view {
             if let Some(busy) = element("busy") {

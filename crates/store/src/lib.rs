@@ -211,6 +211,13 @@ impl Store {
                 state BLOB NOT NULL
             ) STRICT;",
         )?;
+        // Additive v1 queue index. For one kind, SQLite uses implicit rowid
+        // order without walking old settled or currently claimed effects.
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS effects_queued_kind
+             ON effects(kind) WHERE state='queued'",
+            [],
+        )?;
         tx.execute(
             "UPDATE effects SET state='uncertain' WHERE state='claimed'",
             [],
