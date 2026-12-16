@@ -690,6 +690,17 @@ pub(crate) fn inspector(s: &Session, w: &Workspace) -> Html {
     }
 }
 
+pub(crate) fn mission_rail_row(s: &Session, i: usize, row: &MissionRow) -> Html {
+    html! {
+        button.row id=(format!("mission-row-{i}")) data-action="mission" data-id=(row.id)
+            aria-current=(!s.chat.open && s.selected.as_ref()==Some(&row.id))
+            aria-description=(row.status) title=(row.objective) {
+            i data-state=(row.status) aria-hidden="true" {}
+            span dir="auto" { (row.objective) }
+        }
+    }
+}
+
 pub fn page(s: &Session) -> Html {
     let Some(w) = &s.data else {
         return connect(s);
@@ -725,7 +736,7 @@ pub fn page(s: &Session) -> Html {
                     summary title=(w.project_path) {
                         (icon(FOLDER_ICON))
                         span.path { (name) }
-                        span.count { (w.missions.len()) }
+                        span.count #project-mission-count { (w.missions.len()) }
                         (icon("m6 9 6 6 6-6"))
                     }
                     div.rail #mission-list {
@@ -734,12 +745,7 @@ pub fn page(s: &Session) -> Html {
                             p.meta { "No missions yet" }
                         }
                         @for (i, row) in w.missions.iter().enumerate() {
-                            button.row id=(format!("mission-row-{i}")) data-action="mission" data-id=(row.id)
-                                aria-current=(!s.chat.open && s.selected.as_ref()==Some(&row.id))
-                                aria-description=(row.status) title=(row.objective) {
-                                i data-state=(row.status) aria-hidden="true" {}
-                                span dir="auto" { (row.objective) }
-                            }
+                            (mission_rail_row(s, i, row))
                         }
                     }
                 }

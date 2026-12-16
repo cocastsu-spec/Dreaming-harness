@@ -166,6 +166,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
             }
         }
         "chat.new" | "chat.open" => {
+            record_navigation();
             insert::clear();
             let reuse = name == "chat.open" && SESSION.with_borrow(switch::retain_chat_shell);
             remember_selection();
@@ -462,7 +463,7 @@ pub(super) fn remember_selection() {
     });
 }
 
-fn restore_selection() {
+pub(super) fn restore_selection() {
     if let Some(e) = input_text("message") {
         SESSION.with_borrow(|s| {
             if let Some((start, end, direction)) = s.chat.draft_positions.get(&s.chat.selected) {

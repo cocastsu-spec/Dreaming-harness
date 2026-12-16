@@ -9,6 +9,7 @@ mod editor_dom;
 mod events;
 mod find_text;
 mod insert;
+mod late_start;
 mod mission_draft;
 mod palette;
 mod patch;
@@ -34,8 +35,15 @@ thread_local! {
     static SESSION: RefCell<Session> = RefCell::new(Session::default());
     static SEQUENCE: Cell<u32> = const { Cell::new(0) };
     static PAIRING: Cell<u32> = const { Cell::new(0) };
+    // An authenticated Start receipt owns its server effect, not subsequent
+    // local conversation navigation. Panel/focus changes are not navigation.
+    static NAVIGATION: Cell<u32> = const { Cell::new(0) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
     static STOPS: RefCell<PendingStops> = RefCell::new(PendingStops::default());
+}
+
+fn record_navigation() {
+    NAVIGATION.set(NAVIGATION.get().wrapping_add(1));
 }
 
 fn document() -> web_sys::Document {
@@ -105,6 +113,35 @@ fn draw() {
         drawer::sync();
     }
     mark("dreaming:dom-commit");
+}
+
+// A receipt that no longer owns navigation may update the rail, but a
+// replacement render must not move focus away from the current conversation.
+// Never refocus through an overlay or move focus from another active control.
+fn draw_retaining_conversation() {
+    let previous = document()
+        .active_element()
+        .map(|el| el.id())
+        .filter(|id| matches!(id.as_str(), "feed" | "message"));
+    chatting::remember_selection();
+    draw();
+    if let Some(id) = previous {
+        if document()
+            .active_element()
+            .is_some_and(|el| el.tag_name() == "BODY")
+        {
+            if let Some(control) = element(&id)
+                .filter(|el| el.closest("[inert], [hidden]").ok().flatten().is_none())
+                .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+                .filter(|el| el.offset_width() > 0)
+            {
+                let options = web_sys::FocusOptions::new();
+                options.set_prevent_scroll(true);
+                let _ = control.focus_with_options(&options);
+            }
+        }
+    }
+    chatting::restore_selection();
 }
 
 // Limit only the browser's wait, not the server operation. Hold this guard
@@ -326,6 +363,7 @@ fn submit(action: String, body: Option<String>) {
         .then(|| SESSION.with_borrow(|s| s.profile.clone()))
         .flatten();
     let submitted_objective = (action == "start").then(mission_draft::submitted).flatten();
+    let start_view = (action == "start").then(|| (PAIRING.get(), NAVIGATION.get()));
     let sequence = SEQUENCE.get().wrapping_add(1);
     // Check before advancing SEQUENCE: a duplicate must not take ownership
     // of the first Stop's pending indicator or its authenticated response.
@@ -352,9 +390,12 @@ fn submit(action: String, body: Option<String>) {
         if action == "stop" {
             STOPS.with_borrow_mut(|p| p.release(sequence));
         }
-        if SEQUENCE.get() != sequence {
+        if SEQUENCE.get() != sequence
+            || start_view.is_some_and(|(paired, _)| PAIRING.get() != paired)
+        {
             return;
         }
+        let owns_view = start_view.is_some_and(|(_, opened)| NAVIGATION.get() == opened);
         BUSY.set(false);
         if let Ok(snapshot) = reply.as_mut() {
             if SESSION.with_borrow(|s| {
@@ -383,6 +424,7 @@ fn submit(action: String, body: Option<String>) {
                 .active_element()
                 .is_some_and(|el| el.id() == "check-lead" || el.tag_name() == "BODY");
         let mut accepted_objective = false;
+        let mut late_insert = None;
         SESSION.with_borrow_mut(|s| {
             let binding = s.private_binding();
             s.ready = true;
@@ -400,15 +442,23 @@ fn submit(action: String, body: Option<String>) {
                     // the owner is still composing a different objective.
                     let editing = (uncertain || matches!(action.as_str(),"refresh"|"profile.preflight"))
                         && input_text("objective").is_some_and(|el| uncertain || !el.value().is_empty());
+                    let insert = if !owns_view && late_start::can_retain(s) {
+                        started.as_ref().and_then(|id| {
+                            late_start::only_inserted(s.data.as_ref()?, &snapshot, id)
+                        })
+                    } else { None };
                     if s.receive(snapshot) {
                         if uncertain { s.notice=Some(recovery::warning(&action)); }
+                        if !s.start_stale { late_insert = insert; }
                         if editing { s.drafting=true; }
                         if let Some(id) = started {
                             accepted_objective = true;
-                            s.drafting=false;
-                            s.chat.open=false;
-                            s.supervisor_mission=None;
-                            s.selected=Some(id);
+                            if owns_view {
+                                s.drafting=false;
+                                s.chat.open=false;
+                                s.supervisor_mission=None;
+                                s.selected=Some(id);
+                            }
                         }
                         if s.drafting { s.selected=None; }
                     }
@@ -448,7 +498,14 @@ fn submit(action: String, body: Option<String>) {
                 busy.set_text_content(None);
             }
         } else if !SESSION.with_borrow(|s| s.start_stale) || !composer_warning() {
-            draw();
+            if late_insert.and_then(late_start::update_rail).is_some() {
+                // Identical authorized snapshot apart from one added Mission.
+                // Current composer, Find and tool disclosures own their nodes.
+            } else if accepted_objective && !owns_view {
+                draw_retaining_conversation();
+            } else {
+                draw();
+            }
         }
         if restore_check
             && SESSION.with_borrow(|s| {
@@ -610,6 +667,7 @@ fn action(name: &str, id: Option<String>) {
         return chatting::action(name, id);
     }
     if matches!(name, "new" | "mission") {
+        record_navigation();
         chatting::remember_selection();
     }
     let binding = SESSION.with_borrow(Session::private_binding);
