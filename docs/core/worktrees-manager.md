@@ -14,6 +14,24 @@ only; they never inspect a folder, fetch branches, or change the separate
 **Branch from** picker. They survive Refresh in this dialog, not a workspace
 change or reopen. **Clear filters** restores the whole list.
 
+### Review changes after Refresh
+
+Open **Changes since the previous list** after refreshing to see registrations
+newly listed, no longer listed, or updated. Updated entries show the previous
+and current branch label, commit, and visible lock or stale indicators. The
+comparison matches opaque registration keys within this same authorized
+project and dialog; it does not match by branch name or commit. Two detached
+checkouts at the same commit can be different registrations.
+
+This uses the two ordinary lists already read by Worktrees and adds no Git
+command or API request. It ignores filters and cleanup verdicts. Nothing
+listed as **No longer listed** proves a checkout was deleted, and unchanged
+registrations say nothing about uncommitted files or commit ancestry. The
+most recent successful list is the next baseline. If a read fails, your
+workspace changes, or you close the dialog, no old comparison is shown.
+When more than 24 entries changed, the report shows the total count and
+only the first 24 entries.
+
 **Create worktree…** confirms one new private checkout and branch from the
 displayed local commit. The writer rejects a mismatch with its observed
 primary HEAD before starting creation. If another Git client advances HEAD

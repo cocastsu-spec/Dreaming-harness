@@ -455,3 +455,82 @@ header #chat-awaiting {
     overflow-wrap: anywhere;
   }
 }
+
+/* Workspace shell only. Prefer the existing design tokens and native focus. */
+#workspace-header .header-start {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+}
+#workspace-header .header-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+#project-nav .nav-commands {
+  flex: none;
+  display: grid;
+  gap: 11px;
+  padding: 2px 0 4px;
+}
+#project-nav .nav-section-label, #project-nav .rail-heading {
+  margin: 3px var(--control-inset) 5px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 16px;
+}
+#project-nav .new-chat {
+  background: var(--accent-soft);
+  color: var(--focus);
+  box-shadow: none;
+  border-color: var(--edge);
+}
+#project-nav .new-mission {
+  box-shadow: none;
+  background: transparent;
+}
+#project-nav :is(.new-chat, .new-mission):is(:hover, :focus-visible) {
+  background: var(--hover);
+}
+#project-nav #chat-list :is(.chat-group-pinned, .chat-group-current) {
+  margin: 6px 8px 3px 28px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+#project-nav #nav-missions-heading { margin-top: 12px; }
+#workspace-header .quick-switch-label {
+  display: none;
+  white-space: nowrap;
+}
+@media (width <= 720px) {
+  #workspace-header {
+    height: auto;
+    min-height: var(--toolbar-height);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    padding: 2px 6px;
+  }
+  #workspace-header .header-actions {
+    min-width: 0;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0;
+  }
+  #workspace-header #quick-switch-header.quick { display: inline-flex; }
+  #project-nav :is(.nav-create button, .nav-find button, .rail .row, .rail-tools button) {
+    min-height: 44px;
+  }
+}
+@media (440px <= width <= 720px) {
+  #workspace-header .quick-switch-label {
+    display: inline;
+    margin-inline-start: 5px;
+    font-size: 12px;
+  }
+}

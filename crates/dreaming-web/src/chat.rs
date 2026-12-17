@@ -392,14 +392,20 @@ pub fn rail(chat: &Chat) -> Html {
     // The host's monotonic metadata revision is independent of turn order.
     // Older pins remain first even when either chat becomes more recent.
     pinned.sort_unstable_by_key(|(_, t)| (t.pin_revision, t.id.as_str()));
+    let has_pins = !pinned.is_empty();
     html! {
-        @if !pinned.is_empty() {
-            h3.chat-group-pinned { "Pinned chats" }
+        @if has_pins {
+            h4.chat-group-pinned { "Pinned chats" }
             @for (i, t) in pinned { (rail_row(chat,i,t)) }
         }
         @if current.clone().any(|(_,t)| !t.pinned) {
-            h3 { "Chats" }
+            @if has_pins {
+                h4.chat-group-current { "Other chats" }
+            }
             @for (i, t) in current.filter(|(_,t)|!t.pinned) { (rail_row(chat,i,t)) }
+        }
+        @if chat.snapshot.is_some() && chat.error.is_none() && ordinary.clone().next().is_none() {
+            p.meta { "No chats yet" }
         }
         @if chat.snapshot.as_ref().is_some_and(|s| s.thread_archive_v1) && ordinary.clone().next().is_some() {
             button.chat-archive-toggle #chat-archive-toggle type="button" data-action="chat.archive-list"
@@ -411,7 +417,6 @@ pub fn rail(chat: &Chat) -> Html {
                 @if !ordinary.clone().any(|(_, t)| t.archived) { small.meta { "No archived chats" } }
             }
         }
-        @if ordinary.count() != 0 { h3 { "Missions" } }
     }
 }
 

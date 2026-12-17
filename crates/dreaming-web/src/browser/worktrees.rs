@@ -6,6 +6,9 @@ use maud::{html, Html};
 use serde::Deserialize;
 use web_sys::HtmlDialogElement;
 
+mod observations;
+use observations::{Change, Difference, Observation, Snapshot};
+
 const ID: &str = "worktree-manager";
 const MAX_FILTER: usize = 96;
 
@@ -113,6 +116,7 @@ fn markup() -> Html {
                 button #worktree-create type="button" data-action="worktree-manager.prepare" disabled aria-expanded="false" aria-controls="worktree-confirm" { "Create worktree…" }
             }
             p.meta #worktree-status role="status" aria-live="polite" {}
+            div.meta #worktree-observed-changes hidden {}
             section #worktree-confirm.worktree-confirm aria-labelledby="worktree-confirm-title" hidden {
                 h3 #worktree-confirm-title { "Create a linked checkout?" }
                 div #worktree-base-choice {}
@@ -423,6 +427,89 @@ fn inventory(report: &Report, created: Option<&str>, filter: &Filter) -> (Html, 
     (markup, matched)
 }
 
+// Only these facts appear in both ordinary and cleanup-preview inventory.
+fn observation(row: &Row, primary: bool) -> (String, Observation) {
+    (
+        row.id.clone(),
+        Observation {
+            primary,
+            branch: row.branch.clone(),
+            head: row.head.clone(),
+            locked: row.locked,
+            stale: row.missing || row.prunable,
+        },
+    )
+}
+
+fn observations(report: &Report) -> Option<Snapshot> {
+    Snapshot::new(
+        std::iter::once(observation(&report.primary, true))
+            .chain(report.linked.iter().map(|row| observation(row, false))),
+    )
+}
+
+fn observation_row(row: &Observation) -> Html {
+    html! {
+        span.worktree-meta {
+            @if row.primary { strong { "Primary ·" } }
+            bdi { (row.branch.as_deref().unwrap_or("Detached HEAD")) }
+            @if let Some(head) = row.head.as_deref() {
+                code.worktree-observation-commit title=(head) aria-label=(format!("Commit {head}")) {
+                    (head.get(..12).unwrap_or(head))
+                }
+            } @else { small { "No commit yet" } }
+            @if row.locked { span.worktree-kind { "Locked" } }
+            @if row.stale { span.worktree-kind { "Missing or stale" } }
+        }
+    }
+}
+
+fn observed_changes(diff: &Difference) -> Html {
+    const DETAIL_LIMIT: usize = 24;
+    if diff.items.is_empty() {
+        return html! { small { "No registration changes since the previous list." } };
+    }
+    html! {
+        details #worktree-observation-diff {
+            summary {
+                "Changes since the previous list · " (diff.items.len())
+            }
+            p { (diff.updated) " updated · " (diff.newly_listed) " newly listed · "
+                (diff.no_longer_listed) " no longer listed" }
+            p { "Compares Git’s registered checkouts only. A missing entry does not verify deletion. Files and commit ancestry were not compared." }
+            ul aria-label="Worktree registration changes" {
+                @for item in diff.items.iter().take(DETAIL_LIMIT) {
+                    li.worktree-change-entry {
+                        @match item {
+                            Change::NewlyListed(row) => {
+                                strong { "Newly listed" } (observation_row(row))
+                            },
+                            Change::NoLongerListed(row) => {
+                                strong { "No longer listed" } (observation_row(row))
+                            },
+                            Change::Updated { before, after } => {
+                                strong { "Updated" }
+                                div { small { "Before" } (observation_row(before)) }
+                                div { small { "Now" } (observation_row(after)) }
+                            }
+                        }
+                    }
+                }
+            }
+            @if diff.items.len() > DETAIL_LIMIT {
+                p { "Showing the first " (DETAIL_LIMIT) " changed entries." }
+            }
+        }
+    }
+}
+
+fn comparison_view(markup: Option<Html>) {
+    if let Some(root) = element("worktree-observed-changes") {
+        let _ = root.toggle_attribute_with_force("hidden", markup.is_none());
+        root.set_inner_html(&markup.map(Html::into_string).unwrap_or_default());
+    }
+}
+
 fn update_results(view: &View) {
     let filter = Filter::controls();
     let count = element("worktree-match-count");
@@ -629,7 +716,7 @@ pub(super) fn open() {
         busy: false,
     }));
     if ready {
-        request(None, false);
+        request(Read::Open);
     } else {
         workspace_changed();
     }
@@ -655,6 +742,7 @@ pub(super) fn workspace_changed() {
             v.confirm = false;
             v.busy = false;
             reset_filter();
+            comparison_view(None);
             controls(v);
             update_results(v);
             set_disabled("worktree-refresh", true);
@@ -710,8 +798,8 @@ pub(super) fn click(name: &str, button: &Element) {
         return workspace_changed();
     }
     match (name, button.id().as_str()) {
-        ("worktree-manager.refresh", "worktree-refresh") => request(None, false),
-        ("worktree-manager.preview", "worktree-preview") => request(None, true),
+        ("worktree-manager.refresh", "worktree-refresh") => request(Read::Refresh),
+        ("worktree-manager.preview", "worktree-preview") => request(Read::Preview),
         ("worktree-manager.clear-filter", "worktree-filter-clear") => {
             reset_filter();
             filter_changed(button);
@@ -751,7 +839,7 @@ pub(super) fn click(name: &str, button: &Element) {
                 let Some(crypto) = web_sys::window().and_then(|w| w.crypto().ok()) else {
                     return;
                 };
-                request(Some((crypto.random_uuid(), base)), false);
+                request(Read::Create(crypto.random_uuid(), base));
             }
         }
         _ => {}
@@ -785,25 +873,39 @@ fn current(dialog: &HtmlDialogElement, expected: &Scope) -> bool {
         })
 }
 
-fn request(create: Option<(String, BasePick)>, preview: bool) {
-    let Some((dialog, binding)) = VIEW.with_borrow_mut(|slot| {
-        let v = slot
-            .as_mut()
-            .filter(|v| !v.busy && v.confirm == create.is_some())?;
+enum Read {
+    Open,
+    Refresh,
+    Preview,
+    Create(String, BasePick),
+}
+
+fn request(read: Read) {
+    let creating = matches!(read, Read::Create(_, _));
+    let preview = matches!(read, Read::Preview);
+    let refreshing = matches!(read, Read::Refresh);
+    let Some((dialog, binding, before)) = VIEW.with_borrow_mut(|slot| {
+        let v = slot.as_mut().filter(|v| !v.busy && v.confirm == creating)?;
+        let previous = v.report.take();
+        let before = if refreshing {
+            previous.as_ref().and_then(observations)
+        } else {
+            None
+        };
         v.busy = true;
         v.confirm = false;
-        v.report = None;
         v.created = None;
         controls(v);
         update_results(v);
-        Some((v.dialog.clone(), v.scope.clone()))
+        Some((v.dialog.clone(), v.scope.clone(), before))
     }) else {
         return;
     };
+    comparison_view(None);
     if let Some(el) = element("worktree-inventory") {
         el.set_text_content(None);
     }
-    status(if create.is_some() {
+    status(if creating {
         "Creating checkout…"
     } else if preview {
         "Checking cleanup safety without changing Git…"
@@ -819,7 +921,7 @@ fn request(create: Option<(String, BasePick)>, preview: bool) {
         if preview {
             base_query["previewCleanup"] = json!(true);
         }
-        if let Some((id, base)) = create {
+        if let Read::Create(id, base) = read {
             let mut write = base_query.clone();
             write["requestId"] = json!(id);
             write["expectedBaseCommit"] = json!(base.commit);
@@ -852,7 +954,7 @@ fn request(create: Option<(String, BasePick)>, preview: bool) {
                 } else {
                     "Creation wasn’t confirmed. Refresh the list to see whether Git created the checkout. No retry was sent."
                 };
-                return present(&dialog, Err(hint), None, false);
+                return present(&dialog, Err(hint), None, false, None);
             }
         }
         let response = exchange("/api/v1/worktree-inventory", base_query).await;
@@ -872,7 +974,7 @@ fn request(create: Option<(String, BasePick)>, preview: bool) {
             } else {
                 "Worktree inventory unavailable. Refresh to try again."
             });
-        present(&dialog, report, created.as_deref(), preview);
+        present(&dialog, report, created.as_deref(), preview, before);
     });
 }
 
@@ -881,6 +983,7 @@ fn present(
     result: Result<Option<Report>, &'static str>,
     created: Option<&str>,
     preview: bool,
+    before: Option<Snapshot>,
 ) {
     VIEW.with_borrow_mut(|slot| {
         let Some(v) = slot.as_mut().filter(|v| &v.dialog == dialog) else { return; };
@@ -896,6 +999,17 @@ fn present(
                     None => "Worktree list updated.",
                 };
                 status(status_text);
+                let summary = if let Some(previous) = before {
+                    observations(&report)
+                        .and_then(|current| previous.compare(&current))
+                        .map(|diff| observed_changes(&diff))
+                        .or_else(|| Some(html! {
+                            small { "Could not compare these lists. Refresh to start a new comparison." }
+                        }))
+                } else {
+                    Some(html! { small { "Refresh worktrees to compare with this list." } })
+                };
+                comparison_view(summary);
                 v.report = Some(report);
                 v.created = created.map(str::to_owned);
                 update_results(v);

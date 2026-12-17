@@ -735,23 +735,31 @@ pub fn page(s: &Session) -> Html {
                         (icon("M6 6l12 12M18 6 6 18"))
                     }
                 }
-                button.new data-action="chat.new" aria-keyshortcuts="Alt+C" {
-                    (icon(NEW_CHAT_ICON))
-                    "New chat" kbd aria-hidden="true" { "Alt C" }
+                div.nav-commands {
+                    div.nav-create #nav-create role="group" aria-labelledby="nav-create-label" {
+                        p.nav-section-label #nav-create-label { "Create" }
+                        button.new.new-chat data-action="chat.new" aria-keyshortcuts="Alt+C" {
+                            (icon(NEW_CHAT_ICON))
+                            "New chat" kbd aria-hidden="true" { "Alt C" }
+                        }
+                        button.new.new-mission data-action="new" aria-keyshortcuts="Alt+N" {
+                            (icon(NEW_ICON))
+                            "New mission" kbd aria-hidden="true" { "Alt N" }
+                        }
+                    }
+                    div.nav-find #nav-find role="group" aria-labelledby="nav-find-label" {
+                        p.nav-section-label #nav-find-label { "Navigate" }
+                        button.find #quick-switch-rail data-action="palette" aria-label="Quick switch: search chats and missions" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" {
+                            (icon(SEARCH_ICON))
+                            "Quick switch" kbd aria-hidden="true" { "Ctrl K" }
+                        }
+                        button.project-actions #project-actions data-action="workspace.open" aria-haspopup="dialog" {
+                            (icon("M3 4h7v7H3z M14 4h7v7h-7z M3 15h7v6H3z M14 15h7v6h-7z"))
+                            "Project actions" (icon("m9 6 6-6 6"))
+                        }
+                    }
                 }
-                button.new data-action="new" aria-keyshortcuts="Alt+N" {
-                    (icon(NEW_ICON))
-                    "New mission" kbd aria-hidden="true" { "Alt N" }
-                }
-                button.find #quick-switch-rail data-action="palette" aria-label="Quick switch: search chats and missions" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" {
-                    (icon(SEARCH_ICON))
-                    "Quick switch" kbd aria-hidden="true" { "Ctrl K" }
-                }
-                button.project-actions #project-actions data-action="workspace.open" aria-haspopup="dialog" {
-                    (icon("M3 4h7v7H3z M14 4h7v7h-7z M3 15h7v6H3z M14 15h7v6h-7z"))
-                    "Project actions" (icon("m9 6 6 6-6 6"))
-                }
-                details.project open {
+                details.project #nav-history open {
                     summary title=(w.project_path) {
                         (icon(FOLDER_ICON))
                         span.path { (name) }
@@ -759,7 +767,9 @@ pub fn page(s: &Session) -> Html {
                         (icon("m6 9 6 6 6-6"))
                     }
                     div.rail #mission-list {
-                        div #chat-list { (chat::rail(&s.chat)) }
+                        h3.rail-heading #nav-chats-heading { "Chats" }
+                        div #chat-list role="group" aria-labelledby="nav-chats-heading" { (chat::rail(&s.chat)) }
+                        h3.rail-heading #nav-missions-heading { "Missions" }
                         @if w.missions.is_empty() {
                             p.meta { "No missions yet" }
                         }
@@ -783,53 +793,58 @@ pub fn page(s: &Session) -> Html {
                 }
             }
             main #mission-workspace aria-labelledby="mission-title" inert[s.nav] {
-                header {
-                    button.desktop #toggle-rail data-action="rail" aria-label="Toggle project sidebar"
-                        title="Toggle project sidebar" aria-controls="project-nav" aria-expanded=(!s.collapsed) {
-                        (icon("M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM9 4V20"))
-                    }
-                    button.mobile #toggle-nav data-action="nav" aria-label="Toggle project list"
-                        title="Toggle project list" aria-controls="project-nav" aria-expanded=(s.nav) {
-                        (icon("M4 6h16M4 12h16M4 18h16"))
-                    }
-                    div.breadcrumb {
-                        button.path #project-title data-action="workspace.open" aria-haspopup="dialog" title=(w.project_path) {
-                            span.path dir="auto" { (name) }
-                            (icon("m6 9 6 6 6-6"))
+                header #workspace-header {
+                    div.header-start {
+                        button.desktop #toggle-rail data-action="rail" aria-label="Toggle project sidebar"
+                            title="Toggle project sidebar" aria-controls="project-nav" aria-expanded=(!s.collapsed) {
+                            (icon("M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM9 4V20"))
                         }
-                        span.crumb-divider aria-hidden="true" { (icon("m9 6 6 6-6 6")) }
-                        strong.path #mission-title dir="auto" {
-                            @if s.chat.open { (s.chat.title()) } @else { (s.mission().map_or("New mission", |row| row.objective.as_str())) }
+                        button.mobile #toggle-nav data-action="nav" aria-label="Toggle project list"
+                            title="Toggle project list" aria-controls="project-nav" aria-expanded=(s.nav) {
+                            (icon("M4 6h16M4 12h16M4 18h16"))
+                        }
+                        div.breadcrumb {
+                            button.path #project-title data-action="workspace.open" aria-haspopup="dialog" title=(w.project_path) {
+                                span.path dir="auto" { (name) }
+                                (icon("m6 9 6 6 6-6"))
+                            }
+                            span.crumb-divider aria-hidden="true" { (icon("m9 6 6 6-6 6")) }
+                            strong.path #mission-title dir="auto" {
+                                @if s.chat.open { (s.chat.title()) } @else { (s.mission().map_or("New mission", |row| row.objective.as_str())) }
+                            }
                         }
                     }
-                    @let count = waiting_count(s, w);
-                    button #chat-awaiting data-action="palette.waiting" hidden[count == 0]
-                        aria-haspopup="dialog" aria-keyshortcuts="Alt+A"
-                        aria-label=(waiting_label(count)) title="Chats awaiting approval (Alt+A)" {
-                        (icon("M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0"))
-                        span #waiting-count { (count) }
-                        span.waiting-label { "waiting" }
-                    }
-                    button.quick.chat-quick data-action="chat.new" aria-label="New chat" title="New chat (Alt+C)" {
-                        (icon(NEW_CHAT_ICON))
-                    }
-                    button.quick data-action="new" aria-label="New mission" title="New mission (Alt+N)" {
-                        (icon(NEW_ICON))
-                    }
-                    button.quick #quick-switch-header data-action="palette" aria-label="Search chats and missions" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" title="Search chats and missions (Ctrl+K)" {
-                        (icon(SEARCH_ICON))
-                    }
-                    button data-action="refresh" aria-label="Refresh workspace" title="Refresh workspace" {
-                        (icon("M3 10a9 9 0 0 1 15-4l3 3m0-6v6h-6M21 14a9 9 0 0 1-15 4l-3-3m0 6v-6h6"))
-                    }
-                    button data-action="supervisor" aria-label="Supervisor" title="Supervisor" {
-                        (icon("M12 3 4 6v5q0 6 8 10 8-4 8-10V6l-8-3ZM9 12l2 2 4-4"))
-                        span { "Supervisor" }
-                    }
-                    button #toggle-inspector data-action="inspect" aria-label="Toggle details"
-                        title="Toggle details" aria-expanded=(s.inspect) {
-                        (icon("M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM15 4V20"))
-                        span.details-label { "Details" }
+                    div.header-actions #header-actions role="group" aria-label="Workspace controls" {
+                        @let count = waiting_count(s, w);
+                        button #chat-awaiting data-action="palette.waiting" hidden[count == 0]
+                            aria-haspopup="dialog" aria-keyshortcuts="Alt+A"
+                            aria-label=(waiting_label(count)) title="Chats awaiting approval (Alt+A)" {
+                            (icon("M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0"))
+                            span #waiting-count { (count) }
+                            span.waiting-label { "waiting" }
+                        }
+                        button.quick.chat-quick data-action="chat.new" aria-label="New chat" title="New chat (Alt+C)" {
+                            (icon(NEW_CHAT_ICON))
+                        }
+                        button.quick data-action="new" aria-label="New mission" title="New mission (Alt+N)" {
+                            (icon(NEW_ICON))
+                        }
+                        button.quick #quick-switch-header data-action="palette" aria-label="Search chats and missions" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" title="Search chats and missions (Ctrl+K)" {
+                            (icon(SEARCH_ICON))
+                            span.quick-switch-label aria-hidden="true" { "Quick switch" }
+                        }
+                        button data-action="refresh" aria-label="Refresh workspace" title="Refresh workspace" {
+                            (icon("M3 10a9 9 0 0 1 15-4l3 3m0-6v6h-6M21 14a9 9 0 0 1-15 4l-3-3m0 6v-6h6"))
+                        }
+                        button data-action="supervisor" aria-label="Supervisor" title="Supervisor" {
+                            (icon("M12 3 4 6v5q0 6 8 10 8-4 8-10V6l-8-3ZM9 12l2 2 4-4"))
+                            span { "Supervisor" }
+                        }
+                        button #toggle-inspector data-action="inspect" aria-label="Toggle details"
+                            title="Toggle details" aria-expanded=(s.inspect) {
+                            (icon("M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM15 4V20"))
+                            span.details-label { "Details" }
+                        }
                     }
                 }
                 div #conversation { (conversation(s,w)) }
