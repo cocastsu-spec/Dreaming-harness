@@ -38,6 +38,8 @@ pub struct Snapshot {
     pub workspace_write_available: bool,
     #[serde(default)]
     pub(crate) thread_rename_v1: bool,
+    #[serde(default)]
+    pub(crate) thread_pin_v1: bool,
     edit_scope_v1: Option<String>,
     pub(crate) workspace_status_supported: Option<bool>,
     pub(crate) workspace_status_scope: Option<String>,
@@ -74,6 +76,10 @@ pub struct Thread {
     pub title: String,
     #[serde(default)]
     pub(crate) title_revision: u32,
+    #[serde(default)]
+    pub(crate) pinned: bool,
+    #[serde(default)]
+    pub(crate) pin_revision: u32,
     pub cockpit_pin: Option<Value>,
     pub supervisor_for: Option<String>,
     pub turn_id: String,
@@ -341,19 +347,41 @@ fn name(provider: &str) -> &str {
     }
 }
 
-pub fn rail(chat: &Chat) -> Html {
+fn rail_row(chat: &Chat, index: usize, t: &Thread) -> Html {
     html! {
-        @if chat.threads().iter().any(|t|t.supervisor_for.is_none()) {
-            h3 { "Chats" }
-            @for (index,t) in chat.threads().iter().enumerate().filter(|(_,t)|t.supervisor_for.is_none()) {
-                button.row id=(format!("chat-row-{index}")) data-action="chat.open" data-id=(t.id) aria-current=(chat.open && chat.selected.as_deref()==Some(&t.id))
-                    aria-description=(format!("{} · {}",name(&t.provider),t.status)) title=(t.title) {
-                    span dir="auto" { (t.title) }
-                    i data-state=(t.status) aria-hidden="true" {}
-                }
-            }
-            h3 { "Missions" }
+        button.row id=(format!("chat-row-{index}")) data-action="chat.open" data-id=(t.id)
+            data-pinned[t.pinned] aria-current=(chat.open && chat.selected.as_deref()==Some(&t.id))
+            aria-description=(format!("{} · {}{}",name(&t.provider),t.status,if t.pinned {" · Pinned"} else {""}))
+            title=(t.title) {
+            span dir="auto" { (t.title) }
+            i data-state=(t.status) aria-hidden="true" {}
         }
+    }
+}
+
+pub fn rail(chat: &Chat) -> Html {
+    let ordinary = chat
+        .threads()
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.supervisor_for.is_none());
+    let mut pinned = ordinary
+        .clone()
+        .filter(|(_, t)| t.pinned)
+        .collect::<Vec<_>>();
+    // The host's monotonic metadata revision is independent of turn order.
+    // Older pins remain first even when either chat becomes more recent.
+    pinned.sort_unstable_by_key(|(_, t)| (t.pin_revision, t.id.as_str()));
+    html! {
+        @if !pinned.is_empty() {
+            h3.chat-group-pinned { "Pinned chats" }
+            @for (i, t) in pinned { (rail_row(chat,i,t)) }
+        }
+        @if ordinary.clone().any(|(_,t)| !t.pinned) {
+            h3 { "Chats" }
+            @for (i, t) in ordinary.clone().filter(|(_,t)|!t.pinned) { (rail_row(chat,i,t)) }
+        }
+        @if ordinary.count() != 0 { h3 { "Missions" } }
     }
 }
 
@@ -496,6 +524,22 @@ pub(crate) fn can_rename(chat: &Chat, w: &Workspace) -> bool {
             .is_some_and(|t| !t.id.is_empty() && !t.turn_id.is_empty())
 }
 
+pub(crate) fn can_pin(chat: &Chat, w: &Workspace) -> bool {
+    find::allowed(chat, w)
+        && chat.snapshot.as_ref().is_some_and(|v| v.thread_pin_v1)
+        && chat
+            .thread()
+            .is_some_and(|t| !t.id.is_empty() && !t.turn_id.is_empty())
+}
+
+pub(crate) fn pin_label(pinned: bool) -> &'static str {
+    if pinned {
+        "Unpin"
+    } else {
+        "Pin"
+    }
+}
+
 pub fn controls(chat: &Chat, w: &Workspace) -> Html {
     let thread = chat.thread();
     let provider = chat.provider();
@@ -522,6 +566,10 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 @if can_rename(chat, w) {
                     button #thread-rename type="button" data-action="chat.rename" data-id=(t.id)
                         aria-label="Rename chat" aria-haspopup="dialog" title="Rename chat" { "Rename" }
+                }
+                @if can_pin(chat, w) {
+                    button #thread-pin type="button" data-action="chat.pin" data-id=(t.id)
+                        aria-label=(format!("{} chat", pin_label(t.pinned))) { (pin_label(t.pinned)) }
                 }
                 @if t.latest_patch().is_some() {
                     button #chat-patch type="button" data-action="chat.patch" data-id=(t.id) { "Latest diff" }
@@ -735,6 +783,7 @@ pub fn conversation(s: &Session, w: &Workspace) -> Html {
             div #chat-error role="alert" {
                 @if let Some(m)=chat.feedback_error() { (m) " " button data-action="chat.refresh" { "Refresh chats" } }
             }
+            div #thread-pin-status role="status" {}
             div #chat-controls { (controls(chat,w)) }
         }
     }
@@ -743,6 +792,32 @@ pub fn conversation(s: &Session, w: &Workspace) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pin_order_keeps_rail_ids_bound_to_the_original_snapshot_positions() {
+        let mut c = active();
+        let mut values = serde_json::from_value::<Snapshot>(json!({
+            "projectId":"p","providers":[],"threads":[
+                {"id":"recent","provider":"claude","title":"Recent","turnId":"x",
+                    "status":"completed","stopping":false,"messages":[]},
+                {"id":"later-pin","provider":"claude","title":"Later pin","turnId":"y",
+                    "status":"completed","stopping":false,"messages":[],"pinned":true,"pinRevision":7},
+                {"id":"earlier-pin","provider":"claude","title":"Earlier pin","turnId":"z",
+                    "status":"completed","stopping":false,"messages":[],"pinned":true,"pinRevision":3}
+            ]
+        })).unwrap();
+        assert!(!values.threads[0].pinned && values.threads[0].pin_revision == 0);
+        values.threads[1].supervisor_for = Some("private".into());
+        assert!(values.threads[1].pinned);
+        c.snapshot = Some(values);
+        assert!(!rail(&c).into_string().contains("Later pin"));
+        c.snapshot.as_mut().unwrap().threads[1].supervisor_for = None;
+        let markup = rail(&c).into_string();
+        let pinned_first = markup.find("chat-row-2").unwrap();
+        let pinned_second = markup.find("chat-row-1").unwrap();
+        let recent = markup.find("chat-row-0").unwrap();
+        assert!(pinned_first < pinned_second && pinned_second < recent);
+    }
+
     #[test]
     fn trailing_context_does_not_hide_an_answer_or_count_as_one() {
         let row = |role: &str, text: &str| Message {

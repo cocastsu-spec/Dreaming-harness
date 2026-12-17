@@ -123,6 +123,7 @@ fn permits(label: &str, req: &Request<Vec<u8>>) -> bool {
                     | "/api/v1/chat/changes"
                     | "/api/v1/chat/send"
                     | "/api/v1/chat/title"
+                    | "/api/v1/chat/pin"
                     | "/api/v1/chat/interrupt"
                     | "/api/v1/chat/approval"
                     | native::project_knowledge::ROUTE

@@ -86,7 +86,13 @@ def check(args, pw, root, width):
             projected = context.request.get(origin.rstrip("/") + "/api/v1/chat")
             verify(projected.status == 200, "Expected authorized chat capability readback")
             expected = [".provider-usage > summary"]
-            if projected.json().get("threadRenameV1") is True:
+            capabilities = projected.json()
+            if capabilities.get("threadPinV1") is True:
+                pin = page.get_by_role("button", name="Pin chat", exact=True)
+                expect(pin).to_be_visible()
+                expect(pin).to_be_enabled()
+                expected.append("#thread-pin")
+            if capabilities.get("threadRenameV1") is True:
                 rename = page.get_by_role("button", name="Rename chat", exact=True)
                 expect(rename).to_be_visible()
                 expect(rename).to_be_enabled()

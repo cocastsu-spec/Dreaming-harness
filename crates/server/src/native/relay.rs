@@ -415,6 +415,8 @@ async fn configure(State(host): State<Host>, Json(mut c): Json<Config>) -> Respo
                 provider: c.provider,
                 title: "Supervisor".into(),
                 title_revision: 0,
+                pinned: false,
+                pin_revision: 0,
                 status: "idle".into(),
                 turn_id: String::new(),
                 messages: vec![],

@@ -364,6 +364,18 @@ async fn main() {
         assert_eq!(view["threads"][0]["messages"], thread["messages"]);
         assert_eq!(view["recentDirectTurn"], thread["turnId"]);
         println!("PASS embedded_chat/owner-chat-name-is-independent-of-edit-grant");
+        let pin = json!({"projectId":id,"threadId":thread["id"],"turnId":thread["turnId"],
+            "pinRevision":0,"pinned":true});
+        let pinned = call(&app, "chat/pin", Some(pin.clone()), 200).await;
+        assert_eq!(pinned["pinned"], true);
+        assert_eq!(pinned["pinRevision"], 1);
+        call(&app, "chat/pin", Some(pin), 409).await;
+        let view = call(&app, "chat", None, 200).await;
+        assert_eq!(view["workspaceWriteAvailable"], false);
+        assert_eq!(view["threads"][0]["pinned"], true);
+        assert_eq!(view["recentDirectTurn"], thread["turnId"]);
+        assert_eq!(view["threads"][0]["messages"], thread["messages"]);
+        println!("PASS embedded_chat/owner-pin-keeps-provider-state-and-edit-grant");
     }
     // Optional test-only handoff to ui/tests/reported_diff.py. The caller
     // owns TMPDIR and removes the isolated store after browser playback.
@@ -404,6 +416,9 @@ async fn main() {
     let busy_title = json!({"projectId":id,"threadId":thread["id"],"turnId":pending["turnId"],
         "titleRevision":1,"title":"Should not rename a running thread"});
     call(&app, "chat/title", Some(busy_title), 409).await;
+    let busy_pin = json!({"projectId":id,"threadId":thread["id"],"turnId":pending["turnId"],
+        "pinRevision":1,"pinned":false});
+    call(&app, "chat/pin", Some(busy_pin), 409).await;
     req["requestId"] = json!("three");
     req["threadId"] = Value::Null;
     call(&app, "chat/send", Some(req), 422).await;
@@ -414,6 +429,8 @@ async fn main() {
     if review.is_none() {
         assert_eq!(stopped["title"], "Kiểm tra tên 💡");
         assert_eq!(stopped["titleRevision"], 1);
+        assert_eq!(stopped["pinned"], true);
+        assert_eq!(stopped["pinRevision"], 1);
     }
     assert!(call(&app, "chat", None, 200)
         .await

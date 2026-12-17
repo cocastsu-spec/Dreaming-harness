@@ -8,7 +8,7 @@ and [Orca 6b23e1c8](https://github.com/stablyai/orca/tree/6b23e1c82fbc9e962112f6
 | Domain | T3 reference | Orca reference | Rust behavior and remaining gap |
 | --- | --- | --- | --- |
 | Session names | `apps/web/src/components/sidebar/SidebarThreadRow.tsx`, `ThreadRenameInput` | `src/renderer/src/runtime/native-chat/naming/structured-chat-rename.ts` | **Rename chat** is visible on a finished direct conversation. A single host-shaped title revision plus turn ID guards the write. No tab-local fallback, agent process launch or title mutation by provider. |
-| Session organization | `SidebarThreadRow.tsx`, `Sidebar.logic.ts`, `CommandPalette.tsx` (pin, archive, wake) | `src/renderer/src/components/tab-bar/terminal-tabs/SortableTabContextMenu.tsx` (tab lifecycle), `src/renderer/src/runtime/native-chat/session-ownership/` | Current title/status search, latest direct reopen and per-chat draft custody. Persistent pin/order, archive/restore, cross-host tabs and post-close recovery aren't equivalent yet. |
+| Session organization | `SidebarThreadRow.tsx`, `Sidebar.logic.ts`, `CommandPalette.tsx` (pin, archive, wake) | `src/renderer/src/components/tab-bar/terminal-tabs/SortableTabContextMenu.tsx` (tab lifecycle), `src/renderer/src/runtime/native-chat/session-ownership/` | Current title/status search, latest direct reopen and per-chat draft custody. Persistent local Pin/Unpin is available; archive/restore, cross-host tabs and post-close recovery aren't equivalent yet. |
 | Timeline and search | `chat/ThreadFindBar.tsx`, `chat/TimelineMinimap.tsx` | `src/renderer/src/components/native-chat/viewport/find/NativeChatFindBar.tsx`, `viewport/navigation/` | Settled direct transcript local Find and explicit Jump already exist. Do not imply active and cross-session index or donor virtualization. |
 | Composer context and quote | `chat/ChatComposer.tsx`, `ComposerContextPermissions.tsx`, `chat/TimelineAssistantRows.tsx` | `src/renderer/src/components/native-chat/composer/reply/`, `attachments/intake/` | Explicitly scoped provider/model/access; plain-text file and line quote inserted into unsent draft. No structured citation, file upload, recipient grant, or unlimited attachments. |
 | Diffs | `apps/web/src/components/DiffPanel.tsx` | `src/renderer/src/components/native-chat/tools/diffs/NativeChatTurnDiffRollup.tsx` | Provider-reported diff and file index, separate exact-turn failure evidence, desktop local Git **status**. No claimed workspace bytes or apply/commit authority. |
@@ -31,3 +31,27 @@ retention, stale rename, refusal of unauthorized scope and persistence. The
 `embedded_chat` test covers the private desktop bridge without running a
 native WebView2 window. Neither is evidence for live providers or native
 Windows tests.
+
+
+## Pinning a saved direct chat
+
+Open the conversation and choose **Pin** next to **Rename**. **Pinned
+chats** appears above the regular chat list. Pins retain the order they
+were added, even as chat turns are resumed. **Unpin** returns a conversation
+to the ordinary recent order; pinning it again puts it after the other
+pinned items. This changes only this project's rail, not provider ordering,
+recent-turn resume, content, sharing or permissions.
+
+Names and pins are separately versioned. A pin uses the selected saved
+chat's exact last turn and pin revision, so a stale window cannot undo a
+newer pin. Preview/browser uses the same owner-authenticated boundary;
+desktop keeps its private bridge. Active turns, private Supervisor threads
+and Cockpit-routed threads cannot be pinned here. A pinned chat stays
+pinned when it runs again. No tab is switched or closed.
+
+`ui/tests/chat_pin.py` exercises the visible controls with real Rust, WASM
+and sandboxed Chromium: pinned rail order independent of the store,
+current draft and Find preserved, held write against a peer, exact
+authorized scope, rename and continue, then restart and unpin at a
+narrow viewport. The provider is an isolated stdio fixture. The
+native "embedded_chat" bridge is separate from a native Windows run.

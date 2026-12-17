@@ -1,6 +1,7 @@
 //! Chat readbacks have their own sequence. A delayed poll may never replace a
 //! newer approval or draft and chat traffic must not serialize Mission Stop.
 use super::*;
+mod pin;
 mod title;
 mod turns;
 pub(super) use title::{closed as close_title_dialog, key as title_key};
@@ -15,6 +16,7 @@ thread_local! {
 }
 
 pub(super) fn sync() {
+    pin::sync();
     if !SESSION.with_borrow(|s| s.paired) {
         REQUEST.set(REQUEST.get().wrapping_add(1));
         LOADING.set(false);
@@ -92,6 +94,9 @@ pub(super) fn action(name: &str, id: Option<String>) {
             insert::undo();
         }
         "chat.discover" => discover(),
+        "chat.pin" => {
+            let _ = pin::action(id.as_deref());
+        }
         "chat.rename" | "chat.rename-save" | "chat.rename-cancel" => {
             title::action(name, id.as_deref());
         }
@@ -204,6 +209,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
             if !reuse || switch::change_chat().is_none() {
                 draw();
             }
+            pin::sync();
             bottom();
             focus(if element("message").is_some() {
                 "message"
@@ -450,6 +456,7 @@ pub(super) fn render_controls() {
             focus(&id);
         }
         restore_selection();
+        pin::sync();
     }
 }
 
@@ -819,6 +826,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         let mut controls = !refresh && !relay_action;
         let mut rail = false;
         let mut selected_title_changed = false;
+        let mut pins_changed = false;
         let mut decisions = !refresh;
         SESSION.with_borrow_mut(|s| {
             let view_project = s
@@ -914,7 +922,9 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                     .iter()
                     .find(|t| Some(&t.id) == c.selected.as_ref())
             });
+            pin::reconcile(c, PAIRING.get());
             let now = c.thread();
+            let pin_meta = |t: &chat::Thread| (t.pinned, t.pin_revision);
             let signature = |t: &chat::Thread| {
                 (
                     t.id.clone(),
@@ -961,7 +971,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                         new_content = chat::arrived(&a.messages, &b.messages, retained);
                         // A name edit shouldn't replace the already rendered
                         // transcript or discard a reader's Find session.
-                        if selected_title_changed
+                        if (selected_title_changed || pin_meta(a) != pin_meta(b))
                             && !controls
                             && !plan_changed
                             && !retry_changed
@@ -974,10 +984,18 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                 }
             }
             rail = old.as_ref().is_none_or(|d| {
+                pins_changed = d
+                    .threads
+                    .iter()
+                    .zip(c.threads())
+                    .any(|(a, b)| a.id == b.id && a.pinned != b.pinned);
                 !d.threads
                     .iter()
-                    .map(|t| (signature(t), &t.title))
-                    .eq(c.threads().iter().map(|t| (signature(t), &t.title)))
+                    .map(|t| (signature(t), &t.title, pin_meta(t)))
+                    .eq(c
+                        .threads()
+                        .iter()
+                        .map(|t| (signature(t), &t.title, pin_meta(t))))
             });
         });
         render_pending();
@@ -994,7 +1012,15 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                 palette::refresh();
             }
             if let Some(node) = element("chat-list") {
+                let rail_focus = pins_changed
+                    .then(|| document().active_element())
+                    .flatten()
+                    .filter(|el| node.contains(Some(el)))
+                    .and_then(|el| el.get_attribute("data-id"));
                 SESSION.with_borrow(|s| node.set_inner_html(&chat::rail(&s.chat).into_string()));
+                if let Some(id) = rail_focus {
+                    pin::restore_rail_focus(&node, &id);
+                }
             }
         }
         if changed || controls || SESSION.with_borrow(|s| s.chat.error.is_some()) {
@@ -1061,6 +1087,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         if !refresh || changed || controls || SESSION.with_borrow(|s| s.chat.error.is_some()) {
             turns::sync();
         }
+        pin::sync();
         if relay_changed || replace || SESSION.with_borrow(|s| s.chat.error.is_some()) {
             relay_dom::update(&action, relay_scope.as_deref(), configure);
         }
