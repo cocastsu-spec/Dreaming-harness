@@ -295,32 +295,332 @@ async fn expiry_joins_child_and_never_turns_unknown_shutdown_into_a_receipt() {
     }
 }
 
-#[tokio::test]
-async fn exhausted_clock_survives_reopen_and_refuses_dispatch_before_git() {
-    let (root, mut s, _) = fixture();
-    configure(&mut s, limits()).unwrap();
+const EXPIRED_BEFORE_DISPATCH: &str = "Mission elapsed-time budget exhausted before dispatch.";
+
+fn put_budget_start(s: &mut Service, request: &str, stream: &str, started_ms: u64, parallel: bool) {
     s.store
-        .mutate::<Project>(OWNER, "old-clock", &"expired", |snap, _| {
-            let e = snap.state.executions.get_mut(FIRST).unwrap();
-            let mut v = serde_json::to_value(&*e)?;
-            v["budget"]["started_ms"] = json!(1);
-            *e = serde_json::from_value(v)?;
+        .mutate::<Project>(
+            OWNER,
+            request,
+            &(stream, started_ms, parallel),
+            |snap, _| {
+                let exec = snap.state.executions.get_mut(stream).unwrap();
+                let mut value = serde_json::to_value(&*exec)?;
+                value["budget"] = json!({
+                    "started_ms": started_ms,
+                    "limits": {
+                        "version": 1, "maxElapsedMs": 60000, "maxTurns": 12,
+                        "maxDepth": 3, "parallelMissions": parallel
+                    }
+                });
+                *exec = serde_json::from_value(value)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+}
+
+fn pinned_work(p: &Project, stream: &str) -> (Value, Value) {
+    let mission = p.missions.iter().find(|m| m.id() == stream).unwrap();
+    (
+        serde_json::to_value(mission).unwrap(),
+        serde_json::to_value(&p.executions[stream]).unwrap(),
+    )
+}
+
+fn assert_queued_expiry(s: &mut Service, stream: &str, effect: &str) {
+    assert!(!s.scheduler.is_active(stream));
+    assert!(s.store.outstanding(stream).unwrap().is_empty());
+    assert!(
+        s.store
+            .dispatch(effect, |_| panic!("retired effect reached handoff"))
+            .is_err(),
+        "retired effect remained dispatchable"
+    );
+    let w = s.view().unwrap();
+    let m = w.missions.iter().find(|m| m.id == stream).unwrap();
+    assert_eq!((m.generation, m.revision), (1, 1));
+    let row = m.execution.as_ref().unwrap();
+    assert_eq!(row.phase, "blocked");
+    assert_eq!(row.error.as_deref(), Some(EXPIRED_BEFORE_DISPATCH));
+    assert!(row.receipt.is_none());
+    assert!(row.approval.is_none());
+    assert!(
+        s.store
+            .fresh_request("slp-worker", effect, w.revision)
+            .unwrap(),
+        "ordinary worker settlement was recorded for a never-handed-off effect"
+    );
+}
+
+#[tokio::test]
+async fn one_real_pump_wake_retires_expired_head_and_starts_successor_while_first_is_live() {
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    const HEAD: &str = "expired-exclusive";
+    const NEXT: &str = "successor";
+    // The empty disposable checkout has no .git and no approved provider.
+    // before_step is a barrier inside the real dispatched blocking worker,
+    // not a fake claim, completion or provider response.
+    let (_root, mut service, first_id) = fixture();
+    configure(&mut service, limits()).unwrap();
+    let (entered, mut events) = mpsc::unbounded_channel();
+    let release = ReleaseOnDrop(Arc::new(AtomicBool::new(false)));
+    let gate = release.0.clone();
+    service.scheduler.before_step = Some(Arc::new(move || {
+        let _ = entered.send(());
+        while !gate.load(Ordering::Acquire) {
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+    }));
+    // Claim A through the production path *before* attaching the pump.
+    // An empty queue means attach sends no startup wake (or extra claim pass
+    // that could otherwise hide a missing post-retirement self-wake).
+    let mut first = claim(&mut service).unwrap();
+    assert_eq!(first.stream, FIRST);
+    assert_eq!(first.id, first_id);
+    assert!(service.store.next_queued(KIND).unwrap().is_none());
+    let service = Arc::new(Mutex::new(service));
+    attach(&service, orchestration::Observe::silent()).unwrap();
+    let timeout = Duration::from_secs(5);
+    tokio::time::timeout(timeout, events.recv())
+        .await
+        .expect("the first parallel mission did not enter its step")
+        .unwrap();
+
+    let (head_id, next_id, first_before, head_before, next_before, before_rev) = {
+        let mut s = service.lock().unwrap();
+        assert!(s.scheduler.is_active(FIRST));
+        add(&mut s, HEAD, false);
+        // Freeze persisted time instead of guessing how far a real clock
+        // advanced while the test thread was scheduled. B gets no claim.
+        put_budget_start(&mut s, "expired-head-clock", HEAD, 1, false);
+        add(&mut s, NEXT, true);
+        let before = s.store.read::<Project>().unwrap();
+        let ids: Vec<_> = [HEAD, NEXT]
+            .into_iter()
+            .map(|name| {
+                key(before
+                    .state
+                    .missions
+                    .iter()
+                    .find(|m| m.id() == name)
+                    .unwrap())
+            })
+            .collect();
+        assert_eq!(
+            s.store.next_queued(KIND).unwrap(),
+            Some((ids[0].clone(), HEAD.into()))
+        );
+        assert!(s.store.outstanding(HEAD).unwrap().is_empty());
+        assert!(s.store.outstanding(NEXT).unwrap().is_empty());
+
+        // The only external wake preceding C. A cannot finish or free a
+        // slot by joining. The pump must continue after its own durable write.
+        s.scheduler.wake();
+        (
+            ids[0].clone(),
+            ids[1].clone(),
+            pinned_work(&before.state, FIRST),
+            pinned_work(&before.state, HEAD),
+            pinned_work(&before.state, NEXT),
+            before.revision,
+        )
+    };
+
+    let successor_entered = tokio::time::timeout(timeout, events.recv()).await;
+    {
+        let mut s = service.lock().unwrap();
+        let head = s.store.next_queued(KIND).unwrap();
+        assert!(
+            matches!(successor_entered, Ok(Some(()))),
+            "the queue did not start a successor after one wake; FIFO head: {head:?}"
+        );
+        assert!(!first.task.is_finished());
+        assert_eq!(s.scheduler.active.len(), 2);
+        for (stream, id) in [(FIRST, &first_id), (NEXT, &next_id)] {
+            assert!(s.scheduler.is_active(stream));
+            assert!(!s.scheduler.active[stream].cancel.load(Ordering::Acquire));
+            assert_eq!(
+                s.store.outstanding(stream).unwrap().as_slice(),
+                std::slice::from_ref(id)
+            );
+        }
+        assert!(head.is_none());
+        assert_queued_expiry(&mut s, HEAD, &head_id);
+        let after = s.store.read::<Project>().unwrap();
+        assert_eq!(after.revision, before_rev + 1);
+        assert_eq!(
+            (
+                pinned_work(&after.state, FIRST),
+                pinned_work(&after.state, NEXT)
+            ),
+            (first_before, next_before)
+        );
+        let (head_mission, mut head_execution) = pinned_work(&after.state, HEAD);
+        head_execution["error"] = Value::Null;
+        assert_eq!((head_mission, head_execution), head_before);
+    }
+    drop(release);
+    let outcome = tokio::time::timeout(timeout, first.outcome())
+        .await
+        .expect("the independently claimed A worker did not return");
+    service
+        .lock()
+        .unwrap()
+        .finish_step(
+            &first.id,
+            &first.stream,
+            first.generation,
+            first.revision,
+            outcome,
+        )
+        .unwrap();
+
+    tokio::time::timeout(timeout, async {
+        loop {
+            if service.lock().unwrap().scheduler.active.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the two worker children did not settle after releasing the fixture");
+    let (wake, settled_rev) = {
+        let s = service.lock().unwrap();
+        (
+            s.scheduler.sender.clone().unwrap(),
+            s.view().unwrap().revision,
+        )
+    };
+
+    // Additional wakes only after C entered and both children settled.
+    // Observe the one-slot mailbox twice to prove a duplicate tick was
+    // consumed and a subsequent claim pass ran, not merely queued.
+    tokio::time::timeout(timeout, wake.send(()))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(timeout, wake.reserve())
+        .await
+        .unwrap()
+        .unwrap()
+        .send(());
+    drop(
+        tokio::time::timeout(timeout, wake.reserve())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let mut s = service.lock().unwrap();
+    assert!(s.scheduler.active.is_empty());
+    assert!(s.store.next_queued(KIND).unwrap().is_none());
+    assert_eq!(s.view().unwrap().revision, settled_rev);
+    assert_queued_expiry(&mut s, HEAD, &head_id);
+    assert!(matches!(
+        events.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn exhausted_clock_refuses_dispatch_and_never_replays_on_reopen() {
+    let (root, mut s, id) = fixture();
+    put_budget_start(&mut s, "expired-before-reopen", FIRST, 1, true);
+    let before_rev = s.view().unwrap().revision;
+    drop(s);
+    let reopen = || Service::open(&root.path().join("data"), &root.path().join("project")).unwrap();
+    let mut s = reopen();
+    assert!(
+        claim(&mut s).is_none(),
+        "unrunnable persisted work must not create a worker claim"
+    );
+    assert!(s.store.next_queued(KIND).unwrap().is_none());
+    assert_queued_expiry(&mut s, FIRST, &id);
+    let retired = s.view().unwrap();
+    assert_eq!(retired.revision, before_rev + 1);
+    drop(s);
+    let mut s = reopen();
+    for _ in 0..2 {
+        assert!(claim(&mut s).is_none());
+        assert!(s.store.next_queued(KIND).unwrap().is_none());
+        assert_queued_expiry(&mut s, FIRST, &id);
+        assert_eq!(s.view().unwrap().revision, retired.revision);
+    }
+    assert_eq!(stop(&mut s).missions[0].status, "stopped");
+}
+
+#[tokio::test]
+async fn a_future_stored_start_is_not_proven_expiry_and_does_not_open_fifo() {
+    let (_root, mut s, _) = fixture();
+    configure(&mut s, limits()).unwrap();
+    add(&mut s, "unknown-clock", false);
+    put_budget_start(&mut s, "future-clock", "unknown-clock", u64::MAX, false);
+    add(&mut s, "successor", true);
+    let a = claim(&mut s).unwrap();
+    assert_eq!(a.stream, FIRST);
+    let rev = s.view().unwrap().revision;
+    assert!(claim(&mut s).is_none());
+    assert!(s.scheduler.is_active(FIRST) && !a.cancel.load(Ordering::Acquire));
+    assert_eq!(
+        s.store.next_queued(KIND).unwrap().unwrap().1,
+        "unknown-clock"
+    );
+    assert!(s.store.outstanding("unknown-clock").unwrap().is_empty());
+    assert!(s.store.outstanding("successor").unwrap().is_empty());
+    assert_eq!(s.view().unwrap().revision, rev);
+    finish(&mut s, a).await;
+}
+
+#[tokio::test]
+async fn unexpired_budgeted_exclusive_head_stays_a_barrier() {
+    let (_root, mut s, _) = fixture();
+    configure(&mut s, limits()).unwrap();
+    add(&mut s, "unexpired-exclusive", false);
+    add(&mut s, "successor", true);
+    let mut budget = limits();
+    budget["parallelMissions"] = json!(false);
+    let limits: Limits = serde_json::from_value(budget).unwrap();
+    s.store
+        .mutate::<Project>(OWNER, "unexpired-clock", &"exclusive", |snap, _| {
+            let executions = &mut snap.state.executions;
+            let existing = executions.remove("unexpired-exclusive").unwrap();
+            executions.insert(
+                "unexpired-exclusive".into(),
+                existing.with_limits(Some(limits))?,
+            );
             Ok(())
         })
         .unwrap();
-    drop(s);
-    let mut s = Service::open(&root.path().join("data"), &root.path().join("project")).unwrap();
-    let mut job = claim(&mut s).unwrap();
-    let result = job.outcome().await;
-    assert!(matches!(result, Err(TIME)));
-    s.finish_step(&job.id, &job.stream, job.generation, job.revision, result)
-        .unwrap();
-    assert!(s.store.outstanding(FIRST).unwrap().is_empty());
-    assert!(s.store.next_queued(KIND).unwrap().is_none());
-    let row = s.view().unwrap().missions.remove(0).execution.unwrap();
-    assert_eq!(row.phase, "blocked");
-    assert_eq!(row.error.as_deref(), Some(TIME));
-    assert_eq!(stop(&mut s).missions[0].status, "stopped");
+
+    let first = claim(&mut s).unwrap();
+    assert_eq!(first.stream, FIRST);
+    assert!(claim(&mut s).is_none());
+    assert_eq!(
+        s.store.next_queued(KIND).unwrap().unwrap().1,
+        "unexpired-exclusive"
+    );
+    assert!(s
+        .store
+        .outstanding("unexpired-exclusive")
+        .unwrap()
+        .is_empty());
+    assert!(s.store.outstanding("successor").unwrap().is_empty());
+    finish(&mut s, first).await;
+    let barrier = claim(&mut s).unwrap();
+    assert_eq!(barrier.stream, "unexpired-exclusive");
+    assert!(barrier.deadline.is_some());
+    assert!(claim(&mut s).is_none());
+    finish(&mut s, barrier).await;
+    let successor = claim(&mut s).unwrap();
+    assert_eq!(successor.stream, "successor");
+    finish(&mut s, successor).await;
 }
 
 // Exercise the same one-slot wake mailbox the real pump consumes. A Stop on

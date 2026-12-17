@@ -34,6 +34,7 @@ const DB: &str = "dreaming.sqlite3";
 /// Persisted for local planning and cancellation only, never a launch grant.
 /// Keep the historical spelling: existing projects already contain these rows.
 pub const PLANNING_PENDING: &str = "planning.pending";
+const NATIVE_SLP_STEP: &str = "native.slp.step.v1";
 
 pub struct Store {
     // Fields drop in declaration order. Close SQLite before releasing ownership.
@@ -375,21 +376,7 @@ impl Store {
     /// A scheduler hint only. Stale reads cannot bypass dispatch's claim CAS.
     /// FIFO across streams prevents a busy mission from starving another.
     pub fn next_queued(&self, kind: &str) -> Result<Option<(String, String)>> {
-        if kind == PLANNING_PENDING {
-            return Ok(None);
-        }
-        Ok(self
-            .db
-            .query_row(
-                "SELECT e.id,e.stream FROM effects e JOIN streams s ON s.id=e.stream
-             WHERE e.kind=?1 AND e.state='queued' AND e.generation=s.generation
-             AND NOT EXISTS (SELECT 1 FROM effects other WHERE other.stream=e.stream
-                              AND other.state IN ('claimed','uncertain'))
-             ORDER BY e.rowid LIMIT 1",
-                [kind],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?)
+        queued_head(&self.db, kind)
     }
 
     /// Keep the owner lock from inspection through the actual nonblocking
@@ -439,6 +426,24 @@ impl Store {
     }
 }
 
+// Keep the read hint and transactional retirement on the same FIFO rule.
+fn queued_head(db: &Connection, kind: &str) -> Result<Option<(String, String)>> {
+    if kind == PLANNING_PENDING {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT e.id,e.stream FROM effects e JOIN streams s ON s.id=e.stream
+             WHERE e.kind=?1 AND e.state='queued' AND e.generation=s.generation
+             AND NOT EXISTS (SELECT 1 FROM effects other WHERE other.stream=e.stream
+                              AND other.state IN ('claimed','uncertain'))
+             ORDER BY e.rowid LIMIT 1",
+            [kind],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
 fn snapshot<T: DeserializeOwned + Default>(db: &Connection) -> Result<Snapshot<T>> {
     let (revision, bytes): (u64, Option<Vec<u8>>) = db.query_row(
         "SELECT revision,state FROM workspace WHERE singleton=1",
@@ -485,6 +490,49 @@ impl Mutation<'_> {
         }
         Ok(())
     }
+    /// Retire one never-claimed native SLP head in this workspace transaction.
+    /// The trusted scheduler must adjudicate elapsed expiry and bind the
+    /// authoritative Mission revision before calling. This creates no handoff
+    /// or terminal process receipt and does not advance the stream generation.
+    pub fn retire_queued_head(
+        &self,
+        stream: &str,
+        generation: u64,
+        id: &str,
+        kind: &str,
+        expected_revision: &u64,
+    ) -> Result<()> {
+        required(stream)?;
+        required(id)?;
+        if kind != NATIVE_SLP_STEP || !(1..=i64::MAX as u64).contains(&generation) {
+            return Err(Error::Conflict);
+        }
+        // Both the head check and the update run inside Store::mutate's
+        // IMMEDIATE transaction, with no claim or outside I/O between them.
+        let Some((head_id, head_stream)) = queued_head(self.0, kind)? else {
+            return Err(Error::Conflict);
+        };
+        if head_id != id || head_stream != stream {
+            return Err(Error::Conflict);
+        }
+        if self.0.execute(
+            "UPDATE effects SET state='cancelled'
+             WHERE id=?1 AND stream=?2 AND generation=?3 AND kind=?4 AND payload=?5
+             AND state='queued' AND generation=(SELECT generation FROM streams WHERE id=?2)",
+            params![
+                id,
+                stream,
+                generation,
+                kind,
+                serde_json::to_vec(expected_revision)?
+            ],
+        )? != 1
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
     /// Atomically fence further starts. False means recovery/interruption of
     /// *every* outstanding handoff is required before quiescence can be asserted.
     pub fn fence(&self, stream: &str, old: u64) -> Result<bool> {

@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(super) const TIME: &str = "Mission elapsed-time budget exhausted or clock unavailable.";
+pub(super) const EXPIRED: &str = "Mission elapsed-time budget exhausted before dispatch.";
 const TURNS: &str = "Insufficient mission turn budget for the next complete batch.";
 const COST: &str = "Insufficient mission cost units for the next complete batch.";
 const DEPTH: &str = "Mission dependency depth exceeds the owner limit.";
@@ -107,6 +108,13 @@ pub(super) struct Budget {
 }
 
 impl Budget {
+    fn elapsed_exhausted_at(&self, now: Option<u64>) -> bool {
+        self.limits.check().is_ok()
+            && now
+                .and_then(|ms| ms.checked_sub(self.started_ms))
+                .is_some_and(|elapsed| elapsed >= u64::from(self.limits.max_elapsed_ms))
+    }
+
     fn remaining(&self, now: u64) -> Result<Duration, &'static str> {
         let elapsed = now.checked_sub(self.started_ms).ok_or(TIME)?;
         let remaining = u64::from(self.limits.max_elapsed_ms)
@@ -136,6 +144,14 @@ impl Execution {
         self.budget
             .as_ref()
             .is_some_and(|b| b.limits.parallel_missions)
+    }
+
+    // A failed or backward clock, or a malformed allowance, is not proof
+    // that an otherwise queued effect may be permanently retired.
+    pub(super) fn elapsed_budget_exhausted(&self) -> bool {
+        self.budget
+            .as_ref()
+            .is_some_and(|b| b.elapsed_exhausted_at(now_ms().ok()))
     }
 
     pub(super) fn deadline(&self, m: &Mission) -> Result<Option<Instant>, &'static str> {
@@ -238,6 +254,22 @@ mod tests {
         assert_eq!(b.remaining(141), Ok(Duration::from_millis(1)));
         assert_eq!(b.remaining(142), Err(TIME));
         assert_eq!(b.remaining(u64::MAX), Err(TIME));
+    }
+
+    #[test]
+    fn queued_expiry_requires_elapsed_time_and_valid_limits() {
+        let mut b = budget();
+        assert!(!b.elapsed_exhausted_at(None));
+        assert!(!b.elapsed_exhausted_at(Some(41)));
+        assert!(!b.elapsed_exhausted_at(Some(42)));
+        assert!(!b.elapsed_exhausted_at(Some(141)));
+        assert!(b.elapsed_exhausted_at(Some(142)));
+        assert!(b.elapsed_exhausted_at(Some(u64::MAX)));
+        b.limits.version = 0;
+        assert!(!b.elapsed_exhausted_at(Some(142)));
+        b.limits.version = 1;
+        b.limits.max_elapsed_ms = 0;
+        assert!(!b.elapsed_exhausted_at(Some(142)));
     }
 
     #[test]

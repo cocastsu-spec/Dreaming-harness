@@ -17,7 +17,7 @@ use tokio::{
 mod parallel;
 mod recovery;
 pub(super) use parallel::Limits;
-use parallel::{Budget, TIME};
+use parallel::{Budget, EXPIRED, TIME};
 pub use recovery::{StopEvidence, StopTarget};
 
 const KIND: &str = "native.slp.step.v1";
@@ -50,6 +50,15 @@ fn key(m: &Mission) -> String {
 }
 fn enqueue(tx: &Mutation<'_>, m: &Mission) -> Result<(), Error> {
     tx.enqueue(m.id(), m.generation(), &key(m), KIND, &m.revision())
+}
+
+fn expired_queued(m: &Mission, exec: &Execution, profiles: &ProfileService) -> bool {
+    matches!(
+        m.status(),
+        Status::Planning | Status::Running | Status::Integrating
+    ) && exec.error.is_none()
+        && exec.elapsed_budget_exhausted()
+        && exec.plan.current(profiles)
 }
 
 struct Active {
@@ -215,6 +224,43 @@ impl Service {
         }))
     }
 
+    fn retire_expired_head(&mut self, id: &str, expected: &Mission) -> Result<(), Error> {
+        let stream = expected.id();
+        let generation = expected.generation();
+        let revision = expected.revision();
+        let committed = self.store.mutate(
+            "slp-queue-expiry",
+            id,
+            &(stream, KIND, generation, revision),
+            |snap: &mut Snapshot<Project>, tx| {
+                let project = &mut snap.state;
+                let m = project
+                    .missions
+                    .iter()
+                    .find(|m| m.id() == stream)
+                    .ok_or(Error::Conflict)?;
+                let exec = project.executions.get_mut(stream).ok_or(Error::Conflict)?;
+                if m.generation() != generation
+                    || m.revision() != revision
+                    || key(m) != id
+                    || !expired_queued(m, exec, &project.profiles)
+                {
+                    return Err(Error::Conflict);
+                }
+                tx.retire_queued_head(stream, generation, id, KIND, &revision)?;
+                exec.error = Some(EXPIRED.into());
+                Ok(())
+            },
+        )?;
+        if let Replay::New(revision) = committed {
+            self.revisions.send_replace(revision);
+            // One retirement per owner lock. The real pump consumes this
+            // coalesced wake and examines the next head without a child exit.
+            self.scheduler.wake();
+        }
+        Ok(())
+    }
+
     fn claim_step(&mut self, observe: orchestration::Observe) -> Result<Option<Running>, Error> {
         let Some((id, stream)) = self.store.next_queued(KIND)? else {
             return Ok(None);
@@ -229,6 +275,12 @@ impl Service {
         if key(&mission) != id || exec.error.is_some() || self.scheduler.is_active(&stream) {
             return Err(Error::Invalid);
         }
+        // A proven expired head is never handed off or charged a worker
+        // slot, even when its legacy exclusivity would block admission.
+        if expired_queued(&mission, &exec, &state.profiles) {
+            self.retire_expired_head(&id, &mission)?;
+            return Ok(None);
+        }
         // The FIFO head is a barrier, not a row to skip. A legacy Mission
         // therefore still runs exclusively even beside opted-in Missions.
         let parallel = exec.parallel();
@@ -236,6 +288,13 @@ impl Service {
             return Ok(None);
         }
         let admission = exec.deadline(&mission);
+        // The launch's deadline read may detect expiry just after the FIFO
+        // check. TIME also covers clock failures, so independently verify
+        // elapsed time before treating this effect as retired.
+        if matches!(admission, Err(TIME)) && expired_queued(&mission, &exec, &state.profiles) {
+            self.retire_expired_head(&id, &mission)?;
+            return Ok(None);
+        }
         let generation = mission.generation();
         let revision = mission.revision();
         let path = self.path.clone();
