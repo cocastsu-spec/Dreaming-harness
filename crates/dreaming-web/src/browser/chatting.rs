@@ -1,7 +1,9 @@
 //! Chat readbacks have their own sequence. A delayed poll may never replace a
 //! newer approval or draft and chat traffic must not serialize Mission Stop.
 use super::*;
+mod title;
 mod turns;
+pub(super) use title::{closed as close_title_dialog, key as title_key};
 pub(super) use turns::sync as sync_reader;
 
 thread_local! {
@@ -89,6 +91,9 @@ pub(super) fn action(name: &str, id: Option<String>) {
             insert::undo();
         }
         "chat.discover" => discover(),
+        "chat.rename" | "chat.rename-save" | "chat.rename-cancel" => {
+            title::action(name, id.as_deref());
+        }
         "chat.latest" => tail::jump(),
         "chat.jump" => {
             let _ = turns::jump(id.as_deref());
@@ -756,6 +761,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         let mut relay_changed = relay_action;
         let mut controls = !refresh && !relay_action;
         let mut rail = false;
+        let mut selected_title_changed = false;
         let mut decisions = !refresh;
         SESSION.with_borrow_mut(|s| {
             let c = &mut s.chat;
@@ -864,6 +870,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             plan_changed |= prev.and_then(|t| t.reported_plan.as_ref())
                 != now.and_then(|t| t.reported_plan.as_ref());
             retry_changed |= prev.map(|t| t.retry_reported) != now.map(|t| t.retry_reported);
+            selected_title_changed = c.open && prev.map(|t| &t.title) != now.map(|t| &t.title);
             changed = prev != now;
             if changed {
                 // The host appends immutable tool events and revises the
@@ -885,18 +892,34 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                             .take_while(|(x, y)| x == y && x.role != "peer")
                             .count();
                         new_content = chat::arrived(&a.messages, &b.messages, retained);
+                        // A name edit shouldn't replace the already rendered
+                        // transcript or discard a reader's Find session.
+                        if selected_title_changed
+                            && !controls
+                            && !plan_changed
+                            && !retry_changed
+                            && retained == a.messages.len()
+                            && retained == b.messages.len()
+                        {
+                            changed = false;
+                        }
                     }
                 }
             }
             rail = old.as_ref().is_none_or(|d| {
                 !d.threads
                     .iter()
-                    .map(signature)
-                    .eq(c.threads().iter().map(signature))
+                    .map(|t| (signature(t), &t.title))
+                    .eq(c.threads().iter().map(|t| (signature(t), &t.title)))
             });
         });
         if let Some(node) = element("chat-pending") {
             node.set_text_content(None);
+        }
+        if selected_title_changed {
+            if let Some(title) = element("mission-title") {
+                SESSION.with_borrow(|s| title.set_text_content(Some(s.chat.title())));
+            }
         }
         if decisions || rail || SESSION.with_borrow(|s| s.chat.error.is_some()) {
             palette::decisions_changed();

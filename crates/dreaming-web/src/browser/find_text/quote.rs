@@ -27,21 +27,12 @@ pub(super) fn offer(found: Option<(&Element, &str, (usize, usize))>) {
 
 // Resolve the visible mark back to its exact message in the admitted snapshot.
 // A stale match, a tool row or an unrelated DOM node cannot supply content.
-fn source() -> Option<String> {
+fn source(reveal: bool) -> Option<String> {
     if !available() || rebind::preparing() {
         return None;
     }
     let hit = element("thread-hit")?;
     let p = hit.closest("#chat-history > .answer > p").ok()??;
-    let area = hit.get_bounding_client_rect();
-    let clip = element("feed")?.get_bounding_client_rect();
-    if area.width() <= 0.0
-        || area.height() <= 0.0
-        || area.bottom() <= clip.top()
-        || area.top() >= clip.bottom()
-    {
-        return None;
-    }
     let row = p.parent_element()?;
     let history = element("chat-history")?.children();
     let idx = (0..history.length()).find(|&i| history.item(i).as_ref() == Some(&row))?;
@@ -52,19 +43,33 @@ fn source() -> Option<String> {
         .len();
     let needle = hit.text_content()?;
     let rendered = p.text_content()?;
-    SESSION.with_borrow(|s| {
+    let line = SESSION.with_borrow(|s| {
         let t = s.chat.thread()?;
         let message = t.messages.get(idx as usize)?;
         if message.role != "assistant" || !chat::insert::same_answer(&message.text, &rendered) {
             return None;
         }
         chat::insert::answer_line(&rendered, begin, &needle).map(str::to_owned)
-    })
+    })?;
+    let feed = element("feed")?;
+    let mut area = hit.get_bounding_client_rect();
+    let clip = feed.get_bounding_client_rect();
+    if area.width() <= 0.0 || area.height() <= 0.0 || !feed.contains(Some(&hit)) {
+        return None;
+    }
+    // Resizing can place the same highlighted line just outside the feed.
+    // Only an explicit preview click may reveal it, after checking the exact
+    // current assistant text. Confirming the preview never scrolls the feed.
+    if reveal && (area.bottom() <= clip.top() || area.top() >= clip.bottom()) {
+        bring_hit_into_view(&hit)?;
+        area = hit.get_bounding_client_rect();
+    }
+    (area.bottom() > clip.top() && area.top() < clip.bottom()).then_some(line)
 }
 
 fn open() -> Option<()> {
     let before = insert::quote_target()?;
-    let line = source()?;
+    let line = source(true)?;
     let content = html! {
         dialog #thread-quote-dialog aria-labelledby="quote-title" aria-describedby="quote-info" {
             h2 #quote-title { "Quote this answer?" }
@@ -121,7 +126,7 @@ pub(crate) fn click(button: &Element) {
     }
     if button.id() == "quote-insert" {
         if let Some((before, line)) = PREVIEW.take() {
-            let unchanged = source().as_ref() == Some(&line)
+            let unchanged = source(false).as_ref() == Some(&line)
                 && element(DIALOG)
                     .and_then(|el| el.query_selector("pre").ok().flatten())
                     .and_then(|el| el.text_content())

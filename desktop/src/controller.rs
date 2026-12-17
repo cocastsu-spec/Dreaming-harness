@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 
 pub struct Controller {
     root: PathBuf,
+    appearance: crate::appearance::Store,
     // A project switch never crosses a request. Keep concurrent reads and
     // Stop available, including when a Git lookup is in progress.
     owner: RwLock<Option<Desktop>>,
@@ -17,6 +18,7 @@ pub struct Controller {
 impl Controller {
     pub fn new(root: PathBuf) -> Self {
         Self {
+            appearance: crate::appearance::Store::new(root.clone()),
             root,
             owner: RwLock::new(None),
         }
@@ -37,6 +39,9 @@ impl Controller {
         request: http::Request<Vec<u8>>,
         observe: impl FnOnce(tokio::sync::watch::Receiver<()>),
     ) -> http::Response<Vec<u8>> {
+        if request.uri().path() == dreaming_ui_contract::appearance::DESKTOP_PATH {
+            return self.appearance.request(label, request);
+        }
         let resume = Embedded::reads_workspace(label, &request);
         if (Embedded::opens(label, &request) || resume)
             && self.owner.read().await.is_none()

@@ -7,6 +7,7 @@ pub(crate) mod profile;
 pub(crate) mod project_changes;
 mod relay;
 mod start_note;
+mod title;
 use crate::{service::Service, Host};
 use axum::{
     extract::State,
@@ -90,6 +91,8 @@ struct Thread {
     id: String,
     provider: Provider,
     title: String,
+    #[serde(default)]
+    title_revision: u32,
     turn_id: String,
     status: String,
     messages: Vec<Message>,
@@ -288,7 +291,7 @@ impl Chat {
                 let start = prefix.as_ref().map_or(0, |p| p.skip(i));
                 let direct_report = t.status=="completed" && t.provider==Provider::Codex
                     && t.supervisor_for.is_none() && t.cockpit_pin.is_none();
-                let mut row = json!({"id":t.id,"provider":t.provider,"title":t.title,
+                let mut row = json!({"id":t.id,"provider":t.provider,"title":t.title,"titleRevision":t.title_revision,
             "mode":t.mode,"profile":t.profile,"turnId":t.turn_id,"status":t.status,"messages":&t.messages[start..],"approval":t.approval,
             "usage":t.usage.as_ref().filter(|_| direct_report),
             "startModel":t.start_model.as_ref().filter(|_| direct_report),
@@ -309,7 +312,7 @@ impl Chat {
                 row
             })
             .collect::<Vec<_>>();
-        let mut view = json!({"projectId":self.project,"workspaceWriteAvailable":edits_allowed,"providers":providers,"threads":threads,
+        let mut view = json!({"projectId":self.project,"threadRenameV1":true,"workspaceWriteAvailable":edits_allowed,"providers":providers,"threads":threads,
             "externalAvailable":self.peer.as_ref().is_some_and(|peer|peer.available()),
             "supervisors":h.relay.snapshot(h), "inbox":h.relay.inbox()});
         if let Some(scope) = edit_scope {
@@ -333,6 +336,7 @@ pub(crate) fn routes() -> Router<Host> {
     Router::new()
         .route("/api/v1/chat", get(read))
         .route("/api/v1/chat/send", post(send))
+        .route("/api/v1/chat/title", post(title::rename))
         .route("/api/v1/chat/approval", post(approve))
         .route("/api/v1/chat/interrupt", post(interrupt))
 }
@@ -634,6 +638,7 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             id: crate::key()?,
             provider: request.provider,
             title: request.prompt.trim().chars().take(72).collect(),
+            title_revision: 0,
             turn_id: String::new(),
             status: String::new(),
             messages: vec![],

@@ -5,6 +5,7 @@ full path or API body is written to the case record or screenshots.
 """
 import json
 from pathlib import Path
+from urllib.parse import urlsplit
 import tempfile
 
 from playwright.sync_api import expect, sync_playwright
@@ -15,7 +16,7 @@ from browser import connect, digest, isolated, options, service
 
 def exercise(page, out):
     inspections, writes = [], []
-    page.on("request", lambda req: writes.append(req.method) if req.method != "GET" else None)
+    page.on("request", lambda req: writes.append((req.method, urlsplit(req.url).path)) if req.method != "GET" else None)
     rail = page.get_by_role("button", name="Project actions", exact=True)
     crumb = page.locator("#project-title")
     dialog = page.get_by_role("dialog", name="Project actions")
@@ -37,10 +38,18 @@ def exercise(page, out):
         expect(dialog).to_contain_text("Dreaming demo β")
         expect(dialog).not_to_contain_text(value)
         expect(dialog).not_to_contain_text("Open project folder")
-        expect(dialog.get_by_role("button")).to_have_count(6)
+        for expected in ("Quick switch", "Profiles", "Supervisor", "Cockpit", "Tasks", "Settings", "Worktrees"):
+            expect(dialog.get_by_role("button", name=expected, exact=True)).to_be_visible()
+        expect(dialog.get_by_role("button")).to_have_count(8)
 
     def choose(view):
-        dialog.get_by_role("button", name=view, exact=True).click()
+        choice = dialog.get_by_role("button", name=view, exact=True)
+        if view == "Worktrees":
+            with page.expect_response(lambda r: urlsplit(r.url).path == "/api/v1/worktree-inventory") as read:
+                choice.click()
+            assert read.value.request.method == "POST" and read.value.ok
+        else:
+            choice.click()
         expect(dialog).to_have_count(0)
         if view == "Quick switch":
             search = page.locator("#search")
@@ -54,13 +63,25 @@ def exercise(page, out):
             expect(search).to_have_value("")
             expect(clear).to_be_hidden()
             page.get_by_role("button", name="Close search", exact=True).click()
+        elif view == "Worktrees":
+            worktrees = page.get_by_role("dialog", name="Worktrees")
+            expect(worktrees).to_be_visible()
+            expect(page.locator("#worktree-close")).to_be_focused()
+            page.locator("#worktree-close").click()
+            expect(worktrees).to_have_count(0)
+        elif view == "Settings":
+            settings = page.get_by_role("dialog", name="Settings")
+            expect(settings).to_be_visible()
+            expect(page.locator("#settings-close")).to_be_focused()
+            page.locator("#settings-close").click()
+            expect(settings).to_have_count(0)
         else:
             expect(page.locator("#detail-content")).to_have_accessible_name(view)
             expect(page.locator("#inspector .tabs [aria-pressed=true]")).to_be_focused()
         preserved()
 
     # Desktop rail and breadcrumb, with the same draft through every destination.
-    for i, name in enumerate(("Quick switch", "Profiles", "Supervisor", "Cockpit", "Tasks")):
+    for i, name in enumerate(("Quick switch", "Profiles", "Supervisor", "Cockpit", "Tasks", "Settings", "Worktrees")):
         launcher = crumb if i % 2 else rail
         open_from(launcher)
         if not i:
@@ -124,7 +145,7 @@ def exercise(page, out):
     expect(dialog).to_be_visible()
     close.click()
     preserved()
-    assert not writes, writes
+    assert writes == [("POST", "/api/v1/worktree-inventory")], writes
     return inspections
 
 
@@ -147,8 +168,8 @@ def main():
                 result = dict(revision=args.revision, profile=args.profile, browser=browser.version,
                               server=digest(args.server), wasm=digest(args.dist / "dreaming_web_bg.wasm"),
                               css=digest(args.dist / "app.css"), driver=digest(Path(__file__)),
-                              pageErrors=errors, navigationWrites=0, controls=checks,
-                              checks=["5 destinations from rail and breadcrumb", "clear search and refocus", "same draft DOM and backward selection",
+                              pageErrors=errors, navigationWrites=0, readOnlyInventoryRequests=1, controls=checks,
+                              checks=["7 destinations from rail and breadcrumb including read-only worktree inventory", "clear search and refocus", "same draft DOM and backward selection",
                                       "collapsed sidebar", "compact inspector and palette focus",
                                       "shortcut isolation", "resize fallback", "native dialog close", "reject non-navigation id"])
                 (args.out / "cases.json").write_text(json.dumps(result, indent=2) + "\n")

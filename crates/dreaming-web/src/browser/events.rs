@@ -57,11 +57,13 @@ fn watch(project: String) -> Option<Watch> {
             return;
         }
         if SESSION.with_borrow_mut(|s| s.hint(&id, &event.last_event_id(), &text)) {
+            worktrees::workspace_changed();
             render_status();
             update_start_info();
             // Native execution changes the selected Mission asynchronously. Refresh
             // only its visible readback. Never replace an open editor or draft.
             if !BUSY.get()
+                && !worktrees::modal()
                 && element("profile-editor").is_none()
                 && element("mission-search").is_none()
                 && SESSION.with_borrow(|s| {

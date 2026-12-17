@@ -18,10 +18,12 @@ mod profile_check;
 mod rebind;
 mod recovery;
 mod relay_dom;
+mod settings;
 mod skills;
 mod switch;
 mod tail;
 mod workspace;
+mod worktrees;
 use super::*;
 use std::cell::{Cell, RefCell};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
@@ -84,6 +86,7 @@ fn draw() {
     insert::clear();
     picker::clear();
     if !SESSION.with_borrow(|s| s.paired) {
+        settings::close();
         cockpit::reset();
         PAIRING.set(PAIRING.get().wrapping_add(1));
         STOPS.replace(PendingStops::default());
@@ -96,6 +99,7 @@ fn draw() {
     let question = input_text("question").map(|e| e.value());
     let root = element("app").unwrap_throw();
     SESSION.with_borrow(|s| root.set_inner_html(&s.render()));
+    worktrees::detached();
     palette::activate();
     events::sync(false);
     chatting::sync();
@@ -733,6 +737,8 @@ fn perform_action(name: &str, id: Option<String>) {
         "workspace.open" => return workspace::open(),
         "workspace.close" => return workspace::close(),
         "workspace.go" => return workspace::go(id.as_deref()),
+        "settings.open" => return settings::open(),
+        "worktree-manager" => return worktrees::open(),
         "rail" => return toggle_navigation(true),
         "nav" => return toggle_navigation(false),
         "dismiss" if SESSION.with_borrow(|s| !s.menu && s.nav) => return toggle_navigation(false),
@@ -898,7 +904,9 @@ pub fn mount() -> Result<(), JsValue> {
     // Only the shell's exact WebView origin uses local recovery and no SSE.
     // As in the browser, the first real readback still has to succeed.
     let origin = web_sys::window().unwrap_throw().location().origin()?;
-    SESSION.with_borrow_mut(|s| s.desktop = origin == "https://dreaming.localhost");
+    let desktop = origin == "https://dreaming.localhost";
+    SESSION.with_borrow_mut(|s| s.desktop = desktop);
+    settings::load(desktop);
     if SESSION.with_borrow(|s| s.desktop) {
         rebind::listen()?;
         // A native menu grant is outside the renderer. Becoming active
@@ -960,6 +968,9 @@ pub fn mount() -> Result<(), JsValue> {
     disclose.forget();
     let close_dialog = Closure::wrap(Box::new(|ev: Event| {
         workspace::closed(&ev);
+        settings::closed(&ev);
+        worktrees::closed(&ev);
+        chatting::close_title_dialog(&ev);
         find_text::quote::closed(ev);
     }) as Box<dyn FnMut(Event)>);
     document().add_event_listener_with_callback_and_bool(
@@ -1007,6 +1018,10 @@ pub fn mount() -> Result<(), JsValue> {
                     }
                 } else if name == "chat.send" {
                     composer_input::send_button(&button);
+                } else if name.starts_with("worktree-manager.") {
+                    if ev.is_trusted() {
+                        worktrees::click(&name, &button);
+                    }
                 } else if name == "worktree.create" {
                     picker::create();
                 } else if name == "profile.models-page" {
@@ -1021,6 +1036,12 @@ pub fn mount() -> Result<(), JsValue> {
                     profile_check::start(button);
                 } else if name == "remove-entry" {
                     editor_dom::remove(&button);
+                } else if name == "settings.close" {
+                    settings::close();
+                } else if name == "settings.reset" {
+                    if ev.is_trusted() {
+                        settings::reset();
+                    }
                 } else if name == "details.keep" {
                     workspace::keep_editing();
                 } else if name == "details.discard" {
@@ -1051,6 +1072,9 @@ pub fn mount() -> Result<(), JsValue> {
     })?;
     on("change", |ev| {
         if let Some(target) = ev.target().and_then(|el| el.dyn_into::<Element>().ok()) {
+            if settings::change(&ev, &target) {
+                return;
+            }
             if target.id() == "chat-file" {
                 if let Some(el) = target.dyn_ref::<HtmlInputElement>() {
                     insert::picked(el);
@@ -1112,6 +1136,9 @@ pub fn mount() -> Result<(), JsValue> {
         let Some(key) = ev.dyn_ref::<KeyboardEvent>() else {
             return;
         };
+        if chatting::title_key(key) {
+            return;
+        }
         if find_text::quote::modal() {
             if key.key() == "Escape" && !key.is_composing() {
                 ev.prevent_default();
@@ -1146,6 +1173,17 @@ pub fn mount() -> Result<(), JsValue> {
             || (key.repeat() && key.key() != "Tab")
             || !SESSION.with_borrow(|s| s.paired)
         {
+            return;
+        }
+        if settings::active() {
+            if key.key() == "Escape" {
+                key.prevent_default();
+                settings::close();
+            }
+            return;
+        }
+        if worktrees::modal() {
+            worktrees::escape(key);
             return;
         }
         if element("workspace-actions").is_some() {

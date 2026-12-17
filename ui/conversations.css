@@ -778,3 +778,59 @@
 #thread-quote-dialog p { color: var(--muted); font-size: 13px; margin: 0 0 16px; }
 #thread-quote-dialog > div { display: flex; gap: 8px; justify-content: end; flex-wrap: wrap; }
 #thread-quote-dialog button { padding: 6px 12px; width: auto; min-height: 40px; }
+
+/* Keep a discoverable chat command near the context it changes. Unlike the
+   submit button, Rename never starts or resumes a turn. */
+#thread-rename {
+  color: var(--focus);
+  border: 1px solid var(--edge);
+  background: var(--card);
+  padding-inline: 8px;
+  flex: none;
+}
+#thread-rename:enabled:hover { background: var(--hover); }
+#thread-name-dialog {
+  inset: 0;
+  margin: auto;
+  width: min(28rem, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: 16px;
+  box-shadow: var(--shadow-pop);
+  overflow-wrap: anywhere;
+}
+#thread-name-dialog::backdrop { background: #090a1859; }
+#thread-name-dialog h2 { margin: 0 0 6px; }
+#thread-name-description {
+  margin-bottom: 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+#thread-name-dialog label {
+  display: block;
+  margin-bottom: 4px;
+  font-weight: 550;
+  font-size: 13px;
+}
+#thread-name {
+  min-width: 0;
+  margin: 0;
+  resize: none;
+}
+#thread-name:disabled, #thread-name[readonly] { background: var(--subtle); }
+#thread-name-status {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+#thread-name-status:empty { display: none; }
+.thread-name-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: end;
+  gap: 8px;
+  margin-top: 12px;
+}
+.thread-name-actions button:not(.primary) { border: 1px solid var(--edge); }
+@media (width <= 720px) {
+  #thread-rename, #thread-name-dialog button { min-height: 44px; }
+}

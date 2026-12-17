@@ -351,6 +351,20 @@ async fn main() {
     assert_eq!(reopened["threads"][0]["startModel"], thread["startModel"]);
     assert_eq!(reopened["threads"][0]["usage"], thread["usage"]);
     println!("PASS embedded_chat/command-receipt-reopen");
+    if review.is_none() {
+        let rename = json!({"projectId":id,"threadId":thread["id"],"turnId":thread["turnId"],
+            "titleRevision":0,"title":"  Kiểm tra tên 💡  "});
+        let named = call(&app, "chat/title", Some(rename.clone()), 200).await;
+        assert_eq!(named["title"], "Kiểm tra tên 💡");
+        assert_eq!(named["titleRevision"], 1);
+        call(&app, "chat/title", Some(rename), 409).await;
+        let view = call(&app, "chat", None, 200).await;
+        assert_eq!(view["workspaceWriteAvailable"], false);
+        assert_eq!(view["threads"][0]["title"], "Kiểm tra tên 💡");
+        assert_eq!(view["threads"][0]["messages"], thread["messages"]);
+        assert_eq!(view["recentDirectTurn"], thread["turnId"]);
+        println!("PASS embedded_chat/owner-chat-name-is-independent-of-edit-grant");
+    }
     // Optional test-only handoff to ui/tests/reported_diff.py. The caller
     // owns TMPDIR and removes the isolated store after browser playback.
     // No path, patch, credentials or CLI arguments are accepted as input.
@@ -387,12 +401,20 @@ async fn main() {
     assert!(pending["usage"].is_null());
     assert!(!app.chat_idle());
     assert!(!app.set_project_edits(false));
+    let busy_title = json!({"projectId":id,"threadId":thread["id"],"turnId":pending["turnId"],
+        "titleRevision":1,"title":"Should not rename a running thread"});
+    call(&app, "chat/title", Some(busy_title), 409).await;
     req["requestId"] = json!("three");
     req["threadId"] = Value::Null;
     call(&app, "chat/send", Some(req), 422).await;
     let stop = json!({"projectId":id,"threadId":thread["id"],"turnId":pending["turnId"]});
     call(&app, "chat/interrupt", Some(stop), 200).await;
-    assert!(wait(&app, "interrupted").await["usage"].is_null());
+    let stopped = wait(&app, "interrupted").await;
+    assert!(stopped["usage"].is_null());
+    if review.is_none() {
+        assert_eq!(stopped["title"], "Kiểm tra tên 💡");
+        assert_eq!(stopped["titleRevision"], 1);
+    }
     assert!(call(&app, "chat", None, 200)
         .await
         .get("recentDirectTurn")

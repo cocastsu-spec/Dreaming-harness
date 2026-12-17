@@ -16,7 +16,10 @@ pub(super) fn preparing() -> bool {
 // Top-layer dialogs escape inert ancestors. Require the owner to close or
 // finish the preview before a native menu can prepare a replacement host.
 fn modal_editor_open() -> bool {
-    element("profile-editor").is_some() || element("thread-quote-dialog").is_some()
+    element("profile-editor").is_some()
+        || element("thread-quote-dialog").is_some()
+        || element("thread-name-dialog").is_some()
+        || worktrees::modal()
 }
 
 fn capture() -> Option<Held> {
@@ -47,6 +50,7 @@ fn capture() -> Option<Held> {
 
 fn prepare() {
     // A native picker supersedes navigation. A modal escapes an inert root.
+    settings::close();
     workspace::close();
     let Some(root) = element("app") else { return };
     let label = match (!preparing()).then(capture).flatten() {
@@ -138,6 +142,7 @@ thread_local! {
 }
 fn before_switch() {
     // A native picker supersedes navigation. A modal escapes an inert root.
+    settings::close();
     workspace::close();
     let Some(root) = element("app") else { return };
     let _ = root.set_attribute("data-project-change", "blocked");

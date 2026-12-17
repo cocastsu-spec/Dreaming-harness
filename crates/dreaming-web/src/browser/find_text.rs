@@ -128,6 +128,10 @@ fn reveal(p: &Element, text: &str, (a, b): (usize, usize)) -> Option<()> {
     span.append_child(&hit).ok()?;
     span.insert_adjacent_text("beforeend", &text[b..]).ok()?;
     p.replace_children_with_node_1(&span);
+    bring_hit_into_view(&hit)
+}
+
+fn bring_hit_into_view(hit: &Element) -> Option<()> {
     // Only move the feed. scrollIntoView also moves ancestor drawers.
     let feed = element("feed")?;
     let bounds = feed.get_bounding_client_rect();

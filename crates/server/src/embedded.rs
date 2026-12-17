@@ -51,21 +51,50 @@ fn denied(status: StatusCode) -> Reply<Vec<u8>> {
 // The marker is NOT a credential. Same-origin fetch can set it, but forms,
 // links, image tags etc. cannot. No OPTIONS or CORS route is registered.
 // Wry translates the WebView2 HTTPS URL back to this precise custom URI.
-fn permits(label: &str, req: &Request<Vec<u8>>) -> bool {
+fn trusted_source(label: &str, req: &Request<Vec<u8>>) -> bool {
     let uri = req.uri();
     let h = req.headers();
-    if label != WINDOW
-        || uri.scheme_str() != Some("dreaming")
-        || uri.authority().map(|a| a.as_str()) != Some("localhost")
-        || uri.query().is_some()
-        || h.contains_key(header::COOKIE)
-        || h.contains_key(header::AUTHORIZATION)
-        || h.contains_key(header::PROXY_AUTHORIZATION)
-        || (h.contains_key(header::HOST) && unique(h, header::HOST) != Some(HOST))
-        || (h.contains_key(header::ORIGIN) && unique(h, header::ORIGIN) != Some(ORIGIN))
-    {
+    label == WINDOW
+        && uri.scheme_str() == Some("dreaming")
+        && uri.authority().map(|a| a.as_str()) == Some("localhost")
+        && uri.query().is_none()
+        && !h.contains_key(header::COOKIE)
+        && !h.contains_key(header::AUTHORIZATION)
+        && !h.contains_key(header::PROXY_AUTHORIZATION)
+        && (!h.contains_key(header::HOST) || unique(h, header::HOST) == Some(HOST))
+        && (!h.contains_key(header::ORIGIN) || unique(h, header::ORIGIN) == Some(ORIGIN))
+}
+
+fn marked(h: &HeaderMap) -> bool {
+    unique(h, HeaderName::from_static(MARKER)) == Some("workspace")
+        && (!h.contains_key("sec-fetch-site")
+            || unique(h, HeaderName::from_static("sec-fetch-site")) == Some("same-origin"))
+}
+
+/// Non-secret presentation preferences belong to the app-data directory,
+/// never the network router, project, or native workspace session.
+pub fn allows_local_appearance(label: &str, req: &Request<Vec<u8>>) -> bool {
+    use dreaming_ui_contract::appearance::{DESKTOP_PATH, MAX_BYTES};
+    req.uri().path() == DESKTOP_PATH
+        && trusted_source(label, req)
+        && marked(req.headers())
+        && match *req.method() {
+            Method::GET => req.body().is_empty(),
+            Method::POST => {
+                req.body().len() <= MAX_BYTES
+                    && unique(req.headers(), header::CONTENT_TYPE) == Some("application/json")
+                    && unique(req.headers(), header::ORIGIN) == Some(ORIGIN)
+            }
+            _ => false,
+        }
+}
+
+fn permits(label: &str, req: &Request<Vec<u8>>) -> bool {
+    if !trusted_source(label, req) {
         return false;
     }
+    let uri = req.uri();
+    let h = req.headers();
     let post = req.method() == Method::POST;
     if !post && (req.method() != Method::GET || !req.body().is_empty()) {
         return false;
@@ -82,10 +111,7 @@ fn permits(label: &str, req: &Request<Vec<u8>>) -> bool {
     {
         return true;
     }
-    let from_app = unique(h, HeaderName::from_static(MARKER)) == Some("workspace")
-        && (!h.contains_key("sec-fetch-site")
-            || unique(h, HeaderName::from_static("sec-fetch-site")) == Some("same-origin"));
-    from_app
+    marked(h)
         && if post {
             matches!(
                 uri.path(),
@@ -93,8 +119,10 @@ fn permits(label: &str, req: &Request<Vec<u8>>) -> bool {
                     | "/api/v1/profile-detail"
                     | "/api/v1/profile-options"
                     | "/api/v1/worktrees"
+                    | "/api/v1/worktree-inventory"
                     | "/api/v1/chat/changes"
                     | "/api/v1/chat/send"
+                    | "/api/v1/chat/title"
                     | "/api/v1/chat/interrupt"
                     | "/api/v1/chat/approval"
             ) && unique(h, header::CONTENT_TYPE) == Some("application/json")

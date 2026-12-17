@@ -321,6 +321,10 @@ fn router(host: Host, browser: bool) -> Router {
         .route("/api/v1/profile-detail", post(profile))
         .route("/api/v1/profile-options", post(service::options::list))
         .route("/api/v1/worktrees", post(service::options::create))
+        .route(
+            "/api/v1/worktree-inventory",
+            post(service::options::inventory),
+        )
         .fallback(asset)
         .layer(DefaultBodyLimit::max(128 * 1024))
         .layer(middleware::from_fn_with_state(host.clone(), guard))

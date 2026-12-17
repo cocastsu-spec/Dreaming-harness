@@ -36,6 +36,8 @@ pub struct Snapshot {
     pub(crate) local: bool,
     #[serde(default)]
     pub workspace_write_available: bool,
+    #[serde(default)]
+    pub(crate) thread_rename_v1: bool,
     edit_scope_v1: Option<String>,
     pub(crate) workspace_status_supported: Option<bool>,
     pub(crate) workspace_status_scope: Option<String>,
@@ -70,6 +72,8 @@ pub struct Thread {
     pub id: String,
     pub provider: String,
     pub title: String,
+    #[serde(default)]
+    pub(crate) title_revision: u32,
     pub cockpit_pin: Option<Value>,
     pub supervisor_for: Option<String>,
     pub turn_id: String,
@@ -484,6 +488,14 @@ fn lost_effort(chat: &Chat, w: &Workspace) -> bool {
 
 /// HTML consumes one leading LF immediately after a textarea start tag.
 /// Both live and unsent composers supply it so pasted code remains exact.
+pub(crate) fn can_rename(chat: &Chat, w: &Workspace) -> bool {
+    find::allowed(chat, w)
+        && chat.snapshot.as_ref().is_some_and(|v| v.thread_rename_v1)
+        && chat
+            .thread()
+            .is_some_and(|t| !t.id.is_empty() && !t.turn_id.is_empty())
+}
+
 pub fn controls(chat: &Chat, w: &Workspace) -> Html {
     let thread = chat.thread();
     let provider = chat.provider();
@@ -506,6 +518,10 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                         (icon("M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6")) "Find"
                     }
                     (jump::control(t))
+                }
+                @if can_rename(chat, w) {
+                    button #thread-rename type="button" data-action="chat.rename" data-id=(t.id)
+                        aria-label="Rename chat" aria-haspopup="dialog" title="Rename chat" { "Rename" }
                 }
                 @if t.latest_patch().is_some() {
                     button #chat-patch type="button" data-action="chat.patch" data-id=(t.id) { "Latest diff" }

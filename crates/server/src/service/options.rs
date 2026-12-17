@@ -12,7 +12,7 @@ use axum::{
     Json,
 };
 use dreaming_providers::{Provider, Readiness};
-use dreaming_slp::checkout::LinkedOptions;
+use dreaming_slp::checkout::{Inventory, LinkedOptions, ReadError};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -41,6 +41,67 @@ pub(crate) struct Create {
     project_id: String,
     expected_revision: u64,
     request_id: String,
+    expected_base_commit: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct InventoryQuery {
+    project_id: String,
+    expected_revision: u64,
+}
+
+pub(crate) async fn inventory(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    Json(input): Json<InventoryQuery>,
+) -> Response {
+    let Ok(permit) = host.option_readers.clone().try_acquire_owned() else {
+        return crate::problem(StatusCode::TOO_MANY_REQUESTS);
+    };
+    let pairing = host.pairing.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        // An in-flight registered checkout creation never becomes a half-row.
+        // A competing explicit read gets a conflict instead of waiting.
+        let _writer = host
+            .worktree_writer
+            .try_lock()
+            .map_err(|_| Error::Conflict)?;
+        let query = List {
+            discover_local_codex: false,
+            list_installed_skills: false,
+            check_desktop_profile: None,
+            project_id: input.project_id,
+            expected_revision: input.expected_revision,
+        };
+        let path = {
+            let service = host.service.lock().map_err(|_| Error::Invalid)?;
+            service.match_options(&query)?;
+            service.path.clone()
+        };
+        let path = Path::new(&path);
+        let anchor = same_file::Handle::from_path(path).ok();
+        let inventory = match &anchor {
+            None => None,
+            Some(_) => local_git(path).and_then(|exe| Inventory::inspect(&exe, path).ok()),
+        };
+        let service = host.service.lock().map_err(|_| Error::Invalid)?;
+        service.match_options(&query)?;
+        if anchor != same_file::Handle::from_path(path).ok() {
+            return Err(Error::Conflict);
+        }
+        Ok(json!({
+            "projectId": query.project_id,
+            "revision": query.expected_revision,
+            "inventory": inventory,
+        }))
+    })
+    .await;
+    if !pairing.lock().is_ok_and(|p| p.authorized(&headers)) {
+        return crate::problem(StatusCode::UNAUTHORIZED);
+    }
+    response(result)
 }
 
 pub(crate) async fn list(
@@ -141,7 +202,7 @@ pub(crate) async fn create(State(host): State<Host>, Json(input): Json<Create>) 
             project_id: input.project_id,
             expected_revision: input.expected_revision,
         },
-        Some(input.request_id),
+        Some((input.request_id, input.expected_base_commit)),
     )
     .await
 }
@@ -168,7 +229,19 @@ impl Service {
     }
 }
 
-async fn options(host: Host, input: List, create: Option<String>) -> Response {
+fn local_git(project: &Path) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .filter_map(|dir| {
+            dir.join(format!("git{}", std::env::consts::EXE_SUFFIX))
+                .canonicalize()
+                .ok()
+        })
+        .find(|exe| exe.is_file() && !exe.starts_with(project))
+}
+
+async fn options(host: Host, input: List, create: Option<(String, Option<String>)>) -> Response {
     // Bound editor-specific subprocesses even if a reader closes a tab.
     // The independent explicit checkout writer has its own single slot.
     let permit = if create.is_none() {
@@ -191,23 +264,30 @@ async fn options(host: Host, input: List, create: Option<String>) -> Response {
                 service.match_options(&input)?;
                 (service.path.clone(), service.data.clone())
             };
-            let path = std::env::var_os("PATH").unwrap_or_default();
             let project = Path::new(&project);
-            let options = std::env::split_paths(&path)
-                .filter(|dir| dir.is_absolute())
-                .filter_map(|dir| {
-                    dir.join(format!("git{}", std::env::consts::EXE_SUFFIX))
-                        .canonicalize()
-                        .ok()
+            let options = local_git(project).map(|exe| {
+                LinkedOptions::inspect_at(
+                    &exe,
+                    project,
+                    &data,
+                    create.as_ref().map(|c| c.0.as_str()),
+                    create.as_ref().and_then(|c| c.1.as_deref()),
+                )
+                .map_err(|e| {
+                    if e == ReadError::Changed {
+                        Error::Conflict
+                    } else {
+                        Error::Rejected("worktree unavailable")
+                    }
                 })
-                .find(|exe| exe.is_file() && !exe.starts_with(project))
-                .and_then(|exe| {
-                    LinkedOptions::inspect(&exe, project, &data, create.as_deref()).ok()
-                });
-            if create.is_some() && options.is_none() {
-                return Err(Error::Rejected("worktree unavailable"));
-            }
-            let mut result = serde_json::to_value(options.unwrap_or_default())?;
+            });
+            let options = match (options, create.is_some()) {
+                (Some(Ok(result)), _) => result,
+                (Some(Err(err)), true) => return Err(err),
+                (None, true) => return Err(Error::Rejected("worktree unavailable")),
+                (_, false) => LinkedOptions::default(),
+            };
+            let mut result = serde_json::to_value(options)?;
             let service = host.service.lock().map_err(|_| Error::Invalid)?;
             service.match_options(&input)?;
             result["projectId"] = json!(input.project_id);

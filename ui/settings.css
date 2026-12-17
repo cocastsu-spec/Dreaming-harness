@@ -613,3 +613,231 @@ button.create-profile,
 @media (min-width: 620px) {
   #skill-choices { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
 }
+
+/* Worktree command center: one scroll owner, always an exit, long real
+   paths are readable rather than reduced to layout-breaking one-line labels. */
+#worktree-manager.git-view {
+  inset: 0;
+  margin: auto;
+  padding: 0;
+  width: min(39rem, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  overscroll-behavior: contain;
+  scroll-padding-block: 72px 12px;
+  box-shadow: var(--shadow-pop);
+  overflow-wrap: anywhere;
+}
+#worktree-manager::backdrop {
+  background: #090a1859;
+}
+#worktree-manager > .title {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  min-height: 56px;
+  padding: 8px 14px 8px 20px;
+  background: var(--card);
+  border-bottom: 1px solid var(--line);
+}
+#worktree-manager > .title button,
+.worktree-actions button:not(.primary),
+.worktree-confirm button:not(.primary) {
+  border: 1px solid var(--edge);
+}
+#worktree-manager > .meta,
+#worktree-status {
+  margin: 14px 20px 0;
+}
+#worktree-status {
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+#worktree-status:empty { display: none; }
+.worktree-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 20px;
+}
+#worktree-create, .worktree-actions .primary { margin-inline-start: auto; }
+#worktree-create:enabled {
+  border-color: transparent;
+  background: var(--accent-soft);
+  color: var(--focus);
+}
+#worktree-create:enabled:hover { background: var(--hover); }
+.worktree-inventory {
+  display: grid;
+  gap: 14px;
+  padding: 0 20px 20px;
+}
+.worktree-inventory h3 {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.worktree-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.worktree-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 10px 12px;
+  font-size: 13px;
+}
+.worktree-row + .worktree-row { border-top: 1px solid var(--line); }
+.worktree-branch, .worktree-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.worktree-branch { font-weight: 600; }
+.worktree-branch bdi { min-width: 0; }
+.worktree-kind {
+  padding-inline: 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--subtle);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.worktree-head {
+  font-variant-numeric: tabular-nums;
+}
+.worktree-confirm {
+  margin: 12px 20px 16px;
+  padding: 14px;
+  border: 1px solid var(--edge);
+  border-inline-start: 3px solid var(--focus);
+  border-radius: var(--radius);
+  background: var(--subtle);
+}
+.worktree-confirm h3 { margin: 0 0 4px; color: var(--text); }
+.worktree-confirm p { margin-block: 6px; }
+.worktree-confirm .worktree-actions { margin: 10px 0 0; }
+/* Scrolling to Cancel or Create must leave the reason for the decision
+   above the controls on a shallow viewport, not behind the sticky title. */
+.worktree-confirm button { scroll-margin-block-start: 132px; }
+@media (width <= 720px) {
+  #worktree-manager button { min-height: 44px; }
+  #worktree-manager > .title { padding-inline: 12px; }
+  #worktree-manager > :is(.meta, .worktree-actions, .worktree-confirm) {
+    margin-inline: 12px;
+  }
+  .worktree-inventory { padding-inline: 12px; }
+}
+@media (width <= 360px) {
+  #worktree-manager > .worktree-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #worktree-manager > .worktree-actions button { margin-inline-start: 0; }
+}
+
+/* Device preferences never change project/provider authority. Keep native
+   inputs (and their focus ring), with the visible cards as click targets. */
+.settings-dialog {
+  inset: 0;
+  margin: auto;
+  width: min(34rem, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: 0;
+  overflow: hidden;
+  box-shadow: var(--shadow-pop);
+}
+.settings-dialog[open] { display: flex; flex-direction: column; }
+.settings-dialog::backdrop { background: #090a1859; }
+.settings-header {
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--card);
+}
+.settings-header h2 { font-size: 16px; }
+.settings-header button, .settings-footer button {
+  border: 1px solid var(--edge);
+  flex-shrink: 0;
+}
+.settings-scroll {
+  min-width: 0;
+  min-height: 0;
+  padding: 18px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 12px;
+  overflow-wrap: anywhere;
+}
+.settings-section h3 {
+  margin: 0;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+}
+.settings-section h3 + p { margin-top: 4px; }
+#settings-fields, .settings-choice {
+  min-width: 0;
+  margin: 12px 0 0;
+  border: 0;
+  padding: 0;
+}
+.settings-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.settings-choice + .settings-choice { margin-top: 16px; }
+.settings-choice legend {
+  padding: 0 0 6px;
+  font-size: 13px;
+  font-weight: 550;
+}
+.settings-choice label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  max-width: 100%;
+  padding: 5px 9px;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius);
+  font-size: 13px;
+  cursor: pointer;
+}
+.settings-choice label:hover:not(:has(input:disabled)) { background: var(--hover); }
+.settings-choice label:has(input:checked) {
+  border-color: var(--focus);
+  background: var(--accent-soft);
+}
+.settings-choice input {
+  width: auto;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+#settings-motion-note { margin-top: 8px; }
+.settings-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--subtle);
+}
+.settings-footer p { overflow-wrap: anywhere; }
+.settings-footer button { margin-inline-start: auto; }
+@media (width <= 720px) {
+  .settings-dialog :is(button, .settings-choice label) { min-height: 44px; }
+  .settings-dialog :is(.settings-header, .settings-scroll, .settings-footer) {
+    padding-inline: 12px;
+  }
+}

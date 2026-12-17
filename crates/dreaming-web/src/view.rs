@@ -767,6 +767,9 @@ pub fn page(s: &Session) -> Html {
                     }
                 }
                 div.rail-tools {
+                    button #app-settings-open data-action="settings.open" aria-haspopup="dialog" {
+                        (icon(SETTINGS_ICON)) "Settings"
+                    }
                     button data-action="profiles" {
                         (icon(PROFILES_ICON))
                         "Profiles"
@@ -836,9 +839,12 @@ pub fn page(s: &Session) -> Html {
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod settings;
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod workspace;
 
 const NEW_CHAT_ICON: &str = "M21 11a8 8 0 0 1-8 8H8l-5 3 1.3-5A8.5 8.5 0 1 1 21 11ZM8 11h8M8 8h5";
+const SETTINGS_ICON: &str = "M4 5h16M4 12h16M4 19h16M8 3v4m8 3v4m-7 3v4";
 const PROFILES_ICON: &str =
     "M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4 21v-1a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v1";
 const NEW_ICON: &str =

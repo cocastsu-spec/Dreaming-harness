@@ -181,15 +181,22 @@
 }
 .rail-tools {
   display: flex;
+  flex-wrap: wrap;
   gap: 2px;
   border-top: 1px solid var(--line);
   padding-top: 8px;
   margin-top: 8px;
 }
 #project-nav .rail-tools button {
-  flex: 1;
-  gap: 8px;
-  padding-inline: 5px;
+  flex: 1 0 max-content;
+  gap: 4px;
+  padding-inline: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+#project-nav .rail-tools .icon {
+  width: 14px;
+  height: 14px;
 }
 /* Dialog uses the same compact rows and keyboard hints as the sidebar. */
 #mission-search {

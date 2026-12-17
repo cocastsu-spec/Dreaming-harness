@@ -219,7 +219,7 @@ pub(super) fn go(id: Option<&str>) {
     {
         return;
     }
-    if editing() {
+    if name != "settings.open" && editing() {
         if let Some(warning) = element("workspace-warning") {
             warning.set_text_content(Some(
                 "Finish or copy unsaved changes in Details before switching views.",

@@ -4,7 +4,7 @@
 //! selecting an executable and changing grants remain native menu operations.
 use super::*;
 
-const CHOICES: [(&str, &str, &str, &str); 5] = [
+const CHOICES: [(&str, &str, &str, &str); 7] = [
     (
         "palette",
         "Quick switch",
@@ -34,6 +34,18 @@ const CHOICES: [(&str, &str, &str, &str); 5] = [
         "Cockpit",
         "Check the router, available models and usage",
         "M3 17a10 10 0 1 1 18 0M12 14l5-5M3 17h18M10 17a2 2 0 1 1 4 0",
+    ),
+    (
+        "worktree-manager",
+        "Worktrees",
+        "See and create project checkouts",
+        "M4 17h16M7 13V7m10 6V7M7 7h10",
+    ),
+    (
+        "settings.open",
+        "Settings",
+        "Choose this device's theme and motion preferences",
+        SETTINGS_ICON,
     ),
 ];
 
@@ -88,7 +100,7 @@ fn navigation_is_local_scoped_and_never_offers_native_authority() {
     let page = dialog(&session).unwrap().into_string();
     assert!(page.contains("&lt;button&gt;unsafe&lt;/button&gt;"));
     assert!(!page.contains("Open project folder"));
-    assert_eq!(page.matches("data-action=\"workspace.go\"").count(), 5);
+    assert_eq!(page.matches("data-action=\"workspace.go\"").count(), 7);
     for (key, _, _, _) in CHOICES {
         assert!(destination(key) && page.contains(&format!("data-id=\"{key}\"")));
     }

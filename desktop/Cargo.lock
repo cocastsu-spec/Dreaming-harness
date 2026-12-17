@@ -749,6 +749,7 @@ dependencies = [
  "dreaming-providers",
  "dreaming-server",
  "dreaming-slp",
+ "dreaming-ui-contract",
  "http",
  "same-file",
  "serde_json",

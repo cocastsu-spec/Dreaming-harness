@@ -39,7 +39,7 @@
   --shadow-pop: 0 14px 50px #14172e1f, 0 2px 6px #14172e0c;
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-app-theme="light"]) {
     --bg: #18191f;
     --rail: #13141a;
     --card: #22232c;
@@ -61,11 +61,35 @@
     --shadow-pop: 0 14px 50px #0006, 0 2px 6px #0004;
   }
 }
+:root[data-app-theme="light"] { color-scheme: light; }
+:root[data-app-theme="dark"] {
+  color-scheme: dark;
+  --bg: #18191f;
+  --rail: #13141a;
+  --card: #22232c;
+  --text: #f2f3fc;
+  --muted: #a9adc3;
+  --line: #313342;
+  --edge: #45485b;
+  --hover: #2b2e3b;
+  --current: #303448;
+  --focus: #bcb7ff;
+  --positive: #74e7cb;
+  --warning: #fdba74;
+  --danger: #fda4af;
+  --accent: #bcb7ff;
+  --on-accent: #191830;
+  --accent-soft: #302e4b;
+  --subtle: #1d1f28;
+  --shadow: 0 1px 4px #0003;
+  --shadow-pop: 0 14px 50px #0006, 0 2px 6px #0004;
+}
 @media (prefers-reduced-motion: reduce), (forced-colors: active) {
   :root {
     --hover-time: 0ms;
   }
 }
+:root[data-app-motion="reduce"] { --hover-time: 0ms; }
 * {
   box-sizing: border-box;
   scrollbar-width: thin;
@@ -672,33 +696,33 @@ dialog input {
   from { transform: scaleX(0.25); }
 }
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
-  #busy:not(:empty)::before,
-  #chat-pending:not(:empty)::before {
+  :root:not([data-app-motion="reduce"]) #busy:not(:empty)::before,
+  :root:not([data-app-motion="reduce"]) #chat-pending:not(:empty)::before {
     animation: pending-turn 850ms linear infinite;
   }
-  dialog[open]::backdrop {
+  :root:not([data-app-motion="reduce"]) dialog[open]::backdrop {
     animation: backdrop-in 150ms var(--ease);
   }
-  .tabs button[aria-pressed="true"]::after,
-  .scope-tabs button[aria-pressed="true"]::after {
+  :root:not([data-app-motion="reduce"]) .tabs button[aria-pressed="true"]::after,
+  :root:not([data-app-motion="reduce"]) .scope-tabs button[aria-pressed="true"]::after {
     animation: mark-current 150ms var(--ease);
   }
-  .composer .primary .icon,
-  #project-actions .icon:last-child,
-  .workspace-choices .icon:last-child,
-  header [data-action="refresh"] .icon {
+  :root:not([data-app-motion="reduce"]) .composer .primary .icon,
+  :root:not([data-app-motion="reduce"]) #project-actions .icon:last-child,
+  :root:not([data-app-motion="reduce"]) .workspace-choices .icon:last-child,
+  :root:not([data-app-motion="reduce"]) header [data-action="refresh"] .icon {
     transition: transform 150ms var(--ease);
   }
-  .composer .primary:enabled:is(:hover, :focus-visible) .icon {
+  :root:not([data-app-motion="reduce"]) .composer .primary:enabled:is(:hover, :focus-visible) .icon {
     transform: translateY(-2px);
   }
-  :is(#project-actions, .workspace-choices button):is(:hover, :focus-visible) .icon:last-child {
+  :root:not([data-app-motion="reduce"]) :is(#project-actions, .workspace-choices button):is(:hover, :focus-visible) .icon:last-child {
     transform: translateX(3px);
   }
-  header [data-action="refresh"]:enabled:hover .icon {
+  :root:not([data-app-motion="reduce"]) header [data-action="refresh"]:enabled:hover .icon {
     transform: rotate(45deg);
   }
-  .composer .primary:enabled:active .icon {
+  :root:not([data-app-motion="reduce"]) .composer .primary:enabled:active .icon {
     transition-duration: 0s;
     transform: translateY(1px);
   }

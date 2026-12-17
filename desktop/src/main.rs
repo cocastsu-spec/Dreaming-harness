@@ -3,6 +3,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(any(windows, test))]
+mod appearance;
+#[cfg(any(windows, test))]
 mod controller;
 #[cfg(any(windows, test))]
 mod local;

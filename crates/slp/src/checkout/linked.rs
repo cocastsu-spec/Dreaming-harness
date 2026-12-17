@@ -1,6 +1,8 @@
 //! Owner-selected local Git project. Discovery never changes a branch, and
 //! selecting an entry in a profile confers neither custody nor execution.
+mod inventory;
 use super::*;
+pub use inventory::Inventory;
 
 #[derive(Serialize)]
 pub struct LinkedCheckout {
@@ -78,6 +80,18 @@ impl LinkedOptions {
         data: &Path,
         create: Option<&str>,
     ) -> Result<Self> {
+        Self::inspect_at(executable, repository, data, create, None)
+    }
+
+    /// A dedicated manager can pin the exact primary HEAD it displayed
+    /// before confirmation. The older profile editor still uses live HEAD.
+    pub fn inspect_at(
+        executable: &Path,
+        repository: &Path,
+        data: &Path,
+        create: Option<&str>,
+        expected_base: Option<&str>,
+    ) -> Result<Self> {
         if canonical(executable)? != executable
             || canonical(repository)? != repository
             || canonical(data)? != data
@@ -109,6 +123,9 @@ impl LinkedOptions {
             .first()
             .filter(|t| t.path == repository)
             .ok_or(ReadError::Scope)?;
+        if expected_base.is_some_and(|head| !oid(head) || head != primary.head) {
+            return Err(ReadError::Changed);
+        }
         let parent = data.parent().ok_or(ReadError::Scope)?;
         let project = repository.to_str().ok_or(ReadError::Scope)?;
         let mut created = None;

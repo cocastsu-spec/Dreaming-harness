@@ -77,13 +77,28 @@ def check(args, pw, root, width):
         text = "Giữ bản nháp β\nKhông gửi lại"
         draft.fill(text)
         draft.evaluate("e => e.setSelectionRange(2, 11, 'backward')")
+        focus_path = []
         if width == 320:
             cue.click()
         else:
-            for _ in range(5):
+            # Verify the actual adjacent controls, not an arbitrary tab count.
+            # On old hosts without Rename the expected route has one less stop.
+            projected = context.request.get(origin.rstrip("/") + "/api/v1/chat")
+            verify(projected.status == 200, "Expected authorized chat capability readback")
+            expected = [".provider-usage > summary"]
+            if projected.json().get("threadRenameV1") is True:
+                rename = page.get_by_role("button", name="Rename chat", exact=True)
+                expect(rename).to_be_visible()
+                expect(rename).to_be_enabled()
+                expected.append("#thread-rename")
+            expected.extend(["#thread-go", "#thread-jump", "#thread-find", "#chat-latest"])
+            expect(draft).to_be_focused()
+            for selector in expected:
                 page.keyboard.press("Shift+Tab")
-                if page.evaluate("document.activeElement.id === 'chat-latest'"):
-                    break
+                target = page.locator(selector)
+                expect(target).to_be_focused()
+                expect(target).to_be_in_viewport()
+                focus_path.append(selector)
             expect(cue).to_be_focused()
             page.keyboard.press("Enter")
         expect(cue).to_have_count(0)
@@ -120,6 +135,7 @@ def check(args, pw, root, width):
         verify(writes == ["send"] * 3 and not errors, "Unexpected write or page error")
         outcome = dict(width=width, top=top, answerBelowPx=below, commands=writes,
                        activation="pointer" if width == 320 else "keyboard",
+                       focusPath=focus_path,
                        retired="new-chat" if width == 320 else "pairing-loss",
                        screenshot=digest(args.out / f"catch-up-{width}.png"),
                        browser=browser.version, fixture=digest(fixture))

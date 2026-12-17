@@ -1,0 +1,159 @@
+//! Read-only projection of Git's registered checkouts. Unlike profile options,
+//! this report includes locked and stale rows, without exposing checkout paths.
+use super::*;
+
+const MAX_ROWS: usize = 256;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Inventory {
+    repository: String,
+    can_create_worktree: bool,
+    primary: InventoryRow,
+    linked: Vec<InventoryRow>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InventoryRow {
+    id: String,
+    branch: Option<String>,
+    head: Option<String>,
+    locked: bool,
+    prunable: bool,
+    missing: bool,
+}
+
+fn display(text: &str) -> String {
+    // Git allows Unicode in branch names. Strip spoofing controls, but keep
+    // normal names (including accented and right-to-left text).
+    text.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(256)
+        .collect()
+}
+
+fn rows(raw: &str, repository: &Path) -> Result<Vec<InventoryRow>> {
+    let project = repository.to_str().ok_or(ReadError::Scope)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut all = Vec::new();
+    for record in raw.split("\0\0").filter(|r| !r.is_empty()) {
+        if all.len() == MAX_ROWS {
+            return Err(ReadError::Limit);
+        }
+        let mut parts = record.split('\0');
+        let raw_path = parts
+            .next()
+            .and_then(|s| s.strip_prefix("worktree "))
+            .ok_or(ReadError::Git)?;
+        let path = Path::new(raw_path);
+        if !path.is_absolute() {
+            return Err(ReadError::Git);
+        }
+        let head = parts
+            .next()
+            .and_then(|s| s.strip_prefix("HEAD "))
+            .filter(|h| oid(h))
+            .ok_or(ReadError::Git)?;
+        let branch = match parts.next() {
+            Some("detached") => None,
+            Some(name) => Some(display(
+                name.strip_prefix("branch refs/heads/")
+                    .filter(|b| !b.is_empty())
+                    .ok_or(ReadError::Git)?,
+            )),
+            None => return Err(ReadError::Git),
+        };
+        let mut locked = false;
+        let mut prunable = false;
+        for attribute in parts.filter(|s| !s.is_empty()) {
+            if !locked && (attribute == "locked" || attribute.starts_with("locked ")) {
+                locked = true;
+            } else if !prunable && (attribute == "prunable" || attribute.starts_with("prunable ")) {
+                prunable = true;
+            } else {
+                return Err(ReadError::Git);
+            }
+        }
+        // Only the first registration may be the primary. Canonicalization
+        // also handles Git for Windows's spelling of drive paths.
+        let canonical = canonical(path).ok();
+        if all.is_empty() != (canonical.as_deref() == Some(repository)) {
+            return Err(ReadError::Scope);
+        }
+        let identity = canonical
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .unwrap_or(raw_path);
+        if !seen.insert(identity.to_owned()) {
+            return Err(ReadError::Git);
+        }
+        let head = head.bytes().any(|b| b != b'0').then(|| head.into());
+        all.push(InventoryRow {
+            id: format!(
+                "wt-{}",
+                &sha256(format!("{project}\0{identity}").as_bytes())[7..]
+            ),
+            branch,
+            head,
+            locked,
+            prunable,
+            // Never walk the contents of a linked checkout for this list.
+            missing: canonical.is_none() || !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()),
+        });
+    }
+    Ok(all)
+}
+
+impl Inventory {
+    pub fn inspect(executable: &Path, repository: &Path) -> Result<Self> {
+        if canonical(executable)? != executable
+            || canonical(repository)? != repository
+            || executable.starts_with(repository)
+            || !repository
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir())
+        {
+            return Err(ReadError::Scope);
+        }
+        let git = Git {
+            executable,
+            dir: repository,
+            deadline: Instant::now() + Duration::from_secs(8),
+        };
+        let (mut all, safe_config) = std::thread::scope(|scope| -> Result<_> {
+            let config = scope.spawn(|| git.lines(&["config", "--list", "--name-only"]));
+            let raw = git.lines(&["worktree", "list", "--porcelain", "-z"])?;
+            let all = rows(&raw, repository)?;
+            let names = config.join().map_err(|_| ReadError::Git)??;
+            let safe = !names
+                .lines()
+                .any(|k| k.to_ascii_lowercase().starts_with("filter."));
+            Ok((all, safe))
+        })?;
+        if all.is_empty() {
+            return Err(ReadError::Git);
+        }
+        let linked = all.split_off(1);
+        let primary = all.pop().ok_or(ReadError::Git)?;
+        let can_create_worktree = safe_config
+            && primary.head.is_some()
+            && !primary.missing
+            && !primary.locked
+            && !primary.prunable
+            && linked.len() < 64;
+        Ok(Self {
+            repository: repository
+                .file_name()
+                .and_then(|x| x.to_str())
+                .map_or_else(|| "Current project".into(), display),
+            primary,
+            linked,
+            can_create_worktree,
+        })
+    }
+}

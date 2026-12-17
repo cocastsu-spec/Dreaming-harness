@@ -5,7 +5,7 @@ mod custody;
 mod linked;
 pub mod mission;
 pub use custody::{Custody, CustodyError, Registration};
-pub use linked::{LinkedCheckout, LinkedOptions};
+pub use linked::{Inventory, LinkedCheckout, LinkedOptions};
 
 use crate::{hex, sha256, text, Artifact};
 use serde::Serialize;
