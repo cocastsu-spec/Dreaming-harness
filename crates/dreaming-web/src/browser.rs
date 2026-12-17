@@ -18,6 +18,7 @@ mod profile_check;
 mod rebind;
 mod recovery;
 mod relay_dom;
+mod runtime_activity;
 mod settings;
 mod skills;
 mod switch;
@@ -301,6 +302,7 @@ async fn readback(action: &str, body: Option<String>) -> Result<Workspace, Failu
 }
 
 fn update_start_info() {
+    runtime_activity::sync();
     if SESSION.with_borrow(|s| s.start_stale) {
         palette::decisions_changed();
     }

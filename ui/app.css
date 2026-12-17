@@ -727,3 +727,23 @@ dialog input {
     transform: translateY(1px);
   }
 }
+
+/* Readback summary intentionally has no toolbar, telemetry, or live region. */
+#runtime-activity {
+  margin-block-start: 14px;
+  padding-block: 10px 4px;
+  border-block-start: 1px solid var(--line);
+}
+#runtime-activity h3, #runtime-activity h4 { margin: 4px 0; }
+#runtime-activity h3 { font-size: 14px; }
+#runtime-activity h4 { font-size: 13px; }
+#runtime-activity dl {
+  font-size: 13px;
+  margin: 4px 0 10px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 8px;
+  row-gap: 2px;
+}
+#runtime-activity dt { overflow-wrap: anywhere; }
+#runtime-activity dd { margin: 0; font-variant-numeric: tabular-nums; }

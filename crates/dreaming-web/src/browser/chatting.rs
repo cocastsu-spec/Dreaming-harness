@@ -1113,6 +1113,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         if SESSION.with_borrow(|s| s.desktop) && !dirty && !LOADING.get() {
             changes::sync();
         }
+        runtime_activity::sync();
         mark("dreaming:chat-readback");
     });
 }

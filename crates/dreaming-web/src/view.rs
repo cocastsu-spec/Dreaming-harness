@@ -680,6 +680,7 @@ pub(crate) fn panel_content(s: &Session, w: &Workspace) -> Html {
                             @if m.tasks.is_empty() { p.meta { "No tasks assigned." } }
                         }
                     } @else { (track(s)) }
+                    (runtime_activity::section(s,w))
                 }
                 Panel::Profiles => { (profiles(s,w)) }
                 Panel::Supervisor => { (supervisor(s)) }
@@ -839,6 +840,7 @@ pub fn page(s: &Session) -> Html {
     }
 }
 
+pub(crate) mod runtime_activity;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod settings;
 #[cfg(any(target_arch = "wasm32", test))]
