@@ -690,10 +690,10 @@ dialog input {
   to { transform: rotate(1turn); }
 }
 @keyframes backdrop-in {
-  from { opacity: 0.35; }
+  from { opacity: 0.7; }
 }
 @keyframes mark-current {
-  from { transform: scaleX(0.25); }
+  from { transform: scaleX(0.65); }
 }
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
   :root:not([data-app-motion="reduce"]) #busy:not(:empty)::before,
@@ -701,26 +701,16 @@ dialog input {
     animation: pending-turn 850ms linear infinite;
   }
   :root:not([data-app-motion="reduce"]) dialog[open]::backdrop {
-    animation: backdrop-in 150ms var(--ease);
+    animation: backdrop-in 100ms var(--ease);
   }
   :root:not([data-app-motion="reduce"]) .tabs button[aria-pressed="true"]::after,
   :root:not([data-app-motion="reduce"]) .scope-tabs button[aria-pressed="true"]::after {
-    animation: mark-current 150ms var(--ease);
+    animation: mark-current 100ms var(--ease);
   }
-  :root:not([data-app-motion="reduce"]) .composer .primary .icon,
-  :root:not([data-app-motion="reduce"]) #project-actions .icon:last-child,
-  :root:not([data-app-motion="reduce"]) .workspace-choices .icon:last-child,
-  :root:not([data-app-motion="reduce"]) header [data-action="refresh"] .icon {
-    transition: transform 150ms var(--ease);
-  }
-  :root:not([data-app-motion="reduce"]) .composer .primary:enabled:is(:hover, :focus-visible) .icon {
-    transform: translateY(-2px);
-  }
-  :root:not([data-app-motion="reduce"]) :is(#project-actions, .workspace-choices button):is(:hover, :focus-visible) .icon:last-child {
-    transform: translateX(3px);
-  }
-  :root:not([data-app-motion="reduce"]) header [data-action="refresh"]:enabled:hover .icon {
-    transform: rotate(45deg);
+  /* Give an explicit press a small cue without moving its hit target.
+     Merely hovering a workspace/readback action does not suggest activity. */
+  :root:not([data-app-motion="reduce"]) .composer .primary .icon {
+    transition: transform 100ms var(--ease);
   }
   :root:not([data-app-motion="reduce"]) .composer .primary:enabled:active .icon {
     transition-duration: 0s;
