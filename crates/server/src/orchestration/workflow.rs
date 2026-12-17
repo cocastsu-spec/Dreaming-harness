@@ -91,6 +91,48 @@ fn inputs(m: &Mission, task: &str) -> Result<Inputs> {
         .collect()
 }
 
+// The provider sees a readiness projection, never a dispatch permit. Keep
+// apply_as, the profile pin and Git readback as the authoritative checks.
+fn assign_frontier(m: &Mission) -> BTreeMap<&str, Vec<&str>> {
+    if m.status() != Status::Running {
+        return BTreeMap::new();
+    }
+    m.tasks()
+        .iter()
+        .filter(|(id, task)| {
+            task.status == TaskStatus::Pending && !m.pending().contains_key(id.as_str())
+        })
+        .map(|(id, task)| {
+            let awaiting = task
+                .spec
+                .dependencies
+                .iter()
+                .filter(|parent| {
+                    !m.task(parent).is_some_and(|parent| {
+                        parent.status == TaskStatus::Accepted && parent.artifact.is_some()
+                    })
+                })
+                .map(String::as_str)
+                .collect();
+            (id.as_str(), awaiting)
+        })
+        .collect()
+}
+
+fn preflight_assign(m: &Mission, tasks: &[String]) -> Result<()> {
+    if tasks.is_empty() || tasks.len() > 2 || (tasks.len() == 2 && tasks[0] == tasks[1]) {
+        return Err(INVALID);
+    }
+    let frontier = assign_frontier(m);
+    if tasks
+        .iter()
+        .any(|id| id.is_empty() || !frontier.get(id.as_str()).is_some_and(Vec::is_empty))
+    {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
 fn writer(m: &Mission, task: &str) -> String {
     if task.is_empty() {
         format!("writer:{}", m.id())
@@ -289,13 +331,9 @@ impl Host<'_> {
         a: &Answer,
         tasks: Vec<String>,
     ) -> Result<()> {
-        if tasks.is_empty() || tasks.len() > 2 {
-            return Err(INVALID);
-        }
+        // A malformed second choice must not prepare the first task.
+        preflight_assign(m, &tasks)?;
         for task in tasks {
-            if task.is_empty() {
-                return Err(INVALID);
-            }
             self.dispatch(m, plan, a, &task, Role::Engineer, false)?;
         }
         Ok(())
@@ -304,18 +342,27 @@ impl Host<'_> {
     async fn lead(&self, m: &mut Mission, plan: &mut Plan) -> Result<Answer> {
         let manifest = plan.team.get("lead").ok_or(DENIED)?.clone();
         let planning = m.status() == Status::Planning;
-        let mut current = vec![];
-        for (id, t) in m.tasks() {
-            current.push(json!({"id":id,"status":t.status,"dependencies":t.spec.dependencies,
-                "commit":t.artifact.as_ref().map(|x|&x.commit),"lastReview":t.review_history().last()}));
-        }
+        let frontier = assign_frontier(m);
+        let ready: Vec<_> = frontier
+            .iter()
+            .filter(|(_, blocked)| blocked.is_empty())
+            .map(|(&id, _)| id)
+            .collect();
+        let current: Vec<_> = m.tasks().iter().map(|(id, t)| {
+            let mut row = json!({"id":id,"status":t.status,"dependencies":t.spec.dependencies,
+                "commit":t.artifact.as_ref().map(|x|&x.commit),"lastReview":t.review_history().last()});
+            if let Some(blocked) = frontier.get(id.as_str()) {
+                row["blockedBy"] = json!(blocked);
+            }
+            row
+        }).collect();
         let request = if planning {
             let read = files(&self.repo, &plan.base, &manifest)?;
             json!({"operation":"plan","objective":m.objective(),"files":read,
                 "instructions":"Read the supplied repository files. Design your own DAG and acceptance criteria. Return {\"type\":\"plan\",\"tasks\":[{\"id\":\"unique\",\"objective\":\"...\",\"dependencies\":[],\"criteria\":[{\"id\":\"unique\",\"oracle\":\"tracked:relative-path\",\"expected\":\"literal text that must be present after the change\"}]}],\"integration\":[same criterion schema],\"assign\":[one or two ready task IDs]}. Use only paths in files. The broker runs git grep -F and git diff --check for every criterion. Do not supply commands. Assign two independent tasks when available."})
         } else {
-            json!({"operation":"decide","objective":m.objective(),"tasks":current,"stage":m.staged_artifact(),"integrationReview":m.integration_history().last(),
-                "instructions":"Return one next decision. Ready pending tasks: {\"type\":\"assign\",\"tasks\":[one or two task IDs]}. Handback: {\"type\":\"request_review\",\"task\":\"id\"}. Revision required: {\"type\":\"revise\",\"task\":\"id\"}. Reviewed pass: {\"type\":\"accept\",\"task\":\"id\",\"commit\":\"exact hash\"}. When all accepted: {\"type\":\"stage\"}. Staged: {\"type\":\"request_integration_review\"}. Integration pass: {\"type\":\"complete\",\"commit\":\"exact hash\"}. Keep independent work moving if a task is blocked."})
+            json!({"operation":"decide","objective":m.objective(),"tasks":current,"readyToAssign":ready,"stage":m.staged_artifact(),"integrationReview":m.integration_history().last(),
+                "instructions":"Return one next decision. For an assignment, choose one or two distinct task IDs from readyToAssign and return {\"type\":\"assign\",\"tasks\":[IDs]}. Handback: {\"type\":\"request_review\",\"task\":\"id\"}. Revision required: {\"type\":\"revise\",\"task\":\"id\"}. Reviewed pass: {\"type\":\"accept\",\"task\":\"id\",\"commit\":\"exact hash\"}. When all accepted: {\"type\":\"stage\"}. Staged: {\"type\":\"request_integration_review\"}. Integration pass: {\"type\":\"complete\",\"commit\":\"exact hash\"}. Keep independent work moving if a task is blocked."})
         };
         let a = self.ask(m, m.lead(), &manifest, request).await?;
         let next: Lead = serde_json::from_str(&a.text).map_err(|_| INVALID)?;
@@ -777,4 +824,295 @@ struct Finished {
     proof: Proof,
     deps: Inputs,
     artifact: Artifact,
+}
+
+#[cfg(test)]
+mod assignment_tests {
+    use super::*;
+    use std::{fs, process::Command};
+
+    struct Repo {
+        _temp: tempfile::TempDir,
+        root: std::path::PathBuf,
+        data: std::path::PathBuf,
+        executable: std::path::PathBuf,
+    }
+
+    impl Repo {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(format!("git{}", std::env::consts::EXE_SUFFIX)))
+                .find(|path| path.is_file())
+                .unwrap()
+                .canonicalize()
+                .unwrap();
+            let dir = temp.path().canonicalize().unwrap();
+            let root = dir.join("repo");
+            let data = dir.join("data");
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(&data).unwrap();
+            let repo = Self {
+                _temp: temp,
+                root,
+                data,
+                executable,
+            };
+            repo.git(&["init", "--template=", "-b", "main", "-q"]);
+            fs::write(repo.root.join("one.txt"), "seed\n").unwrap();
+            repo.git(&["add", "--", "one.txt"]);
+            repo.git(&["commit", "-qm", "fixture"]);
+            repo
+        }
+
+        fn git(&self, args: &[&str]) {
+            let mut git = Command::new(&self.executable);
+            git.current_dir(&self.root)
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "core.autocrlf=false",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args);
+            #[cfg(windows)]
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                git.env("SystemRoot", root);
+            }
+            assert!(
+                git.output().unwrap().status.success(),
+                "fixture Git: {args:?}"
+            );
+        }
+
+        fn repo(&self) -> Repository<'_> {
+            Repository {
+                executable: &self.executable,
+                root: &self.root,
+                data: &self.data,
+            }
+        }
+    }
+
+    fn profiles() -> ProfileService {
+        let mut profiles = ProfileService::default();
+        for role in ["lead", "engineer", "reviewer"] {
+            let mut grants = vec![json!({"capability":"read","resource":"tracked:one.txt"})];
+            if role == "engineer" {
+                grants.push(json!({"capability":"write","resource":"tracked:one.txt"}));
+            }
+            profiles.apply("profile.create", json!({
+                "id":role,"name":role,"profileVersion":0,"profile":{
+                    "role":role,"runtime":"codex","provider_instance":"codex","model":"fixture","reasoning":null,
+                    "mode":"ask","system_prompt":"Fixture role","skills":[],"grants":grants,
+                    "worktree":"mission","environment":"project","supervisor_default":false
+                }
+            })).unwrap();
+        }
+        profiles
+    }
+
+    fn fixture_batch(request: &str, second: &str) -> String {
+        let request: Value = serde_json::from_str(request).unwrap();
+        assert_eq!(request["operation"], "decide");
+        if second == "spare" {
+            assert_eq!(request["readyToAssign"], json!(["ready-road", "spare"]));
+            let rows = request["tasks"].as_array().unwrap();
+            let row = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap();
+            assert_eq!(row("blocked")["status"], "pending");
+            assert_eq!(row("blocked")["blockedBy"], json!(["ready-road"]));
+            assert_eq!(row("ready-road")["blockedBy"], json!([]));
+            assert!(row("done").get("blockedBy").is_none());
+        }
+        json!({"type":"assign","tasks":["ready-road",second]}).to_string()
+    }
+
+    async fn exercised_batch(valid: bool) {
+        let repo = Repo::new();
+        let profiles = profiles();
+        let host = Host {
+            profiles: &profiles,
+            repo: repo.repo(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            runtime: NativeRuntime::from_env(),
+            observe: Observe::silent(),
+            fixture: Some(if valid {
+                |q| fixture_batch(q, "spare")
+            } else {
+                |q| fixture_batch(q, "blocked")
+            }),
+        };
+        let mut mission = Mission::new("m".into(), "fixture".into(), "lead".into(), 2).unwrap();
+        let mut plan =
+            super::super::start(&mut mission, &profiles, "lead", 1, &repo.root, &repo.data)
+                .unwrap();
+        plan.base = host.repo.head().unwrap();
+        plan.jobs.clear();
+
+        let criterion = Criterion {
+            id: "pin".into(),
+            oracle: "tracked:one.txt".into(),
+            expected: "updated".into(),
+        };
+        let task = |id: &str, deps: &[&str]| TaskSpec {
+            id: id.into(),
+            objective: id.into(),
+            dependencies: deps.iter().map(|id| (*id).into()).collect(),
+            criteria: vec![criterion.clone()],
+        };
+        // Seed a previously approved parent through the real reducer.
+        let apply = |m: &mut Mission, actor: &str, a| {
+            m.apply(actor, m.revision(), a).unwrap();
+        };
+        apply(
+            &mut mission,
+            "lead",
+            Action::Plan {
+                tasks: vec![
+                    task("done", &[]),
+                    task("ready-road", &["done"]),
+                    task("spare", &[]),
+                    task("blocked", &["ready-road"]),
+                ],
+                integration: vec![criterion.clone()],
+            },
+        );
+        let engineer = writer(&mission, "done");
+        let tree_id = tree_id(&mission, &engineer);
+        let artifact = if valid {
+            let tree = host.repo.tree(&tree_id, &plan.base, true).unwrap();
+            let commit = host
+                .repo
+                .edit(
+                    &tree,
+                    &plan.base,
+                    &[("one.txt".into(), "seed\n".into())].into(),
+                    &[("one.txt".into(), "updated\n".into())].into(),
+                )
+                .unwrap();
+            Checkout {
+                executable: &repo.executable,
+                repository: &repo.root,
+                worktree: &tree.path,
+                branch: Some(&tree.branch),
+                mission_id: mission.id(),
+                generation: mission.generation(),
+                actor: &engineer,
+                intent_id: "fixture",
+            }
+            .capture(&plan.base, &commit)
+            .unwrap()
+            .artifact
+        } else {
+            // The model's first choice is eligible from the committed inputs,
+            // but prepare would fail if Git revalidation were reached early.
+            Artifact {
+                commit: plan.base.clone(),
+                digest: sha256(b"sentinel"),
+            }
+        };
+        let pin = plan.team["engineer"].pin().clone();
+        apply(
+            &mut mission,
+            "lead",
+            Action::Assign {
+                task: "done".into(),
+                engineer: engineer.clone(),
+                worktree: tree_id,
+                manifest: pin.clone(),
+            },
+        );
+        let attempt = mission.task("done").unwrap().attempt_id.clone();
+        apply(
+            &mut mission,
+            &engineer,
+            Action::Submit {
+                task: "done".into(),
+                attempt_id: attempt.clone(),
+                artifact: artifact.clone(),
+            },
+        );
+        apply(
+            &mut mission,
+            "lead",
+            Action::RequestReview {
+                task: "done".into(),
+                reviewer: "prior-reviewer".into(),
+                checkout: "prior-worktree".into(),
+                manifest: pin,
+                artifact: artifact.clone(),
+            },
+        );
+        apply(
+            &mut mission,
+            "prior-reviewer",
+            Action::Review {
+                task: "done".into(),
+                attempt_id: attempt,
+                artifact: artifact.clone(),
+                verdict: Verdict::Pass {
+                    evidence: vec![Evidence {
+                        criterion: criterion.id,
+                        artifact: artifact.clone(),
+                        receipt: sha256(b"review"),
+                    }],
+                },
+            },
+        );
+        apply(
+            &mut mission,
+            "lead",
+            Action::Accept {
+                task: "done".into(),
+                artifact: artifact.clone(),
+            },
+        );
+
+        if valid {
+            let outcome = host.advance(mission, plan).await.unwrap();
+            assert_eq!(
+                outcome.mission.task("ready-road").unwrap().status,
+                TaskStatus::Running
+            );
+            assert_eq!(
+                outcome.mission.task("spare").unwrap().status,
+                TaskStatus::Running
+            );
+            assert_eq!(
+                outcome.mission.task("blocked").unwrap().status,
+                TaskStatus::Pending
+            );
+            assert_eq!(outcome.plan.jobs.len(), 2);
+        } else {
+            assert_eq!(host.verify(&mission, &plan, "done", &artifact), Err(GIT));
+            match host.advance(mission, plan).await {
+                Err(reason) => assert_eq!(
+                    reason, INVALID,
+                    "prepared first task before preflighting batch"
+                ),
+                Ok(_) => panic!("invalid second assignment reached the dispatch path"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lead_rejects_invalid_second_choice_before_preparing_first() {
+        exercised_batch(false).await;
+    }
+
+    #[tokio::test]
+    async fn lead_dispatches_two_eligible_choices_from_the_actual_frontier() {
+        exercised_batch(true).await;
+    }
 }
