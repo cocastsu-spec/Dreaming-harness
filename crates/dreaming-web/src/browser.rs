@@ -1036,12 +1036,8 @@ pub fn mount() -> Result<(), JsValue> {
                     profile_check::start(button);
                 } else if name == "remove-entry" {
                     editor_dom::remove(&button);
-                } else if name == "settings.close" {
-                    settings::close();
-                } else if name == "settings.reset" {
-                    if ev.is_trusted() {
-                        settings::reset();
-                    }
+                } else if name.starts_with("settings.") && name != "settings.open" {
+                    settings::action(&button, &name, ev.is_trusted());
                 } else if name == "details.keep" {
                     workspace::keep_editing();
                 } else if name == "details.discard" {
@@ -1104,6 +1100,9 @@ pub fn mount() -> Result<(), JsValue> {
     })?;
     on("input", |ev| {
         if let Some(target) = ev.target().and_then(|e| e.dyn_into::<Element>().ok()) {
+            if settings::search_input(&target) {
+                return;
+            }
             if target.matches(".diff-find input").unwrap_or(false) {
                 return diff_find::input(&target);
             }

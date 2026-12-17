@@ -841,3 +841,90 @@ button.create-profile,
     padding-inline: 12px;
   }
 }
+
+/* Settings is its own navigation region, not a second project rail. Keep
+   the 2-section switch anchored while the Shortcut reference scrolls. */
+.settings-nav {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 6px 12px;
+  background: var(--subtle);
+  border-bottom: 1px solid var(--line);
+}
+.settings-nav button {
+  border: 1px solid transparent;
+  font-size: 13px;
+}
+.settings-nav button[aria-pressed="true"] {
+  border-color: var(--edge);
+  color: var(--focus);
+  background: var(--card);
+}
+#settings-shortcuts-pane { padding-bottom: 0; }
+.settings-dialog:has(#settings-shortcuts-tab[aria-pressed="true"]) .settings-footer {
+  display: none;
+}
+.shortcut-search { margin-block: 12px; }
+.shortcut-search label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 13px;
+  font-weight: 550;
+}
+.shortcut-search > div { display: flex; gap: 6px; }
+.shortcut-search input {
+  min-width: 0;
+  margin: 0;
+  min-height: 36px;
+}
+.shortcut-search button {
+  flex: none;
+  min-height: 36px;
+  border: 1px solid var(--edge);
+}
+.shortcut-list { margin: 8px 0 0; }
+.shortcut-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 6px 10px;
+  min-height: 34px;
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.shortcut-row dt { min-width: 0; font-weight: 500; }
+.shortcut-row dd {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: start;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin: 0;
+}
+.shortcut-row dd p { flex-basis: 100%; }
+.shortcut-scope { font-size: 12px; color: var(--muted); }
+.shortcut-row kbd {
+  padding: 2px 6px;
+  border: 1px solid var(--edge);
+  border-radius: 5px;
+  font-family: ui-monospace, Consolas, monospace;
+  color: var(--text);
+  background: var(--subtle);
+}
+@media (width <= 720px) {
+  .shortcut-search :is(input, button) { min-height: 44px; }
+}
+@media (width <= 440px) {
+  .shortcut-row { grid-template-columns: minmax(0, 1fr); }
+}
+@media (height <= 360px) {
+  /* Native modal still owns keyboard trapping; let the scrollable body keep
+     enough space below its anchored header and section buttons. */
+  .settings-nav { padding-block: 3px; }
+  .settings-header { padding-block: 6px; }
+  .shortcut-search { margin-block: 8px; }
+}

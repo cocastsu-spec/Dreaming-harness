@@ -51,8 +51,11 @@ def test(page, width, height, theme, colors, out):
     }""")
     # Close, the active radio in each group, and Reset are all real tab
     # targets. Reverse Tab is a separate check for sticky header occlusion.
-    controls = ["#settings-close", "input[name=app-theme]:checked",
-                "input[name=app-motion]:checked", "#settings-reset"]
+    controls = ["#settings-close"]
+    if panel.locator("#settings-shortcuts-tab").count():
+        controls.extend(["#settings-appearance-tab", "#settings-shortcuts-tab"])
+    controls.extend(["input[name=app-theme]:checked", "input[name=app-motion]:checked",
+                     "#settings-reset"])
     for selector in controls[1:]:
         page.keyboard.press("Tab")
         hit_focus(page, selector)
@@ -86,7 +89,7 @@ def test(page, width, height, theme, colors, out):
     if close_nav.is_visible():
         close_nav.click()
     return dict(width=width, height=height, theme=theme, forcedColors=colors,
-                keyboardFocusHits=7, touchTargetAndReducedMotion=True,
+                keyboardFocusHits=2 * len(controls) - 1, touchTargetAndReducedMotion=True,
                 closeRestoresFocus=True)
 
 

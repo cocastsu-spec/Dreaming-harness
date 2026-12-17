@@ -841,6 +841,8 @@ pub fn page(s: &Session) -> Html {
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod settings;
 #[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod shortcuts;
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod workspace;
 
 const NEW_CHAT_ICON: &str = "M21 11a8 8 0 0 1-8 8H8l-5 3 1.3-5A8.5 8.5 0 1 1 21 11ZM8 11h8M8 8h5";

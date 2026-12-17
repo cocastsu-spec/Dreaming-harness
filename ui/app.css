@@ -321,21 +321,21 @@ form {
   .shell[data-collapsed="true"] {
     --sidebar-width: 0px;
   }
-  .shell[data-collapsed="true"] > nav {
+  .shell[data-collapsed="true"] > #project-nav {
     display: none;
   }
   .shell[data-collapsed="true"] > main {
     grid-column: 2;
   }
 }
-nav,
+#project-nav,
 aside {
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
 }
-nav {
+#project-nav {
   padding: 0 var(--control-gap) var(--control-gap);
   background: var(--rail);
   border-right: 1px solid var(--line);
@@ -567,7 +567,7 @@ dialog input {
   .shell[data-inspect="true"] {
     grid-template-columns: minmax(0, 1fr);
   }
-  nav {
+  #project-nav {
     display: none;
     position: fixed;
     inset: 0 auto 0 0;
@@ -577,7 +577,7 @@ dialog input {
       6px 0 32px #0002,
       0 0 0 100vmax #0004;
   }
-  .shell[data-nav="true"] nav {
+  .shell[data-nav="true"] > #project-nav {
     display: flex;
   }
   .desktop {

@@ -111,6 +111,113 @@ pub(super) fn closed(ev: &Event) {
     }
 }
 
+fn set_visible(id: &str, visible: bool) {
+    if let Some(el) = element(id) {
+        let _ = if visible {
+            el.remove_attribute("hidden")
+        } else {
+            el.set_attribute("hidden", "")
+        };
+    }
+}
+
+pub(super) fn action(button: &Element, name: &str, trusted: bool) {
+    if !active()
+        || !trusted
+        || button
+            .closest("#app-settings[open]")
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        return;
+    }
+    match (name, button.id().as_str()) {
+        ("settings.close", "settings-close") => close(),
+        ("settings.reset", "settings-reset") => reset(),
+        ("settings.appearance", "settings-appearance-tab") => switch_pane(false),
+        ("settings.shortcuts", "settings-shortcuts-tab") => switch_pane(true),
+        ("settings.shortcuts.clear", "settings-shortcut-clear") => {
+            if let Some(field) = element("settings-shortcut-search")
+                .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+            {
+                field.set_value("");
+                filter_shortcuts("");
+                let _ = field.focus();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn switch_pane(shortcuts: bool) {
+    for (id, selected) in [
+        ("settings-appearance-tab", !shortcuts),
+        ("settings-shortcuts-tab", shortcuts),
+    ] {
+        if let Some(tab) = element(id) {
+            let _ = tab.set_attribute("aria-pressed", if selected { "true" } else { "false" });
+        }
+    }
+    set_visible("settings-appearance-pane", !shortcuts);
+    set_visible("settings-shortcuts-pane", shortcuts);
+    set_visible("settings-reset", !shortcuts);
+    if shortcuts {
+        if let Some(field) =
+            element("settings-shortcut-search").and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+        {
+            filter_shortcuts(&field.value());
+            let _ = field.focus();
+        }
+    } else {
+        focus("settings-appearance-tab");
+    }
+}
+
+pub(super) fn search_input(target: &Element) -> bool {
+    if target.id() != "settings-shortcut-search" || !active() {
+        return false;
+    }
+    if let Some(field) = target.dyn_ref::<HtmlInputElement>() {
+        filter_shortcuts(&field.value());
+    }
+    true
+}
+
+fn filter_shortcuts(query: &str) {
+    let filtered: String = query.chars().take(128).collect();
+    let matches = view::shortcuts::matching(&filtered, SESSION.with_borrow(|s| s.desktop));
+    let Some(container) = element("settings-shortcut-list") else {
+        return;
+    };
+    let Ok(rows) = container.query_selector_all("[data-shortcut]") else {
+        return;
+    };
+    for row in (0..rows.length())
+        .filter_map(|i| rows.item(i))
+        .filter_map(|n| n.dyn_into::<Element>().ok())
+    {
+        let visible = row
+            .get_attribute("data-shortcut")
+            .and_then(|id| id.parse::<usize>().ok())
+            .is_some_and(|i| matches.contains(&i));
+        let _ = if visible {
+            row.remove_attribute("hidden")
+        } else {
+            row.set_attribute("hidden", "")
+        };
+    }
+    if let Some(count) = element("settings-shortcut-count") {
+        let label = match matches.len() {
+            1 => "1 shortcut".into(),
+            n => format!("{n} shortcuts"),
+        };
+        count.set_text_content(Some(&label));
+    }
+    set_visible("settings-shortcut-empty", matches.is_empty());
+    set_visible("settings-shortcut-clear", !filtered.is_empty());
+}
+
 fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
@@ -235,7 +342,7 @@ pub(super) fn change(ev: &Event, target: &Element) -> bool {
     true
 }
 
-pub(super) fn reset() {
+fn reset() {
     if writable() {
         save(Appearance::default());
     }

@@ -12,8 +12,14 @@ pub(crate) fn dialog(current: Appearance, desktop: bool) -> Html {
                 }
                 button #settings-close type="button" data-action="settings.close" autofocus { "Close" }
             }
+            nav.settings-nav aria-label="Settings sections" {
+                button #settings-appearance-tab type="button" data-action="settings.appearance"
+                    aria-pressed="true" aria-controls="settings-appearance-pane" { "Appearance" }
+                button #settings-shortcuts-tab type="button" data-action="settings.shortcuts"
+                    aria-pressed="false" aria-controls="settings-shortcuts-pane" { "Keyboard shortcuts" }
+            }
             div.settings-scroll {
-                section.settings-section aria-labelledby="settings-appearance" {
+                section.settings-section #settings-appearance-pane aria-labelledby="settings-appearance" {
                     h3 #settings-appearance { "Appearance" }
                     p.meta {
                         @if desktop { "These choices apply to Dreaming on this computer." }
@@ -48,6 +54,7 @@ pub(crate) fn dialog(current: Appearance, desktop: bool) -> Html {
                         p.meta #settings-motion-note { "System reduced-motion and high-contrast settings always take precedence." }
                     }
                 }
+                (super::shortcuts::help(desktop))
             }
             div.settings-footer {
                 p.meta #settings-status role="status" {}
@@ -72,4 +79,7 @@ fn modal_names_real_controls_and_never_exposes_authority() {
     assert!(html.contains("value=\"reduce\" checked"));
     assert!(html.contains("These choices apply to this browser only."));
     assert!(!html.contains("worktree.create") && !html.contains("profile.create"));
+    assert!(!html.contains("Open a project folder"));
+    let native = dialog(Appearance::default(), true).into_string();
+    assert!(native.contains("Open a project folder") && native.contains("Windows desktop only."));
 }
