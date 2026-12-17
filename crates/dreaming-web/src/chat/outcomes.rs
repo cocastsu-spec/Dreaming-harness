@@ -381,7 +381,7 @@ mod tests {
         t.messages = vec![
             Message {
                 role: "user".into(),
-                text: "new turn".into(),
+                text: "new turn".to_owned().into(),
             },
             Message {
                 role: "tool".into(),
@@ -427,7 +427,11 @@ mod tests {
             (2, 2, 1, Some(9))
         );
         let ui = r.view(&t).into_string();
-        assert!(!ui.contains("passed") && !ui.contains("test"));
+        assert!(ui.contains("Show latest result"));
+        assert!(!ui.contains("Response body"));
+        assert!(ui
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .all(|word| !matches!(word, "passed" | "test")));
         t.messages.truncate(6);
         assert!(t.commands().is_none(), "do not borrow from previous user");
         let mut t = thread();
