@@ -63,7 +63,11 @@ def late_title(page, origin):
         route.abort()  # Confirm the host received no mutation below.
 
     def hold(route):
-        held.append(route)
+        # Do not count independent polling before we intercept Stop.
+        if dropped:
+            held.append(route)
+        else:
+            route.continue_()
 
     page.route(origin + STOP, drop, times=1)
     page.route(origin + READ, hold)
@@ -148,7 +152,11 @@ def delivered(page, origin):
         route.abort()  # No success response reaches the original WASM request.
 
     def hold(route):
-        held.append(route)
+        # This journey starts after the real server accepted the Stop.
+        if accepted:
+            held.append(route)
+        else:
+            route.continue_()
 
     page.route(origin + STOP, deliver_without_reply, times=1)
     page.route(origin + READ, hold)

@@ -5,6 +5,8 @@ mod prefix_text;
 pub(crate) mod profile;
 #[cfg(feature = "desktop")]
 pub(crate) mod project_changes;
+#[cfg(feature = "desktop")]
+pub(crate) mod project_knowledge;
 mod relay;
 mod start_note;
 mod title;

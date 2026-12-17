@@ -40,6 +40,8 @@ const SESSION_TTL: Duration = Duration::from_secs(28800);
 #[derive(Clone)]
 struct Host {
     native: native::Chat,
+    #[cfg(feature = "desktop")]
+    knowledge_root: Option<Arc<same_file::Handle>>,
     worktree_writer: Arc<Mutex<()>>,
     option_readers: Arc<tokio::sync::Semaphore>,
     revisions: tokio::sync::watch::Receiver<u64>,
@@ -286,6 +288,8 @@ fn host(
     service.configure_cockpit()?;
     Ok(Host {
         native: native::Chat::new(&service)?,
+        #[cfg(feature = "desktop")]
+        knowledge_root: None,
         worktree_writer: Arc::new(Mutex::new(())),
         option_readers: Arc::new(tokio::sync::Semaphore::new(4)),
         revisions: service.subscribe(),
@@ -313,7 +317,12 @@ fn router(host: Host, browser: bool) -> Router {
     }
     #[cfg(feature = "desktop")]
     if !browser {
-        app = app.route("/api/v1/chat/changes", post(native::project_changes::read));
+        app = app
+            .route("/api/v1/chat/changes", post(native::project_changes::read))
+            .route(
+                native::project_knowledge::ROUTE,
+                post(native::project_knowledge::read),
+            );
     }
     app.merge(native::routes())
         .route("/api/v1/workspace", get(read))

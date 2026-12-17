@@ -1,8 +1,42 @@
-//! Modal navigation only. Never forward arbitrary DOM strings to action().
+//! Modal navigation and native read-only project records. Never forward
+//! arbitrary DOM strings to action().
 use super::*;
+use std::rc::Rc;
 use web_sys::HtmlDialogElement;
 
 const ID: &str = "workspace-actions";
+const KNOWLEDGE_ROUTE: &str = "/api/v1/project-knowledge";
+const KNOWLEDGE_CHANGED: &str = "Project changed. Close and reopen Project actions.";
+type Listener = Closure<dyn FnMut(Event)>;
+
+struct KnowledgeListeners {
+    dialog: HtmlDialogElement,
+    click: Listener,
+    submit: Listener,
+}
+
+impl Drop for KnowledgeListeners {
+    fn drop(&mut self) {
+        let _ = self
+            .dialog
+            .remove_event_listener_with_callback("click", self.click.as_ref().unchecked_ref());
+        let _ = self
+            .dialog
+            .remove_event_listener_with_callback("submit", self.submit.as_ref().unchecked_ref());
+    }
+}
+
+thread_local! {
+    static KNOWLEDGE_LISTENERS: RefCell<Option<KnowledgeListeners>> = const { RefCell::new(None) };
+}
+
+// A whole-workspace redraw bypasses the dialog's close event. Do not
+// retain its detached node (including local query and result text).
+pub(super) fn detached() {
+    if KNOWLEDGE_LISTENERS.with_borrow(|v| v.as_ref().is_some_and(|v| !v.dialog.is_connected())) {
+        KNOWLEDGE_LISTENERS.take();
+    }
+}
 
 pub(super) fn open() {
     if rebind::preparing()
@@ -29,8 +63,255 @@ pub(super) fn open() {
     if let Some(dialog) = element(ID).and_then(|el| el.dyn_into::<HtmlDialogElement>().ok()) {
         if dialog.show_modal().is_err() {
             dialog.remove();
+        } else {
+            bind_knowledge(dialog);
         }
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct KnowledgeScope {
+    project: String,
+    revision: u64,
+    pairing: u32,
+}
+
+fn knowledge_scope() -> Option<KnowledgeScope> {
+    if BUSY.get() || rebind::preparing() {
+        return None;
+    }
+    SESSION.with_borrow(|session| {
+        let w = session.data.as_ref()?;
+        (session.desktop
+            && session.paired
+            && session.ready
+            && !session.start_stale
+            && session.pending_revision.is_none())
+        .then(|| KnowledgeScope {
+            project: w.project_id.clone(),
+            revision: w.revision,
+            pairing: PAIRING.get(),
+        })
+    })
+}
+
+fn current_dialog(dialog: &HtmlDialogElement) -> bool {
+    dialog.open()
+        && dialog.is_connected()
+        && element(ID).is_some_and(|el| dialog.is_same_node(Some(&el)))
+}
+
+fn inside(dialog: &HtmlDialogElement, selector: &str) -> Option<Element> {
+    dialog.query_selector(selector).ok().flatten()
+}
+
+fn knowledge_status(dialog: &HtmlDialogElement, value: &str) {
+    if let Some(el) = inside(dialog, "#project-knowledge-state") {
+        el.set_text_content(Some(value));
+    }
+}
+
+fn bind_knowledge(dialog: HtmlDialogElement) {
+    KNOWLEDGE_LISTENERS.take();
+    if inside(&dialog, "#project-knowledge-list").is_none() {
+        return;
+    }
+    let Some(scope) = knowledge_scope() else {
+        knowledge_status(&dialog, KNOWLEDGE_CHANGED);
+        return;
+    };
+    let pending = Rc::new(Cell::new(false));
+    let listener = |search: bool| {
+        let pending = Rc::clone(&pending);
+        let scope = scope.clone();
+        Closure::wrap(Box::new(move |event: Event| {
+            if !event.is_trusted() {
+                return;
+            }
+            let Some((dialog, target)) = event
+                .current_target()
+                .and_then(|t| t.dyn_into::<HtmlDialogElement>().ok())
+                .zip(event.target().and_then(|t| t.dyn_into::<Element>().ok()))
+            else {
+                return;
+            };
+            let matches = if search {
+                target.id() == "project-knowledge-search"
+            } else {
+                target
+                    .closest("button#project-knowledge-list")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|button| dialog.contains(Some(&button)))
+            };
+            if matches {
+                event.prevent_default();
+                request_knowledge(dialog, scope.clone(), Rc::clone(&pending), search);
+            }
+        }) as Box<dyn FnMut(Event)>)
+    };
+    let bindings = KnowledgeListeners {
+        dialog,
+        click: listener(false),
+        submit: listener(true),
+    };
+    if bindings
+        .dialog
+        .add_event_listener_with_callback("click", bindings.click.as_ref().unchecked_ref())
+        .is_ok()
+        && bindings
+            .dialog
+            .add_event_listener_with_callback("submit", bindings.submit.as_ref().unchecked_ref())
+            .is_ok()
+    {
+        KNOWLEDGE_LISTENERS.replace(Some(bindings));
+    }
+}
+
+fn knowledge_busy(dialog: &HtmlDialogElement, result: &Element, busy: bool) {
+    for (el, attr) in [
+        (Some(result.clone()), "aria-busy"),
+        (inside(dialog, "#project-knowledge-list"), "aria-disabled"),
+        (inside(dialog, "#project-knowledge-submit"), "aria-disabled"),
+        (inside(dialog, "#project-knowledge-query"), "readonly"),
+    ] {
+        if let Some(el) = el {
+            if busy {
+                let _ = el.set_attribute(attr, "true");
+            } else {
+                let _ = el.remove_attribute(attr);
+            }
+        }
+    }
+}
+
+fn reveal_knowledge(dialog: &HtmlDialogElement, result: &Element) {
+    if let Ok(Some(first)) = result.query_selector("li") {
+        let bounds = dialog.get_bounding_client_rect();
+        let row = first.get_bounding_client_rect();
+        let top = inside(dialog, ":scope > .title")
+            .map(|title| title.get_bounding_client_rect().bottom())
+            .unwrap_or_else(|| bounds.top())
+            .max(bounds.top())
+            + 6.0;
+        let bottom = bounds.bottom() - 6.0;
+        if bottom <= top {
+            return;
+        }
+        // Only move the modal's own viewport, by the smallest amount. Keep
+        // keyboard focus on the input or button that requested the result.
+        let movement = if row.height() > bottom - top || row.top() < top {
+            row.top() - top
+        } else {
+            (row.bottom() - bottom).max(0.0)
+        };
+        let pixels = scroll_units(dialog, movement);
+        if pixels != 0 {
+            dialog.set_scroll_top(dialog.scroll_top().saturating_add(pixels));
+        }
+    }
+}
+
+fn request_knowledge(
+    dialog: HtmlDialogElement,
+    scope: KnowledgeScope,
+    pending: Rc<Cell<bool>>,
+    search: bool,
+) {
+    if !current_dialog(&dialog) || pending.get() {
+        return;
+    }
+    let Some(result) = inside(&dialog, "#project-knowledge-results") else {
+        return;
+    };
+    result.set_text_content(None);
+    if knowledge_scope().as_ref() != Some(&scope) {
+        return knowledge_status(&dialog, KNOWLEDGE_CHANGED);
+    }
+    let query = if search {
+        let Some(input) = inside(&dialog, "#project-knowledge-query")
+            .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+        else {
+            return;
+        };
+        let value = input.value();
+        if value.trim().is_empty()
+            || value.len() > 256
+            || value.chars().any(|c| c.is_control() && c != '\t')
+        {
+            return knowledge_status(&dialog, "Enter one line of text, up to 256 UTF-8 bytes.");
+        }
+        Some(value)
+    } else {
+        None
+    };
+    pending.set(true);
+    knowledge_busy(&dialog, &result, true);
+    knowledge_status(&dialog, "Reading this project's records…");
+    spawn_local(async move {
+        // The task may start after the owner dismissed the dialog; do not
+        // initiate even a read if it no longer owns this view.
+        let reply = if current_dialog(&dialog) && knowledge_scope().as_ref() == Some(&scope) {
+            let mut input = json!({"projectId": scope.project, "expectedRevision": scope.revision});
+            if let Some(query) = &query {
+                input["query"] = json!(query);
+            }
+            read_knowledge(input).await
+        } else {
+            Err(409)
+        };
+        pending.set(false);
+        if !current_dialog(&dialog) || !result.is_connected() || !dialog.contains(Some(&result)) {
+            return;
+        }
+        knowledge_busy(&dialog, &result, false);
+        if knowledge_scope().as_ref() != Some(&scope) {
+            return knowledge_status(&dialog, KNOWLEDGE_CHANGED);
+        }
+        let state = match reply {
+            Ok(value) => match view::workspace::knowledge_report(
+                &value,
+                &scope.project,
+                scope.revision,
+                query.as_deref(),
+            ) {
+                Some(report) => {
+                    result.set_inner_html(&report.markup.into_string());
+                    knowledge_status(&dialog, report.status);
+                    reveal_knowledge(&dialog, &result);
+                    return;
+                }
+                None => "Could not verify a response for this project.",
+            },
+            Err(401 | 403) => "Project knowledge access was denied.",
+            Err(409) => KNOWLEDGE_CHANGED,
+            Err(429) => "Project knowledge is busy. No records were shown.",
+            Err(422) => "These records or this search exceed the supported limits.",
+            _ => "Project knowledge is unavailable. No records were shown.",
+        };
+        knowledge_status(&dialog, state);
+    });
+}
+
+async fn read_knowledge(input: Value) -> Result<Value, u16> {
+    let deadline = ReadbackDeadline::arm().map_err(|_| 0_u16)?;
+    let response = send(KNOWLEDGE_ROUTE, Some(input.to_string()), Some(&deadline))
+        .await
+        .map_err(|_| 0_u16)?;
+    if !response.ok() {
+        return Err(response.status());
+    }
+    let body = JsFuture::from(response.text().map_err(|_| 0_u16)?)
+        .await
+        .map_err(|_| 0_u16)?
+        .as_string()
+        .ok_or(0_u16)?;
+    // The host caps output separately; do not decode an unexpectedly
+    // oversized response into a new document.
+    if body.len() > 128 * 1024 {
+        return Err(0);
+    }
+    serde_json::from_str(&body).map_err(|_| 0_u16)
 }
 
 fn restore_focus() {
@@ -52,6 +333,7 @@ fn restore_focus() {
 
 pub(super) fn close() {
     if let Some(dialog) = element(ID).and_then(|el| el.dyn_into::<HtmlDialogElement>().ok()) {
+        KNOWLEDGE_LISTENERS.take();
         dialog.close();
         dialog.remove();
         restore_focus();
@@ -66,6 +348,7 @@ pub(super) fn closed(ev: &Event) {
         .and_then(|t| t.dyn_into::<HtmlDialogElement>().ok())
     {
         if dialog.id() == ID && dialog.is_connected() && !dialog.open() {
+            KNOWLEDGE_LISTENERS.take();
             dialog.remove();
             restore_focus();
         }

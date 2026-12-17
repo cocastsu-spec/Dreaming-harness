@@ -125,6 +125,7 @@ fn permits(label: &str, req: &Request<Vec<u8>>) -> bool {
                     | "/api/v1/chat/title"
                     | "/api/v1/chat/interrupt"
                     | "/api/v1/chat/approval"
+                    | native::project_knowledge::ROUTE
             ) && unique(h, header::CONTENT_TYPE) == Some("application/json")
                 && unique(h, header::ORIGIN) == Some(ORIGIN)
         } else {
@@ -136,9 +137,10 @@ impl Embedded {
     /// UI bytes must be trusted build-time assets: index, boot, CSS, JS, WASM.
     pub fn new(service: Service, assets: [&'static [u8]; 5]) -> Result<Self, Error> {
         let project = Arc::new(same_file::Handle::from_path(&service.path)?);
-        let host = host(service, HOST.into(), ORIGIN.into(), None, |i, _| {
+        let mut host = host(service, HOST.into(), ORIGIN.into(), None, |i, _| {
             Ok(Bytes::from_static(assets[i]))
         })?;
+        host.knowledge_root = Some(project.clone());
         host.native.configure_status(false);
         Ok(Self {
             service: host.service.clone(),

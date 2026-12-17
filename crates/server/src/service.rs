@@ -11,6 +11,8 @@ use std::path::Path;
 
 pub(crate) mod options;
 mod preflight;
+#[cfg(feature = "desktop")]
+mod project_knowledge;
 pub(crate) mod router;
 pub(crate) mod worker;
 pub use preflight::{DiagnosticBinding, DiagnosticCheckout};

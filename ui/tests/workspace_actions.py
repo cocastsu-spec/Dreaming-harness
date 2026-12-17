@@ -38,6 +38,7 @@ def exercise(page, out):
         expect(dialog).to_contain_text("Dreaming demo β")
         expect(dialog).not_to_contain_text(value)
         expect(dialog).not_to_contain_text("Open project folder")
+        expect(dialog).not_to_contain_text("Project knowledge")
         for expected in ("Quick switch", "Profiles", "Supervisor", "Cockpit", "Tasks", "Settings", "Worktrees"):
             expect(dialog.get_by_role("button", name=expected, exact=True)).to_be_visible()
         expect(dialog.get_by_role("button")).to_have_count(8)

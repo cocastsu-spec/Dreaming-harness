@@ -100,6 +100,7 @@ fn draw() {
     let root = element("app").unwrap_throw();
     SESSION.with_borrow(|s| root.set_inner_html(&s.render()));
     worktrees::detached();
+    workspace::detached();
     palette::activate();
     events::sync(false);
     chatting::sync();
