@@ -975,6 +975,7 @@ pub fn mount() -> Result<(), JsValue> {
         settings::closed(&ev);
         worktrees::closed(&ev);
         chatting::close_title_dialog(&ev);
+        chatting::fork_draft::closed(&ev);
         find_text::quote::closed(ev);
     }) as Box<dyn FnMut(Event)>);
     document().add_event_listener_with_callback_and_bool(
@@ -1023,6 +1024,10 @@ pub fn mount() -> Result<(), JsValue> {
                 if name.starts_with("quote.") {
                     if ev.is_trusted() {
                         find_text::quote::click(&button);
+                    }
+                } else if name.starts_with("fork-draft.") {
+                    if ev.is_trusted() {
+                        chatting::fork_draft::click(&name, &button);
                     }
                 } else if name == "chat.send" {
                     composer_input::send_button(&button);

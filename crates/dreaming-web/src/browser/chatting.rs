@@ -2,6 +2,7 @@
 //! newer approval or draft and chat traffic must not serialize Mission Stop.
 use super::*;
 mod archive;
+pub(super) mod fork_draft;
 mod pin;
 mod title;
 mod turns;
@@ -34,6 +35,7 @@ pub(super) fn sync() {
 // Never replay a command or clear its error.
 pub(super) fn invalidated() {
     insert::clear();
+    fork_draft::invalidate();
     if SESSION.with_borrow(|s| s.desktop) {
         profile_check::invalidate_draft();
         changes::clear();
@@ -907,6 +909,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             snapshot.workspace_write_available &= s.desktop;
             if !s.desktop {
                 snapshot.workspace_status_supported = None;
+                snapshot.fork_draft_epoch_v1 = None;
                 snapshot.archived_profile_turns.clear();
             }
             if snapshot.workspace_status_supported != Some(true) {
@@ -915,6 +918,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             controls |= c.snapshot.as_ref().is_some_and(|old| {
                 old.workspace_write_available != snapshot.workspace_write_available
                     || old.archived_profile_turns != snapshot.archived_profile_turns
+                    || old.fork_draft_epoch_v1.is_some() != snapshot.fork_draft_epoch_v1.is_some()
             });
             if !snapshot.workspace_write_available && c.choice == chat::Choice::Edit {
                 c.choice = chat::Choice::Confirm;

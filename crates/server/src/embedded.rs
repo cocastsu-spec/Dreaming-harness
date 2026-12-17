@@ -121,6 +121,7 @@ fn permits(label: &str, req: &Request<Vec<u8>>) -> bool {
                     | "/api/v1/worktrees"
                     | "/api/v1/worktree-inventory"
                     | "/api/v1/chat/changes"
+                    | native::fork_draft::ROUTE
                     | "/api/v1/chat/send"
                     | "/api/v1/chat/title"
                     | "/api/v1/chat/pin"

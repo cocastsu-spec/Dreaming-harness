@@ -5,6 +5,7 @@ pub(crate) mod changes;
 mod composer;
 mod diff;
 pub(crate) mod find;
+pub(crate) mod fork_draft;
 pub(crate) mod held;
 pub(crate) mod insert;
 mod jump;
@@ -43,6 +44,7 @@ pub struct Snapshot {
     #[serde(default)]
     pub(crate) thread_archive_v1: bool,
     edit_scope_v1: Option<String>,
+    pub(crate) fork_draft_epoch_v1: Option<String>,
     pub(crate) workspace_status_supported: Option<bool>,
     pub(crate) workspace_status_scope: Option<String>,
     pub project_id: String,
@@ -620,6 +622,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                         @if t.archived { "Restore" } @else { "Archive" }
                     }
                 }
+                (fork_draft::button(chat, w))
                 @if t.latest_patch().is_some() {
                     button #chat-patch type="button" data-action="chat.patch" data-id=(t.id) { "Latest diff" }
                     @if !t.archived && t.status=="completed" && t.approval.is_none() && !chat.pending

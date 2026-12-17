@@ -319,6 +319,7 @@ fn router(host: Host, browser: bool) -> Router {
     if !browser {
         app = app
             .route("/api/v1/chat/changes", post(native::project_changes::read))
+            .route(native::fork_draft::ROUTE, post(native::fork_draft::prepare))
             .route(
                 native::project_knowledge::ROUTE,
                 post(native::project_knowledge::read),

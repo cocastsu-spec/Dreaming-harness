@@ -19,6 +19,7 @@ fn modal_editor_open() -> bool {
     element("profile-editor").is_some()
         || element("thread-quote-dialog").is_some()
         || element("thread-name-dialog").is_some()
+        || element("fork-draft-dialog").is_some()
         || worktrees::modal()
 }
 

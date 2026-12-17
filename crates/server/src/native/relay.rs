@@ -111,6 +111,22 @@ struct Exchange {
 }
 
 impl Relay {
+    /// Completed/disabled Relay is still provenance. A synthetic sender
+    /// wrapper has the historical display role "user"; don't give it or a
+    /// known recipient an ordinary operator draft even after Relay settles.
+    #[cfg(feature = "desktop")]
+    pub(super) fn excluded_from_owner_drafts(&self, id: &str, limit: usize) -> bool {
+        self.exchanges.len().saturating_add(self.supervisors.len()) > limit
+            || self
+                .exchanges
+                .iter()
+                .any(|e| e.sender == id || e.recipient == id)
+            || self
+                .supervisors
+                .iter()
+                .any(|a| a.config.thread_id == id || a.supervisor_thread_id == id)
+    }
+
     pub(super) fn archive_dependencies(&self) -> impl Iterator<Item = &str> {
         self.supervisors
             .iter()

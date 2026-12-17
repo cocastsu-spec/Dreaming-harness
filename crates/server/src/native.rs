@@ -1,6 +1,8 @@
 //! Authenticated, project-local chat. Persist a single-use intent before
 //! launching a process. Only translate operator decisions against live turns.
 mod archive;
+#[cfg(feature = "desktop")]
+pub(crate) mod fork_draft;
 mod pin;
 pub(crate) mod prefix;
 mod prefix_text;
@@ -406,6 +408,12 @@ async fn read(State(host): State<Host>, headers: axum::http::HeaderMap) -> Respo
         // direct send in this store. Never silently fall back to an older chat.
         #[cfg(feature = "desktop")]
         if h.origin == crate::embedded::ORIGIN {
+            let mut view = view;
+            // A lightweight presentation hint; only a deliberate readback
+            // checks the actual saved project registration on disk.
+            if let Some(epoch) = h.native.fork_draft_epoch(*h.revisions.borrow()) {
+                view["forkDraftEpochV1"] = json!(epoch);
+            }
             if let Some(t) = data.threads.first().filter(|t| {
                 t.status == "completed"
                     && !t.archived
@@ -420,10 +428,9 @@ async fn read(State(host): State<Host>, headers: axum::http::HeaderMap) -> Respo
                         .find(|m| matches!(m.role.as_str(), "user" | "peer"))
                         .is_some_and(|m| m.role == "user")
             }) {
-                let mut view = view;
                 view["recentDirectTurn"] = json!(t.turn_id);
-                return Ok(view);
             }
+            return Ok(view);
         }
         Ok(view)
     })
