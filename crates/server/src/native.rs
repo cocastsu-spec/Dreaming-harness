@@ -249,7 +249,6 @@ impl Chat {
         }
     }
 
-    #[cfg(feature = "desktop")]
     pub(crate) fn idle(&self) -> bool {
         self.state.try_lock().is_ok_and(|h| h.active.is_empty())
     }

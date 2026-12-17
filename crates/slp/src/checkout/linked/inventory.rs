@@ -1,6 +1,9 @@
 //! Read-only projection of Git's registered checkouts. Unlike profile options,
 //! this report includes locked and stale rows, without exposing checkout paths.
-use super::*;
+use super::{
+    ownership::{Assessment, CleanupState},
+    *,
+};
 
 const MAX_ROWS: usize = 256;
 
@@ -9,6 +12,7 @@ const MAX_ROWS: usize = 256;
 pub struct Inventory {
     repository: String,
     can_create_worktree: bool,
+    local_bases: bases::LocalBases,
     primary: InventoryRow,
     linked: Vec<InventoryRow>,
 }
@@ -22,9 +26,15 @@ struct InventoryRow {
     locked: bool,
     prunable: bool,
     missing: bool,
+    verified_creation: bool,
+    cleanup_state: CleanupState,
+    #[serde(skip)]
+    path: PathBuf,
+    #[serde(skip)]
+    ref_name: Option<String>,
 }
 
-fn display(text: &str) -> String {
+pub(super) fn display(text: &str) -> String {
     // Git allows Unicode in branch names. Strip spoofing controls, but keep
     // normal names (including accented and right-to-left text).
     text.chars()
@@ -58,13 +68,14 @@ fn rows(raw: &str, repository: &Path) -> Result<Vec<InventoryRow>> {
             .and_then(|s| s.strip_prefix("HEAD "))
             .filter(|h| oid(h))
             .ok_or(ReadError::Git)?;
-        let branch = match parts.next() {
+        let ref_name = match parts.next() {
             Some("detached") => None,
-            Some(name) => Some(display(
+            Some(name) => Some(
                 name.strip_prefix("branch refs/heads/")
                     .filter(|b| !b.is_empty())
-                    .ok_or(ReadError::Git)?,
-            )),
+                    .ok_or(ReadError::Git)?
+                    .to_owned(),
+            ),
             None => return Err(ReadError::Git),
         };
         let mut locked = false;
@@ -97,18 +108,72 @@ fn rows(raw: &str, repository: &Path) -> Result<Vec<InventoryRow>> {
                 "wt-{}",
                 &sha256(format!("{project}\0{identity}").as_bytes())[7..]
             ),
-            branch,
+            branch: ref_name.as_deref().map(display),
             head,
             locked,
             prunable,
             // Never walk the contents of a linked checkout for this list.
             missing: canonical.is_none() || !fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()),
+            verified_creation: false,
+            cleanup_state: if all.is_empty() {
+                CleanupState::Primary
+            } else {
+                CleanupState::Unverified
+            },
+            path: canonical.unwrap_or_else(|| path.to_owned()),
+            ref_name,
         });
     }
     Ok(all)
 }
 
 impl Inventory {
+    pub fn linked_ids(&self) -> impl Iterator<Item = &str> {
+        self.linked.iter().map(|r| r.id.as_str())
+    }
+
+    pub fn review(
+        &mut self,
+        executable: &Path,
+        repository: &Path,
+        receipts: &std::collections::BTreeMap<String, OwnershipReceipt>,
+        preview: bool,
+        active: bool,
+        profile_claims: &std::collections::BTreeSet<String>,
+    ) {
+        let git = preview.then(|| Git {
+            executable,
+            dir: repository,
+            deadline: Instant::now() + Duration::from_secs(8),
+        });
+        for r in &mut self.linked {
+            let observation = Assessment {
+                project: repository,
+                checkout: &r.path,
+                branch: r.ref_name.as_deref(),
+                head: r.head.as_deref(),
+                base: self.primary.head.as_deref(),
+                id: &r.id,
+                missing: r.missing || r.prunable,
+                locked: r.locked,
+            };
+            (r.verified_creation, r.cleanup_state) = observation.run(
+                receipts.get(&r.id),
+                git.as_ref(),
+                active,
+                profile_claims.contains(&r.id),
+            );
+        }
+    }
+
+    pub fn fence_activity(&mut self) {
+        for r in &mut self.linked {
+            if matches!(r.cleanup_state, CleanupState::ReadOnlyCandidate) {
+                r.cleanup_state = CleanupState::Active;
+            }
+        }
+    }
+
     pub fn inspect(executable: &Path, repository: &Path) -> Result<Self> {
         if canonical(executable)? != executable
             || canonical(repository)? != repository
@@ -154,6 +219,11 @@ impl Inventory {
             primary,
             linked,
             can_create_worktree,
+            local_bases: if can_create_worktree {
+                bases::LocalBases::inspect(&git).unwrap_or_default()
+            } else {
+                bases::LocalBases::default()
+            },
         })
     }
 }

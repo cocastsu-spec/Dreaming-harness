@@ -5,7 +5,7 @@ mod custody;
 mod linked;
 pub mod mission;
 pub use custody::{Custody, CustodyError, Registration};
-pub use linked::{Inventory, LinkedCheckout, LinkedOptions};
+pub use linked::{Inventory, LinkedCheckout, LinkedOptions, OwnershipReceipt};
 
 use crate::{hex, sha256, text, Artifact};
 use serde::Serialize;
@@ -125,6 +125,14 @@ impl Git<'_> {
         self.run(args, limit)
     }
     fn run(&self, args: &[&str], limit: usize) -> Result<Vec<u8>> {
+        self.run_guarded(args, limit, None)
+    }
+    fn run_guarded(
+        &self,
+        args: &[&str],
+        limit: usize,
+        isolated: Option<(&Path, &Path)>,
+    ) -> Result<Vec<u8>> {
         let now = Instant::now();
         if now >= self.deadline {
             return Err(ReadError::Limit);
@@ -160,8 +168,20 @@ impl Git<'_> {
             ])
             .args(args)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(if isolated.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped());
+        if let Some((worktree, objects)) = isolated {
+            // This entry point is only used with a new, controlled Git dir.
+            // The source worktree is never allowed to supply Git configuration.
+            cmd.env("GIT_DIR", git_worktree_arg(self.dir)?)
+                .env("GIT_WORK_TREE", git_worktree_arg(worktree)?)
+                .env("GIT_OBJECT_DIRECTORY", git_worktree_arg(objects)?)
+                .env("GIT_ATTR_NOSYSTEM", "1");
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -172,6 +192,12 @@ impl Git<'_> {
         }
         let mut child = cmd.spawn().map_err(|_| ReadError::Git)?;
         let pipe = child.stdout.take().expect("piped stdout");
+        // A Git warning about unreadable paths is an unknown observation,
+        // not a clean result. Do not forward raw stderr to the UI.
+        let warnings = child
+            .stderr
+            .take()
+            .map(|mut pipe| thread::spawn(move || pipe.read(&mut [0]).map_or(true, |n| n != 0)));
         let read = thread::spawn(move || {
             let mut bytes = Vec::new();
             pipe.take((limit + 1) as u64)
@@ -199,7 +225,8 @@ impl Git<'_> {
             }
         };
         let bytes = read.join().map_err(|_| ReadError::Git)??;
-        if !status?.success() {
+        let quiet = warnings.is_none_or(|w| w.join().is_ok_and(|has_warning| !has_warning));
+        if !status?.success() || !quiet {
             return Err(ReadError::Git);
         }
         Ok(bytes)

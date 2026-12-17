@@ -150,6 +150,10 @@ impl ProfileService {
             })
             .collect()
     }
+    pub fn current_worktree_claims(&self) -> impl Iterator<Item = &str> {
+        self.profiles.current_worktree_claims()
+    }
+
     /// Only an authenticated owner editing the current version may read the body.
     pub fn detail(&self, id: &str, version: u64) -> Result<&Profile, Error> {
         let (current, p) = self.profiles.current(id).ok_or(Error::Unavailable)?;

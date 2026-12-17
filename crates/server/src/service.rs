@@ -156,7 +156,6 @@ impl Service {
         Ok(service)
     }
 
-    #[cfg(feature = "desktop")]
     pub(crate) fn can_rebind(&self) -> bool {
         self.scheduler.idle()
             && self.store.read::<Project>().is_ok_and(|snapshot| {

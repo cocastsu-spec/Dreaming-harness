@@ -104,6 +104,12 @@ impl Profiles {
             .collect()
     }
 
+    pub(crate) fn current_worktree_claims(&self) -> impl Iterator<Item = &str> {
+        self.versions
+            .keys()
+            .filter_map(|id| self.current(id).map(|(_, p)| p.worktree.as_str()))
+    }
+
     pub fn current(&self, id: &str) -> Option<(u64, &Profile)> {
         if self.archived.contains(id) {
             return None;

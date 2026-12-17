@@ -1076,6 +1076,9 @@ pub fn mount() -> Result<(), JsValue> {
             if settings::change(&ev, &target) {
                 return;
             }
+            if target.id() == "worktree-base-ref" {
+                return worktrees::base_changed();
+            }
             if target.id() == "chat-file" {
                 if let Some(el) = target.dyn_ref::<HtmlInputElement>() {
                     insert::picked(el);

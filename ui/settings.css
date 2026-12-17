@@ -928,3 +928,29 @@ button.create-profile,
   .settings-header { padding-block: 6px; }
   .shortcut-search { margin-block: 8px; }
 }
+
+#worktree-base-choice {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+#worktree-base-ref {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+#worktree-base {
+  overflow-wrap: anywhere;
+}
+
+@media (height <= 420px) and (width >= 480px) {
+  #worktree-manager .worktree-confirm { padding: 9px 12px; }
+  #worktree-manager .worktree-confirm p { margin-block: 4px; }
+  #worktree-manager .worktree-confirm .worktree-actions { margin-top: 6px; }
+  #worktree-manager .worktree-confirm button { scroll-margin-block-start: 148px; }
+  #worktree-base-choice {
+    grid-template-columns: max-content minmax(0, 1fr);
+    align-items: center;
+    gap: 4px 8px;
+  }
+}

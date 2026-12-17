@@ -67,7 +67,6 @@ pub(super) struct Scheduler {
     before_step: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 impl Scheduler {
-    #[cfg(feature = "desktop")]
     pub(super) fn idle(&self) -> bool {
         self.active.is_empty()
     }

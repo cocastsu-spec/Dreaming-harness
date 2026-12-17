@@ -83,6 +83,19 @@ fn required(s: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_worktree_id(id: &str) -> Result<()> {
+    if id.strip_prefix("wt-").is_some_and(|id| {
+        id.len() == 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    }) {
+        Ok(())
+    } else {
+        Err(Error::Invalid)
+    }
+}
+
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
@@ -209,6 +222,10 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS chat (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 state BLOB NOT NULL
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS linked_checkout_receipts (
+                id TEXT PRIMARY KEY CHECK(length(id)=67),
+                state BLOB NOT NULL CHECK(length(state)<=4096)
             ) STRICT;",
         )?;
         // Additive v1 queue index. For one kind, SQLite uses implicit rowid
@@ -255,6 +272,39 @@ impl Store {
             return Err(Error::Conflict);
         }
         Ok(())
+    }
+
+    /// Provenance only, written after Git confirms a fresh creation. Never
+    /// replace a receipt merely because a later checkout reused its name/ID.
+    pub fn record_linked_checkout(&mut self, id: &str, state: &impl Serialize) -> Result<()> {
+        validate_worktree_id(id)?;
+        let bytes = serde_json::to_vec(state)?;
+        if bytes.len() > 4096 {
+            return Err(Error::Invalid);
+        }
+        match self.db.execute(
+            "INSERT INTO linked_checkout_receipts(id,state) VALUES(?1,?2)
+             ON CONFLICT(id) DO NOTHING",
+            params![id, bytes],
+        )? {
+            1 => Ok(()),
+            0 if self.linked_checkout_receipt::<serde_json::Value>(id)?
+                == Some(serde_json::to_value(state)?) =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::Conflict),
+        }
+    }
+
+    pub fn linked_checkout_receipt<T: DeserializeOwned>(&self, id: &str) -> Result<Option<T>> {
+        validate_worktree_id(id)?;
+        let raw: Option<Vec<u8>> = self
+            .db
+            .prepare_cached("SELECT state FROM linked_checkout_receipts WHERE id=?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        Ok(raw.as_deref().map(serde_json::from_slice).transpose()?)
     }
 
     /// Read-only hint to skip expensive preflight work on replays and stale requests.

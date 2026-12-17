@@ -35,7 +35,7 @@ def fixture(root):
     return git
 
 
-def test(page, width, height, theme, colors, out):
+def test(page, width, height, theme, colors, out, approved_head):
     page.set_viewport_size(dict(width=width, height=height))
     page.emulate_media(color_scheme=theme, forced_colors=colors, reduced_motion="reduce")
     launch = page.get_by_role("button", name="Project actions", exact=True)
@@ -65,6 +65,9 @@ def test(page, width, height, theme, colors, out):
     page.keyboard.press("Tab")
     hit_focus(page, "#worktree-refresh")
     page.keyboard.press("Tab")
+    hit_focus(page, "#worktree-preview")
+    expect(panel.get_by_role("button", name="Preview cleanup", exact=True)).to_be_enabled()
+    page.keyboard.press("Tab")
     create = panel.locator("#worktree-create")
     hit_focus(page, "#worktree-create")
     assert create.evaluate("""(el, minimum) =>
@@ -74,23 +77,35 @@ def test(page, width, height, theme, colors, out):
     page.keyboard.press("Enter")
     expect(panel.get_by_role("heading", name="Create a linked checkout?")).to_be_visible()
     hit_focus(page, "#worktree-cancel")
+    page.keyboard.press("Shift+Tab")
+    hit_focus(page, "#worktree-base-ref")
+    expect(panel.get_by_label("Branch from", exact=True)).to_have_value("head")
+    page.keyboard.press("Tab")
+    hit_focus(page, "#worktree-cancel")
     page.keyboard.press("Tab")
     hit_focus(page, "#worktree-create-now")
+    expect(panel.locator("#worktree-base")).to_contain_text(approved_head)
     # A short sticky title must not cover the confirmation or its base SHA,
     # even after keyboard focus lands on the last action.
-    assert panel.evaluate("""d => {
-        const top = d.querySelector('.title').getBoundingClientRect().bottom;
-        const bottom = d.getBoundingClientRect().bottom;
-        return ['#worktree-confirm-title', '#worktree-base'].every(selector => {
-            const r = d.querySelector(selector).getBoundingClientRect();
-            return r.top >= top && r.bottom <= bottom && r.height > 0;
-        });
+    positions = panel.evaluate("""d => {
+        const rect = el => { const r = el.getBoundingClientRect(); return [r.top, r.bottom]; };
+        const ids = ['#worktree-confirm-title', '#worktree-base-ref', '#worktree-base',
+                     '#worktree-create-now', '#worktree-cancel'];
+        return {
+            usable: [rect(d.querySelector('.title'))[1], rect(d)[1]],
+            extent: [d.scrollTop, d.scrollHeight, d.clientHeight],
+            items: Object.fromEntries(ids.map(id => [id, rect(d.querySelector(id))]))
+        };
     }""")
     page.screenshot(path=out / f"{name}-confirm.png", animations="disabled")
+    top, bottom = positions["usable"]
+    for selector in ("#worktree-confirm-title", "#worktree-base", "#worktree-create-now"):
+        start, end = positions["items"][selector]
+        assert top <= start < end <= bottom, (name, selector, positions)
     page.keyboard.press("Escape")
     expect(panel.get_by_role("heading", name="Create a linked checkout?")).to_be_hidden()
     hit_focus(page, "#worktree-create")
-    for selector in ("#worktree-refresh", "#worktree-close"):
+    for selector in ("#worktree-preview", "#worktree-refresh", "#worktree-close"):
         page.keyboard.press("Shift+Tab")
         hit_focus(page, selector)
     page.keyboard.press("Escape")
@@ -100,7 +115,8 @@ def test(page, width, height, theme, colors, out):
     if close_nav.is_visible():
         close_nav.click()
     return dict(width=width, height=height, theme=theme, forcedColors=colors,
-                keyboardFocusHits=8, longBranchFits=True, createCanceled=True,
+                keyboardFocusHits=12, refreshPreviewCreateOrder=True, branchSelectorFocus=True,
+                longBranchFits=True, createCanceled=True,
                 confirmationBaseVisible=True)
 
 
@@ -110,6 +126,7 @@ def main():
         root = Path(folder)
         git = fixture(root)
         registered = git("worktree", "list", "--porcelain")
+        approved_head = git("rev-parse", "HEAD").decode().strip()
         browser = pw.chromium.launch(executable_path=args.chromium, headless=True, chromium_sandbox=True,
                                      env=isolated(root), args=["--disable-background-networking"])
         try:
@@ -118,12 +135,16 @@ def main():
                 failures = []
                 page.on("pageerror", lambda error: failures.append(error.name))
                 connect(page, origin, token)
-                runs = [test(page, w, h, theme, colors, args.out)
+                mutations = []
+                page.on("request", lambda req: mutations.append(req.url)
+                        if req.method == "POST" and req.url.endswith("/api/v1/worktrees") else None)
+                runs = [test(page, w, h, theme, colors, args.out, approved_head)
                         for w, h, theme, colors in (
                             (1366, 768, "light", "none"), (320, 568, "dark", "none"),
                             (575, 320, "light", "none"), (690, 280, "dark", "active"),
                         )]
                 assert not failures
+                assert not mutations, mutations
             assert git("worktree", "list", "--porcelain") == registered
             report = dict(candidate=args.revision, profile=args.profile, server=digest(args.server),
                           css=digest(args.dist / "app.css"), wasm=digest(args.dist / "dreaming_web_bg.wasm"),

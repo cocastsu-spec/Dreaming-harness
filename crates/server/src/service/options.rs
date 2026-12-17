@@ -12,7 +12,7 @@ use axum::{
     Json,
 };
 use dreaming_providers::{Provider, Readiness};
-use dreaming_slp::checkout::{Inventory, LinkedOptions, ReadError};
+use dreaming_slp::checkout::{Inventory, LinkedOptions, OwnershipReceipt, ReadError};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -42,6 +42,7 @@ pub(crate) struct Create {
     expected_revision: u64,
     request_id: String,
     expected_base_commit: Option<String>,
+    expected_base_ref: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +50,8 @@ pub(crate) struct Create {
 pub(crate) struct InventoryQuery {
     project_id: String,
     expected_revision: u64,
+    #[serde(default)]
+    preview_cleanup: bool,
 }
 
 pub(crate) async fn inventory(
@@ -82,14 +85,54 @@ pub(crate) async fn inventory(
         };
         let path = Path::new(&path);
         let anchor = same_file::Handle::from_path(path).ok();
-        let inventory = match &anchor {
-            None => None,
-            Some(_) => local_git(path).and_then(|exe| Inventory::inspect(&exe, path).ok()),
-        };
+        let exe = anchor.as_ref().and_then(|_| local_git(path));
+        let mut inventory = exe
+            .as_ref()
+            .and_then(|exe| Inventory::inspect(exe, path).ok());
+        if let (Some(list), Some(exe)) = (inventory.as_mut(), exe) {
+            let (receipts, active, profile_claims) = {
+                let service = host.service.lock().map_err(|_| Error::Invalid)?;
+                service.match_options(&query)?;
+                let mut receipts = std::collections::BTreeMap::new();
+                for id in list.linked_ids() {
+                    if let Some(record) = service
+                        .store
+                        .linked_checkout_receipt::<OwnershipReceipt>(id)?
+                    {
+                        receipts.insert(id.to_owned(), record);
+                    }
+                }
+                let active =
+                    input.preview_cleanup && (!host.native.idle() || !service.can_rebind());
+                let profile_claims = if input.preview_cleanup {
+                    service
+                        .chat_profiles()?
+                        .current_worktree_claims()
+                        .map(str::to_owned)
+                        .collect()
+                } else {
+                    Default::default()
+                };
+                (receipts, active, profile_claims)
+            };
+            list.review(
+                &exe,
+                path,
+                &receipts,
+                input.preview_cleanup,
+                active,
+                &profile_claims,
+            );
+        }
         let service = host.service.lock().map_err(|_| Error::Invalid)?;
         service.match_options(&query)?;
         if anchor != same_file::Handle::from_path(path).ok() {
             return Err(Error::Conflict);
+        }
+        if input.preview_cleanup && (!host.native.idle() || !service.can_rebind()) {
+            if let Some(list) = inventory.as_mut() {
+                list.fence_activity();
+            }
         }
         Ok(json!({
             "projectId": query.project_id,
@@ -193,16 +236,19 @@ async fn desktop(
 }
 
 pub(crate) async fn create(State(host): State<Host>, Json(input): Json<Create>) -> Response {
+    if input.expected_base_ref.is_some() && input.expected_base_commit.is_none() {
+        return crate::problem(StatusCode::UNPROCESSABLE_ENTITY);
+    }
     options(
         host,
         List {
             discover_local_codex: false,
             list_installed_skills: false,
             check_desktop_profile: None,
-            project_id: input.project_id,
+            project_id: input.project_id.clone(),
             expected_revision: input.expected_revision,
         },
-        Some((input.request_id, input.expected_base_commit)),
+        Some(input),
     )
     .await
 }
@@ -241,7 +287,7 @@ fn local_git(project: &Path) -> Option<std::path::PathBuf> {
         .find(|exe| exe.is_file() && !exe.starts_with(project))
 }
 
-async fn options(host: Host, input: List, create: Option<(String, Option<String>)>) -> Response {
+async fn options(host: Host, input: List, create: Option<Create>) -> Response {
     // Bound editor-specific subprocesses even if a reader closes a tab.
     // The independent explicit checkout writer has its own single slot.
     let permit = if create.is_none() {
@@ -266,12 +312,15 @@ async fn options(host: Host, input: List, create: Option<(String, Option<String>
             };
             let project = Path::new(&project);
             let options = local_git(project).map(|exe| {
-                LinkedOptions::inspect_at(
+                LinkedOptions::inspect_from(
                     &exe,
                     project,
                     &data,
-                    create.as_ref().map(|c| c.0.as_str()),
-                    create.as_ref().and_then(|c| c.1.as_deref()),
+                    create.as_ref().map(|c| c.request_id.as_str()),
+                    create
+                        .as_ref()
+                        .and_then(|c| c.expected_base_commit.as_deref()),
+                    create.as_ref().and_then(|c| c.expected_base_ref.as_deref()),
                 )
                 .map_err(|e| {
                     if e == ReadError::Changed {
@@ -287,9 +336,14 @@ async fn options(host: Host, input: List, create: Option<(String, Option<String>
                 (None, true) => return Err(Error::Rejected("worktree unavailable")),
                 (_, false) => LinkedOptions::default(),
             };
-            let mut result = serde_json::to_value(options)?;
-            let service = host.service.lock().map_err(|_| Error::Invalid)?;
+            let mut service = host.service.lock().map_err(|_| Error::Invalid)?;
             service.match_options(&input)?;
+            if let Some(receipt) = options.ownership_receipt() {
+                service
+                    .store
+                    .record_linked_checkout(receipt.id(), receipt)?;
+            }
+            let mut result = serde_json::to_value(options)?;
             result["projectId"] = json!(input.project_id);
             result["revision"] = json!(input.expected_revision);
             result["router"] = serde_json::to_value(service.router_view())?;
