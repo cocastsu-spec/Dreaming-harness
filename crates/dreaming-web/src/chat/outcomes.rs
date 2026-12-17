@@ -56,6 +56,8 @@ fn parse(body: &str) -> Option<(usize, Outcome)> {
 pub(crate) struct Report {
     succeeded: usize,
     unknown: usize,
+    // One position from the existing bounded scan, not a second index.
+    pub(crate) latest_result: Option<usize>,
     // Newest result first. Store only positions from the validated turn
     // (at most 1024); ordinary success-only reports allocate nothing.
     pub(crate) failures: Vec<usize>,
@@ -98,6 +100,13 @@ impl Thread {
                 return None;
             }
             *slot |= bit;
+            if result.succeeded == 0 && result.unknown == 0 && result.failures.is_empty() {
+                // Never replace an incomplete newest record with an older one.
+                let raw = message.text.as_str();
+                result.latest_result = (raw.len() <= 32_768 + "Result\n".len()
+                    && !raw.ends_with("\n[truncated]"))
+                .then_some(index);
+            }
             match outcome {
                 Outcome::Succeeded => result.succeeded += 1,
                 Outcome::Failed => result.failures.push(index),
@@ -197,11 +206,16 @@ impl Thread {
 impl Report {
     pub(super) fn view(&self, thread: &Thread) -> Html {
         html! {
-            div #command-report {
+            div #command-report role="group" aria-label="Reported commands in this turn" {
                 span { "Reported commands" }
                 @if self.succeeded != 0 { span { (self.succeeded) " succeeded" } }
                 @if !self.failures.is_empty() { span.failure { (self.failures.len()) " failed" } }
                 @if self.unknown != 0 { span { (self.unknown) " uncertain" } }
+                @if self.latest_result.is_some() && thread.approval.is_none() {
+                    button #chat-command-result type="button" data-action="chat.command-result"
+                        data-id=(thread.turn_id) data-result-thread=(thread.id)
+                        aria-controls="feed" { "Show latest result" }
+                }
                 @if !self.failures.is_empty() {
                     button #chat-failure type="button" data-action="chat.failure" data-id=(thread.turn_id) { "Show last failure" }
                 }
@@ -356,6 +370,47 @@ mod tests {
             t.failure_review(0).is_none(),
             "no jump across a user boundary"
         );
+    }
+
+    #[test]
+    fn newest_actual_result_is_a_local_target_even_if_no_failure() {
+        let mut t = thread();
+        let r = t.commands().unwrap();
+        assert_eq!(r.latest_result, Some(10));
+        assert!(r.view(&t).into_string().contains("Show latest result"));
+        t.messages = vec![
+            Message {
+                role: "user".into(),
+                text: "new turn".into(),
+            },
+            Message {
+                role: "tool".into(),
+                text: result("#1 · completed · exit 0 · 1 ms").into(),
+            },
+            Message {
+                role: "assistant".into(),
+                text: result("#2 · failed · exit 1 · 2 ms").into(),
+            },
+        ];
+        let r = t.commands().unwrap();
+        assert_eq!(r.latest_result, Some(1));
+        assert!(r.failures.is_empty());
+        assert!(!r.view(&t).into_string().contains("Show last failure"));
+        t.messages.push(Message {
+            role: "tool".into(),
+            text: result("#2 · unknown · exit unknown · duration unknown").into(),
+        });
+        assert_eq!(t.commands().unwrap().latest_result, Some(3));
+        t.messages.last_mut().unwrap().text = format!(
+            "{}\n[truncated]",
+            result("#2 · unknown · exit unknown · duration unknown"),
+        )
+        .into();
+        let r = t.commands().unwrap();
+        assert!(r.latest_result.is_none());
+        assert!(!r.view(&t).into_string().contains("Show latest result"));
+        t.messages.last_mut().unwrap().text = result("#1 · failed · exit 1 · 10 ms").into();
+        assert!(t.commands().is_none(), "duplicate number fails closed");
     }
 
     #[test]

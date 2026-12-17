@@ -131,6 +131,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
         "chat.previous-failure" => patch::step(id.as_deref(), true),
         "chat.next-failure" => patch::step(id.as_deref(), false),
         "chat.failure" => patch::toggle(patch::Destination::Failure, id.as_deref()),
+        "chat.command-result" => patch::toggle(patch::Destination::CommandResult, id.as_deref()),
         "chat.confirm-settings" => {
             if SESSION.with_borrow_mut(|s| {
                 !s.start_stale

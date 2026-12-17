@@ -558,7 +558,13 @@
 }
 #command-report { display: flex; align-items: center; gap: 4px 10px; flex: 1 0 100%; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
 #command-report .failure { color: var(--danger); font-weight: 550; }
-#chat-failure, #chat-patch, #chat-review { color: var(--focus); padding: 2px 6px; min-height: 26px; font-size: inherit; }
+#chat-failure, #chat-patch, #chat-review, #chat-command-result {
+  color: var(--focus);
+  padding: 2px 6px;
+  min-height: 26px;
+  font-size: inherit;
+}
+#chat-command-result { border: 1px solid var(--edge); }
 /* Only the editor, held text and submit row fold. Keep the access statement,
    grant controls, reports and all live state visible. */
 #chat-controls:has(#chat-review[aria-expanded=false]) > form.chat-composer {
@@ -858,23 +864,24 @@
   #thread-rename, #thread-name-dialog button { min-height: 44px; }
 }
 
-/* Reserve a reading lane for the focused heading, command and result during
-   an explicit failure jump. Keep the draft and controls in their own scroller,
+/* Reserve a reading lane for the focused heading and result during
+   an explicit evidence jump. Keep the draft and controls in their own scroller,
    with a usable floor on very short windows. Returning removes this cap. */
 @media (width <= 720px) {
   /* During review, viewport insets also keep the controls reachable when
      a CSS zoom scales the shell's usual viewport-unit height. */
-  .shell:has(#conversation #chat-failure[data-reader-top]) {
+  #chat-command-result { min-height: 44px; }
+  .shell:has(#conversation :is(#chat-failure, #chat-command-result)[data-reader-top]) {
     position: fixed;
     inset: 0;
     block-size: auto;
   }
-  #conversation:has(#chat-failure[data-reader-top]) > .chat-dock {
+  #conversation:has(:is(#chat-failure, #chat-command-result)[data-reader-top]) > .chat-dock {
     display: flex;
     flex-direction: column;
     max-block-size: max(10rem, calc(100% - 19rem));
   }
-  #conversation:has(#chat-failure[data-reader-top]) #chat-controls {
+  #conversation:has(:is(#chat-failure, #chat-command-result)[data-reader-top]) #chat-controls {
     min-block-size: 0;
   }
 }

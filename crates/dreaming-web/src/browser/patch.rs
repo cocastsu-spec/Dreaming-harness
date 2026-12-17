@@ -12,14 +12,16 @@ const FOLDED: &str = "data-reader-folded";
 pub(super) enum Destination {
     Patch,
     Failure,
+    CommandResult,
 }
-use Destination::{Failure, Patch};
+use Destination::{CommandResult, Failure, Patch};
 
 impl Destination {
     fn id(self) -> &'static str {
         match self {
             Patch => "chat-patch",
             Failure => "chat-failure",
+            CommandResult => "chat-command-result",
         }
     }
 
@@ -51,6 +53,22 @@ impl Destination {
                 {
                     *thread.commands()?.failures.get(offset)?
                 }
+                CommandResult
+                    if thread.turn_id == id
+                        && thread.approval.is_none()
+                        && !s.start_stale
+                        && s.pending_revision.is_none()
+                        && button.get_attribute("data-result-thread").as_deref()
+                            == Some(thread.id.as_str())
+                        && snapshot
+                            .threads
+                            .iter()
+                            .filter(|t| t.id == thread.id || t.turn_id == id)
+                            .count()
+                            == 1 =>
+                {
+                    thread.commands()?.latest_result?
+                }
                 _ => return None,
             };
             Some((index, thread.messages.len()))
@@ -64,7 +82,7 @@ impl Destination {
         let row = history.children().item(u32::try_from(index).ok()?)?;
         let selector = match self {
             Patch => "details.tool[data-kind=diff]",
-            Failure => "details.tool[data-kind=result]",
+            Failure | CommandResult => "details.tool[data-kind=result]",
         };
         if !row.matches(selector).ok()? {
             return None;
@@ -102,6 +120,7 @@ impl Target {
         self.button.set_text_content(Some(match self.kind {
             Patch => "Latest diff",
             Failure => "Show last failure",
+            CommandResult => "Show latest result",
         }));
     }
 
@@ -115,11 +134,11 @@ impl Target {
 }
 
 fn current() -> Option<(Target, i32)> {
-    for kind in [Patch, Failure] {
+    for kind in [Patch, Failure, CommandResult] {
         if let Some(button) = element(kind.id()).filter(|b| b.has_attribute(ORIGIN)) {
             let top = button.get_attribute(ORIGIN)?.parse().ok()?;
             let offset = match kind {
-                Patch => 0,
+                Patch | CommandResult => 0,
                 Failure => button.get_attribute(OFFSET)?.parse().ok()?,
             };
             let target = kind.target(offset)?;
