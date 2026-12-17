@@ -4,6 +4,7 @@ mod claude;
 mod image;
 pub use image::LocalImage;
 mod codex;
+pub mod local_probe;
 pub use codex::{
     catalog::LocalCatalog,
     plan::ReportedPlan,
@@ -90,6 +91,7 @@ pub type Question<'a> = dyn FnMut(&str) -> Option<String> + Send + 'a;
 type Emit<'a> = dyn FnMut(NativeEvent) -> Result<()> + Send + 'a;
 const DISCONNECTED: &str =
     "Native provider disconnected. Delivery is uncertain. No automatic retry.";
+const PROBE_FRAME_LIMIT: &str = "Native frame exceeds the probe limit.";
 const INVALID: &str = "Invalid or uncorrelated native provider response.";
 const IO_LIMIT: Duration = Duration::from_secs(15);
 
@@ -438,6 +440,10 @@ impl Pipe {
     // Keep the incomplete line across select! cancellations. Don't allocate
     // an unbounded string if a provider writes garbage without a newline.
     async fn read(&mut self) -> Result<Value> {
+        self.read_bounded(4 * 1024 * 1024).await
+    }
+
+    async fn read_bounded(&mut self, limit: usize) -> Result<Value> {
         loop {
             let chunk = self.output.fill_buf().await.map_err(|_| DISCONNECTED)?;
             if chunk.is_empty() {
@@ -445,8 +451,13 @@ impl Pipe {
             }
             let newline = chunk.iter().position(|&v| v == b'\n');
             let size = newline.unwrap_or(chunk.len());
-            if self.partial.len() + size > 4 * 1024 * 1024 {
-                return Err("Native frame exceeds 4 MiB.".into());
+            if self.partial.len() + size > limit {
+                return Err(if limit == 4 * 1024 * 1024 {
+                    "Native frame exceeds 4 MiB."
+                } else {
+                    PROBE_FRAME_LIMIT
+                }
+                .into());
             }
             self.partial.extend_from_slice(&chunk[..size]);
             self.output.consume(size + usize::from(newline.is_some()));

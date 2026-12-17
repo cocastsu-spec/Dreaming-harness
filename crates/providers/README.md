@@ -297,3 +297,33 @@ The selection of fields follows the T3-derived `CodexAdapterV2.ts` at
 `ec6317f6` and Codex app-server v2 `ThreadTokenUsageUpdatedNotification`
 (0.177.4). Use `ui/tests/provider_usage.py` with the same paired browser
 fixture as `core_journey.py` to check both successful and invalid telemetry.
+
+## Local Codex protocol check (Linux)
+
+Use an explicitly trusted installed Codex binary, and a newly created, empty
+directory owned by you with no group/other permissions. The check neither
+chooses a binary from PATH nor reads a saved Dreaming or provider setting.
+
+```sh
+probe_home=$(mktemp -d)
+cargo run --locked -p dreaming-providers --bin dreaming-provider-check -- \
+  --codex-initialize /absolute/path/to/trusted/codex --scratch "$probe_home"
+```
+
+Starts one short-lived local stdio child with cleared inherited environment,
+uses the given directory as its home, requests file-based credential storage
+and disabled analytics, and sends only `initialize` and `initialized`.
+No account, model, configuration, tool, or turn RPC is sent. This is not
+a network sandbox or a reason to run an untrusted binary. The Codex child
+may create runtime state in the specified directory; the check does not delete
+the directory or its contents and never adopts a nonempty directory.
+
+`initialize_observed` means a matching protocol response and a written
+`initialized` notification, with the owned direct child reaped during
+cleanup. It is not evidence that the notification was consumed or that the
+process exited naturally. The JSON never records raw provider bytes, paths,
+argv, environment, or account data, and marks account, capabilities and
+inference as `not_checked`. The exit code is 0 for that observation, 1 for
+an unsuccessful check, and 2 for incorrect invocation. Other platforms
+return `unsupported_platform` without a probe. Nothing calls this check
+automatically; Direct, Stop, Settings, and Chat do not use it.
