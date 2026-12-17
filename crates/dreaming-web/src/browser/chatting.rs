@@ -19,6 +19,7 @@ pub(super) fn sync() {
         REQUEST.set(REQUEST.get().wrapping_add(1));
         LOADING.set(false);
         DIRTY.set(false);
+        SESSION.with_borrow_mut(|s| s.chat.clear_stop_refresh());
     } else if SESSION.with_borrow(|s| s.chat.snapshot.is_none() && s.chat.error.is_none()) {
         request("chat.refresh");
     }
@@ -185,6 +186,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
                     s.chat.local =
                         chat::Local::error("Local lookup canceled. Refresh models or enter an ID.");
                 }
+                s.chat.clear_stop_refresh();
                 s.chat.open = true;
                 s.chat.selected = id;
                 s.chat.reset_access();
@@ -488,6 +490,22 @@ pub(super) fn restore_selection() {
 
 fn error(message: Option<&str>) {
     if let Some(node) = element("chat-error") {
+        // Leave the focused Refresh control in place during unchanged reads.
+        if message.is_some()
+            && node
+                .first_child()
+                .and_then(|n| n.node_value())
+                .as_deref()
+                .map(str::trim_end)
+                == message
+            && node
+                .query_selector("[data-action='chat.refresh']")
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return;
+        }
         node.set_text_content(message);
         if message.is_some() {
             let _ = node.insert_adjacent_html(
@@ -573,6 +591,29 @@ pub(super) fn request(action: &str) {
     request_inner(action, false);
 }
 
+fn stop_view() -> (u32, u32) {
+    (PAIRING.get(), NAVIGATION.get())
+}
+
+fn render_pending() {
+    if let Some(node) = element("chat-pending") {
+        let next = SESSION.with_borrow(|s| s.chat.pending_feedback());
+        if node.text_content().as_deref().unwrap_or_default() != next.unwrap_or_default() {
+            node.set_text_content(next);
+        }
+    }
+}
+
+fn stop_refresh_waiting() -> bool {
+    !rebind::preparing()
+        && SESSION.with_borrow(|s| {
+            s.paired
+                && s.data
+                    .as_ref()
+                    .is_some_and(|w| s.chat.stop_refresh_waiting(&w.project_id, stop_view()))
+        })
+}
+
 fn request_inner(action: &str, explicit_refresh: bool) {
     if rebind::preparing() {
         return;
@@ -599,6 +640,17 @@ fn request_inner(action: &str, explicit_refresh: bool) {
     let relay_action = action.starts_with("relay.");
     let configure = matches!(action, "relay.configure" | "relay.disable");
     let relay_scope = element("relay").and_then(|el| el.get_attribute("data-source"));
+    let read_view = stop_view();
+    if explicit_refresh
+        && SESSION.with_borrow_mut(|s| {
+            s.paired
+                && s.data
+                    .as_ref()
+                    .is_some_and(|w| s.chat.queue_stop_refresh(w, read_view))
+        })
+    {
+        render_pending();
+    }
     if refresh && LOADING.get() {
         return;
     }
@@ -632,12 +684,15 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             if action == "chat.interrupt" {
                 stop = Some(s.chat.begin_stop()?);
             }
+            // A newly admitted command owns the next readback sequence;
+            // a preempted Stop check cannot remain marked in flight.
+            s.chat.clear_stop_refresh();
             s.chat.pending = true;
             s.chat.error = None;
             Some(body.to_string())
         };
-        let stop_refresh = explicit_refresh
-            .then(|| s.chat.stop_refresh_target())
+        let stop_refresh = refresh
+            .then(|| s.chat.start_stop_refresh(project, read_view))
             .flatten();
         Some((
             project.clone(),
@@ -721,6 +776,8 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         // lost, an error would then swallow every later activity hint. Allow
         // one fresh read of the current scope, never a command or HTTP denial.
         if refresh
+            && stop_refresh.is_none()
+            && !stop_refresh_waiting()
             && matches!(reply, Err((0, _)))
             && REQUEST.get() == sequence
             && PAIRING.get() == pairing
@@ -764,11 +821,21 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         let mut selected_title_changed = false;
         let mut decisions = !refresh;
         SESSION.with_borrow_mut(|s| {
+            let view_project = s
+                .data
+                .as_ref()
+                .filter(|_| s.paired)
+                .map(|w| w.project_id.as_str());
             let c = &mut s.chat;
             decisions |= c.error.is_some();
             plan_changed = c.error.is_some();
             retry_changed = c.error.is_some();
             c.pending = false;
+            // A late read from a previously viewed chat may still project
+            // terminal evidence, but must never release its Stop retry fence.
+            let explicit_target = stop_refresh.and_then(|target| {
+                c.finish_stop_refresh(target, read_view, stop_view(), view_project)
+            });
             let mut snapshot = match reply {
                 Ok(data) if data.project_id == project => data,
                 Err((_, reason)) => {
@@ -811,7 +878,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                     return;
                 }
             }
-            c.reconcile_stop(&snapshot, stop_refresh.as_ref(), stop.is_some());
+            c.reconcile_stop(&snapshot, explicit_target.as_ref(), stop.is_some());
             controls |= before_stop != c.stop_uncertain();
             snapshot.local = s.desktop;
             snapshot.workspace_write_available &= s.desktop;
@@ -913,9 +980,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                     .eq(c.threads().iter().map(|t| (signature(t), &t.title)))
             });
         });
-        if let Some(node) = element("chat-pending") {
-            node.set_text_content(None);
-        }
+        render_pending();
         if selected_title_changed {
             if let Some(title) = element("mission-title") {
                 SESSION.with_borrow(|s| title.set_text_content(Some(s.chat.title())));
@@ -1008,13 +1073,17 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             tail::updated(new_content);
         }
         let dirty = DIRTY.replace(false);
-        if SESSION.with_borrow(|s| s.chat.error.is_none()) {
+        if stop_refresh_waiting() {
+            // The preceding read may have failed. The user's one explicit
+            // read still gets its own bound; it never causes a command replay.
+            request("chat.refresh");
+        } else if SESSION.with_borrow(|s| s.chat.error.is_none()) {
             if dirty {
                 invalidated();
             }
             schedule();
         }
-        if SESSION.with_borrow(|s| s.desktop) && !dirty {
+        if SESSION.with_borrow(|s| s.desktop) && !dirty && !LOADING.get() {
             changes::sync();
         }
         mark("dreaming:chat-readback");
