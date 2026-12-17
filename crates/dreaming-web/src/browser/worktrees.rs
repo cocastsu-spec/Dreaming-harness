@@ -7,6 +7,7 @@ use serde::Deserialize;
 use web_sys::HtmlDialogElement;
 
 const ID: &str = "worktree-manager";
+const MAX_FILTER: usize = 96;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Scope {
@@ -75,6 +76,7 @@ struct View {
     dialog: HtmlDialogElement,
     scope: Scope,
     report: Option<Report>,
+    created: Option<String>,
     confirm: bool,
     busy: bool,
 }
@@ -120,6 +122,28 @@ fn markup() -> Html {
                     button #worktree-cancel type="button" data-action="worktree-manager.cancel" { "Cancel" }
                     button #worktree-create-now.primary type="button" data-action="worktree-manager.create" { "Create checkout" }
                 }
+            }
+            div.worktree-filter-tools role="group" aria-label="Filter worktrees" {
+                div.worktree-filter-field {
+                    label for="worktree-filter" { "Find worktrees" }
+                    input #worktree-filter type="search" maxlength=(MAX_FILTER) autocomplete="off" spellcheck="false"
+                        aria-controls="worktree-inventory" placeholder="Branch or commit" disabled;
+                }
+                div.worktree-filter-field {
+                    label for="worktree-status-filter" { "Status" }
+                    select #worktree-status-filter aria-controls="worktree-inventory" disabled {
+                        option value="all" { "All statuses" }
+                        option value="primary" { "Primary checkout" }
+                        option value="linked" { "Linked branch" }
+                        option value="detached" { "Detached HEAD" }
+                        option value="locked" { "Locked" }
+                        option value="stale" { "Missing or stale" }
+                    }
+                }
+                button #worktree-filter-clear type="button" data-action="worktree-manager.clear-filter" disabled {
+                    "Clear filters"
+                }
+                p #worktree-match-count.meta role="status" aria-atomic="true" {}
             }
             div #worktree-inventory.worktree-inventory aria-busy="false" {}
         }
@@ -216,11 +240,111 @@ pub(super) fn base_changed() {
     }
 }
 
+fn label(row: &Row) -> &str {
+    row.branch
+        .as_deref()
+        .filter(|b| !b.is_empty())
+        .unwrap_or("Detached HEAD")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Primary,
+    Linked,
+    Detached,
+    Locked,
+    Stale,
+}
+
+impl Group {
+    fn from_row(row: &Row, primary: bool) -> Self {
+        if primary {
+            Self::Primary
+        } else if row.missing || row.prunable {
+            Self::Stale
+        } else if row.locked {
+            Self::Locked
+        } else if row.branch.as_deref().is_none_or(str::is_empty) {
+            Self::Detached
+        } else {
+            Self::Linked
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Primary => "Primary checkout",
+            Self::Linked => "Linked branches",
+            Self::Detached => "Detached checkouts",
+            Self::Locked => "Locked checkouts",
+            Self::Stale => "Missing or stale checkouts",
+        }
+    }
+}
+
+fn folded(value: &str) -> String {
+    value.chars().flat_map(char::to_lowercase).collect()
+}
+
+#[derive(Default)]
+struct Filter {
+    query: String,
+    status: Option<Group>,
+}
+
+impl Filter {
+    fn controls() -> Self {
+        let query = element("worktree-filter")
+            .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+            .map(|e| folded(&e.value().chars().take(MAX_FILTER).collect::<String>()))
+            .unwrap_or_default();
+        let status = element("worktree-status-filter")
+            .and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
+            .map(|e| e.value());
+        Self {
+            query,
+            status: match status.as_deref() {
+                Some("primary") => Some(Group::Primary),
+                Some("linked") => Some(Group::Linked),
+                Some("detached") => Some(Group::Detached),
+                Some("locked") => Some(Group::Locked),
+                Some("stale") => Some(Group::Stale),
+                _ => None,
+            },
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.status.is_some() || !self.query.trim().is_empty()
+    }
+
+    fn matches(&self, row: &Row, group: Group, repo_label: &str) -> bool {
+        if self.status.is_some_and(|selected| {
+            selected != group && !(selected == Group::Locked && group == Group::Stale && row.locked)
+        }) {
+            return false;
+        }
+        if self.query.trim().is_empty() {
+            return true;
+        }
+        let branch = folded(label(row));
+        let head = row.head.as_deref().map(folded).unwrap_or_default();
+        let status = folded(group.title());
+        self.query.split_whitespace().all(|word| {
+            branch.contains(word)
+                || head.contains(word)
+                || status.contains(word)
+                || repo_label.contains(word)
+                || (word == "locked" && row.locked)
+        })
+    }
+}
+
 fn row(r: &Row, primary: bool, created: Option<&str>) -> Html {
     html! {
         li.worktree-row {
             div.worktree-branch {
-                bdi { (r.branch.as_deref().filter(|b| !b.is_empty()).unwrap_or("Detached HEAD")) }
+                bdi { (label(r)) }
                 @if r.verified_creation {
                     span.worktree-kind { "Dreaming creation verified" }
                 }
@@ -249,29 +373,108 @@ fn row(r: &Row, primary: bool, created: Option<&str>) -> Html {
     }
 }
 
-fn inventory(report: &Report, created: Option<&str>) -> Html {
-    html! {
-        section aria-labelledby="worktree-primary" {
-            h3 #worktree-primary { (report.repository) " · Local base" }
-            ul.worktree-list { (row(&report.primary, true, created)) }
+fn inventory(report: &Report, created: Option<&str>, filter: &Filter) -> (Html, usize) {
+    let primary = filter.matches(&report.primary, Group::Primary, &folded(&report.repository));
+    let mut linked = report
+        .linked
+        .iter()
+        .filter_map(|row| {
+            let group = Group::from_row(row, false);
+            filter.matches(row, group, "").then_some((group, row))
+        })
+        .collect::<Vec<_>>();
+    linked.sort_by_cached_key(|(group, row)| (*group, folded(label(row))));
+    let matched = usize::from(primary) + linked.len();
+    let markup = html! {
+        @if primary {
+            section aria-labelledby="worktree-primary" {
+                h3 #worktree-primary { (report.repository) " · Local base" }
+                ul.worktree-list { (row(&report.primary, true, created)) }
+            }
         }
-        section aria-labelledby="worktree-linked" {
-            h3 #worktree-linked { "Linked checkouts" }
-            @if report.linked.is_empty() {
-                p.meta { "No linked checkouts in this repository." }
-            } @else {
-                ul.worktree-list {
-                    @for r in &report.linked {
-                        (row(r, false, created))
+        @if !linked.is_empty() || (report.linked.is_empty() && !filter.active()) {
+            section aria-labelledby="worktree-linked" {
+                h3 #worktree-linked { "Linked checkouts" }
+                @if linked.is_empty() {
+                    p.meta { "No linked checkouts in this repository." }
+                }
+                @for group in [Group::Linked, Group::Detached, Group::Locked, Group::Stale] {
+                    @if linked.iter().any(|(kind, _)| *kind == group) {
+                        div.worktree-group role="group" aria-label=(group.title()) {
+                            h4.meta { (group.title()) }
+                            ul.worktree-list {
+                                @for (kind, item) in &linked {
+                                    @if *kind == group { (row(item, false, created)) }
+                                }
+                            }
+                        }
                     }
                 }
             }
+        }
+        @if matched == 0 {
+            p.meta { "No worktrees match. Try a shorter search or clear the filters." }
         }
         @if !report.can_create_worktree {
             p.meta { "Creation needs a local commit, an eligible Git configuration and space for another checkout." }
         }
         p.meta { "Cleanup preview is read-only. It never removes checkouts, branches or conversation history." }
+    };
+    (markup, matched)
+}
+
+fn update_results(view: &View) {
+    let filter = Filter::controls();
+    let count = element("worktree-match-count");
+    set_disabled(
+        "worktree-filter-clear",
+        view.busy || view.confirm || view.report.is_none() || !filter.active(),
+    );
+    let Some(report) = &view.report else {
+        if let Some(count) = count {
+            count.set_text_content(None);
+        }
+        return;
+    };
+    let (markup, matched) = inventory(report, view.created.as_deref(), &filter);
+    if let Some(list) = element("worktree-inventory") {
+        list.set_inner_html(&markup.into_string());
     }
+    let message = format!("Showing {matched} of {} checkouts", report.linked.len() + 1);
+    if let Some(count) = count {
+        // Do not repeat the same live-region announcement when results change
+        // underneath a count that is numerically unchanged.
+        if count.text_content().as_deref() != Some(&message) {
+            count.set_text_content(Some(&message));
+        }
+    }
+}
+
+fn reset_filter() {
+    if let Some(field) =
+        element("worktree-filter").and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+    {
+        field.set_value("");
+    }
+    if let Some(field) =
+        element("worktree-status-filter").and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
+    {
+        field.set_value("all");
+    }
+}
+
+pub(super) fn filter_changed(target: &Element) {
+    VIEW.with_borrow(|slot| {
+        if let Some(v) = slot.as_ref().filter(|v| {
+            !v.busy
+                && !v.confirm
+                && v.dialog.open()
+                && v.dialog.contains(Some(target))
+                && scope().as_ref() == Some(&v.scope)
+        }) {
+            update_results(v);
+        }
+    });
 }
 
 fn status(text: &str) {
@@ -301,6 +504,13 @@ fn controls(view: &View) {
         view.busy || view.confirm || !view.report.as_ref().is_some_and(|r| !r.linked.is_empty()),
     );
     set_disabled("worktree-create", view.busy || view.confirm || !eligible);
+    let filters_disabled = view.busy || view.confirm || view.report.is_none();
+    set_disabled("worktree-filter", filters_disabled);
+    set_disabled("worktree-status-filter", filters_disabled);
+    set_disabled(
+        "worktree-filter-clear",
+        filters_disabled || !Filter::controls().active(),
+    );
     set_disabled(
         "worktree-create-now",
         view.busy || !view.confirm || !eligible,
@@ -414,6 +624,7 @@ pub(super) fn open() {
         dialog,
         scope,
         report: None,
+        created: None,
         confirm: false,
         busy: false,
     }));
@@ -433,16 +644,34 @@ pub(super) fn workspace_changed() {
             if scope().as_ref() == Some(&v.scope) {
                 return;
             }
+            // Disabling a focused search or select otherwise drops focus to
+            // the document. Keep the retiring modal usable without stealing
+            // focus from any other surface.
+            let refocus_close = document().active_element().is_none_or(|active| {
+                active.tag_name() == "BODY" || v.dialog.contains(Some(&active))
+            });
             v.report = None;
+            v.created = None;
             v.confirm = false;
             v.busy = false;
+            reset_filter();
             controls(v);
+            update_results(v);
             set_disabled("worktree-refresh", true);
             set_disabled("worktree-preview", true);
-            if let Some(e) = element("worktree-inventory") {
-                e.set_text_content(None);
+            for id in [
+                "worktree-inventory",
+                "worktree-base-choice",
+                "worktree-base",
+            ] {
+                if let Some(e) = element(id) {
+                    e.set_text_content(None);
+                }
             }
             status("Workspace changed. Close Worktrees, refresh your workspace, then reopen.");
+            if refocus_close {
+                focus("worktree-close");
+            }
         }
     });
 }
@@ -483,6 +712,11 @@ pub(super) fn click(name: &str, button: &Element) {
     match (name, button.id().as_str()) {
         ("worktree-manager.refresh", "worktree-refresh") => request(None, false),
         ("worktree-manager.preview", "worktree-preview") => request(None, true),
+        ("worktree-manager.clear-filter", "worktree-filter-clear") => {
+            reset_filter();
+            filter_changed(button);
+            focus("worktree-filter");
+        }
         ("worktree-manager.cancel", "worktree-cancel") => cancel(),
         ("worktree-manager.prepare", "worktree-create") => {
             let opened = VIEW.with_borrow_mut(|slot| {
@@ -559,7 +793,9 @@ fn request(create: Option<(String, BasePick)>, preview: bool) {
         v.busy = true;
         v.confirm = false;
         v.report = None;
+        v.created = None;
         controls(v);
+        update_results(v);
         Some((v.dialog.clone(), v.scope.clone()))
     }) else {
         return;
@@ -651,9 +887,6 @@ fn present(
         v.busy = false;
         match result {
             Ok(Some(report)) => {
-                if let Some(list) = element("worktree-inventory") {
-                    list.set_inner_html(&inventory(&report, created).into_string());
-                }
                 let status_text = match created {
                     Some(id) if report.linked.iter().any(|r| r.id == id) => {
                         "Checkout created and verified in Git’s list."
@@ -664,6 +897,8 @@ fn present(
                 };
                 status(status_text);
                 v.report = Some(report);
+                v.created = created.map(str::to_owned);
+                update_results(v);
             }
             Ok(None) => status(if created.is_some() {
                 "Checkout created. Git inventory is currently unavailable."

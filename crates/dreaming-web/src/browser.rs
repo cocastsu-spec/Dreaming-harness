@@ -1081,6 +1081,9 @@ pub fn mount() -> Result<(), JsValue> {
             if target.id() == "worktree-base-ref" {
                 return worktrees::base_changed();
             }
+            if target.id() == "worktree-status-filter" {
+                return worktrees::filter_changed(&target);
+            }
             if target.id() == "chat-file" {
                 if let Some(el) = target.dyn_ref::<HtmlInputElement>() {
                     insert::picked(el);
@@ -1115,6 +1118,9 @@ pub fn mount() -> Result<(), JsValue> {
             }
             if target.matches(".diff-find input").unwrap_or(false) {
                 return diff_find::input(&target);
+            }
+            if target.id() == "worktree-filter" {
+                return worktrees::filter_changed(&target);
             }
             if target.id() == "profile-model-search" {
                 return picker::filter_models(None);

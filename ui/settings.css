@@ -958,3 +958,43 @@ button.create-profile,
     gap: 4px 8px;
   }
 }
+
+#worktree-manager .worktree-filter-tools {
+  display: grid;
+  grid-template-columns: minmax(8rem, 1fr) minmax(8rem, 0.65fr) auto;
+  align-items: end;
+  gap: 8px;
+  margin: 0 20px 14px;
+}
+#worktree-manager .worktree-filter-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+#worktree-manager .worktree-filter-field label {
+  font-size: 13px;
+  font-weight: 600;
+}
+#worktree-manager .worktree-filter-field :is(input, select) {
+  margin: 0;
+  width: 100%;
+  min-width: 0;
+}
+#worktree-filter-clear { border: 1px solid var(--edge); }
+#worktree-match-count {
+  grid-column: 1 / -1;
+  font-variant-numeric: tabular-nums;
+}
+#worktree-match-count:empty { display: none; }
+#worktree-manager .worktree-group + .worktree-group { margin-top: 10px; }
+#worktree-manager .worktree-group h4 { margin: 0 0 5px; }
+@media (width <= 720px) {
+  #worktree-manager .worktree-filter-tools { margin-inline: 12px; }
+  #worktree-manager .worktree-filter-field :is(input, select) { min-height: 44px; }
+}
+@media (width <= 520px) {
+  #worktree-manager .worktree-filter-tools {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  #worktree-manager .worktree-filter-field:first-child { grid-column: 1 / -1; }
+}

@@ -6,6 +6,14 @@ commit, linked or detached checkouts, and locked or missing registrations. It
 doesn't watch files, inspect cleanliness, expose checkout paths, fetch a remote,
 switch the active project, or grant chat access.
 
+Use **Find worktrees** to match visible branch names, a commit ID or a listed
+status, or use the **Status** selector. The count includes the primary
+checkout. Linked branches appear in predictable groups; within each group,
+branches are listed alphabetically. Filters apply to the last authorized list
+only; they never inspect a folder, fetch branches, or change the separate
+**Branch from** picker. They survive Refresh in this dialog, not a workspace
+change or reopen. **Clear filters** restores the whole list.
+
 **Create worktree…** confirms one new private checkout and branch from the
 displayed local commit. The writer rejects a mismatch with its observed
 primary HEAD before starting creation. If another Git client advances HEAD
@@ -24,8 +32,10 @@ Design references, no copied code or dependency: [T3 Code's Worktree settings
 at bc0f04da](https://github.com/pingdotgg/t3code/blob/bc0f04da94f64b5e487c598761a43b4cf06b2ac9/apps/web/src/components/settings/WorktreesSettings.tsx)
 shows a distinct Creation surface. [Orca Worktrees](https://github.com/stablyai/orca/blob/6b23e1c82fbc9e962112f6c63138c9788fce6071/docs/site/content/docs/model/worktrees.mdx)
 distinguishes primary, external and managed workspaces, and separates browsing
-inventory from destructive cleanup. Dreaming doesn't borrow Orca's force removal
-or claim settings/remote/multi-repo parity.
+inventory from destructive cleanup. Orca's [worktree row filters at the same pin](https://github.com/stablyai/orca/blob/6b23e1c82fbc9e962112f6c63138c9788fce6071/src/renderer/src/components/sidebar/worktree-list/listing/use-filters.ts#L58-L100)
+also distinguish workspace kinds and provide a way to show hidden entries.
+Dreaming uses a simpler local inventory filter; it does not borrow force
+removal, host/agent activity ranking or remote/multi-repo behavior.
 
 Browser driver: `ui/tests/worktrees_manager.py` runs against built
 Rust server + WASM and real Git in a disposable local checkout. The listing

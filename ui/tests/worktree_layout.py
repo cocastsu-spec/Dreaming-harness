@@ -48,8 +48,9 @@ def test(page, width, height, theme, colors, out, approved_head):
     panel = page.get_by_role("dialog", name="Worktrees")
     branch = panel.get_by_text(LONG_BRANCH, exact=True)
     expect(branch).to_be_visible()
-    expect(panel.get_by_text("Primary checkout", exact=True)).to_be_visible()
-    expect(panel.get_by_text("Linked checkout", exact=True)).to_be_visible()
+    badges = panel.locator(".worktree-row .worktree-kind")
+    expect(badges.get_by_text("Primary checkout", exact=True)).to_be_visible()
+    expect(badges.get_by_text("Linked checkout", exact=True)).to_be_visible()
     assert panel.evaluate("""d => {
         const r = d.getBoundingClientRect(), s = getComputedStyle(d);
         return r.left >= 0 && r.right <= innerWidth && r.top >= 0 &&
