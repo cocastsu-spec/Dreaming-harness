@@ -21,6 +21,7 @@ mod relay_dom;
 mod skills;
 mod switch;
 mod tail;
+mod workspace;
 use super::*;
 use std::cell::{Cell, RefCell};
 use wasm_bindgen::{closure::Closure, prelude::*, JsCast};
@@ -522,6 +523,42 @@ fn submit(action: String, body: Option<String>) {
     });
 }
 
+// On a direct tab activation the browser already focused the right button.
+// Keep that focus (and the tab strip) intact. Replace all live panel content,
+// including its scroll position, rather than caching an old workspace view.
+fn switch_detail_tab(name: &str) -> Option<()> {
+    if !matches!(name, "tasks" | "profiles" | "supervisor" | "router")
+        || element("question").is_some()
+    {
+        return None;
+    }
+    let active = document().active_element()?;
+    if active.id() != format!("detail-tab-{name}")
+        || active.get_attribute("aria-pressed").as_deref() != Some("false")
+    {
+        return None;
+    }
+    let panel = active.closest("#inspector:not([inert])").ok()??;
+    let previous = panel
+        .query_selector(".tabs button[aria-pressed=true]")
+        .ok()??;
+    // Rebuild the whole inspector after resolving or reverting a dirty
+    // Supervisor draft, so no stale discard destination can survive.
+    if previous.id() == "detail-tab-supervisor"
+        && element("detail-unsaved").is_some_and(|el| !el.has_attribute("hidden"))
+    {
+        return None;
+    }
+    let body = panel.query_selector("#detail-content").ok()??;
+    let html =
+        SESSION.with_borrow(|s| Some(view::panel_content(s, s.data.as_ref()?).into_string()))?;
+    previous.set_attribute("aria-pressed", "false").ok()?;
+    active.set_attribute("aria-pressed", "true").ok()?;
+    body.set_outer_html(&html);
+    mark("dreaming:dom-commit");
+    Some(())
+}
+
 // UI-only panel changes must not replace the composer, read feed.scrollTop,
 // reset selection/IME, or touch the authoritative workspace projection.
 fn update_inspector() -> Option<()> {
@@ -620,6 +657,12 @@ fn toggle_navigation(desktop: bool) {
 }
 
 fn action(name: &str, id: Option<String>) {
+    if !workspace::guard_panel_change(name) {
+        perform_action(name, id);
+    }
+}
+
+fn perform_action(name: &str, id: Option<String>) {
     mark("dreaming:handler");
     // A disabled Start must also be inert on Ctrl/Command+Enter. Do not
     // replace a pending indicator or a specific readback warning with a
@@ -687,12 +730,16 @@ fn action(name: &str, id: Option<String>) {
             ) || (name == "dismiss" && s.inspect && !s.nav))
     });
     match name {
+        "workspace.open" => return workspace::open(),
+        "workspace.close" => return workspace::close(),
+        "workspace.go" => return workspace::go(id.as_deref()),
         "rail" => return toggle_navigation(true),
         "nav" => return toggle_navigation(false),
         "dismiss" if SESSION.with_borrow(|s| !s.menu && s.nav) => return toggle_navigation(false),
         "dismiss" if SESSION.with_borrow(|s| !s.menu && !s.inspect) => return,
         "refresh" => return submit(name.into(), None),
         "palette" => return palette::toggle(false),
+        "palette.clear" => return palette::clear(),
         "palette.waiting" => return palette::toggle(true),
         "palette.chat" => return palette::open_chat(id),
         "palette.start" => return palette::start(id),
@@ -816,7 +863,7 @@ fn action(name: &str, id: Option<String>) {
     {
         chatting::request("chat.refresh");
     }
-    if panel_only && update_inspector().is_some() {
+    if panel_only && switch_detail_tab(name).or_else(update_inspector).is_some() {
         if matches!(name, "scope-primary" | "scope-mission") {
             focus(name);
         }
@@ -899,22 +946,28 @@ pub fn mount() -> Result<(), JsValue> {
             )?;
         notify.forget();
     }
-    // A details toggle does not bubble. Only reveal an explicitly expanded
-    // decision or reported diff, not every tool, stream append, or native inspector.
-    let disclose = Closure::wrap(Box::new(chatting::reveal_receipt) as Box<dyn FnMut(Event)>);
+    // A details toggle does not bubble. Reveal explicitly expanded
+    // decisions, reported diffs or a model catalog, not every stream append.
+    let disclose = Closure::wrap(Box::new(|ev: Event| {
+        picker::reveal_catalog(&ev);
+        chatting::reveal_receipt(ev);
+    }) as Box<dyn FnMut(Event)>);
     document().add_event_listener_with_callback_and_bool(
         "toggle",
         disclose.as_ref().unchecked_ref(),
         true,
     )?;
     disclose.forget();
-    let close_quote = Closure::wrap(Box::new(find_text::quote::closed) as Box<dyn FnMut(Event)>);
+    let close_dialog = Closure::wrap(Box::new(|ev: Event| {
+        workspace::closed(&ev);
+        find_text::quote::closed(ev);
+    }) as Box<dyn FnMut(Event)>);
     document().add_event_listener_with_callback_and_bool(
         "close",
-        close_quote.as_ref().unchecked_ref(),
+        close_dialog.as_ref().unchecked_ref(),
         true,
     )?;
-    close_quote.forget();
+    close_dialog.forget();
     // Capture the non-bubbling scroll on the current feed, not an older
     // detached transcript or an independently scrollable command receipt.
     let scroll = Closure::wrap(Box::new(|ev: Event| {
@@ -956,10 +1009,24 @@ pub fn mount() -> Result<(), JsValue> {
                     composer_input::send_button(&button);
                 } else if name == "worktree.create" {
                     picker::create();
+                } else if name == "profile.models-page" {
+                    if ev.is_trusted() {
+                        picker::filter_models(Some(&button));
+                    }
+                } else if name == "profile.choose-model" {
+                    if ev.is_trusted() {
+                        picker::choose_model(&button);
+                    }
                 } else if name == "profile.check-desktop" {
                     profile_check::start(button);
                 } else if name == "remove-entry" {
                     editor_dom::remove(&button);
+                } else if name == "details.keep" {
+                    workspace::keep_editing();
+                } else if name == "details.discard" {
+                    if ev.is_trusted() {
+                        workspace::discard_panel_draft(&button);
+                    }
                 } else {
                     action(&name, button.get_attribute("data-id"));
                 }
@@ -1016,6 +1083,9 @@ pub fn mount() -> Result<(), JsValue> {
             if target.matches(".diff-find input").unwrap_or(false) {
                 return diff_find::input(&target);
             }
+            if target.id() == "profile-model-search" {
+                return picker::filter_models(None);
+            }
             if target.id() == "thread-query" {
                 return find_text::action("input");
             }
@@ -1049,10 +1119,40 @@ pub fn mount() -> Result<(), JsValue> {
             }
             return;
         }
+        if !key.is_composing()
+            && key.key_code() != 229
+            && key
+                .target()
+                .and_then(|e| e.dyn_into::<Element>().ok())
+                .is_some_and(|el| el.id() == "profile-model-search")
+        {
+            match key.key().as_str() {
+                "Enter" => {
+                    ev.prevent_default();
+                    return;
+                }
+                "Escape" => {
+                    ev.prevent_default();
+                    if let Some(catalog) = element("profile-catalog") {
+                        let _ = catalog.remove_attribute("open");
+                        focus("profile-catalog-toggle");
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if key.is_composing()
             || (key.repeat() && key.key() != "Tab")
             || !SESSION.with_borrow(|s| s.paired)
         {
+            return;
+        }
+        if element("workspace-actions").is_some() {
+            if key.key() == "Escape" {
+                key.prevent_default();
+                workspace::close();
+            }
             return;
         }
         if element("mission-search").is_some() {

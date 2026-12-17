@@ -70,6 +70,35 @@ impl Choices {
         selected(&self.model)
     }
 
+    // One source at a time. Never offer the retained, unavailable value,
+    // a planning sentinel, or an unrelated Cockpit model after CLI failure.
+    pub fn catalog(&self) -> impl Iterator<Item = (&str, &str, &[String])> {
+        let ready = !self.loading && !self.create_pending && !self.local_pending;
+        let local = self
+            .local
+            .iter()
+            .filter(move |_| ready && self.native())
+            .flat_map(|list| &list.models)
+            .map(|m| {
+                (
+                    m.id.as_str(),
+                    m.display_name.as_str(),
+                    m.reasoning.as_slice(),
+                )
+            });
+        let cockpit = ready && self.local.is_none() && self.local_note.is_empty();
+        let suggestions = self
+            .model
+            .iter()
+            .filter(move |m| cockpit && !m.disabled)
+            .filter_map(|m| {
+                self.efforts
+                    .get(&m.id)
+                    .map(|levels| (m.id.as_str(), m.label.as_str(), levels.as_slice()))
+            });
+        local.chain(suggestions)
+    }
+
     pub fn local_models(&self) -> Vec<Item> {
         let mut list = Vec::new();
         if self.model_id().is_empty() {
@@ -535,6 +564,47 @@ mod tests {
               {"id":"m%3Aβ","displayName":"Shared slug","reasoning":["high"],"defaultReasoning":null},
               {"id":"fixed","displayName":"Fixed","reasoning":[],"defaultReasoning":null}]
         }})
+    }
+
+    #[test]
+    fn browser_search_uses_one_active_source_and_retains_unavailable_selection() {
+        use crate::editor_view::model_results;
+        let mut c = direct();
+        let matching = model_results(&c, "DEEP β", 0).into_string();
+        assert!(matching.contains("&lt;Current&gt;") && !matching.contains("another"));
+        assert!(c.choose("model", "another"));
+        assert!(c.begin_discovery() && c.catalog().next().is_none());
+        c.finish_discovery(&local_reply(), "p", 3);
+        assert_eq!(c.model_id(), "another");
+        let all = model_results(&c, "", 0).into_string();
+        assert!(all.contains("Local &lt;beta&gt;") && !all.contains("another"));
+        assert!(!all.contains("deep"));
+        let matching = model_results(&c, "β HIGH", 0).into_string();
+        assert!(matching.contains("Shared slug") && !matching.contains("Fixed"));
+        assert!(!c.retire_catalog() && c.catalog().count() == 3);
+        assert!(c.begin_discovery());
+        c.finish_discovery(&Value::Null, "p", 3);
+        assert_eq!(c.model_id(), "another");
+        assert_eq!(c.catalog().count(), 0);
+    }
+
+    #[test]
+    fn catalog_pages_are_bounded_and_search_finds_late_models() {
+        use crate::editor_view::model_results;
+        let mut data = live();
+        data["router"]["catalog"]["data"] = (0..21)
+            .map(|n| json!({"id":format!("model-{n}")}))
+            .collect();
+        let mut c = Choices::loading(&profile());
+        c.apply(&data);
+        let first = model_results(&c, "", 0).into_string();
+        assert_eq!(first.matches("profile.choose-model").count(), 20);
+        assert!(first.contains("1–20 of 21 models") && !first.contains("model-20"));
+        let last = model_results(&c, "", 20).into_string();
+        assert!(last.contains("model-20") && last.contains("Previous models"));
+        let hit = model_results(&c, "MODEL-20", 0).into_string();
+        assert!(hit.contains("model-20") && !hit.contains("Previous models"));
+        assert!(c.retire_catalog() && c.catalog().next().is_none());
     }
 
     #[test]

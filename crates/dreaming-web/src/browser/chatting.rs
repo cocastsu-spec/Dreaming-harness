@@ -1,6 +1,8 @@
 //! Chat readbacks have their own sequence. A delayed poll may never replace a
 //! newer approval or draft and chat traffic must not serialize Mission Stop.
 use super::*;
+mod turns;
+pub(super) use turns::sync as sync_reader;
 
 thread_local! {
     static DISCOVERY: Cell<u32> = const { Cell::new(0) };
@@ -88,6 +90,9 @@ pub(super) fn action(name: &str, id: Option<String>) {
         }
         "chat.discover" => discover(),
         "chat.latest" => tail::jump(),
+        "chat.jump" => {
+            let _ = turns::jump(id.as_deref());
+        }
         "chat.find" | "chat.before" | "chat.after" | "chat.close-find" => find_text::action(name),
         "chat.awaiting" => awaiting::jump(id.as_deref()),
         "chat.changes" => changes::check(),
@@ -431,6 +436,9 @@ pub(super) fn render_controls() {
                 node.set_inner_html(&chat::controls(&s.chat, w).into_string());
             }
         });
+        if element("thread-search").is_some() {
+            turns::sync();
+        }
         if let Some(id) = active.filter(|id| !id.is_empty()) {
             focus(&id);
         }
@@ -653,6 +661,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         palette::decisions_changed();
         tail::clear();
         find_text::retire();
+        turns::sync();
     }
     let sending = action == "chat.send";
     let routed = sending
@@ -681,13 +690,19 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         }
         // Keep the live textarea (including selection and IME) until the
         // host answers. The command guard also rejects repeated shortcuts.
-        if let Ok(Some(button)) = document().query_selector(match action {
-            "chat.interrupt" => "[data-action='chat.interrupt']",
-            "chat.allow" => "[data-action='chat.allow']",
-            "chat.decline" => "[data-action='chat.decline']",
-            _ => ".chat-composer button.primary",
-        }) {
-            let _ = button.set_attribute("disabled", "");
+        // A choice in flight also precludes the opposite decision and Stop.
+        // Mirror the command guard until the authoritative readback repaints.
+        let buttons = if sending {
+            ".chat-composer button.primary"
+        } else {
+            "#chat-controls .approval-actions button, #chat-controls [data-action='chat.interrupt']"
+        };
+        if let Ok(rows) = document().query_selector_all(buttons) {
+            for i in 0..rows.length() {
+                if let Some(button) = rows.item(i).and_then(|n| n.dyn_into::<Element>().ok()) {
+                    let _ = button.set_attribute("disabled", "");
+                }
+            }
         }
     }
     let action = action.to_owned();
@@ -839,7 +854,8 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             };
             // A coalesced notification can skip the intermediate running state.
             // Never carry an older turn's receipt summary into a new turn.
-            controls |= prev.map(signature) != now.map(signature)
+            controls |= (decisions && refresh)
+                || prev.map(signature) != now.map(signature)
                 || prev.map(|t| &t.turn_id) != now.map(|t| &t.turn_id)
                 || prev.and_then(|t| t.usage.as_ref()) != now.and_then(|t| t.usage.as_ref())
                 || prev.and_then(|t| t.start_model.as_ref())
@@ -853,6 +869,14 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                 // The host appends immutable tool events and revises the
                 // trailing answer. Keep only identical, same-thread rows.
                 if let (Some(a), Some(b)) = (prev, now) {
+                    // A corrected settled transcript can change jump targets
+                    // even when its turn id stays the same.
+                    controls |= !b.active()
+                        && !a
+                            .messages
+                            .iter()
+                            .map(|m| &m.role)
+                            .eq(b.messages.iter().map(|m| &m.role));
                     if a.provider == b.provider && a.supervisor_for.is_none() {
                         retained = a
                             .messages
@@ -945,6 +969,9 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                 render_recent();
             }
             SESSION.with_borrow(|s| error(s.chat.feedback_error()));
+        }
+        if !refresh || changed || controls || SESSION.with_borrow(|s| s.chat.error.is_some()) {
+            turns::sync();
         }
         if relay_changed || replace || SESSION.with_borrow(|s| s.chat.error.is_some()) {
             relay_dom::update(&action, relay_scope.as_deref(), configure);

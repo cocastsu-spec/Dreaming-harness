@@ -31,11 +31,44 @@
 .tabs button[aria-pressed="true"] {
   background: var(--card);
   box-shadow: var(--shadow);
-  color: var(--text);
+  color: var(--focus);
+}
+.tabs button[aria-pressed="true"],
+.scope-tabs button[aria-pressed="true"] {
+  position: relative;
+  font-weight: 600;
+}
+.tabs button[aria-pressed="true"]::after,
+.scope-tabs button[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 18% 0;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--focus);
+  pointer-events: none;
 }
 .tabs button:hover:not(:disabled, [aria-pressed="true"]) {
   background: var(--current);
   color: var(--text);
+}
+#detail-unsaved {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 12px 0;
+  padding: 8px;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius);
+  background: var(--subtle);
+  overflow-y: auto;
+}
+#detail-unsaved-message {
+  flex-basis: 100%;
+  padding: 0;
+}
+#detail-discard {
+  color: var(--danger);
 }
 .detail {
   overflow: auto;
@@ -95,7 +128,10 @@ button.create-profile,
 .profile-version {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-  padding: 0 2px;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  padding: 1px 6px;
+  border-radius: 5px;
 }
 .profile-identity {
   display: flex;
@@ -120,15 +156,11 @@ button.create-profile,
   display: none;
 }
 .desktop-check button {
-  color: var(--muted);
-  background: transparent;
-  padding: 4px 0;
+  color: var(--focus);
+  border: 1px solid var(--line);
+  padding: 4px 9px;
   font-size: 12px;
-  min-block-size: 28px;
-}
-.desktop-check button:hover {
-  color: inherit;
-  text-decoration: underline;
+  min-block-size: 30px;
 }
 .desktop-check [role=status]:not(:empty) {
   display: block;
@@ -333,6 +365,12 @@ button.create-profile,
     font-size: 16px;
   }
 }
+@media (max-width: 720px) {
+  .tabs button, .scope-tabs button, #inspector > .title button, #detail-unsaved button {
+    min-height: 44px;
+  }
+  #inspector > .title button { width: 44px; }
+}
 @media (max-width: 344px) {
   .tabs {
     grid-template-columns: 1fr 1fr;
@@ -417,6 +455,66 @@ button.create-profile,
   gap: 6px;
   margin-block: 4px;
 }
+#profile-editor [data-action="workspace-preset"],
+#discover-local,
+.profile-model-pages button {
+  background: var(--card);
+  border: 1px solid var(--edge);
+  color: var(--focus);
+  box-shadow: var(--shadow);
+}
+#profile-editor [data-action="workspace-preset"] { margin-top: 8px; }
+#discover-local { justify-self: start; }
+#profile-editor :is([data-action="workspace-preset"], #discover-local, .profile-model-pages button):enabled:hover {
+  background: var(--accent-soft);
+}
+.profile-model-pages {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+#profile-catalog {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+#profile-catalog summary {
+  padding: 6px 0;
+  color: var(--focus);
+  font-weight: 500;
+}
+#profile-model-count {
+  display: block;
+  padding-block: 6px;
+}
+.profile-model-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  max-height: min(11rem, 30dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.profile-model-list:not(:empty) {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 3px;
+}
+#profile-editor .profile-model-choice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  padding: 7px 10px;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.profile-model-choice[aria-pressed=true] {
+  color: var(--focus);
+  background: var(--accent-soft);
+}
+.profile-model-choice:focus-visible {
+  outline-offset: -2px;
+}
 @media (min-width: 560px) {
   .model-options {
     grid-template-columns: 3fr 2fr;
@@ -477,8 +575,18 @@ button.create-profile,
 .team-help { margin-top: 8px; padding: 10px; background: var(--subtle); border-radius: 8px; font-size: 12px; }
 .team-help p { color: var(--muted); margin-top: 5px; }
 
-/* In a wide view the owner can expand the private thread alongside its source. */
-.shell[data-expanded]:has(#relay) { --drawer: min(52vw, 700px); }
+/* Leave enough room for the search field, hit count and all four
+   reader actions even at the narrowest docked breakpoint (981px). */
+.shell[data-expanded]:has(#relay) {
+  --drawer: min(52vw, 700px, calc(100vw - var(--sidebar-width) - 340px));
+}
+@media (min-width: 981px) and (max-width: 1380px) {
+  .shell[data-expanded][data-collapsed=false]:has(#relay) :is(
+    header [data-action="supervisor"] span, #project-title, .crumb-divider,
+    .details-label, .waiting-label, .chat-options kbd
+  ) { display: none; }
+  .shell[data-expanded][data-collapsed=false]:has(#relay) .chat-options kbd + .primary { margin-left: auto; }
+}
 @media (max-width: 980px) { .shell[data-expanded]:has(#relay) { --drawer: 96vw; } }
 .relay { display: grid; gap: 10px; grid-template-columns: minmax(0,1fr); }
 .relay summary { cursor: pointer; padding-block: 6px; font-weight: 500; }

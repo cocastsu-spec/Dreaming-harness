@@ -17,7 +17,7 @@
   margin-left: auto;
   padding: 7px;
 }
-#project-nav :is(.new, .find, summary, .row) {
+#project-nav :is(.new, .find, .project-actions, summary, .row) {
   display: flex;
   align-items: center;
   justify-content: flex-start;
@@ -38,22 +38,25 @@
   color: var(--muted);
 }
 #project-nav .new {
-  margin-block: 4px;
+  margin-block: 3px;
   font-weight: 600;
+  background: var(--card);
+  border: 1px solid var(--line);
+  padding-inline: calc(var(--control-inset) - 1px);
+  box-shadow: var(--shadow);
 }
 #project-nav .new:hover {
-  background: var(--hover);
+  background: var(--subtle);
+  border-color: var(--edge);
 }
 #project-nav .new .icon,
-#project-nav :is(.find, .rail-tools button):hover .icon {
-  color: var(--text);
+#project-nav button:hover > .icon:first-child,
+.project summary .icon:first-child {
+  color: var(--focus);
 }
-#project-nav .find,
-#project-nav .rail-tools button {
-  color: var(--muted);
-}
-#project-nav :is(.find, .rail-tools button):hover {
-  color: var(--text);
+#project-actions .icon:last-child {
+  margin-left: auto;
+  width: 14px;
 }
 #project-nav kbd,
 #mission-search kbd {
@@ -65,9 +68,22 @@
 }
 #project-nav kbd {
   margin-left: auto;
+  font-size: 10px;
+  padding: 0 5px;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+/* Keep the action first; hints appear without moving the label or icon. */
+@media (hover: hover) {
+  #project-nav button kbd {
+    opacity: 0;
+    transition: opacity var(--hover-time) var(--ease);
+  }
+  #project-nav button:is(:hover, :focus-visible) kbd { opacity: 1; }
 }
 .project {
-  margin-top: 16px;
+  margin-top: 10px;
   padding-top: 8px;
   border-top: 1px solid var(--line);
   flex: 1;
@@ -132,10 +148,18 @@
   outline-offset: -2px;
 }
 #project-nav .rail .row[aria-current="true"] {
-  background: var(--card);
-  color: var(--text);
-  box-shadow: var(--shadow);
-  font-weight: 550;
+  background: var(--accent-soft);
+  color: var(--focus);
+  font-weight: 600;
+  position: relative;
+}
+.rail .row[aria-current="true"]::before {
+  content: "";
+  position: absolute;
+  inset: 25% auto 25% 7px;
+  width: 3px;
+  border-radius: 2px;
+  background: currentColor;
 }
 .row i {
   order: 1;
@@ -242,7 +266,8 @@
   font-weight: 400;
 }
 #matches button[aria-selected="true"] {
-  background: var(--current);
+  background: var(--accent-soft);
+  color: var(--focus);
 }
 #matches em {
   flex: 0 0 3.6rem;
@@ -275,7 +300,7 @@
   margin-left: 8px;
 }
 @media (max-width: 720px) {
-  #project-nav :is(.new, .find, summary, .row),
+  #project-nav :is(.new, .find, .project-actions, summary, .row),
   #project-nav .rail-tools button,
   #close-nav,
   #matches button {
@@ -321,4 +346,75 @@ header #chat-awaiting {
   #chat-awaiting .waiting-label {
     display: none;
   }
+}
+
+/* Shared project chooser. Keep the title and close target outside the
+   choice scroller. Paths and hints may be long or contain no spaces. */
+#workspace-actions {
+  inset: 0;
+  margin: auto;
+  padding: 0;
+  width: min(430px, calc(100% - 24px));
+  max-height: min(88dvh, 680px);
+  /* Shift+Tab back through a short dialog must not land behind its title. */
+  scroll-padding-block-start: 68px;
+  box-shadow: var(--shadow-pop);
+  overflow-wrap: anywhere;
+}
+#workspace-actions::backdrop {
+  background: #090a1859;
+}
+#workspace-actions > .title {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--card);
+  padding: 10px 10px 8px 18px;
+}
+#workspace-actions > .title button {
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.workspace-path {
+  padding: 0 18px 12px;
+}
+.workspace-choices {
+  padding: 6px;
+  border-top: 1px solid var(--line);
+}
+.workspace-choices button {
+  justify-content: start;
+  width: 100%;
+  gap: 12px;
+  padding: 9px 12px;
+}
+.workspace-choices button span {
+  display: grid;
+  min-width: 0;
+  line-height: 1.45;
+}
+.workspace-choices strong { font-weight: 600; }
+.workspace-choices .icon:first-child {
+  color: var(--focus);
+  width: 18px;
+  height: 18px;
+}
+.workspace-choices .icon:last-child {
+  margin-left: auto;
+  color: var(--muted);
+  width: 14px;
+}
+.workspace-choices button:focus-visible {
+  outline-offset: -2px;
+}
+.workspace-help {
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  padding: 12px 18px;
+  font-size: 12px;
+  background: var(--subtle);
+}
+.workspace-help p + p { margin-top: 4px; }
+@media (max-width: 720px) {
+  #workspace-actions > .title button { min-height: 44px; }
 }

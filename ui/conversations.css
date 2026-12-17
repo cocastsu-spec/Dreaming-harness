@@ -17,8 +17,9 @@
 .draft-head {
   font-size: 32px;
   line-height: 1.22;
-  font-weight: 550;
+  font-weight: 600;
   text-align: center;
+  text-wrap: balance;
 }
 .draft-project {
   margin: 8px 0 26px;
@@ -28,6 +29,9 @@
   align-items: center;
   justify-content: center;
   gap: 6px;
+}
+.draft-project .icon {
+  color: var(--focus);
 }
 .draft-project bdi {
   white-space: nowrap;
@@ -44,6 +48,7 @@
   background: var(--card);
   padding: 12px;
   gap: 6px;
+  box-shadow: var(--shadow);
 }
 .composer:focus-within {
   border-color: var(--focus);
@@ -67,14 +72,24 @@
   align-items: center;
   min-width: 0;
   padding-inline-start: 6px;
+  gap: 8px;
   color: var(--muted);
+}
+.composer > .title,
+.chat-options {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
 }
 .composer select {
   min-width: 0;
   max-width: 100%;
-  padding-inline: 5px;
+  padding-inline: 7px;
+  background: var(--subtle);
   color: var(--text);
   font-size: 13px;
+}
+.composer select:enabled:hover {
+  background: var(--hover);
 }
 .composer kbd {
   margin-inline-start: auto;
@@ -98,9 +113,6 @@
   }
 }
 @container (width < 440px) {
-  .composer .primary span {
-    display: none;
-  }
   .composer textarea {
     font-size: 16px;
   }
@@ -111,13 +123,27 @@
     padding: 9px;
   }
   .composer button.primary {
-    padding: 0;
-    width: 44px;
+    padding-inline: 9px;
     min-height: 44px;
-    border-radius: 50%;
   }
   .lead-choice {
     padding: 0;
+    flex: auto;
+  }
+  .lead-choice .icon {
+    display: none;
+  }
+  #lead { width: 100%; }
+}
+@container (width < 380px) {
+  .composer > .title {
+    flex-wrap: wrap;
+  }
+  .lead-choice {
+    flex-basis: 100%;
+  }
+  .composer > .title button.primary {
+    width: 100%;
   }
 }
 #start-info {
@@ -125,18 +151,29 @@
   align-items: baseline;
   flex-wrap: wrap;
   gap: 4px 14px;
-  margin: 10px 6px 0;
+  margin: 10px 0 0;
   font-size: 12px;
+}
+.requested summary,
+.runtime-note summary {
+  width: fit-content;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-weight: 500;
+  color: var(--focus);
+  font-size: 12px;
+}
+.requested summary:hover,
+.runtime-note summary:hover {
+  background: var(--hover);
 }
 #start-info > small {
   order: -1;
   flex: 1 1 24rem;
+  padding-inline: 6px;
 }
 .requested {
   color: var(--muted);
-}
-.requested summary {
-  padding-block: 4px;
 }
 .requested[open] {
   flex-basis: 100%;
@@ -145,9 +182,6 @@
   margin-top: 6px;
   padding-inline: 0;
   color: var(--focus);
-}
-.requested summary:hover {
-  color: var(--text);
 }
 /* Pending commands must not move the Stop or New mission buttons. */
 #conversation > .dock {
@@ -168,17 +202,6 @@
 }
 #start-info .warning {
   padding: 0;
-}
-.runtime-note summary {
-  width: fit-content;
-  padding: 4px 6px;
-  border-radius: 5px;
-  color: var(--muted);
-  font-size: 12px;
-}
-.runtime-note summary:hover {
-  color: var(--text);
-  background: var(--hover);
 }
 #notices .notice {
   padding: 8px 12px;
@@ -244,10 +267,14 @@
   gap: 12px;
 }
 .run-heading .icon {
-  color: var(--muted);
+  color: var(--focus);
 }
 .run-heading .status {
   text-transform: capitalize;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--subtle);
 }
 .mission-thread > .meta {
   margin: 4px 0 10px;
@@ -307,11 +334,16 @@
 }
 .plan-note {
   align-items: flex-start;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card);
   color: var(--muted);
   font-size: 13px;
 }
 .plan-note .icon {
   margin-top: 3px;
+  color: var(--focus);
 }
 .plan-note p {
   color: var(--text);
@@ -356,7 +388,12 @@
 }
 @media (max-width: 720px) {
   .run-controls button,
-  .composer select {
+  .composer > .title,
+.chat-options {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.composer select {
     min-height: 44px;
   }
 }
@@ -446,7 +483,7 @@
 }
 
 /* Native provider conversations share T3's transcript lane and anchored composer. */
-#conversation:has(.chat-dock[data-new=true]) { justify-content: center; overflow-y: auto; }
+#conversation:has(.chat-dock[data-new=true]) { justify-content: safe center; overflow-y: auto; }
 #conversation:has(.chat-dock[data-new=true]) .feed { flex: none; overflow: visible; }
 #conversation:has(.chat-dock[data-new=true]) .column { padding-block: 0; }
 .chat-dock { flex: none; margin: 0 auto 18px; }
@@ -471,8 +508,12 @@
   padding-inline: 6px;
 }
 .chat-options input { width: 9rem; font-size: 13px; padding: 5px 7px; background: var(--subtle); border: 0; }
-.chat-options .primary { border-radius: 50%; width: 34px; height: 34px; padding: 0; margin-left: auto; }
+.chat-options .primary { margin-left: auto; }
 .chat-options kbd + .primary { margin-left: 3px; }
+@media (min-width: 981px) and (max-width: 1240px) {
+  .shell[data-inspect=true] .chat-options kbd { display: none; }
+  .shell[data-inspect=true] .chat-options kbd + .primary { margin-left: auto; }
+}
 .file-insert {
   position: relative; display: inline-flex; align-items: center; min-height: 30px;
   gap: 4px; padding-inline: 6px; font-size: 13px; color: var(--focus); border-radius: 6px;
@@ -490,6 +531,31 @@
 #chat-file-undo { color: var(--focus); font-size: 13px; min-height: 26px; }
 .chat-state { padding: 8px 0; color: var(--muted); font-size: 13px; }
 .chat-state strong { color: var(--text); }
+.chat-state .turn-nav {
+  display: inline-flex;
+  max-width: 100%;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius);
+  background: var(--card);
+}
+#thread-jump {
+  width: 10.5rem;
+  max-width: none;
+  min-width: 0;
+  padding-inline: 6px;
+  border-radius: var(--radius) 0 0 var(--radius);
+  color: var(--text);
+}
+#thread-go {
+  flex: none;
+  border-radius: 0 var(--radius) var(--radius) 0;
+  border-left: 1px solid var(--line);
+  color: var(--focus);
+}
+#thread-go:disabled, #thread-jump:disabled { cursor: not-allowed; }
+.chat-state .turn-nav :focus-visible {
+  outline-offset: -1px;
+}
 #command-report { display: flex; align-items: center; gap: 4px 10px; flex: 1 0 100%; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
 #command-report .failure { color: var(--danger); font-weight: 550; }
 #chat-failure, #chat-patch, #chat-review { color: var(--focus); padding: 2px 6px; min-height: 26px; font-size: inherit; }
@@ -606,6 +672,9 @@
   .chat-options kbd + .primary { margin-left: auto; }
   .chat-dock[data-new=true] { margin: 0 auto; }
   .chat-options input { width: 8rem; }
+  .chat-options button.primary, #thread-jump, #thread-go, .chat-state #thread-find {
+    min-height: 44px;
+  }
 }
 
 /* Last sent local chat. A single compact row, not another composer. */
@@ -654,7 +723,16 @@
 
 /* The reader only takes vertical space while searching. It is outside the
    transcript and does not cover messages, commands, or the draft. */
-#thread-find { color: var(--muted); padding: 4px; min-width: 30px; }
+#thread-find {
+  padding: 4px 8px;
+  color: var(--text);
+  border: 1px solid var(--edge);
+  background: var(--card);
+}
+#thread-find[aria-expanded=true] {
+  border-color: var(--focus);
+  color: var(--focus);
+}
 #thread-search {
   display: flex; align-items: center; gap: 4px;
   width: min(100% - 16px, 736px); margin: 4px auto; padding: 4px;
@@ -680,7 +758,11 @@
 }
 #awaiting-commands > * { flex-shrink: 0; }
 #awaiting-commands button { padding: 4px 8px; color: var(--text); font-variant-numeric: tabular-nums; }
-#thread-quote { color: var(--focus); }
+#thread-search #thread-quote { color: var(--focus); width: auto; padding-inline: 8px; }
+@media (max-width: 600px), (min-width: 981px) and (max-width: 1140px) {
+  #thread-search #thread-quote span { display: none; }
+  #thread-search #thread-quote { min-width: 36px; }
+}
 #thread-quote-dialog {
   box-sizing: border-box; width: min(28rem, 100% - 24px); max-height: 90dvh;
   background: var(--card); color: var(--text); border: 1px solid var(--line);

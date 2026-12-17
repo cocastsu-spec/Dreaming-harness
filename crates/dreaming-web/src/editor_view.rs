@@ -43,6 +43,56 @@ pub(crate) fn fixed_fields(c: &Choices) -> Html {
     }
 }
 
+// Keep the native select for a short list and use the same choices for
+// search. Bound duplicate DOM work even on the longest supported catalog.
+pub(crate) fn model_results(c: &Choices, query: &str, start: usize) -> Html {
+    const LIMIT: usize = 20;
+    let query = query.trim().to_lowercase();
+    let mut matches = c.catalog().filter(|(id, label, levels)| {
+        if query.is_empty() {
+            return true;
+        }
+        let text = format!("{label} {id} {}", levels.join(" ")).to_lowercase();
+        query.split_whitespace().all(|part| text.contains(part))
+    });
+    let page: Vec<_> = matches.by_ref().skip(start).take(LIMIT).collect();
+    let end = start + page.len();
+    let count = end + matches.count();
+    html! {
+        small #profile-model-count role="status" {
+            @match count {
+                0 => { "No matches. Try another name or reasoning level." }
+                1 => { "1 model" }
+                n if n > LIMIT => { (start + 1) "–" (end) " of " (n) " models" }
+                _ => { (count) " models" }
+            }
+        }
+        div.profile-model-list #profile-model-list {
+            @for (id, label, levels) in page {
+                button.profile-model-choice type="button" data-action="profile.choose-model"
+                    data-id=(id) aria-pressed=(id == c.model_id()) {
+                    span dir="auto" {
+                        (label)
+                        @if c.local.is_some() && label != id { " · " (id) }
+                    }
+                    small {
+                        @if levels.is_empty() { "No reasoning levels listed" }
+                        @else { "Reasoning: " (levels.join(" · ")) }
+                    }
+                }
+            }
+        }
+        @if count > LIMIT {
+            div.profile-model-pages {
+                button type="button" data-action="profile.models-page" data-offset=(start.saturating_sub(LIMIT))
+                    disabled[start == 0] { "Previous models" }
+                button type="button" data-action="profile.models-page" data-offset=(end)
+                    disabled[end == count] { "Next models" }
+            }
+        }
+    }
+}
+
 pub(crate) fn model_fields(c: &Choices) -> Html {
     html! {
         @if c.native() {
@@ -51,6 +101,21 @@ pub(crate) fn model_fields(c: &Choices) -> Html {
                 @if c.local_pending { "Checking Codex…" }
                 @else if c.local.is_some() || !c.local_note.is_empty() { "Refresh local models" }
                 @else { "Read local Codex models" }
+            }
+        }
+        @let count = c.catalog().count();
+        @if count > 0 {
+            details #profile-catalog {
+                summary #profile-catalog-toggle {
+                    @if c.local.is_some() { "Browse local Codex models" }
+                    @else if c.native() { "Browse Cockpit suggestions" }
+                    @else { "Browse Cockpit models" }
+                    " · " (count)
+                }
+                input #profile-model-search type="search" aria-label="Search models"
+                    aria-controls="profile-model-results" maxlength="256" spellcheck="false"
+                    placeholder="Name, model ID or reasoning level";
+                div #profile-model-results { (model_results(c, "", 0)) }
             }
         }
         div.profile-grid.model-options {

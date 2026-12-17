@@ -275,7 +275,22 @@ pub(super) fn refresh() {
     apply(&input.value(), keep, true);
 }
 
+// T3 SidebarThreadHeader: an explicit clear affordance; don't make the
+// owner select and erase the previous query to see the full list again.
+pub(super) fn clear() {
+    if let Some(input) = element("search").and_then(|el| el.dyn_into::<HtmlInputElement>().ok()) {
+        if !input.value().is_empty() {
+            input.set_value("");
+            filter("");
+            focus("search");
+        }
+    }
+}
+
 pub(super) fn filter(query: &str) {
+    if let Some(button) = element("clear-switch") {
+        let _ = button.toggle_attribute_with_force("hidden", query.is_empty());
+    }
     apply(query, None, false);
 }
 

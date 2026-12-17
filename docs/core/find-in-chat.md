@@ -1,12 +1,33 @@
 # Find in chat
 
-When a direct chat has finished, choose the magnifier next to the model.
+When a direct chat has finished, choose **Find** next to the model.
 If the conversation region has focus, Ctrl+F (Cmd+F) also works.
 Use **Enter** and **Shift+Enter** to visit the next or previous occurrence.
 The arrows wrap. Escape in the search bar returns to your original reading
 position, without sending or replacing a draft. Closing the bar does the
 same thing. Search your own messages and the displayed answers here; use
 Ctrl+K for titles, or **Find a file in this diff** for a patch.
+
+## Jump to an earlier request, answer or tool
+
+Choose a destination next to **Find**, then press **Jump**. The default
+is **Latest message**, including when no new activity has arrived. Requests,
+answers and tool rows are listed in transcript order and numbered separately.
+You can navigate a long thread without searching for the right words.
+Browsing the options alone does not scroll, send a message or open a tool.
+Close Find before jumping, so its reading-position bookmark stays intact.
+
+This recovers the intent of [T3’s timeline minimap](https://github.com/pingdotgg/t3code/blob/bc0f04da94f64b5e487c598761a43b4cf06b2ac9/apps/web/src/components/chat/TimelineMinimap.tsx)
+with a native picker and explicit action. Dreaming does not copy message text
+into options, add a persistent index or send a transcript to another process.
+The picker is scoped like Find, not a list of other chats. Tool rows are
+reported activity, not confirmation that a command succeeded.
+
+Run `ui/tests/chat_actions.py` with the same arguments as `chat_find.py`.
+It covers pointer navigation and draft preservation, the visible quote preview,
+loss of pairing and both decision directions while an approval response is pending.
+During a pending decision, Approve, Decline and Stop all visibly lock to match
+the existing single-command guard. The test uses a controlled stdio provider.
 
 ## Scope
 

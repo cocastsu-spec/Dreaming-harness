@@ -43,6 +43,7 @@ fn detach() -> Option<anchor::Point> {
         clear_hit();
         point = anchor::take();
         panel.remove();
+        chatting::sync_reader();
         if let Some(b) = element("thread-find") {
             let _ = b.set_attribute("aria-expanded", "false");
             let _ = b.remove_attribute("aria-controls");
@@ -82,16 +83,21 @@ fn open() -> Option<()> {
             "thread-find"
         };
         let point = anchor::capture(&feed);
+        let hint = if insert::may_quote() {
+            "Find in chat or quote an answer line"
+        } else {
+            "Find in chat"
+        };
         let markup = html! {
             div #thread-search role="search" aria-label="Conversation text" data-origin=(origin) data-scroll=(feed.scroll_top()) {
                 input #thread-query type="text" autocomplete="off" maxlength="200" spellcheck="false"
-                    placeholder="Find in chat" aria-label="Find in chat" aria-description="User messages and answers. Enter for next, Shift+Enter for previous. Escape returns to your place.";
+                    placeholder=(hint) aria-label="Find in chat" aria-description="User messages and answers. Enter for next, Shift+Enter for previous. Escape returns to your place.";
                 output #thread-count aria-label="Matches" {}
                 button type="button" data-action="chat.before" disabled title="Previous match (Shift+Enter)" aria-label="Previous match" { (icon("M5 15l7-7 7 7")) }
                 button type="button" data-action="chat.after" disabled title="Next match (Enter)" aria-label="Next match" { (icon("M5 9l7 7 7-7")) }
                 button #thread-quote type="button" data-action="quote.open" aria-label="Quote matching line"
                     title="Quote matching line" aria-haspopup="dialog" hidden {
-                    (icon("M10 6l-6 6 6 6M4 12h10a6 6 0 0 1 6 6"))
+                    (icon("M10 6l-6 6 6 6M4 12h10a6 6 0 0 1 6 6")) span { "Quote" }
                 }
                 button type="button" data-action="chat.close-find" title="Return to reading position (Esc)" aria-label="Close search and return" { (icon("M6 6l12 12M6 18 18 6")) }
             }
@@ -101,6 +107,7 @@ fn open() -> Option<()> {
         if let Some(point) = point {
             point.mark();
         }
+        chatting::sync_reader();
         button.set_attribute("aria-controls", PANEL).ok()?;
         button.set_attribute("aria-expanded", "true").ok()?;
     }

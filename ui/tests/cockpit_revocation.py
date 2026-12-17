@@ -216,6 +216,9 @@ def exercise(page, origin, case, expiry, test):
             page.locator('[data-action="profile.create"]').click()
             expect(page.locator("#model option").filter(has_text=Router.model)).to_have_count(1)
             page.locator("#profile-prompt").fill("Không thay nội dung.")
+            page.locator("#profile-catalog-toggle").click()
+            page.locator("#profile-model-search").fill("medium")
+            expect(page.locator(".profile-model-choice")).to_contain_text(Router.model)
         page.wait_for_timeout(max(0, (expiry - time.time()) * 1000 + 1050))
         # Out-of-band observation, not a renderer refresh.
         current = page.request.get(origin + "/api/v1/workspace").json()["router"]
@@ -223,6 +226,7 @@ def exercise(page, origin, case, expiry, test):
                 "Test host still authorizes")
         if test == "profile":
             expect(page.locator("#model option").filter(has_text=Router.model)).to_have_count(0)
+            expect(page.locator("#profile-catalog")).to_have_count(0)
             expect(page.locator("#profile-prompt")).to_have_value("Không thay nội dung.")
             page.keyboard.press("Escape")
             page.locator("#nav-cockpit").click()

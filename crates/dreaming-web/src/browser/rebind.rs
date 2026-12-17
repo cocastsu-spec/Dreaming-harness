@@ -46,6 +46,8 @@ fn capture() -> Option<Held> {
 }
 
 fn prepare() {
+    // A native picker supersedes navigation. A modal escapes an inert root.
+    workspace::close();
     let Some(root) = element("app") else { return };
     let label = match (!preparing()).then(capture).flatten() {
         None => "blocked",
@@ -135,6 +137,8 @@ thread_local! {
     static SWITCHING: Cell<bool> = const { Cell::new(false) };
 }
 fn before_switch() {
+    // A native picker supersedes navigation. A modal escapes an inert root.
+    workspace::close();
     let Some(root) = element("app") else { return };
     let _ = root.set_attribute("data-project-change", "blocked");
     if preparing()

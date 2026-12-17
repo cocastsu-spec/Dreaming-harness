@@ -73,6 +73,9 @@ pub(super) fn retire_catalog() {
                 if c.native() {
                     // Preserve the typed CLI ID and its selection. Only the
                     // suggestions and reasoning levels came from Cockpit.
+                    if let Some(catalog) = element("profile-catalog") {
+                        catalog.remove();
+                    }
                     if let Some(suggestions) = element("profile-models") {
                         suggestions.remove();
                     }
@@ -333,6 +336,116 @@ pub(super) fn discover_local() {
     });
 }
 
+// The editor is a nested scroller. Reveal newly opened results rather
+// than leaving the first choice obscured by its sticky Save footer.
+pub(super) fn reveal_catalog(event: &Event) {
+    let Some(details) = event
+        .target()
+        .and_then(|e| e.dyn_into::<Element>().ok())
+        .filter(|el| el.id() == "profile-catalog" && el.has_attribute("open"))
+    else {
+        return;
+    };
+    let Ok(Some(body)) = details.closest(".editor-body") else {
+        return;
+    };
+    let panel = body.get_bounding_client_rect();
+    let row = details.get_bounding_client_rect();
+    if row.top() < panel.bottom() && row.top() >= panel.top() {
+        let delta = (row.bottom() + 8.0 - panel.bottom()).min(row.top() - panel.top());
+        if delta > 0.0 {
+            body.set_scroll_top(body.scroll_top() + scroll_units(&body, delta.ceil()));
+        }
+    }
+}
+
+pub(super) fn filter_models(page: Option<&Element>) {
+    // A synchronous display expiry retires the Cockpit list, not a
+    // previously verified local CLI catalog.
+    cockpit::check();
+    let (Some(input), Some(results)) = (
+        element("profile-model-search").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()),
+        element("profile-model-results"),
+    ) else {
+        return;
+    };
+    let start = if let Some(button) = page {
+        if !results.contains(Some(button)) || button.has_attribute("disabled") {
+            return;
+        }
+        let Some(start) = button
+            .get_attribute("data-offset")
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            return;
+        };
+        start
+    } else {
+        0
+    };
+    OPEN.with_borrow(|state| {
+        if let Some(c) = state {
+            results.set_inner_html(
+                &editor_view::model_results(c, &input.value(), start).into_string(),
+            );
+        }
+    });
+    if page.is_some() {
+        if let Some(first) = element("profile-model-list")
+            .and_then(|list| list.first_element_child())
+            .and_then(|row| row.dyn_into::<HtmlElement>().ok())
+        {
+            let _ = first.focus();
+        }
+    }
+}
+
+pub(super) fn choose_model(button: &Element) {
+    cockpit::check();
+    if BUSY.get() || !button.is_connected() || !SESSION.with_borrow(|s| s.paired && !s.start_stale)
+    {
+        return;
+    }
+    let (Some(id), Some(catalog), Some(field)) = (
+        button.get_attribute("data-id"),
+        element("profile-catalog"),
+        element("model"),
+    ) else {
+        return;
+    };
+    if !catalog.has_attribute("open")
+        || !catalog.contains(Some(button))
+        || !OPEN.with_borrow(|state| {
+            state
+                .as_ref()
+                .is_some_and(|c| c.catalog().any(|(available, _, _)| available == id))
+        })
+    {
+        return;
+    }
+    // Use the ordinary editor change path. Re-selecting the same model,
+    // like clicking its native option, must keep an explicit effort.
+    if let Some(select) = field.dyn_ref::<HtmlSelectElement>() {
+        if select.value() != id {
+            select.set_value(&id);
+            change(&field);
+        }
+    } else if let Some(input) = field.dyn_ref::<HtmlInputElement>() {
+        if input.value() != id {
+            input.set_value(&id);
+            change(&field);
+        }
+    } else {
+        return;
+    }
+    let _ = catalog.remove_attribute("open");
+    if element("reasoning").is_some_and(|e| !e.has_attribute("disabled")) {
+        focus("reasoning");
+    } else {
+        focus("model");
+    }
+}
+
 pub(super) fn change(target: &Element) {
     let (field, value) = if let Some(el) = target
         .dyn_ref::<HtmlInputElement>()
@@ -384,6 +497,16 @@ pub(super) fn change(target: &Element) {
             // inside "change" can synchronously dispatch another change when
             // a previously edited text field blurs.
             if field == "model" {
+                // Keep result buttons attached across a manual-ID blur so
+                // the click that moved focus still reaches its intended row.
+                let mut row =
+                    element("profile-model-list").and_then(|list| list.first_element_child());
+                while let Some(button) = row {
+                    let pressed = button.get_attribute("data-id").as_deref() == Some(c.model_id());
+                    let _ = button
+                        .set_attribute("aria-pressed", if pressed { "true" } else { "false" });
+                    row = button.next_element_sibling();
+                }
                 if let Some(el) =
                     element("reasoning").and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
                 {

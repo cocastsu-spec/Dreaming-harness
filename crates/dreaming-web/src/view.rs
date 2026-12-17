@@ -636,6 +636,24 @@ pub(crate) fn router(s: &Session, w: &Workspace) -> Html {
     }
 }
 fn panel(s: &Session, w: &Workspace) -> Html {
+    html! {
+        div.tabs role="group" aria-label="Detail views" {
+            @for (id,name,choice) in [("tasks","Tasks",Panel::Tasks),("profiles","Profiles",Panel::Profiles),("supervisor","Supervisor",Panel::Supervisor),("router","Cockpit",Panel::Router)] {
+                button id=(format!("detail-tab-{id}")) data-action=(id) aria-pressed=(s.panel==choice) aria-controls="detail-content" { (name) }
+            }
+        }
+        // The tab strip survives fast switches, while live relay updates replace
+        // the content. Keep this empty guard outside both replaceable regions.
+        div #detail-unsaved hidden {
+            p.warning #detail-unsaved-message role="status" {}
+            button.primary #detail-keep type="button" data-action="details.keep" aria-describedby="detail-unsaved-message" { "Keep editing" }
+            button #detail-discard type="button" data-action="details.discard" aria-describedby="detail-unsaved-message" { "Discard and switch" }
+        }
+        (panel_content(s, w))
+    }
+}
+
+pub(crate) fn panel_content(s: &Session, w: &Workspace) -> Html {
     let active = match s.panel {
         Panel::Tasks => "detail-tab-tasks",
         Panel::Profiles => "detail-tab-profiles",
@@ -643,11 +661,6 @@ fn panel(s: &Session, w: &Workspace) -> Html {
         Panel::Router => "detail-tab-router",
     };
     html! {
-        div.tabs role="group" aria-label="Detail views" {
-            @for (id,name,choice) in [("tasks","Tasks",Panel::Tasks),("profiles","Profiles",Panel::Profiles),("supervisor","Supervisor",Panel::Supervisor),("router","Cockpit",Panel::Router)] {
-                button id=(format!("detail-tab-{id}")) data-action=(id) aria-pressed=(s.panel==choice) aria-controls="detail-content" { (name) }
-            }
-        }
         div.detail #detail-content role="region" aria-labelledby=(active) {
             @match s.panel {
                 Panel::Tasks => {
@@ -732,6 +745,10 @@ pub fn page(s: &Session) -> Html {
                     (icon(SEARCH_ICON))
                     "Quick switch" kbd aria-hidden="true" { "Ctrl K" }
                 }
+                button.project-actions #project-actions data-action="workspace.open" aria-haspopup="dialog" {
+                    (icon("M3 4h7v7H3z M14 4h7v7h-7z M3 15h7v6H3z M14 15h7v6h-7z"))
+                    "Project actions" (icon("m9 6 6 6-6 6"))
+                }
                 details.project open {
                     summary title=(w.project_path) {
                         (icon(FOLDER_ICON))
@@ -771,7 +788,10 @@ pub fn page(s: &Session) -> Html {
                         (icon("M4 6h16M4 12h16M4 18h16"))
                     }
                     div.breadcrumb {
-                        span.path #project-title title=(w.project_path) dir="auto" { (name) }
+                        button.path #project-title data-action="workspace.open" aria-haspopup="dialog" title=(w.project_path) {
+                            span.path dir="auto" { (name) }
+                            (icon("m6 9 6 6 6-6"))
+                        }
                         span.crumb-divider aria-hidden="true" { (icon("m9 6 6 6-6 6")) }
                         strong.path #mission-title dir="auto" {
                             @if s.chat.open { (s.chat.title()) } @else { (s.mission().map_or("New mission", |row| row.objective.as_str())) }
@@ -804,6 +824,7 @@ pub fn page(s: &Session) -> Html {
                     button #toggle-inspector data-action="inspect" aria-label="Toggle details"
                         title="Toggle details" aria-expanded=(s.inspect) {
                         (icon("M5 4H19Q21 4 21 6V18Q21 20 19 20H5Q3 20 3 18V6Q3 4 5 4ZM15 4V20"))
+                        span.details-label { "Details" }
                     }
                 }
                 div #conversation { (conversation(s,w)) }
@@ -813,6 +834,9 @@ pub fn page(s: &Session) -> Html {
         }
     }
 }
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod workspace;
 
 const NEW_CHAT_ICON: &str = "M21 11a8 8 0 0 1-8 8H8l-5 3 1.3-5A8.5 8.5 0 1 1 21 11ZM8 11h8M8 8h5";
 const PROFILES_ICON: &str =
@@ -981,7 +1005,8 @@ pub(crate) fn palette(s: &Session, w: &Workspace) -> Html {
                 input #search role="combobox" aria-autocomplete="list" aria-controls="matches" aria-expanded="true"
                     aria-activedescendant=[first] aria-label=(if s.waiting_only {"Filter waiting chats"} else {"Filter actions, chats and missions"})
                     placeholder=(if s.waiting_only {"Find a waiting chat…"} else if actions {"Find an action…"} else {"Find a chat or mission…"}) autocomplete="off" spellcheck="false" autofocus;
-                button data-action="palette" aria-label="Close search" { "Esc" }
+                button #clear-switch type="button" data-action="palette.clear" aria-label="Clear search" hidden { "Clear" }
+                button data-action="palette" aria-label="Close search" title="Close search (Esc)" { "Close" }
             }
             h3.title {
                 span #palette-title { (palette_title(s,w)) }

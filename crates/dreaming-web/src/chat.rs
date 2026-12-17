@@ -7,6 +7,7 @@ mod diff;
 pub(crate) mod find;
 pub(crate) mod held;
 pub(crate) mod insert;
+mod jump;
 mod local;
 mod outcomes;
 pub(crate) use outcomes::awaiting;
@@ -502,8 +503,9 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 @if find::allowed(chat, w) {
                     button #thread-find type="button" data-action="chat.find" aria-label="Find in chat"
                         title="Find in chat" aria-expanded="false" {
-                        (icon("M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6"))
+                        (icon("M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6")) "Find"
                     }
+                    (jump::control(t))
                 }
                 @if t.latest_patch().is_some() {
                     button #chat-patch type="button" data-action="chat.patch" data-id=(t.id) { "Latest diff" }
@@ -626,7 +628,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                     kbd aria-hidden="true" { "Ctrl + Enter" }
                     button.primary type="button" data-action="chat.send" aria-label="Send message"
                         aria-keyshortcuts="Control+Enter Meta+Enter" title="Send message (Ctrl or ⌘ + Enter)" disabled[!chat.can_send(w) || !route_valid(chat,w)] {
-                        (icon("M12 20V4 M5 11l7-7 7 7"))
+                        (icon("M12 20V4 M5 11l7-7 7 7")) "Send"
                     }
                 }
             }

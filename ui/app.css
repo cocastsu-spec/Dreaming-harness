@@ -14,54 +14,54 @@
   --control-inset: 10px;
   --hover-time: 100ms;
   --ease: cubic-bezier(0.2, 0.7, 0.3, 1);
-  --bg: #fcfcfd;
-  --rail: #f2f3f5;
+  --bg: #fcfcfe;
+  --rail: #f2f3f8;
   --card: #fff;
-  --text: #18181b;
-  --muted: #60606a;
-  --line: #e2e3e7;
-  --edge: #d5d6dc;
-  --hover: #ebecef;
-  --current: #e4e6eb;
-  --focus: #1956b9;
-  --positive: #15803d;
+  --text: #1c2032;
+  --muted: #5e6477;
+  --line: #e1e4ee;
+  --edge: #c7ccdc;
+  --hover: #e8eaf3;
+  --current: #e6eaf7;
+  --focus: #4846bc;
+  --positive: #087554;
   --warning: #a34201;
   --danger: #bb232c;
-  --shadow: 0 2px 4px #00000006, 0 1px 2px #00000008;
+  --shadow: 0 1px 3px #14172e10, 0 1px 2px #14172e08;
   --drawer: 340px;
   --sidebar-width: 256px;
   --toolbar-height: 52px;
   --radius: 8px;
-  --accent: #222329;
+  --accent: #4943b1;
   --on-accent: #fff;
-  --accent-soft: #eaf0ff;
-  --subtle: #f4f4f5;
-  --shadow-pop: 0 14px 50px #09090b12, 0 2px 6px #09090b08;
+  --accent-soft: #edecfe;
+  --subtle: #f4f5fa;
+  --shadow-pop: 0 14px 50px #14172e1f, 0 2px 6px #14172e0c;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #19191c;
-    --rail: #141416;
-    --card: #232326;
-    --text: #f4f4f5;
-    --muted: #aaaab4;
-    --line: #303034;
-    --edge: #424249;
-    --hover: #2c2c31;
-    --current: #34343b;
-    --focus: #85bcff;
-    --positive: #6ee7a1;
+    --bg: #18191f;
+    --rail: #13141a;
+    --card: #22232c;
+    --text: #f2f3fc;
+    --muted: #a9adc3;
+    --line: #313342;
+    --edge: #45485b;
+    --hover: #2b2e3b;
+    --current: #303448;
+    --focus: #bcb7ff;
+    --positive: #74e7cb;
     --warning: #fdba74;
     --danger: #fda4af;
-    --accent: #ececf0;
-    --on-accent: #141416;
-    --accent-soft: #1b284c;
-    --subtle: #1e1e21;
-    --shadow: 0 2px 6px #0003;
+    --accent: #bcb7ff;
+    --on-accent: #191830;
+    --accent-soft: #302e4b;
+    --subtle: #1d1f28;
+    --shadow: 0 1px 4px #0003;
     --shadow-pop: 0 14px 50px #0006, 0 2px 6px #0004;
   }
 }
-@media (prefers-reduced-motion: reduce) {
+@media (prefers-reduced-motion: reduce), (forced-colors: active) {
   :root {
     --hover-time: 0ms;
   }
@@ -69,14 +69,14 @@
 * {
   box-sizing: border-box;
   scrollbar-width: thin;
-  scrollbar-color: var(--line) transparent;
+  scrollbar-color: var(--edge) transparent;
 }
 *::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 *::-webkit-scrollbar-thumb {
-  background: var(--line);
+  background: var(--edge);
   border-radius: 4px;
 }
 [hidden] {
@@ -236,7 +236,12 @@ form {
 .connection {
   display: grid;
   gap: 20px;
-  width: min(344px, 100%);
+  width: min(408px, 100%);
+  padding: clamp(18px, 4vw, 32px);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  box-shadow: var(--shadow);
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -378,8 +383,8 @@ header .icon {
   height: 17px;
 }
 #toggle-inspector[aria-expanded="true"] {
-  background: var(--current);
-  color: var(--text);
+  background: var(--accent-soft);
+  color: var(--focus);
 }
 .breadcrumb {
   min-width: 0;
@@ -393,6 +398,16 @@ header .icon {
   flex: 0 1 auto;
   max-width: 45%;
   color: var(--muted);
+}
+button#project-title {
+  padding-inline: 6px;
+  gap: 5px;
+}
+button#project-title .icon {
+  width: 13px;
+}
+button#project-title:hover {
+  color: var(--text);
 }
 .crumb-divider {
   color: var(--muted);
@@ -587,6 +602,13 @@ dialog input {
     display: none;
   }
 }
+/* The dock can leave the center pane as narrow as 385px. Keep header
+   actions and the title in view even when there's an approval counter. */
+@media (max-width: 840px), (min-width: 981px) and (max-width: 1240px) {
+  .details-label, #chat-awaiting .waiting-label {
+    display: none;
+  }
+}
 @media (max-width: 600px), (min-width: 981px) and (max-width: 1140px) {
   header [data-action="supervisor"] span,
   #project-title,
@@ -602,5 +624,82 @@ dialog input {
   button[aria-current="true"],
   button[aria-pressed="true"] {
     outline: 1px solid Highlight;
+  }
+}
+
+/* The active heading is text; only the non-interactive chevron turns. */
+:is(.requested, .runtime-note, .identities, .provider-usage, .profile-receipt, #profile-catalog) > summary {
+  list-style: none;
+}
+:is(.requested, .runtime-note, .identities, .provider-usage, .profile-receipt, #profile-catalog) > summary::before {
+  content: "";
+  display: inline-block;
+  width: 0.4em;
+  height: 0.4em;
+  border-top: 1.5px solid currentColor;
+  border-right: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform var(--hover-time) var(--ease);
+  margin: 0 0.65em 0 0.18em;
+  vertical-align: 0.08em;
+}
+:is(.requested, .runtime-note, .identities, .provider-usage, .profile-receipt, #profile-catalog)[open] > summary::before {
+  transform: rotate(135deg);
+}
+
+/* Animate small indicators, never the whole workspace. Tab switches rebuild
+   the inspector; new content and hit targets must be final on its first frame.
+   No browser/desktop motion when reduced motion or forced colors is requested. */
+#busy:not(:empty)::before,
+#chat-pending:not(:empty)::before {
+  content: "";
+  display: inline-block;
+  width: 0.75em;
+  height: 0.75em;
+  border: 2px solid var(--edge);
+  border-top-color: var(--focus);
+  border-radius: 50%;
+  margin-inline-end: 7px;
+  vertical-align: -0.14em;
+}
+@keyframes pending-turn {
+  to { transform: rotate(1turn); }
+}
+@keyframes backdrop-in {
+  from { opacity: 0.35; }
+}
+@keyframes mark-current {
+  from { transform: scaleX(0.25); }
+}
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  #busy:not(:empty)::before,
+  #chat-pending:not(:empty)::before {
+    animation: pending-turn 850ms linear infinite;
+  }
+  dialog[open]::backdrop {
+    animation: backdrop-in 150ms var(--ease);
+  }
+  .tabs button[aria-pressed="true"]::after,
+  .scope-tabs button[aria-pressed="true"]::after {
+    animation: mark-current 150ms var(--ease);
+  }
+  .composer .primary .icon,
+  #project-actions .icon:last-child,
+  .workspace-choices .icon:last-child,
+  header [data-action="refresh"] .icon {
+    transition: transform 150ms var(--ease);
+  }
+  .composer .primary:enabled:is(:hover, :focus-visible) .icon {
+    transform: translateY(-2px);
+  }
+  :is(#project-actions, .workspace-choices button):is(:hover, :focus-visible) .icon:last-child {
+    transform: translateX(3px);
+  }
+  header [data-action="refresh"]:enabled:hover .icon {
+    transform: rotate(45deg);
+  }
+  .composer .primary:enabled:active .icon {
+    transition-duration: 0s;
+    transform: translateY(1px);
   }
 }

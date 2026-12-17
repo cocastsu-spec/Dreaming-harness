@@ -131,7 +131,14 @@ fn collect(action: &str) -> Option<(String, Value)> {
 }
 
 pub(super) fn save(action: &str) {
-    if BUSY.get() || !picker::can_save() {
+    // Native implicit submission (including an IME commit) while
+    // filtering models is never consent to save this profile.
+    if BUSY.get()
+        || !picker::can_save()
+        || document()
+            .active_element()
+            .is_some_and(|e| e.id() == "profile-model-search")
+    {
         return;
     }
     let Some((id, fields)) = collect(action) else {
