@@ -857,3 +857,24 @@
 @media (width <= 720px) {
   #thread-rename, #thread-name-dialog button { min-height: 44px; }
 }
+
+/* Reserve a reading lane for the focused heading, command and result during
+   an explicit failure jump. Keep the draft and controls in their own scroller,
+   with a usable floor on very short windows. Returning removes this cap. */
+@media (width <= 720px) {
+  /* During review, viewport insets also keep the controls reachable when
+     a CSS zoom scales the shell's usual viewport-unit height. */
+  .shell:has(#conversation #chat-failure[data-reader-top]) {
+    position: fixed;
+    inset: 0;
+    block-size: auto;
+  }
+  #conversation:has(#chat-failure[data-reader-top]) > .chat-dock {
+    display: flex;
+    flex-direction: column;
+    max-block-size: max(10rem, calc(100% - 19rem));
+  }
+  #conversation:has(#chat-failure[data-reader-top]) #chat-controls {
+    min-block-size: 0;
+  }
+}
