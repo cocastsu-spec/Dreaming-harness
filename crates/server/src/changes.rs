@@ -8,7 +8,8 @@
 //! metadata, linked worktrees, submodules and unsupported config. The scan
 //! has bounded inputs and a five-second Git deadline; failure is unknown,
 //! not clean. Show at most 64 relative paths; count omitted rows without
-//! exposing their names. No content diff, authorship or atomicity claim.
+//! exposing their names. A branch label may also be withheld. This is not
+//! a content diff, authorship claim or atomic snapshot.
 //! Compare only explicit reads under the same grant and repository anchor.
 mod git;
 mod identity;
@@ -25,7 +26,20 @@ pub(crate) fn inspect(project: &Path, data: &Path) -> Result<Value, Error> {
     let unavailable = || Error::Rejected("Status unavailable.");
     let git = git::program(project, data).ok_or_else(unavailable)?;
     dreaming_providers::process::with_inspection_directory(project, data, &git, |scratch| {
-        repository::read(project, &git, scratch).and_then(|bytes| report(&bytes))
+        let (head, bytes) = repository::read(project, &git, scratch)?;
+        let mut changes = report(&bytes)?;
+        let (kind, branch) = match head {
+            repository::Head::Detached(_) => ("detached", None),
+            repository::Head::Branch { name, tip } => {
+                let kind = if tip.is_some() { "attached" } else { "unborn" };
+                (kind, safe_label(&name).then_some(name))
+            }
+        };
+        // Dirty describes all validated rows, even if none can be displayed.
+        changes["repository"] = json!({
+            "headKind": kind, "branch": branch, "dirty": !bytes.is_empty()
+        });
+        Some(changes)
     })
     .flatten()
     .ok_or_else(unavailable)

@@ -137,17 +137,37 @@ fn packed(root: &Path, target: Option<&str>) -> Option<Option<Vec<u8>>> {
     Some(result)
 }
 
+#[derive(PartialEq)]
+pub(super) enum Head {
+    Detached(Vec<u8>),
+    Branch { name: String, tip: Option<Vec<u8>> },
+}
+
+impl Head {
+    fn tip(&self) -> Option<&[u8]> {
+        match self {
+            Self::Detached(tip) => Some(tip),
+            Self::Branch { tip, .. } => tip.as_deref(),
+        }
+    }
+}
+
 pub(super) fn resolve(root: &Path) -> Option<Option<Vec<u8>>> {
+    Some(match read_head(root)? {
+        Head::Detached(tip) => Some(tip),
+        Head::Branch { tip, .. } => tip,
+    })
+}
+
+fn read_head(root: &Path) -> Option<Head> {
     let head = file(&root.join("HEAD"), 2048)??;
     let Some(name) = head.strip_prefix(b"ref: ") else {
         packed(root, None)?;
-        return Some(Some(oid(&head)?));
+        return Some(Head::Detached(oid(&head)?));
     };
     let name = std::str::from_utf8(name.strip_suffix(b"\n").unwrap_or(name)).ok()?;
     reference(name)?;
-    if !name.starts_with("refs/heads/") {
-        return None;
-    }
+    let branch = name.strip_prefix("refs/heads/")?;
     let mut target = root.to_owned();
     for part in name.split('/') {
         target.push(part);
@@ -157,15 +177,19 @@ pub(super) fn resolve(root: &Path) -> Option<Option<Vec<u8>>> {
         return None;
     }
     let candidate = packed(root, Some(name))?;
-    match file(&target, 128)? {
-        Some(value) => Some(Some(oid(&value)?)),
-        None => Some(candidate),
-    }
+    let tip = match file(&target, 128)? {
+        Some(value) => Some(oid(&value)?),
+        None => candidate,
+    };
+    Some(Head::Branch {
+        name: branch.to_owned(),
+        tip,
+    })
 }
 
 #[derive(PartialEq)]
 struct Inputs {
-    head: Option<Vec<u8>>,
+    head: Head,
     index: Option<Vec<u8>>,
     exclude: Option<Vec<u8>>,
     config: Vec<u8>,
@@ -195,7 +219,7 @@ fn snapshot(root: &Path) -> Option<Inputs> {
         }
     }
     Some(Inputs {
-        head: resolve(root)?,
+        head: read_head(root)?,
         index: file(&root.join("index"), LIMIT)?,
         exclude: file(&root.join("info/exclude"), 128 * 1024)?,
         config: file(&root.join("config"), 128 * 1024)??,
@@ -282,7 +306,7 @@ impl Drop for Staging {
         }
     }
 }
-pub(super) fn read(project: &Path, program: &Path, scratch: &Path) -> Option<Vec<u8>> {
+pub(super) fn read(project: &Path, program: &Path, scratch: &Path) -> Option<(Head, Vec<u8>)> {
     let git = Git {
         project,
         program,
@@ -303,10 +327,7 @@ pub(super) fn read(project: &Path, program: &Path, scratch: &Path) -> Option<Vec
     staged.directory(scratch.join("info"))?;
     staged.write(
         scratch.join("HEAD"),
-        before
-            .head
-            .as_deref()
-            .unwrap_or(b"ref: refs/heads/unborn\n"),
+        before.head.tip().unwrap_or(b"ref: refs/heads/unborn\n"),
     )?;
     if let Some(index) = &before.index {
         staged.write(scratch.join("index"), index)?;
@@ -315,7 +336,7 @@ pub(super) fn read(project: &Path, program: &Path, scratch: &Path) -> Option<Vec
         staged.write(scratch.join("info/exclude"), exclude)?;
     }
     staged.write(scratch.join("config"), git.policy()?.as_bytes())?;
-    if before.head.is_some() {
+    if before.head.tip().is_some() {
         paths(
             &git,
             &git.read(&["ls-tree", "-rz", "HEAD", "--"], LIMIT)?,
@@ -339,12 +360,13 @@ pub(super) fn read(project: &Path, program: &Path, scratch: &Path) -> Option<Vec
         ],
         LIMIT,
     )?;
-    // Detect ref and index changes, not concurrent arbitrary content edits.
+    // Detect branch switches even at the same tip, ref and index changes.
+    // This does not detect concurrent arbitrary content edits.
     // This is an observation, not an atomic snapshot of a live worktree.
     if before != snapshot(&root)? || Instant::now() >= git.deadline {
         return None;
     }
-    Some(bytes)
+    Some((before.head, bytes))
 }
 
 #[test]

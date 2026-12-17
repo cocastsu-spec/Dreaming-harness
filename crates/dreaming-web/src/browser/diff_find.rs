@@ -3,6 +3,21 @@
 use super::*;
 
 const PATCH: &str = "#chat-history > details[data-kind=diff][open]";
+const ROWS: &str = ":scope > .diff-file:not([hidden]) > summary";
+const CURRENT: &str = "data-diff-current";
+
+fn current(root: &Element) -> Option<Element> {
+    root.query_selector(":scope > .diff-file > summary[data-diff-current]")
+        .ok()?
+}
+
+fn focus(root: &Element, summary: &HtmlElement) -> Option<()> {
+    if let Some(current) = current(root) {
+        current.remove_attribute(CURRENT).ok()?;
+    }
+    summary.set_attribute(CURRENT, "").ok()?;
+    summary.focus().ok()
+}
 
 fn filter(root: &Element, field: &HtmlInputElement) -> Option<()> {
     // Match only the visible, validated names, not source lines or output.
@@ -30,6 +45,17 @@ fn filter(root: &Element, field: &HtmlInputElement) -> Option<()> {
     root.query_selector(".diff-find output")
         .ok()??
         .set_text_content(Some(&count));
+    let buttons = root
+        .query_selector_all(":scope > .diff-find .diff-nav button")
+        .ok()?;
+    for i in 0..buttons.length() {
+        let button = buttons.item(i)?.dyn_into::<HtmlElement>().ok()?;
+        if matches == 0 {
+            button.set_attribute("disabled", "").ok()?;
+        } else {
+            button.remove_attribute("disabled").ok()?;
+        }
+    }
     Some(())
 }
 
@@ -37,6 +63,39 @@ pub(super) fn input(target: &Element) {
     if let (Ok(Some(root)), Some(field)) = (target.closest(PATCH), target.dyn_ref()) {
         filter(&root, field);
     }
+}
+
+pub(super) fn click(target: &Element) -> bool {
+    fn reveal(target: &Element) -> Option<()> {
+        let button = target.closest("button[data-diff-step]").ok()??;
+        let root = button.closest(PATCH).ok()??;
+        if button.closest(".diff-nav").ok()?.is_none() || button.has_attribute("disabled") {
+            return None;
+        }
+        let backward = match button.get_attribute("data-diff-step")?.as_str() {
+            "previous" => true,
+            "next" => false,
+            _ => return None,
+        };
+        let rows = root.query_selector_all(ROWS).ok()?;
+        let count = rows.length();
+        if count == 0 {
+            return None;
+        }
+        let index = current(&root).and_then(|current| {
+            (0..count).find(|&i| rows.item(i).is_some_and(|n| n == *current.as_ref()))
+        });
+        let next = match (index, backward) {
+            (Some(i), true) => (i + count - 1) % count,
+            (Some(i), false) => (i + 1) % count,
+            (None, true) => count - 1,
+            (None, false) => 0,
+        };
+        let summary = rows.item(next)?.dyn_into::<HtmlElement>().ok()?;
+        summary.parent_element()?.set_attribute("open", "").ok()?;
+        focus(&root, &summary)
+    }
+    reveal(target).is_some()
 }
 
 pub(super) fn key(key: &KeyboardEvent) -> bool {
@@ -76,9 +135,7 @@ fn handle(key: &str, shift: bool) -> Option<()> {
     if !typing && (key == "Enter" || !active.matches(".diff-file > summary").ok()?) {
         return None; // Preserve native summary activation and scrolling in code.
     }
-    let rows = root
-        .query_selector_all(":scope > .diff-file:not([hidden]) > summary")
-        .ok()?;
+    let rows = root.query_selector_all(ROWS).ok()?;
     let count = rows.length();
     if count == 0 {
         return Some(());
@@ -98,5 +155,5 @@ fn handle(key: &str, shift: bool) -> Option<()> {
     if key == "Enter" {
         summary.parent_element()?.set_attribute("open", "").ok()?;
     }
-    summary.focus().ok()
+    focus(&root, &summary)
 }

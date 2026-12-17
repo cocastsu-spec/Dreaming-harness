@@ -18,7 +18,7 @@ fn git(root: &Path, args: &[&str]) {
 fn setup() -> (tempfile::TempDir, tempfile::TempDir) {
     let p = tempfile::tempdir().unwrap();
     let root = p.path();
-    git(root, &["init", "-q", "--template="]);
+    git(root, &["init", "-q", "--template=", "-b", "fixture-main"]);
     for f in ["README.md", "price.py", "old"] {
         fs::write(root.join(f), "initial\n").unwrap();
     }
@@ -45,7 +45,10 @@ fn measured_staged_unstaged_and_untracked_without_writes() {
     let root = p.path();
     assert_eq!(
         inspect(root, d.path()).unwrap(),
-        json!({"files":[],"omitted":0})
+        json!({
+            "files": [], "omitted": 0,
+            "repository": {"headKind": "attached", "branch": "fixture-main", "dirty": false}
+        })
     );
     fs::write(root.join("price.py"), "staged\n").unwrap();
     git(root, &["add", "price.py"]);
@@ -62,10 +65,71 @@ fn measured_staged_unstaged_and_untracked_without_writes() {
         {"path":"old","index":"unchanged","worktree":"deleted"},
         {"path":"price.py","index":"modified","worktree":"modified"},
         {"path":"new β.json","index":"unchanged","worktree":"untracked"}
-    ],"omitted":1})
+        ],"omitted":1,
+          "repository": {"headKind": "attached", "branch": "fixture-main", "dirty": true}
+        })
     );
     assert_eq!(before, fs::read(&idx).unwrap());
     assert!(!root.join(".git/index.lock").exists());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn reports_branch_kind_without_changing_source_head_index_or_files() {
+    let (p, d) = setup();
+    let root = p.path();
+    let original = |path: &str| fs::read(root.join(path)).unwrap();
+    let view = || {
+        let before = (
+            original(".git/HEAD"),
+            original(".git/index"),
+            original("README.md"),
+        );
+        let view = inspect(root, d.path()).unwrap();
+        assert_eq!(
+            before,
+            (
+                original(".git/HEAD"),
+                original(".git/index"),
+                original("README.md")
+            )
+        );
+        assert!(!root.join(".git/index.lock").exists());
+        assert!(!d.path().read_dir().unwrap().any(|e| e.is_ok()));
+        view
+    };
+
+    assert_eq!(
+        view()["repository"],
+        json!({
+            "headKind": "attached", "branch": "fixture-main", "dirty": false
+        })
+    );
+    git(root, &["switch", "-qc", "nested/feature"]);
+    assert_eq!(
+        view()["repository"],
+        json!({
+            "headKind": "attached", "branch": "nested/feature", "dirty": false
+        })
+    );
+    git(root, &["switch", "--detach", "-q", "HEAD"]);
+    assert_eq!(
+        view()["repository"],
+        json!({
+            "headKind": "detached", "branch": null, "dirty": false
+        })
+    );
+
+    // One local-only label is withheld; the raw status still reports dirt.
+    git(root, &["switch", "-qc", "internal/token-review"]);
+    fs::write(root.join(".env"), "fixture-only").unwrap();
+    assert_eq!(
+        view(),
+        json!({
+            "files": [], "omitted": 1,
+            "repository": {"headKind": "attached", "branch": null, "dirty": true}
+        })
+    );
 }
 
 #[test]
@@ -138,13 +202,47 @@ fn ordinary_unborn_and_ignored_are_not_partial_checks() {
     let d = tempfile::tempdir().unwrap();
     let root = p.path();
     assert!(inspect(root, d.path()).is_err());
-    git(root, &["init", "-q", "--template="]);
+    git(root, &["init", "-q", "--template=", "-b", "feature/new"]);
+    let empty = inspect(root, d.path()).unwrap();
+    assert_eq!(
+        empty["repository"],
+        json!({
+            "headKind": "unborn", "branch": "feature/new", "dirty": false
+        })
+    );
     fs::write(root.join(".gitignore"), "ignore.txt\n").unwrap();
     fs::write(root.join("ignore.txt"), "skip\n").unwrap();
     let result = inspect(root, d.path()).unwrap();
     assert_eq!(result["files"].as_array().unwrap().len(), 1);
     assert_eq!(result["files"][0]["path"], ".gitignore");
+    assert_eq!(
+        result["repository"],
+        json!({
+            "headKind": "unborn", "branch": "feature/new", "dirty": true
+        })
+    );
     assert!(!root.join(".git/index").exists());
+    git(root, &["add", ".gitignore"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=QA",
+            "commit",
+            "-qm",
+            "ignore",
+        ],
+    );
+    let ignored_only = inspect(root, d.path()).unwrap();
+    assert_eq!(
+        ignored_only,
+        json!({
+            "files": [], "omitted": 0,
+            "repository": {"headKind": "attached", "branch": "feature/new", "dirty": false}
+        })
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -177,7 +275,10 @@ fn valid_packed_refs_are_supported_and_damaged_ones_never_report_clean() {
     let (hash, name) = entry.split_once(' ').unwrap();
     assert_eq!(
         inspect(root, d.path()).unwrap(),
-        json!({"files":[],"omitted":0})
+        json!({
+            "files": [], "omitted": 0,
+            "repository": {"headKind": "attached", "branch": "fixture-main", "dirty": false}
+        })
     );
     for bad in [
         format!("damaged {name}\n"),

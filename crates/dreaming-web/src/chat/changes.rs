@@ -164,6 +164,42 @@ fn conflict(row: &Value) -> Option<(&'static str, &'static str)> {
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]
+fn repository(data: &Value, has_entries: bool) -> Html {
+    let kind = data["headKind"].as_str().unwrap_or("");
+    let head = match kind {
+        "attached" => "Attached HEAD",
+        "detached" => "Detached HEAD",
+        "unborn" => "Unborn branch",
+        _ => return Html::default(),
+    };
+    let Some(dirty) = data["dirty"].as_bool() else {
+        return Html::default();
+    };
+    let branch = data["branch"].as_str().filter(|name| {
+        kind != "detached"
+            && !name.is_empty()
+            && name.len() <= 240
+            && name.trim() == *name
+            && !name.chars().any(char::is_control)
+            && approval::visible(name) == *name
+    });
+    html! {
+        small.git-repository {
+            (head)
+            @if let Some(name) = branch {
+                " · " bdi dir="ltr" { (name) }
+            } @else if kind == "attached" {
+                " · branch name hidden"
+            }
+            " · "
+            @if dirty { "Changes present" }
+            @else if has_entries { "Clean state not verified" }
+            @else { "Git status clean · ignored files not counted" }
+        }
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Option<Html> {
     if reply["projectId"] != query["projectId"]
         || reply["revision"] != query["expectedRevision"]
@@ -219,6 +255,7 @@ pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Op
                 @if omitted > 0 { span.warning { " · " (omitted) " omitted" } }
             }
             small { "Whole project, including changes outside this chat." }
+            (repository(&data["repository"], !rows.is_empty() || omitted != 0))
             (comparison)
             @if !rows.is_empty() {
                 @if let Some(paths) = reported {
@@ -303,6 +340,47 @@ mod tests {
             {"path":"open <img>.rs","index":"unchanged","worktree":"untracked"},
             {"path":"other.rs","index":"conflict","worktree":"conflict"}
         ]}})
+    }
+
+    #[test]
+    fn optional_repository_summary_keeps_display_separate_from_file_status() {
+        let s = desktop();
+        let q = query(&s).unwrap();
+        let mut data = sample(&q);
+        let render = |data: &Value| {
+            receipt(&s.chat, &q, data, "10:21:11")
+                .unwrap()
+                .into_string()
+        };
+        assert!(!render(&data).contains("git-repository"), "legacy response");
+        data["changes"]["repository"] =
+            json!({"headKind":"attached","branch":"topic/<b>-β","dirty":true});
+        let html = render(&data);
+        assert!(html.contains("topic/&lt;b&gt;-β") && !html.contains("<b>"));
+        assert!(html.contains("Changes present") && html.contains("3 omitted"));
+        assert!(!html.contains("href=") && !html.contains("data-action="));
+
+        data["changes"]["files"] = json!([]);
+        data["changes"]["repository"]["branch"] = json!("hidden\u{202e}");
+        let html = render(&data);
+        assert!(html.contains("branch name hidden") && !html.contains('\u{202e}'));
+        assert!(
+            html.contains("Changes present")
+                && !html.contains("Git status clean · ignored files not counted")
+        );
+
+        data["changes"]["repository"] = json!({"headKind":"detached","branch":null,"dirty":false});
+        assert!(render(&data).contains("Clean state not verified"));
+        data["changes"]["omitted"] = json!(0);
+        let html = render(&data);
+        assert!(
+            html.contains("Detached HEAD")
+                && html.contains("Git status clean · ignored files not counted")
+        );
+        data["changes"]["repository"] = json!({"headKind":"unborn","branch":"main","dirty":false});
+        assert!(render(&data).contains("Unborn branch"));
+        data["changes"]["repository"] = json!({"headKind":"unknown","dirty":false});
+        assert!(!render(&data).contains("git-repository"));
     }
 
     #[test]

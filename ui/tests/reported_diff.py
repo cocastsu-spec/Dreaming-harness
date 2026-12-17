@@ -475,8 +475,8 @@ def failed_command(page, origin, case):
 
 
 def wide(page, origin, case):
-    # The path picker deliberately adds a keyboard stop before file 1;
-    # C4-v2 takes five Tabs from the patch summary to unit00, not four.
+    # Search and two pointer shortcuts are also keyboard-accessible, before
+    # the unchanged list of native summary controls.
     writes = []
     page.on("request", lambda req: writes.append(True) if req.method != "GET" else None)
     page.goto(origin, wait_until="domcontentloaded")
@@ -506,6 +506,12 @@ def wide(page, origin, case):
     page.keyboard.press("Tab")
     find = patch.get_by_role("searchbox", name="Find a file in this diff")
     expect(find).to_be_focused(timeout=1400)
+    previous = patch.get_by_role("button", name="Previous visible file")
+    following = patch.get_by_role("button", name="Next visible file")
+    page.keyboard.press("Tab")
+    expect(previous).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(following).to_be_focused()
     for _ in range(4):
         page.keyboard.press("Tab")
     first = files.nth(3)
@@ -518,9 +524,9 @@ def wide(page, origin, case):
     page.keyboard.press("Escape")
     expect(jump).to_be_focused()
     require(abs(feed.evaluate("e => e.scrollTop") - before) <= 1, "Reader moved")
-    case("diff-wide-reader", "Latest diff, Tab through Find and four files, inspect unit00, fold and Escape",
+    case("diff-wide-reader", "Latest diff, Tab through Find, Previous, Next and four files, inspect unit00, fold and Escape",
          "Same C4 patch, file visible and focus returns to the exact command", files=43,
-         bytes=len(raw.encode()), focusSteps=5)
+         bytes=len(raw.encode()), focusSteps=7)
 
     page.keyboard.press("Enter")
     page.keyboard.press("Tab")
@@ -546,15 +552,32 @@ def wide(page, origin, case):
          "File 43 opens directly, only matching summaries participate and the query is preserved",
          match="src/unit39.rs", matches=10)
 
+    following.click()
+    expect(files.nth(33).locator("summary")).to_be_focused()
+    expect(files.nth(33).locator("code")).to_contain_text("src/unit30.rs")
+    expect(files.nth(33).locator("code")).to_be_visible()
+    previous.focus()
+    page.keyboard.press("Enter")
+    expect(files.last.locator("summary")).to_be_focused()
+    expect(files.last.locator("code")).to_be_visible()
+    require(not writes, "Diff navigation sent a command")
+    case("diff-wide-pointer", "Click Next after unit39, then activate Previous with Enter",
+         "Focus and open the first visible match, then wrap back; no commands or file lookup",
+         matches=10, first="src/unit30.rs", last="src/unit39.rs", writes=len(writes))
+
     find.fill("<mark>empty β</mark>")
     expect(patch.locator("output")).to_have_text("No matches")
     expect(patch.locator(".diff-file:visible")).to_have_count(0)
+    expect(previous).to_be_disabled()
+    expect(following).to_be_disabled()
     page.keyboard.press("Enter")
     expect(find).to_be_focused()
     page.wait_for_timeout(500)
     page.keyboard.press("Escape")
     expect(find).to_have_value("")
     expect(patch.locator(".diff-file:visible")).to_have_count(43)
+    expect(previous).to_be_enabled()
+    expect(following).to_be_enabled()
     expect(files.last.locator("code")).to_be_visible()
     require("".join(files.locator("code").all_text_contents()) == raw, "Source modified")
     expect(patch.locator("mark,a")).to_have_count(0)

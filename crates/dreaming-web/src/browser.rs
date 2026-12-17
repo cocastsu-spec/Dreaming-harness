@@ -1010,6 +1010,10 @@ pub fn mount() -> Result<(), JsValue> {
             action("dismiss", None);
             return;
         }
+        if target.has_attribute("data-diff-step") && diff_find::click(&target) {
+            ev.prevent_default();
+            return;
+        }
         if let Ok(Some(button)) = target.closest("button[data-action]") {
             if let Some(name) = button.get_attribute("data-action") {
                 ev.prevent_default();

@@ -233,6 +233,10 @@ pub(super) fn render(body: &str) -> Html {
                                 autocomplete="off" autocapitalize="off" spellcheck="false";
                             output aria-live="polite" { (list.len()) " files" }
                             kbd { "↑ ↓ · Enter" }
+                            div.diff-nav role="group" aria-label="Reported diff files" {
+                                button type="button" data-diff-step="previous" aria-label="Previous visible file" { "Previous" }
+                                button type="button" data-diff-step="next" aria-label="Next visible file" { "Next" }
+                            }
                         }
                     }
                     @for file in list {
@@ -317,6 +321,8 @@ mod tests {
         let html = render(&patch).into_string();
         assert_eq!(html.matches("class=\"diff-find\"").count(), 1);
         assert_eq!(html.matches("class=\"diff-file\"").count(), FIND_FILES);
+        assert_eq!(html.matches("data-diff-step=").count(), 2);
+        assert!(!html.contains("href=") && !html.contains("data-action="));
         assert!(html.contains("file &lt;tag&gt;0.rs"));
         assert!(!html.contains("<tag>"));
         for invalid in [

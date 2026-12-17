@@ -646,11 +646,15 @@
 .tool[data-kind=diff] code { white-space: pre; outline-offset: -2px; }
 .tool[data-kind=diff] small { display: block; margin: 6px 0 10px; }
 .tool[data-kind=diff] summary { padding-block: 5px; white-space: normal; overflow-wrap: anywhere; }
-.diff-find { display: flex; align-items: center; gap: 10px; margin: 4px 0 10px; }
+.diff-find { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 4px 0 10px; }
 .diff-find input { min-width: 0; flex: 1; padding: 6px 8px; color: var(--text); }
 .diff-find output { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.diff-nav { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.diff-nav button { min-height: 36px; }
+.git-repository { overflow-wrap: anywhere; }
 @container (width < 440px) {
   .diff-find kbd { display: none; }
+  .diff-nav { flex-basis: 100%; }
 }
 .diff-file { border-top: 1px solid var(--line); }
 .diff-file summary { color: var(--text); line-height: 22px; }
