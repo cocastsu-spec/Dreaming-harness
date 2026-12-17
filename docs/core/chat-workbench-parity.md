@@ -8,7 +8,7 @@ and [Orca 6b23e1c8](https://github.com/stablyai/orca/tree/6b23e1c82fbc9e962112f6
 | Domain | T3 reference | Orca reference | Rust behavior and remaining gap |
 | --- | --- | --- | --- |
 | Session names | `apps/web/src/components/sidebar/SidebarThreadRow.tsx`, `ThreadRenameInput` | `src/renderer/src/runtime/native-chat/naming/structured-chat-rename.ts` | **Rename chat** is visible on a finished direct conversation. A single host-shaped title revision plus turn ID guards the write. No tab-local fallback, agent process launch or title mutation by provider. |
-| Session organization | `SidebarThreadRow.tsx`, `Sidebar.logic.ts`, `CommandPalette.tsx` (pin, archive, wake) | `src/renderer/src/components/tab-bar/terminal-tabs/SortableTabContextMenu.tsx` (tab lifecycle), `src/renderer/src/runtime/native-chat/session-ownership/` | Current title/status search, latest direct reopen and per-chat draft custody. Persistent local Pin/Unpin is available; archive/restore, cross-host tabs and post-close recovery aren't equivalent yet. |
+| Session organization | `SidebarThreadRow.tsx`, `Sidebar.logic.ts`, `CommandPalette.tsx` (pin, archive, wake) | `src/renderer/src/components/tab-bar/terminal-tabs/SortableTabContextMenu.tsx` (tab lifecycle), `src/renderer/src/runtime/native-chat/session-ownership/` | Current title/status search, latest direct reopen and per-chat draft custody. Persistent local Pin/Unpin is available; persistent Archive/Restore now keeps the original pin and session; cross-host tabs and post-close draft recovery aren't equivalent yet. |
 | Timeline and search | `chat/ThreadFindBar.tsx`, `chat/TimelineMinimap.tsx` | `src/renderer/src/components/native-chat/viewport/find/NativeChatFindBar.tsx`, `viewport/navigation/` | Settled direct transcript local Find and explicit Jump already exist. Do not imply active and cross-session index or donor virtualization. |
 | Composer context and quote | `chat/ChatComposer.tsx`, `ComposerContextPermissions.tsx`, `chat/TimelineAssistantRows.tsx` | `src/renderer/src/components/native-chat/composer/reply/`, `attachments/intake/` | Explicitly scoped provider/model/access; plain-text file and line quote inserted into unsent draft. No structured citation, file upload, recipient grant, or unlimited attachments. |
 | Diffs | `apps/web/src/components/DiffPanel.tsx` | `src/renderer/src/components/native-chat/tools/diffs/NativeChatTurnDiffRollup.tsx` | Provider-reported diff and file index, separate exact-turn failure evidence, desktop local Git **status**. No claimed workspace bytes or apply/commit authority. |
@@ -55,3 +55,43 @@ current draft and Find preserved, held write against a peer, exact
 authorized scope, rename and continue, then restart and unpin at a
 narrow viewport. The provider is an isolated stdio fixture. The
 native "embedded_chat" bridge is separate from a native Windows run.
+
+## Archive and Restore
+
+Choose **Archive** on a settled Direct chat. It moves out of Chats and
+Pinned chats into the explicit **Archived chats** sidebar disclosure.
+The current history remains readable, and the window-local unsent draft
+and its selection stay with that conversation. **Restore** puts it back in
+its original group, including its old pin order, but does not send or
+resume. Drafts remain window-local, not persisted as a consequence of
+archiving. There is no Delete action.
+
+The existing authenticated project owner and desktop bridge can change
+the metadata only against the exact turn and title, pin, and archive
+revisions. No provider session, transcript, profile, permissions or pin
+value changes. Pending provider work and enabled Supervisor connections
+or unfinished exchanges block archiving without interrupting them. A
+stale Direct send or ordinary peer exchange cannot run through an Archive
+→ Restore transition. An ordinary exchange checks both restored chat
+epochs (only the sender for an external peer); a legacy request can still
+start on never-archived chats but cannot silently dispatch to or from a
+restored one. Existing operation receipts remain readback-only; Mission
+and Supervisor generation and authorization checks are unchanged.
+Current Quick switch and Reopen last chat do not treat archived items as
+active. The named sidebar group and an “Archived chat” spoken prefix
+distinguish an archived thread even if a regular chat has the same name.
+Restoring it returns both ordinary entries to the normal title
+disambiguation controls.
+
+Storage is additive: absent archive fields default to not archived,
+revision zero. Back up the project state before rolling back to a binary
+that predates Archive; an old writer cannot preserve new fields. A
+legacy renderer can read an old chat; continuation of a restored chat
+requires the matching archive-aware renderer. The existing exact
+request receipt may still be read but cannot start a second turn.
+
+`ui/tests/chat_archive.py` uses paired sandboxed Linux Chromium, the
+Rust host/WASM and a controlled stdio fixture. It checks history and
+draft custody, click and keyboard behavior, two-tab races, origin and
+scope refusals, existing provider Stop, private bridge and host restart.
+These are not native Windows/WebView2 or live-provider tests.

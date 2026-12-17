@@ -870,7 +870,7 @@ pub(crate) fn visible_chats<'a>(
         .filter(|snapshot| s.paired && snapshot.project_id == w.project_id)
         .into_iter()
         .flat_map(|snapshot| &snapshot.threads)
-        .filter(|t| t.supervisor_for.is_none())
+        .filter(|t| !t.archived && t.supervisor_for.is_none())
 }
 
 // This count is only a way to navigate. Never copy an approval ID into

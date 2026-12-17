@@ -6,6 +6,7 @@ impl Chat {
     fn source_request(&self) -> Option<(&Thread, &str)> {
         let thread = self.thread()?;
         if !self.open
+            || thread.archived
             || !matches!(thread.status.as_str(), "failed" | "interrupted")
             || thread.stopping
             || !matches!(thread.provider.as_str(), "codex" | "claude")

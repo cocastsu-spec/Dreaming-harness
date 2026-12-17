@@ -1,6 +1,7 @@
 //! Chat readbacks have their own sequence. A delayed poll may never replace a
 //! newer approval or draft and chat traffic must not serialize Mission Stop.
 use super::*;
+mod archive;
 mod pin;
 mod title;
 mod turns;
@@ -17,6 +18,7 @@ thread_local! {
 
 pub(super) fn sync() {
     pin::sync();
+    archive::sync();
     if !SESSION.with_borrow(|s| s.paired) {
         REQUEST.set(REQUEST.get().wrapping_add(1));
         LOADING.set(false);
@@ -94,6 +96,12 @@ pub(super) fn action(name: &str, id: Option<String>) {
             insert::undo();
         }
         "chat.discover" => discover(),
+        "chat.archive" => {
+            let _ = archive::action(id.as_deref());
+        }
+        "chat.archive-list" => {
+            let _ = archive::toggle();
+        }
         "chat.pin" => {
             let _ = pin::action(id.as_deref());
         }
@@ -210,6 +218,7 @@ pub(super) fn action(name: &str, id: Option<String>) {
                 draw();
             }
             pin::sync();
+            archive::sync();
             bottom();
             focus(if element("message").is_some() {
                 "message"
@@ -457,6 +466,7 @@ pub(super) fn render_controls() {
         }
         restore_selection();
         pin::sync();
+        archive::sync();
     }
 }
 
@@ -679,10 +689,15 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             let body = if relay_action {
                 let mut body = relay_dom::command(s, action)?;
                 let mut prior = s.chat.relay_retry.clone().unwrap_or_default();
-                let old_id = prior
-                    .as_object_mut()
-                    .and_then(|obj| obj.remove("requestId"));
+                let old_id = prior.as_object_mut().and_then(|obj| {
+                    obj.remove("expectedArchiveV1");
+                    obj.remove("requestId")
+                });
+                let archive = body.as_object_mut()?.remove("expectedArchiveV1");
                 body["requestId"] = if prior == body { old_id? } else { json!(uuid) };
+                if let Some(archive) = archive {
+                    body["expectedArchiveV1"] = archive;
+                }
                 s.chat.relay_retry = Some(body.clone());
                 body
             } else {
@@ -826,7 +841,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         let mut controls = !refresh && !relay_action;
         let mut rail = false;
         let mut selected_title_changed = false;
-        let mut pins_changed = false;
+        let mut groups_changed = false;
         let mut decisions = !refresh;
         SESSION.with_borrow_mut(|s| {
             let view_project = s
@@ -923,8 +938,10 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                     .find(|t| Some(&t.id) == c.selected.as_ref())
             });
             pin::reconcile(c, PAIRING.get());
+            archive::reconcile(c, PAIRING.get());
             let now = c.thread();
-            let pin_meta = |t: &chat::Thread| (t.pinned, t.pin_revision);
+            let metadata =
+                |t: &chat::Thread| (t.pinned, t.pin_revision, t.archived, t.archive_revision);
             let signature = |t: &chat::Thread| {
                 (
                     t.id.clone(),
@@ -940,6 +957,8 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             controls |= (decisions && refresh)
                 || prev.map(signature) != now.map(signature)
                 || prev.map(|t| &t.turn_id) != now.map(|t| &t.turn_id)
+                || prev.map(|t| (t.archived, t.archive_blocked))
+                    != now.map(|t| (t.archived, t.archive_blocked))
                 || prev.and_then(|t| t.usage.as_ref()) != now.and_then(|t| t.usage.as_ref())
                 || prev.and_then(|t| t.start_model.as_ref())
                     != now.and_then(|t| t.start_model.as_ref())
@@ -971,7 +990,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                         new_content = chat::arrived(&a.messages, &b.messages, retained);
                         // A name edit shouldn't replace the already rendered
                         // transcript or discard a reader's Find session.
-                        if (selected_title_changed || pin_meta(a) != pin_meta(b))
+                        if (selected_title_changed || metadata(a) != metadata(b))
                             && !controls
                             && !plan_changed
                             && !retry_changed
@@ -984,18 +1003,16 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                 }
             }
             rail = old.as_ref().is_none_or(|d| {
-                pins_changed = d
-                    .threads
-                    .iter()
-                    .zip(c.threads())
-                    .any(|(a, b)| a.id == b.id && a.pinned != b.pinned);
+                groups_changed = d.threads.iter().zip(c.threads()).any(|(a, b)| {
+                    a.id == b.id && (a.pinned != b.pinned || a.archived != b.archived)
+                });
                 !d.threads
                     .iter()
-                    .map(|t| (signature(t), &t.title, pin_meta(t)))
+                    .map(|t| (signature(t), &t.title, metadata(t)))
                     .eq(c
                         .threads()
                         .iter()
-                        .map(|t| (signature(t), &t.title, pin_meta(t))))
+                        .map(|t| (signature(t), &t.title, metadata(t))))
             });
         });
         render_pending();
@@ -1012,14 +1029,20 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                 palette::refresh();
             }
             if let Some(node) = element("chat-list") {
-                let rail_focus = pins_changed
-                    .then(|| document().active_element())
-                    .flatten()
-                    .filter(|el| node.contains(Some(el)))
-                    .and_then(|el| el.get_attribute("data-id"));
+                let active = document()
+                    .active_element()
+                    .filter(|el| node.contains(Some(el)));
+                let toggle_focused = active
+                    .as_ref()
+                    .is_some_and(|el| el.id() == "chat-archive-toggle");
+                let rail_focus = groups_changed
+                    .then(|| active?.get_attribute("data-id"))
+                    .flatten();
                 SESSION.with_borrow(|s| node.set_inner_html(&chat::rail(&s.chat).into_string()));
-                if let Some(id) = rail_focus {
-                    pin::restore_rail_focus(&node, &id);
+                if toggle_focused
+                    || rail_focus.is_some_and(|id| !pin::restore_rail_focus(&node, &id))
+                {
+                    focus("chat-archive-toggle");
                 }
             }
         }
@@ -1088,6 +1111,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             turns::sync();
         }
         pin::sync();
+        archive::sync();
         if relay_changed || replace || SESSION.with_borrow(|s| s.chat.error.is_some()) {
             relay_dom::update(&action, relay_scope.as_deref(), configure);
         }

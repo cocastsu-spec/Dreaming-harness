@@ -92,10 +92,26 @@ pub(super) fn command(s: &Session, action: &str) -> Option<Value> {
                     .thread()
                     .filter(|t| t.status == "completed" && t.cockpit_pin.is_none())?
             };
-            body = json!({"projectId":project,"senderThreadId":sender.id,"recipientThreadId":field(&format!("{key}-recipient"))?,
+            let recipient = field(&format!("{key}-recipient"))?;
+            body = json!({"projectId":project,"senderThreadId":sender.id,"recipientThreadId":recipient,
                         "prompt":field(&format!("{key}-request"))?});
             if supervisor {
                 body["generation"] = json!(generation);
+            } else if s.chat.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.project_id == *project && snapshot.thread_archive_v1
+            }) {
+                let revision = if recipient == "external" {
+                    None
+                } else {
+                    let mut rows = s.chat.threads().iter().filter(|t| t.id == recipient);
+                    let row = rows.next()?;
+                    if row.archived || row.supervisor_for.is_some() || rows.next().is_some() {
+                        return None;
+                    }
+                    Some(row.archive_revision)
+                };
+                body["expectedArchiveV1"] = json!({"senderRevision":sender.archive_revision,
+                                                  "recipientRevision":revision});
             }
         }
         _ => return None,

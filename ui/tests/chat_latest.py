@@ -87,6 +87,11 @@ def check(args, pw, root, width):
             verify(projected.status == 200, "Expected authorized chat capability readback")
             expected = [".provider-usage > summary"]
             capabilities = projected.json()
+            if capabilities.get("threadArchiveV1") is True:
+                archive = page.get_by_role("button", name="Archive chat", exact=True)
+                expect(archive).to_be_visible()
+                expect(archive).to_be_enabled()
+                expected.append("#thread-archive")
             if capabilities.get("threadPinV1") is True:
                 pin = page.get_by_role("button", name="Pin chat", exact=True)
                 expect(pin).to_be_visible()

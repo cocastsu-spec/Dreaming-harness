@@ -40,6 +40,8 @@ pub struct Snapshot {
     pub(crate) thread_rename_v1: bool,
     #[serde(default)]
     pub(crate) thread_pin_v1: bool,
+    #[serde(default)]
+    pub(crate) thread_archive_v1: bool,
     edit_scope_v1: Option<String>,
     pub(crate) workspace_status_supported: Option<bool>,
     pub(crate) workspace_status_scope: Option<String>,
@@ -80,6 +82,12 @@ pub struct Thread {
     pub(crate) pinned: bool,
     #[serde(default)]
     pub(crate) pin_revision: u32,
+    #[serde(default)]
+    pub(crate) archived: bool,
+    #[serde(default)]
+    pub(crate) archive_revision: u32,
+    #[serde(default)]
+    pub(crate) archive_blocked: bool,
     pub cockpit_pin: Option<Value>,
     pub supervisor_for: Option<String>,
     pub turn_id: String,
@@ -146,6 +154,7 @@ pub struct Chat {
     pub(crate) choice: Choice,
     pub(crate) profile: Option<(String, u64)>,
     pub open: bool,
+    pub(crate) archive_open: bool,
     pub selected: Option<String>,
     pub snapshot: Option<Snapshot>,
     pub provider: String,
@@ -227,7 +236,10 @@ impl Chat {
             && self.valid_model(w)
             && !self.pending
             && self.provider().is_some_and(|p| p.available)
-            && (self.selected.is_none() || self.thread().is_some_and(|t| t.status == "completed"))
+            && (self.selected.is_none()
+                || self
+                    .thread()
+                    .is_some_and(|t| t.status == "completed" && !t.archived))
     }
     /// Do not bind a send to whichever thread happened to finish first.
     /// A new draft typed in flight stays with the composer the user chose.
@@ -309,6 +321,7 @@ impl Chat {
             // not a new intent. Preserve the ID across lost acknowledgments.
             if let Some(old) = old.as_object_mut() {
                 old.remove("expectedEditV1");
+                old.remove("expectedArchiveRevision");
             }
             body["requestId"] = if old == body {
                 previous_id?
@@ -321,6 +334,11 @@ impl Chat {
                         "scope":scope, "previousTurnId":t.map(|thread| &thread.turn_id)
                     });
                 }
+            }
+            if let Some(t) =
+                t.filter(|_| self.snapshot.as_ref().is_some_and(|s| s.thread_archive_v1))
+            {
+                body["expectedArchiveRevision"] = json!(t.archive_revision);
             }
             self.retry = Some(body.clone());
             return Some(body);
@@ -350,8 +368,9 @@ fn name(provider: &str) -> &str {
 fn rail_row(chat: &Chat, index: usize, t: &Thread) -> Html {
     html! {
         button.row id=(format!("chat-row-{index}")) data-action="chat.open" data-id=(t.id)
-            data-pinned[t.pinned] aria-current=(chat.open && chat.selected.as_deref()==Some(&t.id))
-            aria-description=(format!("{} · {}{}",name(&t.provider),t.status,if t.pinned {" · Pinned"} else {""}))
+            data-pinned[t.pinned && !t.archived] data-archived[t.archived] aria-current=(chat.open && chat.selected.as_deref()==Some(&t.id))
+            aria-label=[t.archived.then(|| format!("Archived chat: {}", t.title))]
+            aria-description=(format!("{} · {}{}",name(&t.provider),t.status,if t.archived {" · Archived"} else if t.pinned {" · Pinned"} else {""}))
             title=(t.title) {
             span dir="auto" { (t.title) }
             i data-state=(t.status) aria-hidden="true" {}
@@ -365,7 +384,8 @@ pub fn rail(chat: &Chat) -> Html {
         .iter()
         .enumerate()
         .filter(|(_, t)| t.supervisor_for.is_none());
-    let mut pinned = ordinary
+    let current = ordinary.clone().filter(|(_, t)| !t.archived);
+    let mut pinned = current
         .clone()
         .filter(|(_, t)| t.pinned)
         .collect::<Vec<_>>();
@@ -377,9 +397,19 @@ pub fn rail(chat: &Chat) -> Html {
             h3.chat-group-pinned { "Pinned chats" }
             @for (i, t) in pinned { (rail_row(chat,i,t)) }
         }
-        @if ordinary.clone().any(|(_,t)| !t.pinned) {
+        @if current.clone().any(|(_,t)| !t.pinned) {
             h3 { "Chats" }
-            @for (i, t) in ordinary.clone().filter(|(_,t)|!t.pinned) { (rail_row(chat,i,t)) }
+            @for (i, t) in current.filter(|(_,t)|!t.pinned) { (rail_row(chat,i,t)) }
+        }
+        @if chat.snapshot.as_ref().is_some_and(|s| s.thread_archive_v1) && ordinary.clone().next().is_some() {
+            button.chat-archive-toggle #chat-archive-toggle type="button" data-action="chat.archive-list"
+                aria-controls="chat-archived-list" aria-expanded=(chat.archive_open) {
+                (icon("M3 4h18v5H3z M5 9v11h14V9 M9 13h6")) "Archived chats"
+            }
+            div #chat-archived-list role="group" aria-labelledby="chat-archive-toggle" hidden[!chat.archive_open] {
+                @for (i, t) in ordinary.clone().filter(|(_, t)| t.archived) { (rail_row(chat,i,t)) }
+                @if !ordinary.clone().any(|(_, t)| t.archived) { small.meta { "No archived chats" } }
+            }
         }
         @if ordinary.count() != 0 { h3 { "Missions" } }
     }
@@ -521,7 +551,7 @@ pub(crate) fn can_rename(chat: &Chat, w: &Workspace) -> bool {
         && chat.snapshot.as_ref().is_some_and(|v| v.thread_rename_v1)
         && chat
             .thread()
-            .is_some_and(|t| !t.id.is_empty() && !t.turn_id.is_empty())
+            .is_some_and(|t| !t.archived && !t.id.is_empty() && !t.turn_id.is_empty())
 }
 
 pub(crate) fn can_pin(chat: &Chat, w: &Workspace) -> bool {
@@ -529,7 +559,15 @@ pub(crate) fn can_pin(chat: &Chat, w: &Workspace) -> bool {
         && chat.snapshot.as_ref().is_some_and(|v| v.thread_pin_v1)
         && chat
             .thread()
-            .is_some_and(|t| !t.id.is_empty() && !t.turn_id.is_empty())
+            .is_some_and(|t| !t.archived && !t.id.is_empty() && !t.turn_id.is_empty())
+}
+
+pub(crate) fn can_archive(chat: &Chat, w: &Workspace) -> bool {
+    find::allowed(chat, w)
+        && chat.snapshot.as_ref().is_some_and(|v| v.thread_archive_v1)
+        && chat
+            .thread()
+            .is_some_and(|t| !t.archive_blocked && !t.id.is_empty() && !t.turn_id.is_empty())
 }
 
 pub(crate) fn pin_label(pinned: bool) -> &'static str {
@@ -571,9 +609,15 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                     button #thread-pin type="button" data-action="chat.pin" data-id=(t.id)
                         aria-label=(format!("{} chat", pin_label(t.pinned))) { (pin_label(t.pinned)) }
                 }
+                @if can_archive(chat, w) {
+                    button #thread-archive type="button" data-action="chat.archive" data-id=(t.id)
+                        aria-label=(if t.archived { "Restore chat" } else { "Archive chat" }) {
+                        @if t.archived { "Restore" } @else { "Archive" }
+                    }
+                }
                 @if t.latest_patch().is_some() {
                     button #chat-patch type="button" data-action="chat.patch" data-id=(t.id) { "Latest diff" }
-                    @if t.status=="completed" && t.approval.is_none() && !chat.pending
+                    @if !t.archived && t.status=="completed" && t.approval.is_none() && !chat.pending
                         && chat.snapshot.as_ref().is_some_and(|v| v.project_id == w.project_id) {
                         button #chat-review type="button" data-action="chat.review" data-id=(t.id)
                             aria-controls="message" aria-expanded="true" { "Focus review" }
@@ -613,7 +657,17 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
             (chat.held_view(w))
             div #git-check { (changes::button(chat,w)) }
         }
-        @if let Some(reason)=chat.profile_block(w) {
+        @if thread.is_some_and(|t| t.archived) {
+            section.composer.chat-composer aria-label="Archived chat" {
+                small #chat-draft-note {
+                    "Archived · Restore before sending. Your unsent draft stays here."
+                }
+                @if let Some(draft) = chat.drafts.get(&chat.selected).filter(|s| !s.is_empty()) {
+                    textarea #message rows="3" maxlength="65536" aria-label="Unsent message"
+                        aria-describedby="chat-draft-note" { "\n" (draft) }
+                }
+            }
+        } @else if let Some(reason)=chat.profile_block(w) {
             section.composer.chat-composer aria-label="Unsent draft" {
                 small #chat-draft-note role="status" {
                     @match reason {
@@ -784,6 +838,7 @@ pub fn conversation(s: &Session, w: &Workspace) -> Html {
                 @if let Some(m)=chat.feedback_error() { (m) " " button data-action="chat.refresh" { "Refresh chats" } }
             }
             div #thread-pin-status role="status" {}
+            div #thread-archive-status role="status" {}
             div #chat-controls { (controls(chat,w)) }
         }
     }
@@ -792,6 +847,42 @@ pub fn conversation(s: &Session, w: &Workspace) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn archived_twin_has_its_own_named_group_and_accessible_row_label() {
+        let snapshot = serde_json::from_value(json!({
+        "projectId":"p","providers":[],"threadArchiveV1":true,
+        "threads":[
+            {"id":"cur","provider":"codex","title":"Twin <β>","turnId":"one",
+                "status":"completed","stopping":false,"messages":[]},
+            {"id":"arc","provider":"codex","title":"Twin <β>","turnId":"two",
+                "status":"completed","stopping":false,"messages":[],"archived":true}
+        ]}))
+        .unwrap();
+        let c = Chat {
+            snapshot: Some(snapshot),
+            archive_open: true,
+            ..Default::default()
+        };
+        let markup = rail(&c).into_string();
+        assert_eq!(
+            markup
+                .matches("aria-label=\"Archived chat: Twin &lt;β&gt;\"")
+                .count(),
+            1
+        );
+        assert!(markup.contains(
+            "id=\"chat-archived-list\" role=\"group\" aria-labelledby=\"chat-archive-toggle\""
+        ));
+        assert!(
+            markup.find("data-id=\"cur\"").unwrap()
+                < markup.find("id=\"chat-archived-list\"").unwrap()
+        );
+        assert!(
+            markup.find("data-id=\"arc\"").unwrap()
+                > markup.find("id=\"chat-archived-list\"").unwrap()
+        );
+    }
+
     #[test]
     fn pin_order_keeps_rail_ids_bound_to_the_original_snapshot_positions() {
         let mut c = active();

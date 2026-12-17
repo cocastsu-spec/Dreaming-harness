@@ -36,7 +36,7 @@ fn open(id: Option<&str>) -> Option<()> {
         let project = &s.data.as_ref()?.project_id;
         (Some(t.id.as_str()) == id).then(|| html! {
             dialog #thread-name-dialog aria-labelledby="thread-name-heading" aria-describedby="thread-name-description"
-                data-project=(project) data-thread=(t.id) data-turn=(t.turn_id) data-title-revision=(t.title_revision) {
+                data-project=(project) data-thread=(t.id) data-turn=(t.turn_id) data-title-revision=(t.title_revision) data-archive-revision=(t.archive_revision) {
                 h2.title #thread-name-heading { "Rename chat" }
                 p #thread-name-description { "Change this name in your project without changing the conversation." }
                 label for="thread-name" { "Chat name" }
@@ -99,13 +99,17 @@ fn save() -> Option<()> {
         let _ = input.focus();
         return None;
     }
-    let Some((project, thread, turn, revision, old_title)) = SESSION.with_borrow(|s| {
+    let Some((project, thread, turn, revision, archive, old_title)) = SESSION.with_borrow(|s| {
         let t = eligible(s)?;
         let project = &s.data.as_ref()?.project_id;
         if d.get_attribute("data-project").as_ref() != Some(project)
             || d.get_attribute("data-thread").as_ref() != Some(&t.id)
             || d.get_attribute("data-turn").as_ref() != Some(&t.turn_id)
             || d.get_attribute("data-title-revision")?.parse::<u32>().ok() != Some(t.title_revision)
+            || d.get_attribute("data-archive-revision")?
+                .parse::<u32>()
+                .ok()
+                != Some(t.archive_revision)
         {
             return None;
         }
@@ -114,6 +118,7 @@ fn save() -> Option<()> {
             t.id.clone(),
             t.turn_id.clone(),
             t.title_revision,
+            t.archive_revision,
             t.title.clone(),
         ))
     }) else {
@@ -126,8 +131,11 @@ fn save() -> Option<()> {
         dismiss(&d);
         return Some(());
     }
-    let payload = json!({"projectId":project, "threadId":thread, "turnId":turn,
+    let mut payload = json!({"projectId":project, "threadId":thread, "turnId":turn,
         "titleRevision":revision, "title":title});
+    if archive != 0 {
+        payload["archiveRevision"] = json!(archive);
+    }
     let deadline = ReadbackDeadline::arm().ok()?;
     let _ = d.set_attribute("aria-busy", "true");
     status("Saving name…");

@@ -99,9 +99,9 @@ pub(super) fn reconcile(c: &chat::Chat, pairing: u32) {
     });
 }
 
-pub(super) fn restore_rail_focus(list: &Element, id: &str) {
+pub(super) fn restore_rail_focus(list: &Element, id: &str) -> bool {
     let Ok(rows) = list.query_selector_all("button[data-action='chat.open']") else {
-        return;
+        return false;
     };
     let mut matching = (0..rows.length())
         .filter_map(|i| rows.item(i)?.dyn_into::<HtmlElement>().ok())
@@ -109,14 +109,24 @@ pub(super) fn restore_rail_focus(list: &Element, id: &str) {
     if let Some(row) = matching.next().filter(|_| matching.next().is_none()) {
         // Focus the same chat even if an independent tab changed its group
         // or moved a different row past it. Never select or reopen a chat.
+        if row
+            .closest("#chat-archived-list[hidden]")
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return false;
+        }
         let opts = web_sys::FocusOptions::new();
         opts.set_prevent_scroll(true);
         if row.focus_with_options(&opts).is_ok() {
             if let Some(rail) = element("mission-list") {
                 palette::reveal_row(&rail, &row);
             }
+            return true;
         }
     }
+    false
 }
 
 pub(super) fn action(id: Option<&str>) -> Option<()> {
@@ -124,11 +134,19 @@ pub(super) fn action(id: Option<&str>) -> Option<()> {
         return None;
     }
     let btn = element("thread-pin")?;
-    let (key, turn, previous, pinned) = SESSION.with_borrow(|s| {
+    let (key, turn, previous, archive, pinned) = SESSION.with_borrow(|s| {
         let (key, t) = viewed(s)?;
         (id == Some(key.thread.as_str())
             && btn.get_attribute("data-id").as_ref() == Some(&key.thread))
-        .then(|| (key, t.turn_id.clone(), t.pin_revision, !t.pinned))
+        .then(|| {
+            (
+                key,
+                t.turn_id.clone(),
+                t.pin_revision,
+                t.archive_revision,
+                !t.pinned,
+            )
+        })
     })?;
     let deadline = ReadbackDeadline::arm().ok()?;
     if !PENDING.with_borrow_mut(|items| {
@@ -149,9 +167,12 @@ pub(super) fn action(id: Option<&str>) -> Option<()> {
         "Unpinning chat…"
     });
     sync();
-    let body = json!({"projectId":key.project,"threadId":key.thread,"turnId":turn,
-        "pinRevision":previous,"pinned":pinned})
-    .to_string();
+    let mut body = json!({"projectId":key.project,"threadId":key.thread,"turnId":turn,
+        "pinRevision":previous,"pinned":pinned});
+    if archive != 0 {
+        body["archiveRevision"] = json!(archive);
+    }
+    let body = body.to_string();
     spawn_local(async move {
         let (confirmed, notice) = match send("/api/v1/chat/pin", Some(body), Some(&deadline)).await
         {

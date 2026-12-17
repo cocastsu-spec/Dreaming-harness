@@ -7,7 +7,11 @@ pub(crate) fn source(s: &Session) -> Option<&str> {
         return None;
     }
     if s.chat.open {
-        return s.chat.thread().map(|t| t.id.as_str());
+        return s
+            .chat
+            .thread()
+            .filter(|t| !t.archived)
+            .map(|t| t.id.as_str());
     }
     let mission = s.mission()?;
     mission.execution.as_ref()?;
@@ -130,6 +134,7 @@ fn exchange(s: &Session, sender: &chat::Thread, supervisor: bool) -> Html {
     } else if sender.cockpit_pin.is_none() {
         for t in s.chat.threads().iter().filter(|t| {
             t.id != sender.id
+                && !t.archived
                 && t.supervisor_for.is_none()
                 && t.cockpit_pin.is_none()
                 && !t.stopping
@@ -167,6 +172,9 @@ fn exchange(s: &Session, sender: &chat::Thread, supervisor: bool) -> Html {
 }
 
 pub(crate) fn panel(s: &Session) -> Html {
+    if s.chat.open && s.chat.thread().is_some_and(|t| t.archived) {
+        return html! {p.meta { "Restore this chat before exchanging messages." }};
+    }
     let Some(id) = source(s) else {
         return html! {p.meta { "Send a first message or select a mission to attach a private Supervisor." }};
     };

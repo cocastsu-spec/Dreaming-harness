@@ -26,6 +26,7 @@ impl Session {
             || t.turn_id != turn
             || t.id.is_empty()
             || t.status != "completed"
+            || t.archived
             || t.stopping
             || t.approval.is_some()
             || t.supervisor_for.is_some()

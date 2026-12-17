@@ -9,6 +9,8 @@ pub(super) struct Rename {
     thread_id: String,
     turn_id: String,
     title_revision: u32,
+    #[serde(default)]
+    archive_revision: u32,
     title: String,
 }
 
@@ -39,6 +41,8 @@ impl Rename {
 
     fn eligible(&self, t: &Thread) -> bool {
         !self.turn_id.is_empty()
+            && !t.archived
+            && t.archive_revision == self.archive_revision
             && t.supervisor_for.is_none()
             && t.cockpit_pin.is_none()
             && t.title_revision == self.title_revision
@@ -92,6 +96,7 @@ mod tests {
             thread_id: "t".into(),
             turn_id: "turn".into(),
             title_revision: 0,
+            archive_revision: 0,
             title: "  Đối chiếu 👩‍💻 <ok>  ".into(),
         };
         assert_eq!(req.validated_title().unwrap(), "Đối chiếu 👩‍💻 <ok>");

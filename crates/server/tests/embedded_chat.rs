@@ -376,6 +376,29 @@ async fn main() {
         assert_eq!(view["recentDirectTurn"], thread["turnId"]);
         assert_eq!(view["threads"][0]["messages"], thread["messages"]);
         println!("PASS embedded_chat/owner-pin-keeps-provider-state-and-edit-grant");
+        let archive = json!({"projectId":id,"threadId":thread["id"],"turnId":thread["turnId"],
+            "titleRevision":1,"pinRevision":1,"archiveRevision":0,"archived":true});
+        let receipt = call(&app, "chat/archive", Some(archive.clone()), 200).await;
+        assert_eq!(receipt["archiveRevision"], 1);
+        assert_eq!(receipt["archived"], true);
+        call(&app, "chat/archive", Some(archive.clone()), 409).await;
+        let archived = call(&app, "chat", None, 200).await;
+        assert!(archived.get("recentDirectTurn").is_none());
+        assert_eq!(archived["workspaceWriteAvailable"], false);
+        assert_eq!(archived["threads"][0]["messages"], thread["messages"]);
+        assert_eq!(archived["threads"][0]["pinned"], true);
+        let mut restore = archive;
+        restore["archiveRevision"] = json!(1);
+        restore["archived"] = json!(false);
+        let receipt = call(&app, "chat/archive", Some(restore), 200).await;
+        assert_eq!(receipt["archiveRevision"], 2);
+        assert_eq!(receipt["archived"], false);
+        assert_eq!(
+            call(&app, "chat", None, 200).await["recentDirectTurn"],
+            thread["turnId"]
+        );
+        req["expectedArchiveRevision"] = json!(2);
+        println!("PASS embedded_chat/owner-archive-is-private-and-does-not-restart-provider");
     }
     // Optional test-only handoff to ui/tests/reported_diff.py. The caller
     // owns TMPDIR and removes the isolated store after browser playback.
@@ -419,8 +442,17 @@ async fn main() {
     let busy_pin = json!({"projectId":id,"threadId":thread["id"],"turnId":pending["turnId"],
         "pinRevision":1,"pinned":false});
     call(&app, "chat/pin", Some(busy_pin), 409).await;
+    let busy_archive = json!({"projectId":id,"threadId":thread["id"],"turnId":pending["turnId"],
+        "titleRevision":if review.is_none() {1} else {0},
+        "pinRevision":if review.is_none() {1} else {0},
+        "archiveRevision":if review.is_none() {2} else {0},"archived":true});
+    call(&app, "chat/archive", Some(busy_archive), 409).await;
+
     req["requestId"] = json!("three");
     req["threadId"] = Value::Null;
+    req.as_object_mut()
+        .unwrap()
+        .remove("expectedArchiveRevision");
     call(&app, "chat/send", Some(req), 422).await;
     let stop = json!({"projectId":id,"threadId":thread["id"],"turnId":pending["turnId"]});
     call(&app, "chat/interrupt", Some(stop), 200).await;

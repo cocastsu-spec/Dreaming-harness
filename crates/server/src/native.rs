@@ -1,5 +1,6 @@
 //! Authenticated, project-local chat. Persist a single-use intent before
 //! launching a process. Only translate operator decisions against live turns.
+mod archive;
 mod pin;
 pub(crate) mod prefix;
 mod prefix_text;
@@ -102,6 +103,10 @@ struct Thread {
     pinned: bool,
     #[serde(default)]
     pin_revision: u32,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    archive_revision: u32,
     turn_id: String,
     status: String,
     messages: Vec<Message>,
@@ -291,6 +296,11 @@ impl Chat {
             };
             json!({"provider":provider,"available":available,"detail":detail})
         });
+        // Single pass, irrespective of the number of archived exchanges or chats.
+        let archive_dependencies = h
+            .relay
+            .archive_dependencies()
+            .collect::<std::collections::HashSet<_>>();
         let threads = h
             .threads
             .iter()
@@ -300,10 +310,14 @@ impl Chat {
                 let direct_report = t.status=="completed" && t.provider==Provider::Codex
                     && t.supervisor_for.is_none() && t.cockpit_pin.is_none();
                 let mut row = json!({"id":t.id,"provider":t.provider,"title":t.title,"titleRevision":t.title_revision,"pinned":t.pinned,"pinRevision":t.pin_revision,
+            "archived":t.archived,"archiveRevision":t.archive_revision,
             "mode":t.mode,"profile":t.profile,"turnId":t.turn_id,"status":t.status,"messages":&t.messages[start..],"approval":t.approval,
             "usage":t.usage.as_ref().filter(|_| direct_report),
             "startModel":t.start_model.as_ref().filter(|_| direct_report),
             "model":t.model,"effort":t.effort,"cockpitPin":t.cockpit_pin,"stopping":t.stopping,"supervisorFor":t.supervisor_for});
+                if archive_dependencies.contains(t.id.as_str()) {
+                    row["archiveBlocked"] = json!(true);
+                }
                 if t.retry_reported && t.provider == Provider::Codex
                     && t.supervisor_for.is_none() && t.cockpit_pin.is_none()
                     && t.status=="running" && !t.stopping && t.approval.is_none()
@@ -320,7 +334,7 @@ impl Chat {
                 row
             })
             .collect::<Vec<_>>();
-        let mut view = json!({"projectId":self.project,"threadRenameV1":true,"threadPinV1":true,"workspaceWriteAvailable":edits_allowed,"providers":providers,"threads":threads,
+        let mut view = json!({"projectId":self.project,"threadRenameV1":true,"threadPinV1":true,"threadArchiveV1":true,"workspaceWriteAvailable":edits_allowed,"providers":providers,"threads":threads,
             "externalAvailable":self.peer.as_ref().is_some_and(|peer|peer.available()),
             "supervisors":h.relay.snapshot(h), "inbox":h.relay.inbox()});
         if let Some(scope) = edit_scope {
@@ -346,6 +360,7 @@ pub(crate) fn routes() -> Router<Host> {
         .route("/api/v1/chat/send", post(send))
         .route("/api/v1/chat/title", post(title::rename))
         .route("/api/v1/chat/pin", post(pin::update))
+        .route("/api/v1/chat/archive", post(archive::update))
         .route("/api/v1/chat/approval", post(approve))
         .route("/api/v1/chat/interrupt", post(interrupt))
 }
@@ -393,6 +408,7 @@ async fn read(State(host): State<Host>, headers: axum::http::HeaderMap) -> Respo
         if h.origin == crate::embedded::ORIGIN {
             if let Some(t) = data.threads.first().filter(|t| {
                 t.status == "completed"
+                    && !t.archived
                     && !t.stopping
                     && t.approval.is_none()
                     && t.supervisor_for.is_none()
@@ -441,6 +457,8 @@ struct SendRequest {
         deserialize_with = "ExpectedEditV1::present"
     )]
     expected_edit_v1: Option<ExpectedEditV1>,
+    #[serde(default, skip_serializing, deserialize_with = "archive::present")]
+    expected_archive_revision: Option<u32>,
     request_id: String,
     project_id: String,
     thread_id: Option<String>,
@@ -454,6 +472,32 @@ struct SendRequest {
     mode: Option<Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     profile: Option<profile::Selection>,
+}
+
+#[test]
+fn archive_precondition_is_not_a_second_request_or_optional_null() {
+    let mut wire = json!({"requestId":"one", "projectId":"p", "threadId":"t",
+        "provider":"codex", "prompt":"continue", "expectedArchiveRevision":4});
+    let bound = serde_json::from_value::<SendRequest>(wire.clone()).unwrap();
+    assert_eq!(bound.expected_archive_revision, Some(4));
+    wire.as_object_mut()
+        .unwrap()
+        .remove("expectedArchiveRevision");
+    let old = serde_json::from_value::<SendRequest>(wire.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&old).unwrap(),
+        serde_json::to_vec(&bound).unwrap()
+    );
+    for invalid in [
+        Value::Null,
+        json!(-1),
+        json!(4.5),
+        json!("4"),
+        json!(u64::MAX),
+    ] {
+        wire["expectedArchiveRevision"] = invalid;
+        assert!(serde_json::from_value::<SendRequest>(wire.clone()).is_err());
+    }
 }
 
 #[test]
@@ -556,6 +600,9 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             "Invalid prompt, model, effort or request ID.",
         ));
     }
+    if request.expected_archive_revision.is_some() && request.thread_id.is_none() {
+        return Err(Error::Conflict);
+    }
     if request.expected_edit_v1.is_some() && request.mode != Some(Mode::WorkspaceWrite) {
         return Err(Error::Conflict);
     }
@@ -612,6 +659,8 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             .ok_or(Error::Conflict)?;
         let t = &data.threads[index];
         if t.supervisor_for.is_some()
+            || t.archived
+            || t.archive_revision != request.expected_archive_revision.unwrap_or_default()
             || t.mode != mode
             || t.profile.is_some() != request.profile.is_some()
             || t.provider != request.provider
@@ -650,6 +699,8 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
             title_revision: 0,
             pinned: false,
             pin_revision: 0,
+            archived: false,
+            archive_revision: 0,
             turn_id: String::new(),
             status: String::new(),
             messages: vec![],

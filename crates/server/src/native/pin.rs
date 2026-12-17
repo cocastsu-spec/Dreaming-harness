@@ -9,6 +9,8 @@ pub(super) struct Request {
     thread_id: String,
     turn_id: String,
     pin_revision: u32,
+    #[serde(default)]
+    archive_revision: u32,
     pinned: bool,
 }
 
@@ -27,6 +29,8 @@ fn apply(host: &Host, data: &mut History, req: Request) -> ResultView {
         .filter(|(_, t)| t.id == req.thread_id);
     let (index, t) = rows.next().ok_or(Error::Conflict)?;
     if rows.next().is_some()
+        || t.archived
+        || t.archive_revision != req.archive_revision
         || t.supervisor_for.is_some()
         || t.cockpit_pin.is_some()
         || t.turn_id != req.turn_id

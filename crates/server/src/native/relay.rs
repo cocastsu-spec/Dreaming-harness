@@ -110,6 +110,21 @@ struct Exchange {
     done: bool,
 }
 
+impl Relay {
+    pub(super) fn archive_dependencies(&self) -> impl Iterator<Item = &str> {
+        self.supervisors
+            .iter()
+            .filter(|attachment| attachment.config.enabled)
+            .map(|attachment| attachment.config.thread_id.as_str())
+            .chain(
+                self.exchanges
+                    .iter()
+                    .filter(|exchange| !exchange.done)
+                    .flat_map(|exchange| [exchange.sender.as_str(), exchange.recipient.as_str()]),
+            )
+    }
+}
+
 pub(crate) fn observer(host: &crate::Host) -> crate::orchestration::Observe {
     let history = Arc::downgrade(&host.native.state);
     let service = Arc::downgrade(&host.service);
@@ -372,6 +387,7 @@ async fn configure(State(host): State<Host>, Json(mut c): Json<Config>) -> Respo
                 return Err(Error::Rejected("Select only roles from this Mission."));
             }
         } else if thread(h, &c.thread_id)?.supervisor_for.is_some()
+            || thread(h, &c.thread_id)?.archived
             || thread(h, &c.thread_id)?.mode != Mode::ReadOnly
             || !c.actors.is_empty()
         {
@@ -417,6 +433,8 @@ async fn configure(State(host): State<Host>, Json(mut c): Json<Config>) -> Respo
                 title_revision: 0,
                 pinned: false,
                 pin_revision: 0,
+                archived: false,
+                archive_revision: 0,
                 status: "idle".into(),
                 turn_id: String::new(),
                 messages: vec![],
@@ -536,7 +554,8 @@ fn prepare(host: &Host, h: &mut History, id: &str, text: String, role: &str) -> 
         ));
     }
     let source = thread(h, id)?;
-    if source.mode != Mode::ReadOnly
+    if source.archived
+        || source.mode != Mode::ReadOnly
         || h.active.contains_key(&source.turn_id)
         || source.stopping
         || source.cockpit_pin.is_some()
@@ -620,9 +639,29 @@ fn prepare(host: &Host, h: &mut History, id: &str, text: String, role: &str) -> 
     })
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExpectedArchiveV1 {
+    sender_revision: u32,
+    recipient_revision: Option<u32>,
+}
+impl ExpectedArchiveV1 {
+    fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
+        Self::deserialize(d).map(Some)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SendPeer {
+    // A precondition, not a different operation. An already recorded
+    // receipt still resolves without starting a descendant provider call.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "ExpectedArchiveV1::present"
+    )]
+    expected_archive_v1: Option<ExpectedArchiveV1>,
     project_id: String,
     request_id: String,
     sender_thread_id: String,
@@ -635,6 +674,12 @@ async fn send_peer(State(host): State<Host>, Json(q): Json<SendPeer>) -> Respons
     run(host,move|host,h|{
         let Some(digest)=validate(h,host,&q.project_id,&q.request_id,"exchange",&q)? else{return Ok(host.native.snapshot(h))};
         let sender=thread(h,&q.sender_thread_id)?;
+        let expected=q.expected_archive_v1.as_ref();
+        let ordinary=sender.supervisor_for.is_none();
+        if ordinary && (sender.archived || sender.archive_revision != expected.map_or(0, |e| e.sender_revision))
+            || !ordinary && expected.is_some() {
+            return Err(Error::Conflict);
+        }
         if q.prompt.trim().is_empty() || q.prompt.len() > 32768 || sender.cockpit_pin.is_some() || sender.mode != Mode::ReadOnly {
             return Err(Error::Rejected("Enter a question and choose a direct native session."))
         }
@@ -649,17 +694,26 @@ async fn send_peer(State(host): State<Host>, Json(q): Json<SendPeer>) -> Respons
             if m.lead!=q.recipient_thread_id && task.is_none(){return Err(Error::Conflict)}
             pending=Some(mission::Pending{mission:m.id,generation:m.generation,task,question:None,sender:None,operator_turn_id:None});
         } else if q.recipient_thread_id=="external" {
+            if expected.is_some_and(|e| e.recipient_revision.is_some()) {
+                return Err(Error::Conflict);
+            }
             if !host.native.peer.as_ref().is_some_and(|peer|peer.available()) ||
                 h.relay.exchanges.iter().any(|e|!e.done && e.recipient=="external") {
                 return Err(Error::Rejected("The pinned peer is unavailable or busy."))
             }
         }else{
             let recipient=thread(h,&q.recipient_thread_id)?;
-            if sender.id==recipient.id||recipient.supervisor_for.is_some()||recipient.session.is_none()
+            if sender.id==recipient.id||recipient.archived||recipient.supervisor_for.is_some()||recipient.session.is_none()
                 ||recipient.cockpit_pin.is_some()||recipient.mode != Mode::ReadOnly||recipient.stopping
                 ||!matches!(recipient.status.as_str(),"completed"|"approval"|"running")
                 ||!host.native.runtime.available(recipient.provider){
                 return Err(Error::Rejected("Choose another connected native chat."))
+            }
+            if ordinary && !expected.map_or_else(
+                || recipient.archive_revision == 0,
+                |e| e.recipient_revision == Some(recipient.archive_revision),
+            ) {
+                return Err(Error::Conflict);
             }
         }
         let mut exchange=Exchange{sender:sender.id.clone(),recipient:q.recipient_thread_id,mission:pending,
