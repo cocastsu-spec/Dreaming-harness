@@ -44,6 +44,7 @@ def test(page, width, height, theme, colors, out):
     hit_focus(page, "#settings-close")
     expect(panel.get_by_role("group", name="Color theme")).to_be_visible()
     expect(panel.get_by_role("group", name="Motion")).to_be_visible()
+    expect(panel.get_by_role("group", name="Chat text size")).to_be_visible()
     assert panel.evaluate("""el => {
         const r = el.getBoundingClientRect();
         return r.left >= 0 && r.right <= innerWidth && r.top >= 0 &&
@@ -55,7 +56,7 @@ def test(page, width, height, theme, colors, out):
     if panel.locator("#settings-shortcuts-tab").count():
         controls.extend(["#settings-appearance-tab", "#settings-shortcuts-tab"])
     controls.extend(["input[name=app-theme]:checked", "input[name=app-motion]:checked",
-                     "#settings-reset"])
+                     "input[name=app-chat-text]:checked", "#settings-reset"])
     for selector in controls[1:]:
         page.keyboard.press("Tab")
         hit_focus(page, selector)

@@ -91,7 +91,7 @@ impl Store {
 mod tests {
     use crate::controller::Controller;
     use dreaming_server::embedded::{ORIGIN, WINDOW};
-    use dreaming_ui_contract::appearance::{Appearance, Motion, Theme, MAX_BYTES};
+    use dreaming_ui_contract::appearance::{Appearance, ChatTextSize, Motion, Theme, MAX_BYTES};
     use http::{Request, StatusCode};
     const PATH: &str = "dreaming://localhost/api/v1/local-appearance";
 
@@ -118,6 +118,7 @@ mod tests {
         let value = Appearance {
             theme: Theme::Dark,
             motion: Motion::Reduce,
+            chat_text_size: ChatTextSize::Large,
         };
         let bytes = serde_json::to_vec(&value).unwrap();
         let app = Controller::new(dir.clone());
@@ -155,6 +156,30 @@ mod tests {
             app.dispatch(WINDOW, bad).await.status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
+        let legacy = br#"{"theme":"dark","motion":"reduce"}"#;
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("appearance-v1.json"), legacy).unwrap();
+        let old = app.dispatch(WINDOW, get()).await;
+        assert_eq!(old.status(), StatusCode::OK);
+        assert_eq!(old.body(), legacy);
+        assert_eq!(
+            Appearance::decode(old.body()).unwrap().chat_text_size,
+            ChatTextSize::Standard
+        );
+        assert_eq!(
+            std::fs::read(dir.join("appearance-v1.json")).unwrap(),
+            legacy
+        );
+
+        let arbitrary = post(
+            br#"{"theme":"dark","motion":"reduce","chatTextSize":"25px"}"#.to_vec(),
+            ORIGIN,
+        );
+        assert_eq!(
+            app.dispatch(WINDOW, arbitrary).await.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
         let saved = app.dispatch(WINDOW, post(bytes, ORIGIN)).await;
         assert_eq!(saved.status(), StatusCode::OK);
         assert_eq!(saved.headers()["cache-control"], "no-store");

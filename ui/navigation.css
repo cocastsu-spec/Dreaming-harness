@@ -200,7 +200,10 @@
 }
 /* Dialog uses the same compact rows and keyboard hints as the sidebar. */
 #mission-search {
-  inset: 12dvh auto auto 50%;
+  /* A viewport-unit cap alone scales past the visible window at CSS zoom.
+     Keep the existing compact placement while bounding the actual dialog. */
+  inset: min(12%, 12dvh) auto auto 50%;
+  max-height: min(70%, 70dvh);
   margin: 0;
   transform: translateX(-50%);
   padding: 0;
@@ -334,7 +337,7 @@
     text-align: start;
   }
   #mission-search {
-    top: 5dvh;
+    top: min(5%, 5dvh);
   }
   .search-help {
     display: none;
@@ -424,4 +427,31 @@ header #chat-awaiting {
 .workspace-help p + p { margin-top: 4px; }
 @media (max-width: 720px) {
   #workspace-actions > .title button { min-height: 44px; }
+}
+
+/* Only same-title Quick switch rows get an extra, readable context line. */
+#matches .palette-chat-summary {
+  display: grid;
+  gap: 2px;
+  line-height: 18px;
+  text-align: start;
+  white-space: normal;
+}
+#matches .palette-chat-caption {
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+@media (width <= 720px) {
+  #matches button:has(> .palette-chat-summary) { gap: 8px; }
+  #matches em:has(+ .palette-chat-summary) { flex-basis: auto; }
+  #matches .palette-chat-title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }

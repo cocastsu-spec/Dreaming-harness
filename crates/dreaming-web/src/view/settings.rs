@@ -1,6 +1,6 @@
 //! Device appearance, independent of workspace or provider configuration.
 use super::*;
-use dreaming_ui_contract::appearance::{Appearance, Motion, Theme};
+use dreaming_ui_contract::appearance::{Appearance, ChatTextSize, Motion, Theme};
 
 pub(crate) fn dialog(current: Appearance, desktop: bool) -> Html {
     html! {
@@ -52,6 +52,20 @@ pub(crate) fn dialog(current: Appearance, desktop: bool) -> Html {
                             }
                         }
                         p.meta #settings-motion-note { "System reduced-motion and high-contrast settings always take precedence." }
+                        fieldset.settings-choice aria-describedby="settings-chat-size-note" {
+                            legend { "Chat text size" }
+                            @for (id, label, size) in [
+                                ("standard", "Standard", ChatTextSize::Standard),
+                                ("large", "Large", ChatTextSize::Large),
+                            ] {
+                                label {
+                                    input type="radio" name="app-chat-text" value=(id) checked[current.chat_text_size == size];
+                                    span { (label) }
+                                }
+                            }
+                        }
+                        p.meta #settings-chat-size-note { "Changes sent and received messages. Menus and the message editor stay the same." }
+                        p #settings-chat-text-sample { "Preview: Your chat messages appear at this size." }
                     }
                 }
                 (super::shortcuts::help(desktop))
@@ -70,6 +84,7 @@ fn modal_names_real_controls_and_never_exposes_authority() {
         Appearance {
             theme: Theme::Dark,
             motion: Motion::Reduce,
+            chat_text_size: ChatTextSize::Large,
         },
         false,
     )
@@ -77,6 +92,7 @@ fn modal_names_real_controls_and_never_exposes_authority() {
     assert!(html.contains("aria-labelledby=\"settings-title\""));
     assert!(html.contains("value=\"dark\" checked"));
     assert!(html.contains("value=\"reduce\" checked"));
+    assert!(html.contains("value=\"large\" checked") && html.contains("Chat text size"));
     assert!(html.contains("These choices apply to this browser only."));
     assert!(!html.contains("worktree.create") && !html.contains("profile.create"));
     assert!(!html.contains("Open a project folder"));

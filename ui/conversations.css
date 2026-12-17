@@ -613,6 +613,25 @@
 .answer { margin: 18px 0 32px; line-height: 1.65; font-size: 15px; }
 .answer strong, .tool { font-size: 13px; color: var(--muted); }
 .answer p { margin-top: 5px; white-space: pre-wrap; }
+/* The device reading preference changes message prose, never command controls,
+   the composer, labels, traces, diffs or Mission text. */
+#settings-chat-text-sample {
+  margin-block: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.6;
+}
+:root[data-app-chat-text="large"] :is(
+  #chat-history > .objective, #chat-history > .answer > p, #settings-chat-text-sample
+) {
+  font-size: 18px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
 .context-note { display: block; margin: 6px 0; color: var(--muted); line-height: 1.5; overflow-wrap: anywhere; }
 .tool { margin: 10px 0; padding: 8px 0; border-block: 1px solid var(--line); }
 .tool summary { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

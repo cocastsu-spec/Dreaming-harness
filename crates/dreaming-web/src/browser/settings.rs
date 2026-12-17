@@ -1,7 +1,7 @@
 //! Preferences are presentation only. Browser data never goes to the host;
 //! the incognito desktop persists the same enums through its private adapter.
 use super::*;
-use dreaming_ui_contract::appearance::{Appearance, Motion, Theme, DESKTOP_PATH};
+use dreaming_ui_contract::appearance::{Appearance, ChatTextSize, Motion, Theme, DESKTOP_PATH};
 use web_sys::HtmlDialogElement;
 
 const STORAGE: &str = "dreaming.appearance.v1";
@@ -19,7 +19,7 @@ enum Save {
 
 thread_local! {
     static CURRENT: Cell<Appearance> = const { Cell::new(Appearance {
-        theme: Theme::System, motion: Motion::System,
+        theme: Theme::System, motion: Motion::System, chat_text_size: ChatTextSize::Standard,
     }) };
     static SAVE: Cell<Save> = const { Cell::new(Save::Idle) };
 }
@@ -264,15 +264,21 @@ fn update() {
         Motion::System => "system",
         Motion::Reduce => "reduce",
     };
+    let size = match CURRENT.get().chat_text_size {
+        ChatTextSize::Standard => "standard",
+        ChatTextSize::Large => "large",
+    };
     if let Some(html) = document().document_element() {
         let _ = html.set_attribute("data-app-theme", theme);
         let _ = html.set_attribute("data-app-motion", motion);
+        let _ = html.set_attribute("data-app-chat-text", size);
     }
     if !active() {
         return;
     }
     select("app-theme", theme);
     select("app-motion", motion);
+    select("app-chat-text", size);
     let state = SAVE.get();
     if let Some(fields) = element("settings-fields") {
         if state == Save::Loading {
@@ -313,7 +319,7 @@ pub(super) fn change(ev: &Event, target: &Element) -> bool {
         return false;
     };
     let field = input.name();
-    if !matches!(field.as_str(), "app-theme" | "app-motion")
+    if !matches!(field.as_str(), "app-theme" | "app-motion" | "app-chat-text")
         || target
             .closest("#app-settings[open]")
             .ok()
@@ -333,6 +339,8 @@ pub(super) fn change(ev: &Event, target: &Element) -> bool {
         ("app-theme", "dark") => prefs.theme = Theme::Dark,
         ("app-motion", "system") => prefs.motion = Motion::System,
         ("app-motion", "reduce") => prefs.motion = Motion::Reduce,
+        ("app-chat-text", "standard") => prefs.chat_text_size = ChatTextSize::Standard,
+        ("app-chat-text", "large") => prefs.chat_text_size = ChatTextSize::Large,
         _ => {
             update();
             return true;

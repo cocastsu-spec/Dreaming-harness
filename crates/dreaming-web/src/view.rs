@@ -1,3 +1,4 @@
+mod palette_names;
 use super::*;
 use maud::{html, Html};
 
@@ -959,6 +960,7 @@ pub(crate) fn empty_palette(s: &Session, empty: bool) -> &'static str {
 }
 
 pub(crate) fn palette_rows(s: &Session, w: &Workspace) -> Html {
+    let mut names = palette_names::Names::collect(choices(s, w).map(|t| t.title.as_str()));
     let mixed = choices(s, w).next().is_some();
     html! {
         @for (i, action) in starters(s,w).enumerate() {
@@ -978,7 +980,16 @@ pub(crate) fn palette_rows(s: &Session, w: &Workspace) -> Html {
                 aria-selected=(i == 0) data-action="palette.chat" data-id=(row.id)
                 aria-description=(row.status) title=(row.title) {
                 em { "Chat" }
-                span dir="auto" { (row.title) }
+                @if let Some(caption) = names.caption(
+                    &row.title, &row.id, s.chat.open && s.chat.selected.as_deref() == Some(row.id.as_str())
+                ) {
+                    span.palette-chat-summary {
+                        span.palette-chat-title dir="auto" { (row.title) }
+                        span.palette-chat-caption dir="ltr" { (caption) }
+                    }
+                } @else {
+                    span dir="auto" { (row.title) }
+                }
                 small data-state=(row.status) aria-hidden="true" {}
             }
         }
