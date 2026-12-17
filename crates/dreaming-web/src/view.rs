@@ -743,7 +743,7 @@ pub fn page(s: &Session) -> Html {
                     (icon(NEW_ICON))
                     "New mission" kbd aria-hidden="true" { "Alt N" }
                 }
-                button.find data-action="palette" aria-label="Quick switch: search chats and missions" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" {
+                button.find #quick-switch-rail data-action="palette" aria-label="Quick switch: search chats and missions" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" {
                     (icon(SEARCH_ICON))
                     "Quick switch" kbd aria-hidden="true" { "Ctrl K" }
                 }
@@ -816,7 +816,7 @@ pub fn page(s: &Session) -> Html {
                     button.quick data-action="new" aria-label="New mission" title="New mission (Alt+N)" {
                         (icon(NEW_ICON))
                     }
-                    button.quick data-action="palette" aria-label="Search chats and missions" aria-haspopup="dialog" title="Search chats and missions (Ctrl+K)" {
+                    button.quick #quick-switch-header data-action="palette" aria-label="Search chats and missions" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K" title="Search chats and missions (Ctrl+K)" {
                         (icon(SEARCH_ICON))
                     }
                     button data-action="refresh" aria-label="Refresh workspace" title="Refresh workspace" {

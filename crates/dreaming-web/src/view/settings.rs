@@ -68,7 +68,7 @@ pub(crate) fn dialog(current: Appearance, desktop: bool) -> Html {
                         p #settings-chat-text-sample { "Preview: Your chat messages appear at this size." }
                     }
                 }
-                (super::shortcuts::help(desktop))
+                (super::shortcuts::help(desktop, current.quick_switch_key))
             }
             div.settings-footer {
                 p.meta #settings-status role="status" {}
@@ -85,6 +85,7 @@ fn modal_names_real_controls_and_never_exposes_authority() {
             theme: Theme::Dark,
             motion: Motion::Reduce,
             chat_text_size: ChatTextSize::Large,
+            quick_switch_key: dreaming_ui_contract::appearance::QuickSwitchShortcut::F8,
         },
         false,
     )
@@ -93,6 +94,7 @@ fn modal_names_real_controls_and_never_exposes_authority() {
     assert!(html.contains("value=\"dark\" checked"));
     assert!(html.contains("value=\"reduce\" checked"));
     assert!(html.contains("value=\"large\" checked") && html.contains("Chat text size"));
+    assert!(html.contains("value=\"f8\" checked") && html.contains("Customize Quick switch"));
     assert!(html.contains("These choices apply to this browser only."));
     assert!(!html.contains("worktree.create") && !html.contains("profile.create"));
     assert!(!html.contains("Open a project folder"));

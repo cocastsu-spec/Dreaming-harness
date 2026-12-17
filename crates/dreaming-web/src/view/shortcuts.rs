@@ -2,7 +2,9 @@
 //! Scope wording follows browser/{composer_input,palette,find_text,diff_find}
 //! and the native Project menu. Do not include OS/browser-only coincidences.
 use super::*;
+use dreaming_ui_contract::appearance::QuickSwitchShortcut;
 
+#[derive(Clone, Copy)]
 struct Shortcut {
     action: &'static str,
     keys: &'static str,
@@ -11,12 +13,31 @@ struct Shortcut {
     desktop: bool,
 }
 
-const SHORTCUTS: &[Shortcut] = &[
+fn quick_switch(shortcut: QuickSwitchShortcut) -> Shortcut {
+    let (context, search) = match shortcut {
+        QuickSwitchShortcut::Default => (
+            "In the workspace. Press again to close Quick switch.",
+            "control command meta palette search navigate",
+        ),
+        QuickSwitchShortcut::F8 => (
+            "From a focused workspace control, outside text fields and dialogs. Close with Esc.",
+            "palette search navigate function eight",
+        ),
+        QuickSwitchShortcut::Off => (
+            "No keyboard shortcut. Use the visible Quick switch button.",
+            "palette search navigate disabled unbound",
+        ),
+    };
     Shortcut {
-        action: "Quick switch chats and missions", keys: "Ctrl / Cmd + K",
-        context: "In the workspace. Press again to close Quick switch.",
-        search: "control command meta palette search navigate", desktop: false,
-    },
+        action: "Quick switch chats and missions",
+        keys: shortcut.label(),
+        context,
+        search,
+        desktop: false,
+    }
+}
+
+const SHORTCUTS: &[Shortcut] = &[
     Shortcut {
         action: "Move through Quick switch results", keys: "↑ / ↓",
         context: "Focus the Quick switch search field; Enter opens the selected result.",
@@ -79,15 +100,19 @@ const SHORTCUTS: &[Shortcut] = &[
     },
 ];
 
-pub(crate) fn matching(query: &str, desktop: bool) -> Vec<usize> {
+fn entries(shortcut: QuickSwitchShortcut) -> impl Iterator<Item = (usize, Shortcut)> {
+    std::iter::once(quick_switch(shortcut))
+        .chain(SHORTCUTS.iter().copied())
+        .enumerate()
+}
+
+pub(crate) fn matching(query: &str, desktop: bool, shortcut: QuickSwitchShortcut) -> Vec<usize> {
     let cleaned = query.trim().to_ascii_lowercase();
     let terms: Vec<_> = cleaned
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect();
-    SHORTCUTS
-        .iter()
-        .enumerate()
+    entries(shortcut)
         .filter_map(|(idx, row)| {
             if (row.desktop && !desktop) || (!cleaned.is_empty() && terms.is_empty()) {
                 return None;
@@ -109,7 +134,22 @@ pub(crate) fn matching(query: &str, desktop: bool) -> Vec<usize> {
         .collect()
 }
 
-pub(crate) fn help(desktop: bool) -> Html {
+pub(crate) fn rows(desktop: bool, shortcut: QuickSwitchShortcut) -> Html {
+    html! {
+        @for (idx, row) in entries(shortcut).filter(|(_, s)| desktop || !s.desktop) {
+            div.shortcut-row data-shortcut=(idx) {
+                dt { (row.action) }
+                dd {
+                    kbd { (row.keys) }
+                    @if row.desktop { span.shortcut-scope { "Windows desktop" } }
+                    p.meta { (row.context) }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn help(desktop: bool, shortcut: QuickSwitchShortcut) -> Html {
     let surface = if desktop {
         "Some bindings apply only to the Windows desktop app. Availability depends on where focus is."
     } else {
@@ -119,26 +159,45 @@ pub(crate) fn help(desktop: bool) -> Html {
         section.settings-section #settings-shortcuts-pane aria-labelledby="settings-shortcuts" hidden {
             h3 #settings-shortcuts { "Keyboard shortcuts" }
             p.meta { (surface) }
+            details #quick-switch-remap {
+                summary {
+                    "Customize Quick switch"
+                    small.meta #quick-switch-current { (shortcut.label()) }
+                }
+                fieldset.settings-choice #quick-switch-choices aria-describedby="quick-switch-scope" disabled {
+                    legend { "Quick switch shortcut" }
+                    @for (value, label) in [
+                        (QuickSwitchShortcut::Default, "Ctrl / Cmd + K (default)"),
+                        (QuickSwitchShortcut::F8, "F8"),
+                        (QuickSwitchShortcut::Off, "Off"),
+                    ] {
+                        label {
+                            input id=(format!("quick-switch-{}", value.id())) type="radio"
+                                name="app-quick-switch" value=(value.id()) checked[shortcut == value];
+                            span { (label) }
+                        }
+                    }
+                }
+                p.meta #quick-switch-scope {
+                    "F8 applies only in the focused workspace, outside text fields, menus and dialogs. "
+                    "The Quick switch button always works. Your browser or keyboard may reserve a key."
+                }
+                div.shortcut-pref-footer {
+                    button #reset-quick-switch type="button" data-action="settings.shortcuts.reset" disabled { "Reset shortcut" }
+                    p.meta #shortcut-save-status role="status" {}
+                }
+            }
             div.shortcut-search {
                 label for="settings-shortcut-search" { "Search shortcuts" }
                 div {
                     input #settings-shortcut-search type="search" maxlength="128" spellcheck="false"
-                        autocomplete="off" placeholder="Action or keys, e.g. Ctrl+K" aria-controls="settings-shortcut-list";
+                        autocomplete="off" placeholder="Action or keys, e.g. Alt+N" aria-controls="settings-shortcut-list";
                     button #settings-shortcut-clear type="button" data-action="settings.shortcuts.clear" hidden { "Clear" }
                 }
             }
             p.meta #settings-shortcut-count role="status" {}
-            dl.shortcut-list #settings-shortcut-list {
-                @for (idx, row) in SHORTCUTS.iter().enumerate().filter(|(_, s)| desktop || !s.desktop) {
-                    div.shortcut-row data-shortcut=(idx) {
-                        dt { (row.action) }
-                        dd {
-                            kbd { (row.keys) }
-                            @if row.desktop { span.shortcut-scope { "Windows desktop" } }
-                            p.meta { (row.context) }
-                        }
-                    }
-                }
+            dl.shortcut-list #settings-shortcut-list data-quick-switch=(shortcut.id()) {
+                (rows(desktop, shortcut))
             }
             p.meta #settings-shortcut-empty hidden { "No matching shortcuts." }
         }
@@ -147,14 +206,22 @@ pub(crate) fn help(desktop: bool) -> Html {
 
 #[test]
 fn matches_modified_key_and_scope_without_fuzzy_single_letters() {
-    assert_eq!(matching("", false).len(), 12);
-    assert_eq!(matching("", true).len(), 13);
-    assert!(matching("ctrl+o", false).is_empty());
-    let native = matching(" Ctrl+o  ", true);
+    let standard = QuickSwitchShortcut::Default;
+    assert_eq!(matching("", false, standard).len(), 12);
+    assert_eq!(matching("", true, standard).len(), 13);
+    assert!(matching("ctrl+o", false, standard).is_empty());
+    let native = matching(" Ctrl+o  ", true, standard);
     assert_eq!(native.len(), 1);
-    assert!(SHORTCUTS[native[0]].desktop);
-    assert_eq!(matching("cmd k", false).len(), 1);
-    assert_eq!(matching("command enter", false).len(), 2);
-    assert!(matching("▚", false).is_empty());
-    assert!(matching("không", true).is_empty());
+    assert!(entries(standard).nth(native[0]).unwrap().1.desktop);
+    assert_eq!(matching("cmd k", false, standard), vec![0]);
+    assert_eq!(matching("command enter", false, standard).len(), 2);
+    assert!(matching("▚", false, standard).is_empty());
+    assert!(matching("không", true, standard).is_empty());
+    assert!(matching("ctrl+k", true, QuickSwitchShortcut::F8).is_empty());
+    assert_eq!(matching("f8", false, QuickSwitchShortcut::F8), vec![0]);
+    assert!(matching("f8", true, QuickSwitchShortcut::Off).is_empty());
+    assert_eq!(
+        matching("quick switch chats", false, QuickSwitchShortcut::Off),
+        vec![0]
+    );
 }

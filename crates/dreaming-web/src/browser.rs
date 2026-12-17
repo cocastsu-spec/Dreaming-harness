@@ -100,6 +100,7 @@ fn draw() {
     let question = input_text("question").map(|e| e.value());
     let root = element("app").unwrap_throw();
     SESSION.with_borrow(|s| root.set_inner_html(&s.render()));
+    settings::restore_shortcut_hints();
     worktrees::detached();
     workspace::detached();
     palette::activate();
@@ -1253,7 +1254,8 @@ pub fn mount() -> Result<(), JsValue> {
                 ev.prevent_default();
                 return;
             }
-            "k" | "K" if key.meta_key() || key.ctrl_key() => "palette",
+            "k" | "K" if settings::default_quick_switch(key) => "palette",
+            "F8" if settings::workspace_f8(key) => "palette",
             "a" | "A"
                 if key.alt_key()
                     && !key.ctrl_key()

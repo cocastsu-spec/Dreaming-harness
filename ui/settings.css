@@ -867,6 +867,30 @@ button.create-profile,
   background: var(--card);
 }
 #settings-shortcuts-pane { padding-bottom: 0; }
+#quick-switch-remap {
+  padding: 8px 10px;
+  margin-block: 12px 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+}
+#quick-switch-remap > summary {
+  padding-block: 5px;
+  font-weight: 600;
+}
+#quick-switch-current { margin-inline-start: 8px; }
+#quick-switch-scope { margin-block: 8px; }
+.shortcut-pref-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.shortcut-pref-footer button { border: 1px solid var(--edge); }
+#shortcut-save-status:empty { display: none; }
+@media (width <= 720px) {
+  #quick-switch-remap > summary { min-height: 44px; align-content: center; }
+}
 .settings-dialog:has(#settings-shortcuts-tab[aria-pressed="true"]) .settings-footer {
   display: none;
 }

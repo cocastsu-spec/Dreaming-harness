@@ -388,9 +388,7 @@ pub(super) fn reveal_row(list: &Element, row: &Element) {
 }
 
 pub(super) fn key(key: &KeyboardEvent) {
-    if key.key() == "Escape"
-        || ((key.ctrl_key() || key.meta_key()) && key.key().eq_ignore_ascii_case("k"))
-    {
+    if key.key() == "Escape" || settings::default_quick_switch(key) {
         key.prevent_default();
         toggle(false);
         return;

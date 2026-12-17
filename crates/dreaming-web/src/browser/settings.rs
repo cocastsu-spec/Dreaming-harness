@@ -1,7 +1,9 @@
 //! Preferences are presentation only. Browser data never goes to the host;
 //! the incognito desktop persists the same enums through its private adapter.
 use super::*;
-use dreaming_ui_contract::appearance::{Appearance, ChatTextSize, Motion, Theme, DESKTOP_PATH};
+use dreaming_ui_contract::appearance::{
+    Appearance, ChatTextSize, Motion, QuickSwitchShortcut, Theme, DESKTOP_PATH,
+};
 use web_sys::HtmlDialogElement;
 
 const STORAGE: &str = "dreaming.appearance.v1";
@@ -20,6 +22,7 @@ enum Save {
 thread_local! {
     static CURRENT: Cell<Appearance> = const { Cell::new(Appearance {
         theme: Theme::System, motion: Motion::System, chat_text_size: ChatTextSize::Standard,
+        quick_switch_key: QuickSwitchShortcut::Default,
     }) };
     static SAVE: Cell<Save> = const { Cell::new(Save::Idle) };
 }
@@ -137,6 +140,12 @@ pub(super) fn action(button: &Element, name: &str, trusted: bool) {
         ("settings.reset", "settings-reset") => reset(),
         ("settings.appearance", "settings-appearance-tab") => switch_pane(false),
         ("settings.shortcuts", "settings-shortcuts-tab") => switch_pane(true),
+        ("settings.shortcuts.reset", "reset-quick-switch") if writable() => {
+            let mut prefs = CURRENT.get();
+            prefs.quick_switch_key = QuickSwitchShortcut::Default;
+            save(prefs);
+            focus("quick-switch-default");
+        }
         ("settings.shortcuts.clear", "settings-shortcut-clear") => {
             if let Some(field) = element("settings-shortcut-search")
                 .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
@@ -186,7 +195,11 @@ pub(super) fn search_input(target: &Element) -> bool {
 
 fn filter_shortcuts(query: &str) {
     let filtered: String = query.chars().take(128).collect();
-    let matches = view::shortcuts::matching(&filtered, SESSION.with_borrow(|s| s.desktop));
+    let matches = view::shortcuts::matching(
+        &filtered,
+        SESSION.with_borrow(|s| s.desktop),
+        CURRENT.get().quick_switch_key,
+    );
     let Some(container) = element("settings-shortcut-list") else {
         return;
     };
@@ -254,6 +267,119 @@ fn select(name: &str, option: &str) {
     }
 }
 
+// The documented legacy Ctrl/Cmd+K path retains its original scope.
+pub(super) fn default_quick_switch(key: &KeyboardEvent) -> bool {
+    CURRENT.get().quick_switch_key == QuickSwitchShortcut::Default
+        && (key.ctrl_key() || key.meta_key())
+        && key.key().eq_ignore_ascii_case("k")
+}
+
+// No OS registration or key capture. F8 is opt-in and works only on a
+// focused workspace control, never in inputs, IME or an open modal/menu.
+pub(super) fn workspace_f8(key: &KeyboardEvent) -> bool {
+    if CURRENT.get().quick_switch_key != QuickSwitchShortcut::F8
+        || key.key() != "F8"
+        || !key.is_trusted()
+        || key.default_prevented()
+        || key.repeat()
+        || key.is_composing()
+        || key.key_code() == 229
+        || key.ctrl_key()
+        || key.meta_key()
+        || key.shift_key()
+        || key.alt_key()
+        || key.get_modifier_state("AltGraph")
+        || rebind::preparing()
+        || drawer::covering()
+        || !SESSION.with_borrow(|s| s.paired && s.ready && !s.nav && !s.menu)
+        || !document()
+            .query_selector("dialog[open]")
+            .is_ok_and(|dialog| dialog.is_none())
+    {
+        return false;
+    }
+    document().active_element().is_some_and(|el| {
+        element("workspace").is_some_and(|root| root.contains(Some(&el)))
+            && el.closest(
+                "input, textarea, select, [contenteditable], [inert], [role=textbox], [role=menu], [role=listbox]",
+            ).is_ok_and(|protected| protected.is_none())
+    })
+}
+
+fn sync_shortcut_hints() {
+    let preset = CURRENT.get().quick_switch_key;
+    let compact = match preset {
+        QuickSwitchShortcut::Default => "Ctrl K",
+        QuickSwitchShortcut::F8 => "F8",
+        QuickSwitchShortcut::Off => "",
+    };
+    for (id, title) in [
+        ("quick-switch-rail", "Quick switch"),
+        ("quick-switch-header", "Search chats and missions"),
+    ] {
+        if let Some(button) = element(id) {
+            if let Some(keys) = preset.aria_keys() {
+                let _ = button.set_attribute("aria-keyshortcuts", keys);
+                let _ = button.set_attribute("title", &format!("{title} ({compact})"));
+            } else {
+                let _ = button.remove_attribute("aria-keyshortcuts");
+                let _ = button.set_attribute("title", title);
+            }
+            if let Ok(Some(hint)) = button.query_selector("kbd") {
+                hint.set_text_content(Some(compact));
+                let _ = if compact.is_empty() {
+                    hint.set_attribute("hidden", "")
+                } else {
+                    hint.remove_attribute("hidden")
+                };
+            }
+        }
+    }
+}
+
+pub(super) fn restore_shortcut_hints() {
+    // Default labels are already in the build-time markup. Do no extra DOM
+    // work on a normal workspace render unless the owner opted in.
+    if CURRENT.get().quick_switch_key != QuickSwitchShortcut::Default {
+        sync_shortcut_hints();
+    }
+}
+
+fn set_disabled(id: &str, disabled: bool) {
+    if let Some(el) = element(id) {
+        let _ = if disabled {
+            el.set_attribute("disabled", "")
+        } else {
+            el.remove_attribute("disabled")
+        };
+    }
+}
+
+fn update_shortcuts(preset: QuickSwitchShortcut, state: Save) {
+    select("app-quick-switch", preset.id());
+    set_disabled("quick-switch-choices", state == Save::Loading);
+    set_disabled(
+        "reset-quick-switch",
+        preset == QuickSwitchShortcut::Default || state == Save::Loading,
+    );
+    if let Some(label) = element("quick-switch-current") {
+        label.set_text_content(Some(preset.label()));
+    }
+    if let Some(list) = element("settings-shortcut-list") {
+        if list.get_attribute("data-quick-switch").as_deref() != Some(preset.id()) {
+            list.set_inner_html(
+                &view::shortcuts::rows(SESSION.with_borrow(|s| s.desktop), preset).into_string(),
+            );
+            let _ = list.set_attribute("data-quick-switch", preset.id());
+            if let Some(field) = element("settings-shortcut-search")
+                .and_then(|field| field.dyn_into::<HtmlInputElement>().ok())
+            {
+                filter_shortcuts(&field.value());
+            }
+        }
+    }
+}
+
 fn update() {
     let theme = match CURRENT.get().theme {
         Theme::System => "system",
@@ -273,6 +399,7 @@ fn update() {
         let _ = html.set_attribute("data-app-motion", motion);
         let _ = html.set_attribute("data-app-chat-text", size);
     }
+    sync_shortcut_hints();
     if !active() {
         return;
     }
@@ -280,30 +407,20 @@ fn update() {
     select("app-motion", motion);
     select("app-chat-text", size);
     let state = SAVE.get();
-    if let Some(fields) = element("settings-fields") {
-        if state == Save::Loading {
-            let _ = fields.set_attribute("disabled", "");
-        } else {
-            let _ = fields.remove_attribute("disabled");
+    set_disabled("settings-fields", state == Save::Loading);
+    set_disabled("settings-reset", state == Save::Loading);
+    update_shortcuts(CURRENT.get().quick_switch_key, state);
+    let message = match state {
+        Save::Idle => None,
+        Save::Loading => Some("Loading your preferences…"),
+        Save::Writing(_) => Some("Saving…"),
+        Save::Saved => Some("Saved on this device."),
+        Save::Unavailable => Some("Applied for this session. Permanent storage is unavailable."),
+    };
+    for id in ["settings-status", "shortcut-save-status"] {
+        if let Some(status) = element(id) {
+            status.set_text_content(message);
         }
-    }
-    if let Some(reset) = element("settings-reset") {
-        if state == Save::Loading {
-            let _ = reset.set_attribute("disabled", "");
-        } else {
-            let _ = reset.remove_attribute("disabled");
-        }
-    }
-    if let Some(status) = element("settings-status") {
-        status.set_text_content(match state {
-            Save::Idle => None,
-            Save::Loading => Some("Loading your preferences…"),
-            Save::Writing(_) => Some("Saving…"),
-            Save::Saved => Some("Saved on this device."),
-            Save::Unavailable => {
-                Some("Applied for this session. Permanent storage is unavailable.")
-            }
-        });
     }
 }
 
@@ -319,12 +436,14 @@ pub(super) fn change(ev: &Event, target: &Element) -> bool {
         return false;
     };
     let field = input.name();
-    if !matches!(field.as_str(), "app-theme" | "app-motion" | "app-chat-text")
-        || target
-            .closest("#app-settings[open]")
-            .ok()
-            .flatten()
-            .is_none()
+    if !matches!(
+        field.as_str(),
+        "app-theme" | "app-motion" | "app-chat-text" | "app-quick-switch"
+    ) || target
+        .closest("#app-settings[open]")
+        .ok()
+        .flatten()
+        .is_none()
     {
         return false;
     }
@@ -341,6 +460,9 @@ pub(super) fn change(ev: &Event, target: &Element) -> bool {
         ("app-motion", "reduce") => prefs.motion = Motion::Reduce,
         ("app-chat-text", "standard") => prefs.chat_text_size = ChatTextSize::Standard,
         ("app-chat-text", "large") => prefs.chat_text_size = ChatTextSize::Large,
+        ("app-quick-switch", "default") => prefs.quick_switch_key = QuickSwitchShortcut::Default,
+        ("app-quick-switch", "f8") => prefs.quick_switch_key = QuickSwitchShortcut::F8,
+        ("app-quick-switch", "off") => prefs.quick_switch_key = QuickSwitchShortcut::Off,
         _ => {
             update();
             return true;
@@ -352,7 +474,10 @@ pub(super) fn change(ev: &Event, target: &Element) -> bool {
 
 fn reset() {
     if writable() {
-        save(Appearance::default());
+        save(Appearance {
+            quick_switch_key: CURRENT.get().quick_switch_key,
+            ..Appearance::default()
+        });
     }
 }
 
