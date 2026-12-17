@@ -23,6 +23,11 @@ ORIGIN = "https://dreaming.localhost"
 API = "/api/v1/project-knowledge"
 OBJECTIVE = "Codec inventory: verify UTF-8 readback <strong>literal</strong>"
 DENIED_WORD = "denied probe"
+PAGING_MARKER = "paging-tail-39"
+PAGING_TAIL = f"Pagination fixture {PAGING_MARKER}: Kết quả cuối"
+PAGING_HEAD = [f"Pagination fixture row {index:02}" for index in range(1, 33)]
+LIMIT_MARKER = "oversize-fixture-marker"
+LIMIT_STATUS = "These records or this search exceed the supported limits."
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
@@ -95,9 +100,158 @@ def encode_recording(out, folder, times, ffmpeg, ended):
     return len(times)
 
 
+async def paging_journey(dialog, status, results, query, locate, step, sent, envelopes, child):
+    list_records = dialog.get_by_role("button", name="List records", exact=True)
+    previous = dialog.get_by_role("button", name="Previous", exact=True)
+    next_page = dialog.get_by_role("button", name="Next", exact=True)
+
+    async def visible_range(text):
+        rng = results.get_by_text(text, exact=True)
+        await expect(rng).to_be_visible()
+        await rng.scroll_into_view_if_needed()
+        await expect(rng).to_be_in_viewport()
+
+    async def search(term):
+        await query.fill(term)
+        await query.press("Enter")
+
+    listed = await locate(200, list_records.click)
+    assert listed["mode"] == "inventory"
+    project = listed["projectId"]
+    revision = listed["revision"]
+    page1 = listed["result"]
+    assert page1["offset"] == 0 and page1["total"] == 33
+    assert [row["displayLine"] for row in page1["items"]] == PAGING_HEAD
+    assert len({row["sourceId"] for row in page1["items"]}) == 32
+    assert PAGING_MARKER not in json.dumps(listed, ensure_ascii=False)
+    await expect(results.locator("li")).to_have_count(32)
+    await expect(results).not_to_contain_text(PAGING_MARKER)
+    await expect(previous).to_be_disabled()
+    await expect(next_page).to_be_enabled()
+    await visible_range("Showing records 1–32 of 33.")
+    await step("page-one-32-of-33", 200)
+
+    matched = await locate(200, lambda: search(PAGING_MARKER))
+    assert matched["mode"] == "search" and matched["revision"] == revision
+    assert "offset" not in envelopes[-1], "search inherited an inventory offset"
+    [tail] = matched["result"]["matches"]
+    assert tail["missionId"] == f"sha256:{33:064x}"
+    assert tail["line"] == 1 and tail["excerpt"] == PAGING_TAIL
+    assert tail["sourceId"] not in {row["sourceId"] for row in page1["items"]}
+    await expect(results).to_contain_text(PAGING_TAIL)
+    await expect(query).to_be_focused()
+    source = results.get_by_text(tail["sourceId"], exact=True)
+    await expect(source).to_be_in_viewport(ratio=0.99)
+    await step("whole-corpus-search-finds-tail", 200)
+
+    empty = await locate(200, lambda: search("unmatched synthetic text"))
+    assert empty["mode"] == "search" and empty["result"]["matches"] == []
+    assert "offset" not in envelopes[-1]
+    await expect(status).to_contain_text("No visible records contain that exact text.")
+    await expect(results.locator("li")).to_have_count(0)
+    await status.scroll_into_view_if_needed()
+    await expect(status).to_be_in_viewport()
+    await step("empty-literal-search", 200)
+
+    returned = await locate(200, list_records.click)
+    assert returned == listed
+    second = await locate(200, next_page.click)
+    assert second["mode"] == "inventory"
+    assert (second["projectId"], second["revision"]) == (project, revision)
+    page2 = second["result"]
+    assert page2["offset"] == 32 and page2["total"] == 33
+    assert envelopes[-1]["offset"] == 32 and "query" not in envelopes[-1]
+    [row] = page2["items"]
+    assert row["displayLine"] == PAGING_TAIL and row["sourceId"] == tail["sourceId"]
+    await expect(results.locator("li")).to_have_count(1)
+    await expect(results).to_contain_text(PAGING_TAIL)
+    await expect(previous).to_be_enabled()
+    await expect(next_page).to_be_disabled()
+    await visible_range("Showing records 33–33 of 33.")
+    await expect(results.get_by_text(PAGING_TAIL, exact=True)).to_be_in_viewport()
+    await step("next-page-33-of-33", 200)
+
+    # Hitting Enter on the disabled final Next must not send a new request.
+    await next_page.press("Enter")
+    await expect(next_page).to_be_disabled()
+    await expect(results.locator("li")).to_have_count(1)
+    assert sent == [200] * 5, "final Next performed an extra read"
+
+    back = await locate(200, previous.click)
+    assert back == listed and envelopes[-1].get("offset", 0) == 0
+    await expect(results.locator("li")).to_have_count(32)
+    await expect(results).not_to_contain_text(PAGING_MARKER)
+    await expect(previous).to_be_disabled()
+    await expect(next_page).to_be_enabled()
+    await visible_range("Showing records 1–32 of 33.")
+    await step("previous-restores-first-page", 200)
+
+    # Controller-only fixture mutation. The app still has the old view pins;
+    # the actual Embedded handler must reject its attempted Next read.
+    assert invoke(child, {"op": "advance"})["revision"] > revision
+    # Read the observed Rust status from the bridge, not Chromium's discarded
+    # fetch body. The stale dialog intentionally abandons that response body.
+    stale_start = time.monotonic()
+    await next_page.press("Enter")
+    await expect(status).to_contain_text("Project changed")
+    await expect(results.locator("li")).to_have_count(0)
+    await status.scroll_into_view_if_needed()
+    await expect(status).to_be_in_viewport()
+    assert sent[-1] == 409
+    await step("stale-page-review-required", 409, began=stale_start)
+    assert sent == [200] * 6 + [409], "unexpected retry or read"
+    assert all(env["projectId"] == project and env["expectedRevision"] == revision for env in envelopes)
+    assert envelopes[-1]["offset"] == 32
+    return {
+        "scenario": "paging",
+        "total": page1["total"],
+        "offsets": [page1["offset"], page2["offset"], back["result"]["offset"]],
+        "rowsPerPage": [len(page1["items"]), len(page2["items"])],
+        "searchScope": "all saved objectives",
+        "scope": "Mission objective",
+        "revision": revision,
+        "sourceId": tail["sourceId"],
+    }
+
+
+async def limit_journey(dialog, status, results, query, step, sent, envelopes, workspace):
+    assert len(workspace["missions"]) == 129
+    assert any(LIMIT_MARKER in row["objective"] for row in workspace["missions"])
+    pages = dialog.get_by_role("group", name="Inventory pages")
+
+    async def refuse(n, case, action):
+        began = time.monotonic()
+        await action()
+        await expect(status).to_have_text(LIMIT_STATUS)
+        await expect(status).not_to_contain_text("No visible records")
+        await expect(results.locator("li")).to_have_count(0)
+        await expect(pages).to_be_hidden()
+        await status.scroll_into_view_if_needed()
+        await expect(status).to_be_in_viewport()
+        assert sent == [422] * n, "expected the actual corpus-limit refusal"
+        await step(case, 422, began=began)
+
+    await refuse(1, "oversized-list-refused", dialog.get_by_role("button", name="List records").click)
+
+    async def search():
+        await query.fill(LIMIT_MARKER)
+        await query.press("Enter")
+
+    await refuse(2, "oversized-search-refused-not-empty", search)
+    assert len(envelopes) == 2 and envelopes[0]["offset"] == 0
+    assert envelopes[1]["query"] == LIMIT_MARKER and "offset" not in envelopes[1]
+    assert all(
+        req["projectId"] == workspace["projectId"] and req["expectedRevision"] == workspace["revision"]
+        for req in envelopes
+    )
+    return {"scenario": "oversized", "savedObjectives": 129, "observedLimitStatuses": sent[:]}
+
+
 async def record(args, child, assets, cases, errors):
     sent = []
+    envelopes = []
     provenance = {}
+    workspace = {}
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(
             executable_path=args.chromium, headless=True, chromium_sandbox=True,
@@ -136,6 +290,7 @@ async def record(args, child, assets, cases, errors):
             try:
                 if path == API:
                     envelope = json.loads(raw)
+                    envelopes.append(envelope)
                     if envelope.get("query") == DENIED_WORD:
                         assert invoke(child, {"op": "deny_next"}) == {"deny_next": True}
                 response = invoke(child, {
@@ -149,20 +304,27 @@ async def record(args, child, assets, cases, errors):
                     headers["content-type"] = response["content_type"]
                 if path == API:
                     sent.append(response["status"])
-                    if response["status"] in (403, 409):
-                        assert OBJECTIVE not in response["body"], "denial carried an excerpt"
+                    if response["status"] in (403, 409, 422):
+                        assert not any(
+                            text in response["body"]
+                            for text in (OBJECTIVE, PAGING_MARKER, LIMIT_MARKER, "Pagination fixture")
+                        ), \
+                            "denial carried an excerpt"
+                elif path == "/api/v1/workspace" and args.oversized and response["status"] == 200:
+                    workspace.clear()
+                    workspace.update(json.loads(response["body"]))
                 return await route.fulfill(status=response["status"], headers=headers, body=response["body"])
             except Exception as err:
                 errors.append(f"fixture bridge: {type(err).__name__}")
                 return await route.abort()
 
-        async def step(name, status=None):
-            await page.wait_for_timeout(650)  # a human viewing pause, not a timing test
+        async def step(name, status=None, began=None):
+            await page.wait_for_timeout(850 if args.paging or args.oversized else 650)  # viewing pause
             filename = f"{len(cases)+1:02d}-{name}.png"
             await page.screenshot(path=args.out / filename, animations="disabled")
             cases.append({
                 "case": name, "httpStatus": status, "screenshot": filename,
-                "startSecondsApprox": round(action_start - started, 3),
+                "startSecondsApprox": round((action_start if began is None else began) - started, 3),
                 "endSecondsApprox": round(time.monotonic() - started, 3),
             })
             print(f"Observed {name}", flush=True)
@@ -175,7 +337,9 @@ async def record(args, child, assets, cases, errors):
             reply = await observed.value
             assert reply.status == name
             if name != 200:
-                assert OBJECTIVE not in await reply.text(), "denied response carried an excerpt"
+                refused_body = await reply.text()
+                assert not any(text in refused_body for text in (OBJECTIVE, PAGING_MARKER)), \
+                    "denied response carried an excerpt"
                 return None
             return await reply.json()
 
@@ -196,68 +360,94 @@ async def record(args, child, assets, cases, errors):
             assert sent == [], "opening dialog must not read knowledge implicitly"
             await step("explicit-open")
 
-            listed = await locate(200, dialog.get_by_role("button", name="List records").click)
-            assert listed["mode"] == "inventory"
-            assert listed["result"]["total"] == 1
-            [row] = listed["result"]["items"]
-            source = row["sourceId"]
-            assert re.fullmatch(r"mission:sha256:[0-9a-f]{64}", source), "unexpected opaque source"
-            assert row["displayLine"] == OBJECTIVE
-            await expect(results).to_contain_text(OBJECTIVE)
-            await expect(results.locator("bdi strong")).to_have_count(0)
-            visible_source = results.get_by_text(source, exact=True)
-            await expect(visible_source).to_be_in_viewport(ratio=0.99)
-            await expect(results).to_contain_text("Mission objective")
-            await expect(dialog).to_contain_text(f"Project revision {listed['revision']}")
-            provenance = {"scope": "Mission objective", "revision": listed["revision"], "sourceId": source}
-            await step("inventory-source", 200)
+            if args.paging:
+                provenance = await paging_journey(
+                    dialog, status, results, query, locate, step, sent, envelopes, child,
+                )
+            elif args.oversized:
+                provenance = await limit_journey(
+                    dialog, status, results, query, step, sent, envelopes, workspace,
+                )
+            else:
+                listed = await locate(200, dialog.get_by_role("button", name="List records").click)
+                assert listed["mode"] == "inventory"
+                assert listed["result"]["total"] == 1
+                [row] = listed["result"]["items"]
+                source = row["sourceId"]
+                assert re.fullmatch(r"mission:sha256:[0-9a-f]{64}", source), "unexpected opaque source"
+                assert row["displayLine"] == OBJECTIVE
+                await expect(results).to_contain_text(OBJECTIVE)
+                await expect(results.locator("bdi strong")).to_have_count(0)
+                visible_source = results.get_by_text(source, exact=True)
+                await expect(visible_source).to_be_in_viewport(ratio=0.99)
+                await expect(results).to_contain_text("Mission objective")
+                await expect(dialog).to_contain_text(f"Project revision {listed['revision']}")
+                provenance = {"scope": "Mission objective", "revision": listed["revision"], "sourceId": source}
+                await step("inventory-source", 200)
 
-            async def search(value, keyboard=False):
-                await query.fill(value)
-                if keyboard:
-                    await query.press("Enter")
-                else:
-                    await dialog.get_by_role("button", name="Search", exact=True).click()
+                async def search(value, keyboard=False):
+                    await query.fill(value)
+                    if keyboard:
+                        await query.press("Enter")
+                    else:
+                        await dialog.get_by_role("button", name="Search", exact=True).click()
 
-            matched = await locate(200, lambda: search("UTF-8", keyboard=True))
-            assert matched["mode"] == "search" and matched["revision"] == listed["revision"]
-            [row] = matched["result"]["matches"]
-            assert row["sourceId"] == source and row["line"] == 1 and row["excerpt"] == OBJECTIVE
-            await expect(results).to_contain_text(OBJECTIVE)
-            await expect(results.locator("bdi strong")).to_have_count(0)
-            await expect(query).to_be_focused()
-            visible_source = results.get_by_text(source, exact=True)
-            await expect(visible_source).to_be_in_viewport(ratio=0.99)
-            await step("search-source", 200)
+                matched = await locate(200, lambda: search("UTF-8", keyboard=True))
+                assert matched["mode"] == "search" and matched["revision"] == listed["revision"]
+                [row] = matched["result"]["matches"]
+                assert row["sourceId"] == source and row["line"] == 1 and row["excerpt"] == OBJECTIVE
+                await expect(results).to_contain_text(OBJECTIVE)
+                await expect(results.locator("bdi strong")).to_have_count(0)
+                await expect(query).to_be_focused()
+                visible_source = results.get_by_text(source, exact=True)
+                await expect(visible_source).to_be_in_viewport(ratio=0.99)
+                await step("search-source", 200)
 
-            empty = await locate(200, lambda: search("unmatched synthetic text"))
-            assert empty["result"]["matches"] == []
-            await expect(status).to_contain_text("No visible records contain that exact text.")
-            await expect(results).not_to_contain_text(OBJECTIVE)
-            await status.scroll_into_view_if_needed()
-            await expect(status).to_be_in_viewport()
-            await step("empty", 200)
+                empty = await locate(200, lambda: search("unmatched synthetic text"))
+                assert empty["result"]["matches"] == []
+                await expect(status).to_contain_text("No visible records contain that exact text.")
+                await expect(results).not_to_contain_text(OBJECTIVE)
+                await expect(status).to_be_in_viewport()
+                await step("empty", 200)
 
-            await locate(403, lambda: search(DENIED_WORD))
-            await expect(status).to_contain_text("denied")
-            await expect(results).not_to_contain_text(OBJECTIVE)
-            await status.scroll_into_view_if_needed()
-            await expect(status).to_be_in_viewport()
-            await step("wrong-window-denied", 403)
+                await locate(403, lambda: search(DENIED_WORD))
+                await expect(status).to_contain_text("denied")
+                await expect(results).not_to_contain_text(OBJECTIVE)
+                await status.scroll_into_view_if_needed()
+                await expect(status).to_be_in_viewport()
+                await step("wrong-window-denied", 403)
 
-            # Advance the real selected project without notifying this stale WebView.
-            # Its existing modal must not accept records at the newer revision.
-            advanced = invoke(child, {"op": "advance"})
-            assert advanced["revision"] > listed["revision"]
-            await dialog.get_by_role("button", name="List records").press("Enter")
-            await expect(status).to_contain_text("Project changed")
-            await expect(results.locator("li")).to_have_count(0)
-            # Use the actual Embedded response captured before interception;
-            # the renderer must also show stale status and remove its rows.
-            assert sent[-1] == 409
-            await expect(status).to_be_in_viewport()
-            await step("stale-revision-denied", 409)
-            assert sent == [200, 200, 200, 403, 409], "unexpected retry or read"
+                # A denied dialog stays retired, even if its List control
+                # still has keyboard focus. A new explicit open gets a clean
+                # scope; it must not replay the denied request or read on open.
+                list_button = dialog.get_by_role("button", name="List records", exact=True)
+                await expect(list_button).to_be_disabled()
+                await list_button.press("Enter")
+                await expect(status).to_contain_text("denied")
+                assert sent == [200, 200, 200, 403], "retired dialog attempted another read"
+                await dialog.get_by_role("button", name="Close project actions").click()
+                await expect(dialog).to_have_count(0)
+                await expect(rail).to_be_focused()
+                await rail.click()
+                await expect(status).to_contain_text("Choose List records")
+                assert sent == [200, 200, 200, 403], "reopen triggered implicit read"
+
+                # Advance the real selected project without notifying this stale WebView.
+                # Its existing modal must not accept records at the newer revision.
+                advanced = invoke(child, {"op": "advance"})
+                assert advanced["revision"] > listed["revision"]
+                outer_scroll = await page.evaluate("[window.scrollX, window.scrollY]")
+                await list_button.press("Enter")
+                await expect(status).to_contain_text("Project changed")
+                await expect(list_button).to_be_focused()
+                assert await page.evaluate("[window.scrollX, window.scrollY]") == outer_scroll
+                await expect(results.locator("li")).to_have_count(0)
+                # Use the actual Embedded response captured before interception;
+                # the renderer must also show stale status and remove its rows.
+                assert sent[-1] == 409
+                await expect(status).to_be_in_viewport()
+                await step("stale-revision-denied", 409)
+                assert sent == [200, 200, 200, 403, 409], "unexpected retry or read"
             assert not errors, errors
         finally:
             ended = time.time()
@@ -276,6 +466,9 @@ def main():
     for name in ("bridge", "dist", "chromium", "ffmpeg", "out"):
         parser.add_argument(f"--{name}", required=True, type=lambda p: Path(p).resolve())
     parser.add_argument("--revision", required=True)
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--paging", action="store_true", help="use 33 persisted objectives")
+    scenarios.add_argument("--oversized", action="store_true", help="exercise the 129-record corpus refusal")
     args = parser.parse_args()
     assert re.fullmatch(r"[0-9a-f]{40}", args.revision), "pass a full candidate revision"
     root = Path(__file__).resolve().parents[2]
@@ -286,6 +479,7 @@ def main():
     cases, errors = [], []
     receipt = {
         "revision": args.revision, "browser": "headless Chromium",
+        "scenario": "paging" if args.paging else "oversized" if args.oversized else "single-record",
         "route": "Embedded::handle via test-only stdio bridge",
         "capture": "Chromium compositor CDP frames with observed timestamps",
         "windowsWebView2": False, "providerRun": False, "latencyClaim": False,
@@ -296,7 +490,8 @@ def main():
     try:
         with (args.out / "bridge.stderr").open("wb") as err:
             child = subprocess.Popen(
-                [args.bridge], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                [args.bridge, *(["--paging"] if args.paging else ["--oversized"] if args.oversized else [])],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=err, cwd=args.out, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
             )
             try:
@@ -319,7 +514,7 @@ def main():
         (args.out / "cases.json").write_text(
             json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
         )
-    print("PASS: six recorded Chromium/WASM states through real Linux Embedded responses")
+    print(f"PASS: {len(cases)} recorded Chromium/WASM states through real Linux Embedded responses")
 
 
 if __name__ == "__main__":

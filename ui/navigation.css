@@ -365,7 +365,7 @@ header #chat-awaiting {
   margin: auto;
   padding: 0;
   width: min(430px, calc(100% - 24px));
-  max-height: min(88dvh, 680px);
+  max-height: min(88%, 88dvh, 680px);
   /* Shift+Tab back through a short dialog must not land behind its title. */
   scroll-padding-block-start: 68px;
   box-shadow: var(--shadow-pop);

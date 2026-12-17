@@ -1,6 +1,7 @@
 //! Modal navigation and native read-only project records. Never forward
 //! arbitrary DOM strings to action().
 use super::*;
+use crate::view::workspace::{InventoryPage, KnowledgeRead};
 use std::rc::Rc;
 use web_sys::HtmlDialogElement;
 
@@ -76,6 +77,22 @@ struct KnowledgeScope {
     pairing: u32,
 }
 
+#[derive(Default)]
+struct KnowledgeState {
+    pending: bool,
+    retired: bool,
+    last_page: Option<InventoryPage>,
+    visible_page: Option<InventoryPage>,
+}
+
+#[derive(Clone, Copy)]
+enum KnowledgeAction {
+    List,
+    Search,
+    Previous,
+    Next,
+}
+
 fn knowledge_scope() -> Option<KnowledgeScope> {
     if BUSY.get() || rebind::preparing() {
         return None;
@@ -120,9 +137,9 @@ fn bind_knowledge(dialog: HtmlDialogElement) {
         knowledge_status(&dialog, KNOWLEDGE_CHANGED);
         return;
     };
-    let pending = Rc::new(Cell::new(false));
+    let state = Rc::new(RefCell::new(KnowledgeState::default()));
     let listener = |search: bool| {
-        let pending = Rc::clone(&pending);
+        let state = Rc::clone(&state);
         let scope = scope.clone();
         Closure::wrap(Box::new(move |event: Event| {
             if !event.is_trusted() {
@@ -135,18 +152,24 @@ fn bind_knowledge(dialog: HtmlDialogElement) {
             else {
                 return;
             };
-            let matches = if search {
-                target.id() == "project-knowledge-search"
+            let action = if search {
+                (target.id() == "project-knowledge-search").then_some(KnowledgeAction::Search)
             } else {
                 target
-                    .closest("button#project-knowledge-list")
+                    .closest("button")
                     .ok()
                     .flatten()
-                    .is_some_and(|button| dialog.contains(Some(&button)))
+                    .filter(|button| dialog.contains(Some(button)))
+                    .and_then(|button| match button.id().as_str() {
+                        "project-knowledge-list" => Some(KnowledgeAction::List),
+                        "project-knowledge-previous" => Some(KnowledgeAction::Previous),
+                        "project-knowledge-next" => Some(KnowledgeAction::Next),
+                        _ => None,
+                    })
             };
-            if matches {
+            if let Some(action) = action {
                 event.prevent_default();
-                request_knowledge(dialog, scope.clone(), Rc::clone(&pending), search);
+                request_knowledge(dialog, scope.clone(), Rc::clone(&state), action);
             }
         }) as Box<dyn FnMut(Event)>)
     };
@@ -168,6 +191,54 @@ fn bind_knowledge(dialog: HtmlDialogElement) {
     }
 }
 
+fn knowledge_pages(dialog: &HtmlDialogElement, page: Option<InventoryPage>, pending: bool) {
+    let previous = page.and_then(InventoryPage::previous);
+    let next = page.and_then(InventoryPage::next);
+    if let Some(pages) = inside(dialog, "#project-knowledge-pages") {
+        if previous.is_some() || next.is_some() {
+            let _ = pages.remove_attribute("hidden");
+        } else {
+            let _ = pages.set_attribute("hidden", "");
+        }
+    }
+    for (id, direction) in [
+        ("#project-knowledge-previous", previous),
+        ("#project-knowledge-next", next),
+    ] {
+        if let Some(button) = inside(dialog, id) {
+            let _ = button.set_attribute(
+                "aria-disabled",
+                if pending || direction.is_none() {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+        }
+    }
+}
+
+fn retire_knowledge(state: &RefCell<KnowledgeState>, dialog: &HtmlDialogElement) {
+    *state.borrow_mut() = KnowledgeState {
+        retired: true,
+        ..Default::default()
+    };
+    knowledge_pages(dialog, None, false);
+    if let Some(result) = inside(dialog, "#project-knowledge-results") {
+        result.set_text_content(None);
+        let _ = result.remove_attribute("aria-busy");
+    }
+    for (selector, flag) in [
+        ("#project-knowledge-list", "aria-disabled"),
+        ("#project-knowledge-submit", "aria-disabled"),
+        ("#project-knowledge-query", "readonly"),
+    ] {
+        if let Some(el) = inside(dialog, selector) {
+            let _ = el.set_attribute(flag, "true");
+        }
+    }
+}
+
 fn knowledge_busy(dialog: &HtmlDialogElement, result: &Element, busy: bool) {
     for (el, attr) in [
         (Some(result.clone()), "aria-busy"),
@@ -185,50 +256,77 @@ fn knowledge_busy(dialog: &HtmlDialogElement, result: &Element, busy: bool) {
     }
 }
 
-fn reveal_knowledge(dialog: &HtmlDialogElement, result: &Element) {
-    if let Ok(Some(first)) = result.query_selector("li") {
-        let bounds = dialog.get_bounding_client_rect();
-        let row = first.get_bounding_client_rect();
-        let top = inside(dialog, ":scope > .title")
-            .map(|title| title.get_bounding_client_rect().bottom())
-            .unwrap_or_else(|| bounds.top())
-            .max(bounds.top())
-            + 6.0;
-        let bottom = bounds.bottom() - 6.0;
-        if bottom <= top {
-            return;
-        }
-        // Only move the modal's own viewport, by the smallest amount. Keep
-        // keyboard focus on the input or button that requested the result.
-        let movement = if row.height() > bottom - top || row.top() < top {
-            row.top() - top
-        } else {
-            (row.bottom() - bottom).max(0.0)
-        };
-        let pixels = scroll_units(dialog, movement);
-        if pixels != 0 {
-            dialog.set_scroll_top(dialog.scroll_top().saturating_add(pixels));
-        }
+fn reveal_knowledge(dialog: &HtmlDialogElement, item: &Element) {
+    let bounds = dialog.get_bounding_client_rect();
+    let row = item.get_bounding_client_rect();
+    let top = inside(dialog, ":scope > .title")
+        .map(|title| title.get_bounding_client_rect().bottom())
+        .unwrap_or_else(|| bounds.top())
+        .max(bounds.top())
+        + 6.0;
+    let bottom = bounds.bottom() - 6.0;
+    if bottom <= top {
+        return;
+    }
+    // Only move the modal's own viewport, by the smallest amount. Keep
+    // keyboard focus on the input or button that requested the result.
+    let movement = if row.height() > bottom - top || row.top() < top {
+        row.top() - top
+    } else {
+        (row.bottom() - bottom).max(0.0)
+    };
+    let pixels = scroll_units(dialog, movement);
+    if pixels != 0 {
+        dialog.set_scroll_top(dialog.scroll_top().saturating_add(pixels));
+    }
+}
+
+fn knowledge_feedback(dialog: &HtmlDialogElement, value: &str) {
+    if !current_dialog(dialog) {
+        return;
+    }
+    if let Some(status) = inside(dialog, "#project-knowledge-state") {
+        status.set_text_content(Some(value));
+        reveal_knowledge(dialog, &status);
     }
 }
 
 fn request_knowledge(
     dialog: HtmlDialogElement,
     scope: KnowledgeScope,
-    pending: Rc<Cell<bool>>,
-    search: bool,
+    state: Rc<RefCell<KnowledgeState>>,
+    action: KnowledgeAction,
 ) {
-    if !current_dialog(&dialog) || pending.get() {
+    if !current_dialog(&dialog) {
         return;
     }
+    let (offset, active_page) = {
+        let state = state.borrow();
+        if state.pending || state.retired {
+            return;
+        }
+        let offset = match action {
+            KnowledgeAction::List => Some(state.last_page.map_or(0, InventoryPage::offset)),
+            KnowledgeAction::Search => None,
+            KnowledgeAction::Previous => state.visible_page.and_then(InventoryPage::previous),
+            KnowledgeAction::Next => state.visible_page.and_then(InventoryPage::next),
+        };
+        if offset.is_none() && !matches!(action, KnowledgeAction::Search) {
+            return;
+        }
+        (offset, state.visible_page)
+    };
     let Some(result) = inside(&dialog, "#project-knowledge-results") else {
         return;
     };
     result.set_text_content(None);
     if knowledge_scope().as_ref() != Some(&scope) {
-        return knowledge_status(&dialog, KNOWLEDGE_CHANGED);
+        retire_knowledge(&state, &dialog);
+        return knowledge_feedback(&dialog, KNOWLEDGE_CHANGED);
     }
-    let query = if search {
+    let query = if offset.is_none() {
+        state.borrow_mut().visible_page = None;
+        knowledge_pages(&dialog, None, false);
         let Some(input) = inside(&dialog, "#project-knowledge-query")
             .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
         else {
@@ -239,13 +337,18 @@ fn request_knowledge(
             || value.len() > 256
             || value.chars().any(|c| c.is_control() && c != '\t')
         {
-            return knowledge_status(&dialog, "Enter one line of text, up to 256 UTF-8 bytes.");
+            return knowledge_feedback(&dialog, "Enter one line of text, up to 256 UTF-8 bytes.");
         }
         Some(value)
     } else {
         None
     };
-    pending.set(true);
+    state.borrow_mut().pending = true;
+    knowledge_pages(
+        &dialog,
+        if offset.is_some() { active_page } else { None },
+        true,
+    );
     knowledge_busy(&dialog, &result, true);
     knowledge_status(&dialog, "Reading this project's records…");
     spawn_local(async move {
@@ -255,41 +358,73 @@ fn request_knowledge(
             let mut input = json!({"projectId": scope.project, "expectedRevision": scope.revision});
             if let Some(query) = &query {
                 input["query"] = json!(query);
+            } else if let Some(offset) = offset {
+                input["offset"] = json!(offset);
             }
             read_knowledge(input).await
         } else {
             Err(409)
         };
-        pending.set(false);
+        state.borrow_mut().pending = false;
         if !current_dialog(&dialog) || !result.is_connected() || !dialog.contains(Some(&result)) {
             return;
         }
         knowledge_busy(&dialog, &result, false);
         if knowledge_scope().as_ref() != Some(&scope) {
-            return knowledge_status(&dialog, KNOWLEDGE_CHANGED);
+            retire_knowledge(&state, &dialog);
+            return knowledge_feedback(&dialog, KNOWLEDGE_CHANGED);
         }
-        let state = match reply {
+        let read = match (offset, query.as_deref()) {
+            (Some(page), None) => KnowledgeRead::Inventory(page),
+            (None, Some(query)) => KnowledgeRead::Search(query),
+            _ => return,
+        };
+        let message = match reply {
             Ok(value) => match view::workspace::knowledge_report(
                 &value,
                 &scope.project,
                 scope.revision,
-                query.as_deref(),
+                read,
             ) {
                 Some(report) => {
+                    let mut state = state.borrow_mut();
+                    state.visible_page = report.inventory;
+                    if let Some(page) = report.inventory {
+                        state.last_page = Some(page);
+                    }
+                    knowledge_pages(&dialog, report.inventory, false);
                     result.set_inner_html(&report.markup.into_string());
-                    knowledge_status(&dialog, report.status);
-                    reveal_knowledge(&dialog, &result);
+                    if let Ok(Some(first)) = result.query_selector("li") {
+                        knowledge_status(&dialog, report.status);
+                        reveal_knowledge(&dialog, &first);
+                    } else {
+                        knowledge_feedback(&dialog, report.status);
+                    }
                     return;
                 }
-                None => "Could not verify a response for this project.",
+                None => {
+                    retire_knowledge(&state, &dialog);
+                    return knowledge_feedback(
+                        &dialog,
+                        "Could not verify a response for this project.",
+                    );
+                }
             },
-            Err(401 | 403) => "Project knowledge access was denied.",
-            Err(409) => KNOWLEDGE_CHANGED,
+            Err(401 | 403) => {
+                retire_knowledge(&state, &dialog);
+                return knowledge_feedback(&dialog, "Project knowledge access was denied.");
+            }
+            Err(409) => {
+                retire_knowledge(&state, &dialog);
+                return knowledge_feedback(&dialog, KNOWLEDGE_CHANGED);
+            }
             Err(429) => "Project knowledge is busy. No records were shown.",
             Err(422) => "These records or this search exceed the supported limits.",
             _ => "Project knowledge is unavailable. No records were shown.",
         };
-        knowledge_status(&dialog, state);
+        state.borrow_mut().visible_page = None;
+        knowledge_pages(&dialog, None, false);
+        knowledge_feedback(&dialog, message);
     });
 }
 

@@ -21,12 +21,16 @@ const PAGE_SIZE: usize = 32;
 struct Query {
     project_id: String,
     expected_revision: u64,
-    #[serde(default, deserialize_with = "present_query")]
+    #[serde(default, deserialize_with = "present")]
     query: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    offset: Option<usize>,
 }
 
-fn present_query<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(d).map(Some)
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 fn request(bytes: &[u8]) -> Result<Query, StatusCode> {
@@ -38,7 +42,14 @@ fn request(bytes: &[u8]) -> Result<Query, StatusCode> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(StatusCode::BAD_REQUEST);
     }
-    serde_json::from_slice(bytes).map_err(|_| StatusCode::BAD_REQUEST)
+    let input: Query = serde_json::from_slice(bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if input
+        .offset
+        .is_some_and(|offset| input.query.is_some() || !offset.is_multiple_of(PAGE_SIZE))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(input)
 }
 
 fn current_root(path: &Path, pinned: &same_file::Handle) -> bool {
@@ -79,6 +90,28 @@ fn knowledge_status(error: crate::Error) -> StatusCode {
     }
 }
 
+#[derive(Serialize)]
+struct InventoryPage {
+    offset: usize,
+    #[serde(flatten)]
+    page: inventory::Page,
+}
+
+fn inventory_page(
+    inventory: &inventory::Inventory,
+    offset: usize,
+) -> Result<InventoryPage, StatusCode> {
+    let page = inventory
+        .list(offset, PAGE_SIZE)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    // Page zero is also the only valid page for an empty snapshot. Never
+    // clamp an out-of-range request to a different page or revision.
+    if offset != 0 && offset >= page.total {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    Ok(InventoryPage { offset, page })
+}
+
 fn checked(host: &Host, input: Query) -> Result<Vec<u8>, StatusCode> {
     let pinned = host
         .knowledge_root
@@ -113,7 +146,7 @@ fn checked(host: &Host, input: Query) -> Result<Vec<u8>, StatusCode> {
             &service.id,
             revision,
             "inventory",
-            inventory.list(0, PAGE_SIZE).map_err(invalid)?,
+            inventory_page(&inventory, input.offset.unwrap_or_default())?,
         )?,
     };
     if !current_root(root, pinned) {
@@ -213,6 +246,67 @@ mod tests {
             request(&[b' '; MAX_REQUEST + 1]).err(),
             Some(StatusCode::PAYLOAD_TOO_LARGE)
         );
+    }
+
+    #[test]
+    fn offset_is_strict_and_inventory_only() {
+        for (offset, expected) in [("0", 0), ("32", 32)] {
+            let body = format!(r#"{{"projectId":"owner","expectedRevision":7,"offset":{offset}}}"#);
+            assert_eq!(request(body.as_bytes()).unwrap().offset, Some(expected));
+        }
+        for suffix in [
+            r#""offset":null"#,
+            r#""offset":"32""#,
+            r#""offset":-32"#,
+            r#""offset":32.0"#,
+            r#""offset":31"#,
+            r#""offset":0,"query":"needle""#,
+            r#""offset":32,"offset":32"#,
+        ] {
+            let body = format!(r#"{{"projectId":"owner","expectedRevision":7,{suffix}}}"#);
+            assert_eq!(
+                request(body.as_bytes()).err(),
+                Some(StatusCode::BAD_REQUEST)
+            );
+        }
+    }
+
+    #[test]
+    fn inventory_echoes_page_offset_and_refuses_the_empty_tail() {
+        let rows = (0..PAGE_SIZE + 1)
+            .map(|i| {
+                let mission_id = format!("sha256:{i:064x}");
+                inventory::Record {
+                    source_id: format!("mission:{mission_id}"),
+                    mission_id,
+                    task_id: None,
+                    text: format!("Objective {i}"),
+                    kind: inventory::Kind::MissionObjective,
+                }
+            })
+            .collect();
+        let inventory = inventory::Inventory::build(rows).unwrap();
+        let first = inventory_page(&inventory, 0).unwrap();
+        let last = inventory_page(&inventory, PAGE_SIZE).unwrap();
+        assert_eq!(first.page.items.len(), PAGE_SIZE);
+        assert_eq!(last.page.items.len(), 1);
+        assert_eq!(
+            last.page.items[0].display_line.as_deref(),
+            Some("Objective 32")
+        );
+        let bytes = encode("owner", 7, "inventory", last).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["result"]["offset"], PAGE_SIZE);
+        assert_eq!(value["result"]["total"], PAGE_SIZE + 1);
+        assert_eq!(value["result"]["items"].as_array().unwrap().len(), 1);
+        let empty = inventory::Inventory::build(vec![]).unwrap();
+        assert_eq!(inventory_page(&empty, 0).unwrap().page.total, 0);
+        for (data, offset) in [(&inventory, 64), (&inventory, 160), (&empty, 32)] {
+            assert_eq!(
+                inventory_page(data, offset).err(),
+                Some(StatusCode::UNPROCESSABLE_ENTITY)
+            );
+        }
     }
 
     #[test]

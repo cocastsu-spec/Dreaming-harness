@@ -90,8 +90,13 @@ pub(crate) fn dialog(s: &Session) -> Option<Html> {
                         " "
                         button type="submit" #project-knowledge-submit { "Search" }
                     }
-                    p #project-knowledge-hint { "Matches exact, case-sensitive text." }
+                    p #project-knowledge-hint { "Matches exact, case-sensitive text across all records." }
                     p #project-knowledge-state role="status" { "Choose List records or search for exact text." }
+                    div #project-knowledge-pages role="group" aria-label="Inventory pages" hidden {
+                        button type="button" #project-knowledge-previous aria-disabled="true" { "Previous" }
+                        " "
+                        button type="button" #project-knowledge-next aria-disabled="true" { "Next" }
+                    }
                     div #project-knowledge-results {}
                 }
             }
@@ -111,6 +116,58 @@ pub(crate) fn dialog(s: &Session) -> Option<Html> {
 pub(crate) struct KnowledgeReport {
     pub(crate) status: &'static str,
     pub(crate) markup: Html,
+    pub(crate) inventory: Option<InventoryPage>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+const KNOWLEDGE_PAGE_SIZE: u64 = 32;
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct InventoryPage {
+    offset: u64,
+    total: u64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl InventoryPage {
+    fn checked(offset: u64, total: u64, count: usize) -> Option<Self> {
+        (total <= 128
+            && offset.is_multiple_of(KNOWLEDGE_PAGE_SIZE)
+            && (offset == 0 || offset < total)
+            && count as u64 == (total - offset).min(KNOWLEDGE_PAGE_SIZE))
+        .then_some(Self { offset, total })
+    }
+
+    pub(crate) fn offset(self) -> u64 {
+        self.offset
+    }
+
+    pub(crate) fn previous(self) -> Option<u64> {
+        self.offset.checked_sub(KNOWLEDGE_PAGE_SIZE)
+    }
+
+    pub(crate) fn next(self) -> Option<u64> {
+        let next = self.offset + KNOWLEDGE_PAGE_SIZE;
+        (next < self.total).then_some(next)
+    }
+
+    fn coverage(self) -> Option<String> {
+        (self.total != 0).then(|| {
+            format!(
+                "Showing records {}–{} of {}.",
+                self.offset + 1,
+                (self.offset + KNOWLEDGE_PAGE_SIZE).min(self.total),
+                self.total
+            )
+        })
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) enum KnowledgeRead<'a> {
+    Inventory(u64),
+    Search(&'a str),
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -118,11 +175,15 @@ pub(crate) fn knowledge_report(
     reply: &Value,
     project: &str,
     revision: u64,
-    query: Option<&str>,
+    read: KnowledgeRead<'_>,
 ) -> Option<KnowledgeReport> {
     if reply["projectId"].as_str()? != project || reply["revision"].as_u64()? != revision {
         return None;
     }
+    let (query, offset) = match read {
+        KnowledgeRead::Inventory(offset) => (None, Some(offset)),
+        KnowledgeRead::Search(query) => (Some(query), None),
+    };
     let search = query.is_some();
     if reply["mode"].as_str()? != if search { "search" } else { "inventory" } {
         return None;
@@ -131,24 +192,29 @@ pub(crate) fn knowledge_report(
     let rows = result
         .get(if search { "matches" } else { "items" })?
         .as_array()?;
-    if rows.len() > 32 {
+    if rows.len() > KNOWLEDGE_PAGE_SIZE as usize {
         return None;
     }
-    let coverage = if search {
-        if result.get("hasMore")?.as_bool()? {
+    let (inventory, coverage) = if let Some(expected) = offset {
+        let offset = result.get("offset")?.as_u64()?;
+        if offset != expected {
+            return None;
+        }
+        let page = InventoryPage::checked(offset, result.get("total")?.as_u64()?, rows.len())?;
+        (Some(page), page.coverage())
+    } else {
+        if result.contains_key("offset") {
+            return None;
+        }
+        let coverage = if result.get("hasMore")?.as_bool()? {
             if rows.is_empty() {
                 return None;
             }
             Some("More matches were not shown. Narrow your search.".into())
         } else {
             None
-        }
-    } else {
-        let total = result.get("total")?.as_u64()?;
-        if total > 128 || rows.len() != total.min(32) as usize {
-            return None;
-        }
-        Some(format!("Showing {} of {total} records.", rows.len()))
+        };
+        (None, coverage)
     };
     fn digest(value: &str, prefix: &str) -> bool {
         value.strip_prefix(prefix).is_some_and(|tail| {
@@ -198,6 +264,7 @@ pub(crate) fn knowledge_report(
     };
     Some(KnowledgeReport {
         status,
+        inventory,
         markup: html! {
             p { strong { "Project revision " (revision) } }
             @if let Some(query) = query {
@@ -273,6 +340,7 @@ fn navigation_is_local_scoped_and_never_offers_native_authority() {
 
 #[test]
 fn knowledge_report_escapes_text_and_refuses_foreign_or_mismatched_receipts() {
+    use KnowledgeRead::{Inventory, Search};
     let mut reply = json!({
         "projectId": "project-a", "revision": 7, "mode": "search",
         "result": {"hasMore": false, "matches": [{
@@ -282,21 +350,82 @@ fn knowledge_report_escapes_text_and_refuses_foreign_or_mismatched_receipts() {
             "line": 2, "excerpt": "<img onerror=bad> [x]", "excerptTruncated": false,
         }]}
     });
-    let rendered = knowledge_report(&reply, "project-a", 7, Some("[x]")).unwrap();
+    let rendered = knowledge_report(&reply, "project-a", 7, Search("[x]")).unwrap();
     let markup = rendered.markup.into_string();
     assert!(markup.contains("&lt;img") && !markup.contains("<img"));
     assert!(markup.contains("Project revision 7") && markup.contains("Task objective"));
-    assert!(knowledge_report(&reply, "project-b", 7, Some("[x]")).is_none());
-    assert!(knowledge_report(&reply, "project-a", 8, Some("[x]")).is_none());
-    assert!(knowledge_report(&reply, "project-a", 7, None).is_none());
-    assert!(knowledge_report(&reply, "project-a", 7, Some("other")).is_none());
+    assert!(knowledge_report(&reply, "project-b", 7, Search("[x]")).is_none());
+    assert!(knowledge_report(&reply, "project-a", 8, Search("[x]")).is_none());
+    assert!(knowledge_report(&reply, "project-a", 7, Inventory(0)).is_none());
+    assert!(knowledge_report(&reply, "project-a", 7, Search("other")).is_none());
     reply["result"]["matches"][0]["taskId"] = Value::Null;
-    assert!(knowledge_report(&reply, "project-a", 7, Some("[x]")).is_none());
+    assert!(knowledge_report(&reply, "project-a", 7, Search("[x]")).is_none());
     reply["result"]["matches"] = json!([]);
     assert_eq!(
-        knowledge_report(&reply, "project-a", 7, Some("other"))
+        knowledge_report(&reply, "project-a", 7, Search("other"))
             .unwrap()
             .status,
         "No visible records contain that exact text."
     );
+    reply["result"]["offset"] = json!(0);
+    assert!(knowledge_report(&reply, "project-a", 7, Search("other")).is_none());
+}
+
+#[test]
+fn inventory_receipts_bind_offset_count_and_directions() {
+    let row = |id: u64| {
+        json!({
+            "kind": "missionObjective", "missionId": format!("sha256:{id:064x}"),
+            "sourceId": format!("mission:sha256:{id:064x}"), "taskId": null,
+            "displayLine": "Persisted", "displayTruncated": false
+        })
+    };
+    let render = |result: Value, offset| {
+        knowledge_report(
+            &json!({"projectId":"p","revision":9,"mode":"inventory","result":result}),
+            "p",
+            9,
+            KnowledgeRead::Inventory(offset),
+        )
+    };
+    let initial = render(
+        json!({"offset":0,"total":33,"items":(0..32).map(row).collect::<Vec<_>>()}),
+        0,
+    )
+    .unwrap();
+    let first = initial.inventory.unwrap();
+    assert_eq!(
+        (first.offset(), first.previous(), first.next()),
+        (0, None, Some(32))
+    );
+    assert!(initial
+        .markup
+        .into_string()
+        .contains("Showing records 1–32 of 33."));
+    let last_reply = json!({"offset":32,"total":33,"items":[row(32)]});
+    let last = render(last_reply.clone(), 32).unwrap();
+    let page = last.inventory.unwrap();
+    assert_eq!(
+        (page.offset(), page.previous(), page.next()),
+        (32, Some(0), None)
+    );
+    assert!(last
+        .markup
+        .into_string()
+        .contains("Showing records 33–33 of 33."));
+    assert!(render(last_reply, 0).is_none());
+    for (offset, total, items) in [
+        (1, 33, vec![row(32)]),
+        (32, 32, vec![]),
+        (32, 33, vec![]),
+        (64, 0, vec![]),
+        (0, 129, vec![]),
+    ] {
+        assert!(render(json!({"offset":offset,"total":total,"items":items}), offset).is_none());
+    }
+    assert!(render(json!({"total":0,"items":[]}), 0).is_none());
+    let empty = render(json!({"offset":0,"total":0,"items":[]}), 0).unwrap();
+    assert_eq!(empty.status, "No Mission or Task records are available.");
+    let empty_page = empty.inventory.unwrap();
+    assert_eq!((empty_page.previous(), empty_page.next()), (None, None));
 }

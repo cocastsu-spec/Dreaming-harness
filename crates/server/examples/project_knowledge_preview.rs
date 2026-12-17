@@ -8,17 +8,72 @@ mod fixture {
         embedded::{Embedded, ORIGIN, WINDOW},
         service::Service,
     };
+    use dreaming_slp::{Mission, ProfileService};
+    use dreaming_store::{Snapshot, Store};
     use serde::Deserialize;
     use serde_json::{json, Value};
     use std::{
         collections::BTreeMap,
         fs,
         io::{self, BufRead, Read, Write},
+        path::Path,
     };
 
     const ONE: &str = "Codec inventory: verify UTF-8 readback <strong>literal</strong>";
     const TWO: &str = "Inventory fixture: revision changed";
     const MAX_FRAME: u64 = 16 * 1024;
+    const PAGING_TAIL: &str = "Pagination fixture paging-tail-39: Kết quả cuối";
+    const OVERSIZE_TAIL: &str = "Pagination fixture oversize-fixture-marker";
+
+    fn seed_numbered(
+        data: &Path,
+        project: &Path,
+        count: u64,
+        tail: &str,
+    ) -> Result<Service, Box<dyn std::error::Error>> {
+        let service = Service::open(data, project)?;
+        let initial = service.view()?;
+        assert!(initial.missions.is_empty());
+        drop(service);
+        let mut store = Store::open(data, &initial.project_id, "local-owner")?;
+        store.mutate(
+            "local-owner",
+            "fixture-numbered-seed",
+            &json!({"fixtureRows":count}),
+            |snapshot: &mut Snapshot<Value>, _| {
+                // Intentionally reverse insertion order. The independently
+                // known final row has the greatest fixed mission ID.
+                let missions: Vec<_> = (1..=count)
+                    .rev()
+                    .map(|index| {
+                        let text = if index == count {
+                            tail.to_owned()
+                        } else {
+                            format!("Pagination fixture row {index:02}")
+                        };
+                        let mission = Mission::new(
+                            format!("sha256:{index:064x}"),
+                            text,
+                            "local-planning".into(),
+                            1,
+                        )
+                        .unwrap();
+                        serde_json::to_value(mission).unwrap()
+                    })
+                    .collect();
+                if snapshot.state.is_null() {
+                    snapshot.state = json!({"profiles":ProfileService::default(),"missions":[]});
+                }
+                assert!(snapshot.state["missions"].as_array().unwrap().is_empty());
+                snapshot.state["missions"] = Value::Array(missions);
+                Ok(())
+            },
+        )?;
+        drop(store);
+        let reopened = Service::open(data, project)?;
+        assert_eq!(reopened.view()?.missions.len() as u64, count);
+        Ok(reopened)
+    }
 
     #[derive(Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -94,9 +149,14 @@ mod fixture {
     pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // NativeRuntime only accepts the explicit providers/environment. The
         // driver launches us with an empty environment except PATH and LANG.
-        if std::env::args_os().len() != 1
-            || std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("DREAMING_"))
-        {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let numbered = match args.as_slice() {
+            [] => None,
+            [mode] if mode == "--paging" => Some((33, PAGING_TAIL)),
+            [mode] if mode == "--oversized" => Some((129, OVERSIZE_TAIL)),
+            _ => return Err("unrecognized qualification scenario".into()),
+        };
+        if std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("DREAMING_")) {
             return Err("qualification bridge requires a clean fixture invocation".into());
         }
         let scratch = tempfile::tempdir()?;
@@ -104,11 +164,19 @@ mod fixture {
         fs::create_dir(&project)?;
         let private = project.join("private-decoy.txt");
         fs::write(&private, b"SYNTHETIC_DISK_ONLY_CANARY")?;
-        let app = Embedded::new(
-            Service::open(&scratch.path().join("data"), &project)?,
-            [b"no static assets via this fixture"; 5],
-        )?;
-        let initial = start(&app, "fixture-first", ONE).await;
+        let data = scratch.path().join("data");
+        let service = if let Some((count, tail)) = numbered {
+            seed_numbered(&data, &project, count, tail)?
+        } else {
+            Service::open(&data, &project)?
+        };
+        let revision = service.view()?.revision;
+        let app = Embedded::new(service, [b"no static assets via this fixture"; 5])?;
+        let initial = if numbered.is_some() {
+            revision
+        } else {
+            start(&app, "fixture-first", ONE).await
+        };
         let mut moved = false;
         let mut deny_next = false;
         let mut reader = io::stdin().lock();
