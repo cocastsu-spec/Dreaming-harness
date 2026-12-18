@@ -31,6 +31,48 @@ pub fn codex_model_label(name: &str) -> bool {
             .any(|s| name.eq_ignore_ascii_case(s))
 }
 
+// These are notifications, not replies or server requests. In particular,
+// an explicit null request ID does not make a hybrid envelope authoritative.
+fn clean_notification(frame: &Value) -> bool {
+    frame.get("id").is_none()
+        && frame.get("error").is_none()
+        && frame.get("result").is_none()
+        && frame["params"]["error"].is_null()
+}
+
+// The adapter matches the active thread and turn before calling this. A
+// malformed matching sample retires any earlier sample, not a foreign one.
+pub(super) fn notification(frame: &Value) -> Option<TokenUsage> {
+    if !clean_notification(frame) {
+        return None;
+    }
+    TokenUsage::read(&frame["params"]["tokenUsage"])
+}
+
+// A notification can establish a usage-only receipt without a start RPC
+// reply. Check redundant IDs rather than accepting contradictory evidence.
+pub(super) fn started(frame: &Value, thread: &str, turn: &str) -> bool {
+    let params = &frame["params"];
+    let notice = &params["turn"];
+    clean_notification(frame)
+        && notice["error"].is_null()
+        && notice.get("items").is_none_or(Value::is_array)
+        && notice.get("status").is_none_or(|v| v == "inProgress")
+        && params.get("turnId").is_none_or(|v| v == turn)
+        && notice.get("threadId").is_none_or(|v| v == thread)
+}
+
+// The adapter has matched the method, both IDs, and the completed status.
+// This is evidence about that receipt, not the model that served the turn.
+pub(super) fn completion(frame: &Value, thread: &str, turn: &str) -> bool {
+    let params = &frame["params"];
+    let terminal = &params["turn"];
+    clean_notification(frame)
+        && terminal["items"].is_array()
+        && params.get("turnId").is_none_or(|v| v == turn)
+        && terminal.get("threadId").is_none_or(|v| v == thread)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {

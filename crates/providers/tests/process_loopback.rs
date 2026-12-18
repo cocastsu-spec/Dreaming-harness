@@ -34,6 +34,7 @@ fn respond(method: &str, result: Value) -> Value {
 
 const THREAD: &str = "native%3Athread";
 const TURN: &str = "opaque%3Arun";
+const PRIOR_TURN: &str = "opaque%3Aprevious";
 const UUID: &str = "72b90ed1-3af8-45c6-9b7a-f14a803ee2aa";
 
 // Transport-only fixture. An approval decision is only checked as JSON;
@@ -222,6 +223,50 @@ fn answer_fixture(prompt: &str) {
     );
 }
 
+fn usage_frame(thread: &str, turn: &str, total: i64) -> Value {
+    let usage = json!({"last":{"inputTokens":100,"cachedInputTokens":70,
+        "outputTokens":27,"reasoningOutputTokens":9,"totalTokens":total},
+        "total":{"inputTokens":500,"outputTokens":254,"totalTokens":754,
+            "cachedInputTokens":201,"reasoningOutputTokens":51,"cacheWriteInputTokens":14},
+        "modelContextWindow":16384,"privateId":"PRIVATE-IGNORE"});
+    json!({"method":"thread/tokenUsage/updated","params":{
+        "threadId":thread,"turnId":turn,"tokenUsage":usage}})
+}
+
+fn usage_fixture(prompt: &str) {
+    if prompt != "meter-before-ack" {
+        send(usage_frame(THREAD, TURN, 127));
+    }
+    if matches!(prompt, "meter-hybrid" | "meter-request") {
+        let mut hybrid = usage_frame(THREAD, TURN, 301);
+        hybrid["id"] = if prompt == "meter-request" { json!("meter-request") } else { Value::Null };
+        hybrid["result"] = json!({"private":"PRIVATE-HYBRID"});
+        send(hybrid);
+        if prompt == "meter-request" {
+            let response = receive();
+            assert_eq!(response["id"], "meter-request");
+            assert_eq!(response["error"]["code"], -32601);
+        }
+    }
+    send(usage_frame("foreign", TURN, 302));
+    send(usage_frame(THREAD, "older", 303));
+    // A route notification does not attest a served model or split counts
+    // by model. Do not write its identity into the startup report.
+    send(json!({"method":"model/rerouted","params":{
+        "threadId":THREAD,"turnId":TURN,"fromModel":"fixture",
+        "toModel":"fixture-other","reason":"fixture-only"}}));
+    send(json!({"method":"item/agentMessage/delta","params":{
+        "threadId":THREAD,"turnId":TURN,"itemId":"text","delta":"OK 字"}}));
+    send(json!({"method":"item/completed","params":{"threadId":THREAD,
+        "turnId":TURN,"item":{"type":"agentMessage","id":"text","text":"OK 字"}}}));
+    let mut terminal = json!({"method":"turn/completed","params":{
+        "threadId":THREAD,"turn":{"id":TURN,"status":"completed","items":[]}}});
+    if prompt == "meter-bad-terminal" {
+        terminal["params"]["turn"]["threadId"] = json!("different");
+    }
+    send(terminal);
+}
+
 fn codex() {
     assert!(env::var_os("DREAMING_PRIVATE_TEST_TOKEN").is_none());
     respond(
@@ -242,6 +287,8 @@ fn codex() {
         assert_eq!(req["params"]["approvalPolicy"], "never");
     }
     assert_eq!(req["params"]["sandbox"], "read-only");
+    let sequenced_resume =
+        req["method"] == "thread/resume" && req["params"]["threadId"] != THREAD;
     sequence::bind(&mut req);
     if req["method"] == "thread/resume" {
         assert_eq!(req["params"]["threadId"], THREAD);
@@ -254,7 +301,13 @@ fn codex() {
         None => "fixture-default",
     };
     let turns = if req["method"] == "thread/resume" {
-        json!([{"id":if model=="fixture-tip-change" {"different"} else {TURN},"status":"completed","items":[]}])
+        let prior = match model {
+            "fixture-tip-change" => "different",
+            "fixture-meter-reused-tip" => TURN,
+            _ if sequenced_resume => TURN,
+            _ => PRIOR_TURN,
+        };
+        json!([{"id":prior,"status":"completed","items":[]}])
     } else {
         json!([])
     };
@@ -296,10 +349,35 @@ fn codex() {
         Some("duplicate-ack") => send(ack.clone()),
         _ => {}
     }
-    if prompt != "no-ack" {
+    let mut started =
+        json!({"method":"turn/started","params":{"threadId":THREAD,"turn":{"id":TURN}}});
+    if prompt == "meter-unconfirmed-start" {
+        started["params"]["turn"]["threadId"] = json!("different");
+    }
+    if prompt == "standard-meter-no-ack" {
+        // Compatibility witness for the non-Direct runtime only.
+        send(started);
+        return usage_fixture("meter-hybrid");
+    }
+    if prompt == "standard-meter-bad-terminal" {
+        send(ack);
+        send(started);
+        return usage_fixture("meter-bad-terminal");
+    }
+    if prompt == "meter-before-ack" {
+        // Legal ordering: identify the turn, observe usage, then see ACK.
+        send(started.clone());
+        send(usage_frame(THREAD, TURN, 127));
+    }
+    if !matches!(prompt.as_str(), Some("no-ack" | "meter-unconfirmed-start")) {
         send(ack);
     }
-    send(json!({"method":"turn/started","params":{"threadId":THREAD,"turn":{"id":TURN}}}));
+    if prompt != "meter-before-ack" {
+        send(started);
+    }
+    if let Some(name) = prompt.as_str().filter(|p| p.starts_with("meter-")) {
+        return usage_fixture(name);
+    }
     if let Some(name) = prompt.as_str().filter(|p| p.starts_with("answer-")) {
         return answer_fixture(name);
     }
@@ -386,10 +464,12 @@ fn codex() {
         send(plan(THREAD, TURN, "completed"));
     }
     if prompt == "interrupt" || prompt == "plan-progress" {
+        send(usage_frame(THREAD, TURN, 127));
         let action = receive();
         assert_eq!(action["method"], "turn/interrupt");
         assert_eq!(action["params"], json!({"threadId":THREAD,"turnId":TURN}));
         send(plan(THREAD, TURN, "completed"));
+        send(usage_frame(THREAD, TURN, 311));
         send(
             json!({"method":"turn/completed","params":{"threadId":THREAD,"turn":{"id":TURN,"status":"interrupted"}}}),
         );
@@ -528,19 +608,10 @@ fn codex() {
             json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":TURN,"item":item}}),
         );
     }
-    let meter = |thread: &str, turn: &str, total: i64| {
-        let usage = json!({"last":{"inputTokens":100,"cachedInputTokens":70,
-            "outputTokens":27,"reasoningOutputTokens":9,"totalTokens":total},
-            "total":{"inputTokens":500,"outputTokens":254,"totalTokens":754,
-                "cachedInputTokens":201,"reasoningOutputTokens":51,"cacheWriteInputTokens":14},
-            "modelContextWindow":16384,"privateId":"PRIVATE-IGNORE"});
-        send(json!({"method":"thread/tokenUsage/updated","params":{
-            "threadId":thread,"turnId":turn,"tokenUsage":usage}}));
-    };
-    meter(THREAD, TURN, 105);
-    meter(THREAD, TURN, if prompt == "deny" { -1 } else { 127 });
-    meter("foreign", TURN, 901);
-    meter(THREAD, "unrelated", 902);
+    send(usage_frame(THREAD, TURN, 105));
+    send(usage_frame(THREAD, TURN, if prompt == "deny" { -1 } else { 127 }));
+    send(usage_frame("foreign", TURN, 301));
+    send(usage_frame(THREAD, "unrelated", 302));
     for (id, delta) in [("unrelated", "wrong"), (TURN, "OK "), (TURN, "字")] {
         send(
             json!({"method":"item/agentMessage/delta","params":{"threadId":THREAD,"turnId":id,"itemId":"text","delta":delta}}),
@@ -627,6 +698,14 @@ async fn main() {
         (Provider::Codex, "proposal-single-use", None),
         (Provider::Codex, "file-accept", None),
         (Provider::Codex, "file-decline", Some(THREAD)),
+        (Provider::Codex, "standard-meter-no-ack", None),
+        (Provider::Codex, "standard-meter-bad-terminal", None),
+        (Provider::Codex, "meter-hybrid", None),
+        (Provider::Codex, "meter-request", None),
+        (Provider::Codex, "meter-unconfirmed-start", None),
+        (Provider::Codex, "meter-bad-terminal", None),
+        (Provider::Codex, "meter-reused-tip", Some(THREAD)),
+        (Provider::Codex, "meter-before-ack", None),
         (Provider::Codex, "default", None),
         (Provider::Codex, "default", Some(THREAD)),
         (Provider::Codex, "no-ack", None),
@@ -650,11 +729,12 @@ async fn main() {
             prompt: prompt.into(),
             cwd: cwd.clone(),
             model: (prompt != "default").then(|| {
-                if prompt == "tip-changed" {
-                    "fixture-tip-change".into()
-                } else {
-                    "fixture".into()
+                match prompt {
+                    "tip-changed" => "fixture-tip-change",
+                    "meter-reused-tip" => "fixture-meter-reused-tip",
+                    _ => "fixture",
                 }
+                .into()
             }),
             effort: None,
             resume: resume.map(Into::into),
@@ -690,11 +770,12 @@ async fn main() {
                 events.push(event);
                 Ok(())
             };
-            if provider == Provider::Codex && !turn.no_tools {
+            if provider == Provider::Codex && !turn.no_tools && !prompt.starts_with("standard-") {
                 let prior = resume
                     .filter(|_| prompt != "tip-unknown")
                     .and_then(|thread| {
-                        dreaming_providers::process::DirectTip::observed(thread, TURN)
+                        let previous = if prompt == "meter-reused-tip" { TURN } else { PRIOR_TURN };
+                        dreaming_providers::process::DirectTip::observed(thread, previous)
                     });
                 runtime.run_direct_codex(turn, rx, emit, prior).await
             } else {
@@ -720,15 +801,17 @@ async fn main() {
                 | "minimal-ack"
                 | "duplicate-ack"
                 | "bad-ack"
+                | "meter-reused-tip"
+                | "meter-unconfirmed-start"
                 | "isolated"
         ) {
-            // Resumed standalone fixture repeats TURN and must not mint a second witness.
+            // A malformed acknowledgment or recycled turn cannot mint a witness.
             assert_eq!(
                 events
                     .iter()
                     .filter(|e| matches!(e, NativeEvent::ConfirmedTip(_)))
                     .count(),
-                usize::from(prompt == "answer-empty"),
+                usize::from(matches!(prompt, "answer-empty" | "answer-tail")),
                 "{prompt}"
             );
         }
@@ -891,7 +974,11 @@ async fn main() {
                     .iter()
                     .any(|e| matches!(e,NativeEvent::Tool(t) if t.contains("PRIVATE-FUTURE"))));
             }
-            ("allow" | "deny" | "file-accept" | "file-decline" | "retry-series", _) => {
+            (
+                "allow" | "deny" | "file-accept" | "file-decline" | "retry-series"
+                | "meter-before-ack" | "meter-hybrid" | "meter-request" | "standard-meter-bad-terminal",
+                _,
+            ) => {
                 assert_eq!(start_models, ["fixture"])
             }
             ("observations", _) => {
@@ -953,6 +1040,8 @@ async fn main() {
         }
         if prompt == "interrupt" {
             assert_eq!(events.last(), Some(&NativeEvent::Interrupted));
+            assert!(!events.iter().any(|e| matches!(e,
+                NativeEvent::Usage(_) | NativeEvent::StartModel(_))));
             continue;
         }
         assert_eq!(events.last(), Some(&NativeEvent::Completed));
@@ -974,9 +1063,18 @@ async fn main() {
                 _ => None,
             })
             .collect();
-        if provider == Provider::Codex && !matches!(prompt, "deny" | "isolated") {
+        if provider == Provider::Codex && !matches!(
+            prompt,
+            "deny" | "isolated" | "meter-hybrid" | "meter-request" | "meter-unconfirmed-start"
+                | "meter-bad-terminal" | "meter-reused-tip" | "minimal-ack" | "bad-ack"
+                | "duplicate-ack" | "foreign-ack"
+        ) {
             assert_eq!(reports.len(), 1);
-            assert_eq!(reports[0]["last"]["totalTokens"], 127);
+            assert_eq!(
+                reports[0]["last"]["totalTokens"],
+                if prompt == "standard-meter-no-ack" { 301 } else { 127 },
+                "{prompt}"
+            );
             assert_eq!(reports[0]["last"]["cachedInputTokens"], 70);
             assert_eq!(reports[0]["total"]["totalTokens"], 754);
             assert_eq!(reports[0]["modelContextWindow"], 16384);
@@ -985,7 +1083,7 @@ async fn main() {
         } else {
             assert!(
                 reports.is_empty(),
-                "no stale, malformed or non-direct usage"
+                "no stale, malformed or unacknowledged usage: {prompt}"
             )
         }
         if matches!(prompt, "file-accept" | "file-decline") {

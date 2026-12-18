@@ -356,6 +356,7 @@ pub(super) async fn run(
     }
     let mut start_model = usage::start_model(&start["model"]);
     let mut acknowledged = None;
+    let mut start_notice = None;
     let mut live_report_scope = false;
     let mut retry_reported = false;
     pipe.write(json!({"method":"turn/start","id":"turn","params":start}))
@@ -462,7 +463,13 @@ pub(super) async fn run(
                 acknowledged = Some(matches);
                 identity(&frame["result"]["turn"]["id"])?
             } else {
-                identity(&p["turn"]["id"])?
+                let id = identity(&p["turn"]["id"])?;
+                if direct {
+                    start_notice = Some(
+                        start_notice.unwrap_or(true) && usage::started(&frame, &thread, &id),
+                    );
+                }
+                id
             };
             if let Some(active) = &turn {
                 if *active != id {
@@ -486,6 +493,16 @@ pub(super) async fn run(
             continue;
         }
         if !method.is_empty() && !frame["id"].is_null() {
+            // A matching meter-shaped request cannot be a sample. Retire the
+            // sample but preserve the existing server-request reply path.
+            if direct
+                && !stopping
+                && method == "thread/tokenUsage/updated"
+                && p["threadId"] == thread
+                && turn.as_ref().is_some_and(|id| p["turnId"] == *id)
+            {
+                usage = None;
+            }
             let request = frame["id"].clone();
             if !(request.is_i64() || request.as_str().is_some_and(valid))
                 || used.len() >= 256
@@ -607,27 +624,39 @@ pub(super) async fn run(
             return match p["turn"]["status"].as_str() {
                 Some("completed") if p["turn"]["error"].is_null() => {
                     if !stopping {
-                        if acknowledged == Some(true) && !t.no_tools && route.is_none() {
-                            if answers.is_some() && approval.is_none() && p["turn"]["items"].is_array()
-                                && frame.get("id").is_none() && frame.get("error").is_none()
-                                && frame.get("result").is_none() && p["error"].is_null()
-                                && p.get("turnId").is_none_or(|v|v==id)
-                                && p["turn"].get("threadId").is_none_or(|v|v==&thread)
-                            {
-                                let tip=DirectTip::observed(&thread,id).ok_or(INVALID)?;
-                                if Some(tip) != previous {
+                        let scoped = !t.no_tools && route.is_none();
+                        let accepted = acknowledged == Some(true);
+                        // The established Direct no-ACK count needs independent
+                        // matching start and completion notifications. It does
+                        // not attest startup settings or mint a resume witness.
+                        let observed = acknowledged.is_none() && start_notice == Some(true);
+                        let mut direct_receipt = false;
+                        if direct && scoped && (accepted || observed) && approval.is_none()
+                            && usage::completion(&frame, &thread, id)
+                        {
+                            let tip = DirectTip::observed(&thread, id).ok_or(INVALID)?;
+                            if Some(tip) != previous {
+                                if accepted {
                                     emit(NativeEvent::ConfirmedTip(tip))?;
                                 }
+                                direct_receipt = true;
                             }
+                        }
+                        if accepted && scoped {
                             if compacted {
                                 emit(NativeEvent::ContextCompacted)?;
                             }
-                            if let Some(model) = start_model.take() {
-                                emit(NativeEvent::StartModel(model))?;
+                            if !direct || direct_receipt {
+                                if let Some(model) = start_model.take() {
+                                    emit(NativeEvent::StartModel(model))?;
+                                }
                             }
                         }
-                        if let Some(sample)=usage.take() {
-                            emit(NativeEvent::Usage(sample))?;
+                        // Other native purposes keep their previous behavior.
+                        if !direct || direct_receipt {
+                            if let Some(sample) = usage.take() {
+                                emit(NativeEvent::Usage(sample))?;
+                            }
                         }
                     }
                     Ok(NativeEvent::Completed)
@@ -712,7 +741,11 @@ pub(super) async fn run(
                 emit(NativeEvent::ReportedPlan(report))?;
             }
             "thread/tokenUsage/updated" if !t.no_tools && route.is_none() => {
-                usage = TokenUsage::read(&p["tokenUsage"]);
+                usage = if direct {
+                    usage::notification(&frame)
+                } else {
+                    TokenUsage::read(&p["tokenUsage"])
+                };
             }
             "turn/diff/updated" if t.writable => {
                 let patch = p["diff"].as_str().ok_or(INVALID)?;

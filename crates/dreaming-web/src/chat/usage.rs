@@ -1,4 +1,4 @@
-//! Startup configuration and reported counts. Neither proves execution or cost.
+//! Startup configuration and reported counts. Neither identifies the execution model.
 //! Keep the answer, Stop, and the composer independent of this disclosure.
 use super::*;
 
@@ -50,7 +50,7 @@ pub(super) fn view(t: &Thread) -> Html {
                 "Requested: " bdi { (t.model.as_deref().unwrap_or("CLI default")) }
                 " · At turn start: " bdi { (t.start_model.as_deref().unwrap_or("Unknown")) }
             }
-            small { "Start settings do not confirm the final model used." }
+            small { "Actual model and provider used: Unknown." }
             @if reported {
                 table aria-label="Token usage reported by Codex" {
                     thead { tr {
@@ -73,6 +73,7 @@ pub(super) fn view(t: &Thread) -> Html {
             } @else {
                 p { "No usable Codex usage report for this turn. Unknown does not mean zero." }
             }
+            p { "Usage by actual model: Unknown. Codex does not report a per-model breakdown here." }
         }
     }
 }
@@ -101,13 +102,16 @@ mod tests {
         let named = view(&t).into_string();
         assert!(named.contains("Requested: <bdi>fixture</bdi>"));
         assert!(named.contains("At turn start: <bdi>model-2.1</bdi>"));
+        assert!(named.contains("<summary>"));
+        assert!(named.contains("Actual model and provider used: Unknown."));
+        assert!(named.contains("Usage by actual model: Unknown."));
         t.usage = Some(
             json!({"last":{"totalTokens":1234,"cachedInputTokens":0},"total":{"totalTokens":80021},
             "modelContextWindow":null,"extra":"private"}),
         );
         let html = view(&t).into_string();
         assert!(html.contains("1,234 tokens") && html.contains("80,021") && html.contains(">0<"));
-        assert!(html.contains("Unknown") && !html.contains("private"));
+        assert!(html.contains("Usage by actual model: Unknown.") && !html.contains("private"));
         t.status = "running".into();
         assert!(view(&t).into_string().is_empty());
         t.status = "completed".into();
