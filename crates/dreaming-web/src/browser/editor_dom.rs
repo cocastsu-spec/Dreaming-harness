@@ -273,6 +273,9 @@ pub(super) fn open(action: &str, id: &str) {
                     s.notice =
                         Some("Could not open the current profile. Refresh and try again.".into());
                 });
+                if status == 409 {
+                    chatting::session_info::retire();
+                }
                 draw();
             }
         }

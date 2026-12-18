@@ -18,6 +18,8 @@ mod receipt;
 pub(crate) mod recent;
 mod recover;
 mod reuse;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod session_info;
 mod usage;
 use super::*;
 use crate::view::icon;
@@ -847,6 +849,12 @@ pub fn conversation(s: &Session, w: &Workspace) -> Html {
             }
             div #thread-pin-status role="status" {}
             div #thread-archive-status role="status" {}
+            @if !new {
+                details #session-info hidden {
+                    summary { "Session information" }
+                    dl #session-info-fields {}
+                }
+            }
             div #chat-controls { (controls(chat,w)) }
         }
     }

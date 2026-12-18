@@ -4,6 +4,7 @@ use super::*;
 mod archive;
 pub(super) mod fork_draft;
 mod pin;
+pub(super) mod session_info;
 mod title;
 mod turns;
 pub(super) use title::{closed as close_title_dialog, key as title_key};
@@ -20,6 +21,7 @@ thread_local! {
 pub(super) fn sync() {
     pin::sync();
     archive::sync();
+    session_info::sync();
     if !SESSION.with_borrow(|s| s.paired) {
         REQUEST.set(REQUEST.get().wrapping_add(1));
         LOADING.set(false);
@@ -34,6 +36,7 @@ pub(super) fn sync() {
 // Collapse hints during a command or snapshot into one trailing read.
 // Never replay a command or clear its error.
 pub(super) fn invalidated() {
+    session_info::retire();
     insert::clear();
     fork_draft::invalidate();
     if SESSION.with_borrow(|s| s.desktop) {
@@ -242,6 +245,10 @@ pub(super) fn action(name: &str, id: Option<String>) {
                 "feed"
             });
             restore_selection();
+            if name == "chat.open" && LOADING.get() {
+                // A coalesced read for the previous chat cannot qualify this view.
+                DIRTY.set(true);
+            }
             request("chat.refresh");
         }
         "chat.refresh" => request_inner(name, true),
@@ -755,6 +762,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         _ => "/api/v1/chat",
     };
     if !refresh {
+        session_info::retire();
         insert::clear();
         palette::decisions_changed();
         tail::clear();
@@ -808,6 +816,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
     REQUEST.set(sequence);
     LOADING.set(true);
     let pairing = PAIRING.get();
+    let mut info_read = refresh.then(session_info::begin).flatten();
     spawn_local(async move {
         let mut reply = exchange(path, body).await;
         // A timer can fire while this GET is in flight. If the response is
@@ -833,6 +842,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                 true
             })
         {
+            info_read = session_info::retry(info_read);
             reply = exchange(path, None).await;
         }
         if let Err((status @ (401 | 403), _)) = reply {
@@ -860,6 +870,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         let mut selected_title_changed = false;
         let mut groups_changed = false;
         let mut decisions = !refresh;
+        let mut accepted = false;
         SESSION.with_borrow_mut(|s| {
             let view_project = s
                 .data
@@ -953,6 +964,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             }
             relay_changed |= c.snapshot.as_ref() != Some(&snapshot);
             let old = c.replace_snapshot(snapshot);
+            accepted = view_project == Some(project.as_str());
             let prev = old.as_ref().and_then(|v| {
                 v.threads
                     .iter()
@@ -1036,6 +1048,11 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                         .map(|t| (signature(t), &t.title, metadata(t))))
             });
         });
+        if !accepted {
+            session_info::retire();
+        } else if refresh {
+            session_info::accepted(info_read);
+        }
         render_pending();
         if selected_title_changed {
             if let Some(title) = element("mission-title") {
@@ -1131,6 +1148,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         if !refresh || changed || controls || SESSION.with_borrow(|s| s.chat.error.is_some()) {
             turns::sync();
         }
+        session_info::sync();
         pin::sync();
         archive::sync();
         if relay_changed || replace || SESSION.with_borrow(|s| s.chat.error.is_some()) {

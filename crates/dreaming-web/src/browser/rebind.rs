@@ -114,6 +114,9 @@ fn committed() {
                 SESSION.with_borrow_mut(|s| s.deny_access("refresh", 403));
             }
             draw();
+            if restored {
+                chatting::session_info::rebound();
+            }
         }
         release();
     });

@@ -223,6 +223,7 @@ fn load(create: bool) {
         let Some(data) = current else {
             if matches!(reply, Err(409)) {
                 SESSION.with_borrow_mut(|s| s.start_stale = true);
+                chatting::session_info::retire();
                 update_start_info();
             }
             // Delivery may have failed *after* a real checkout was created.

@@ -48,6 +48,7 @@ thread_local! {
 
 fn record_navigation() {
     NAVIGATION.set(NAVIGATION.get().wrapping_add(1));
+    chatting::session_info::retire();
 }
 
 fn document() -> web_sys::Document {
@@ -90,6 +91,7 @@ fn draw() {
         settings::close();
         cockpit::reset();
         PAIRING.set(PAIRING.get().wrapping_add(1));
+        chatting::session_info::retire();
         STOPS.replace(PendingStops::default());
     }
     let scroll = element("feed").map(|e| e.scroll_top()).unwrap_or_default();
@@ -490,6 +492,7 @@ fn submit(action: String, body: Option<String>) {
                 if let Some(input)=input_text("question"){input.set_value("");}
             }
         });
+        chatting::session_info::observed_workspace();
         if accepted_objective {
             mission_draft::consume(submitted_objective);
         }

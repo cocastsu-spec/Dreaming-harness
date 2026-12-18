@@ -487,6 +487,20 @@
 #conversation:has(.chat-dock[data-new=true]) .feed { flex: none; overflow: visible; }
 #conversation:has(.chat-dock[data-new=true]) .column { padding-block: 0; }
 .chat-dock { flex: none; margin: 0 auto 18px; }
+#session-info { margin: 4px; font-size: 13px; }
+#session-info summary { padding: 5px 2px; color: var(--focus); cursor: pointer; }
+#session-info-fields {
+  display: grid;
+  grid-template-columns: fit-content(43%) minmax(0, 1fr);
+  gap: 3px 10px;
+  margin: 0 0 6px;
+  padding: 6px 8px;
+  border-inline-start: 2px solid var(--line);
+  max-height: min(20dvh, 9rem);
+  overflow: auto;
+}
+#session-info-fields dt { color: var(--muted); }
+#session-info-fields dd { margin: 0; overflow-wrap: anywhere; }
 #chat-latest {
   flex: none;
   margin-top: 4px;
