@@ -70,8 +70,8 @@ const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         action: "Find in the current chat", keys: "Ctrl / Cmd + F",
-        context: "Focus the chat transcript, its Find button, or its in-chat search field.",
-        search: "control command meta transcript search message", desktop: false,
+        context: "Focus the transcript, Find button, or search field. Find searches displayed user messages and answers in the current settled direct chat, not tool output or unsent drafts.",
+        search: "control command meta transcript search message visible answers settled", desktop: false,
     },
     Shortcut {
         action: "Next or previous chat match", keys: "Enter / Shift + Enter",
@@ -80,8 +80,8 @@ const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         action: "Browse matching files in a diff", keys: "↑ / ↓",
-        context: "From the diff search field or a result’s file heading. Enter from the field opens a result.",
-        search: "up down arrow diff file code search", desktop: false,
+        context: "Arrow keys focus matches from the search field or a file heading. In ‘Find a file in this diff’, Enter opens the first match and Shift+Enter opens the last.",
+        search: "up down arrow diff file code search first last shift enter", desktop: false,
     },
     Shortcut {
         action: "Undo the last draft insertion", keys: "Ctrl / Cmd + Z",

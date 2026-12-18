@@ -46,7 +46,7 @@ def journey(page, origin, case):
     for button in [find, pick, jump]:
         visible(button)
     expect(pick.locator("option")).to_have_text([
-        "Latest message", "Request 1", "Answer 1", "Request 2", "Answer 2"
+        "Latest message", "Start of transcript", "Request 1", "Answer 1", "Request 2", "Answer 2"
     ])
     note = "Giữ 💡 nháp này"
     draft.fill(note)

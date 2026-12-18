@@ -56,11 +56,13 @@ def invoke(child, message):
 
 async def frame_recorder(context, page, out):
     # Real Chromium compositor frames, not screenshots put into a montage.
-    # Ack each frame and retain Chrome's timebase for offline assembly.
+    # Keep CDP delivery order. Chrome compositor timestamps can arrive out of
+    # order; host monotonic receipt times are for video dwell only, not latency.
     cdp = await context.new_cdp_session(page)
     folder = out / "frames"
     folder.mkdir()
     times = []
+    compositor_times = []
 
     tasks = set()
 
@@ -69,19 +71,20 @@ async def frame_recorder(context, page, out):
 
     def frame(event):
         seq = len(times)
+        times.append(time.monotonic())
+        compositor_times.append(event["metadata"]["timestamp"])
         (folder / f"{seq:05d}.png").write_bytes(base64.b64decode(event["data"]))
-        times.append(event["metadata"]["timestamp"])
         task = asyncio.create_task(ack(event["sessionId"]))
         tasks.add(task)
 
     cdp.on("Page.screencastFrame", frame)
     await cdp.send("Page.startScreencast", {"format": "png", "maxWidth": 1320, "maxHeight": 900})
-    return cdp, folder, times, frame, tasks
+    return cdp, folder, times, compositor_times, frame, tasks
 
 
 def encode_recording(out, folder, times, ffmpeg, ended):
     assert len(times) >= 2, "no real Chromium compositor recording"
-    assert times == sorted(times), "Chromium frame timestamps moved backwards"
+    assert times == sorted(times), "host monotonic receive timestamps moved backwards"
     # Preserve the observed dwell between frames. The final duplicate lets
     # the concat demuxer apply the last duration; no frame is sped up or cut.
     sequence = ["ffconcat version 1.0"]
@@ -264,7 +267,9 @@ async def record(args, child, assets, cases, errors):
         page = await context.new_page()
         page.set_default_timeout(8000)
         page.on("pageerror", lambda error: errors.append(type(error).__name__))
-        cdp, folder, times, frame, tasks = await frame_recorder(context, page, args.out)
+        cdp, folder, times, compositor_times, frame, tasks = await frame_recorder(
+            context, page, args.out,
+        )
         started = time.monotonic()
         action_start = started
 
@@ -450,7 +455,7 @@ async def record(args, child, assets, cases, errors):
                 assert sent == [200, 200, 200, 403, 409], "unexpected retry or read"
             assert not errors, errors
         finally:
-            ended = time.time()
+            ended = time.monotonic()
             cdp.remove_listener("Page.screencastFrame", frame)
             if tasks:
                 await asyncio.wait_for(asyncio.gather(*tasks), timeout=8)
@@ -458,6 +463,10 @@ async def record(args, child, assets, cases, errors):
             await context.close()
             await browser.close()
     provenance["capturedFrames"] = encode_recording(args.out, folder, times, args.ffmpeg, ended)
+    provenance["videoCaseTimeOffsetSecondsApprox"] = round(started - times[0], 3)
+    provenance["outOfOrderCompositorTimestampPairs"] = sum(
+        b < a for a, b in zip(compositor_times, compositor_times[1:])
+    )
     return provenance
 
 
@@ -481,7 +490,7 @@ def main():
         "revision": args.revision, "browser": "headless Chromium",
         "scenario": "paging" if args.paging else "oversized" if args.oversized else "single-record",
         "route": "Embedded::handle via test-only stdio bridge",
-        "capture": "Chromium compositor CDP frames with observed timestamps",
+        "capture": "Chromium compositor CDP frames in delivery order, host monotonic receive time",
         "windowsWebView2": False, "providerRun": False, "latencyClaim": False,
         "bridgeSha256": sha256(args.bridge),
         "assetsSha256": {url: hashlib.sha256(data).hexdigest() for url, (data, _) in assets.items()},

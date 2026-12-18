@@ -459,6 +459,16 @@ async fn native_inventory_pages_are_exact_scoped_and_do_not_truncate_search() {
     assert_eq!(va.revision, vb.revision);
     assert_ne!(va.project_id, vb.project_id);
 
+    // Compare exact user-visible durable state, not just its revision counter,
+    // across paging/search and a rejected foreign selector.
+    async fn readback(host: &Embedded) -> [Value; 2] {
+        [
+            accepted(host.handle(WINDOW, native_get("/api/v1/workspace")).await),
+            accepted(host.handle(WINDOW, native_get("/api/v1/chat")).await),
+        ]
+    }
+    let (before_a, before_b) = (readback(&ha).await, readback(&hb).await);
+
     let first = query(&ha, &va, None).await;
     let first_items = first["result"]["items"].as_array().unwrap();
     assert_eq!(first["result"]["total"], 33);
@@ -529,6 +539,18 @@ async fn native_inventory_pages_are_exact_scoped_and_do_not_truncate_search() {
         next_items[0]["sourceId"]
     );
 
+    // Even the correct selector on the other project cannot search a tail it
+    // did not save. Both native windows have equal revisions in this fixture.
+    for (host, view, foreign) in [
+        (&ha, &va, "unique-tail-beta"),
+        (&hb, &vb, "unique-tail-alpha"),
+    ] {
+        let miss = query(host, view, Some(foreign)).await;
+        assert_eq!(miss["mode"], "search");
+        assert_eq!(miss["result"]["matches"], json!([]));
+        assert_eq!(miss["result"]["hasMore"], false);
+    }
+
     for offset in [64, 128, 160] {
         let response = ha
             .handle(
@@ -573,6 +595,9 @@ async fn native_inventory_pages_are_exact_scoped_and_do_not_truncate_search() {
             .await,
         StatusCode::UNPROCESSABLE_ENTITY,
     );
+
+    assert_eq!(readback(&ha).await, before_a);
+    assert_eq!(readback(&hb).await, before_b);
 
     // Advance the same project's durable revision through its existing
     // local-planning command, not by feeding a fictional revision to the UI.

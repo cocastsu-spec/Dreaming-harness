@@ -19,6 +19,7 @@ pub(super) fn control(t: &Thread) -> Html {
             div.turn-nav role="group" aria-label="Conversation navigation" {
                 select #thread-jump aria-label="Jump in chat" data-turn=(t.turn_id) {
                     option value="latest" { "Latest message" }
+                    option value="oldest" { "Start of transcript" }
                     @for (index, label, number) in destinations {
                         option value=(index) { (label) " " (number) }
                     }
@@ -45,7 +46,8 @@ mod tests {
         .unwrap();
         let markup = control(&t).into_string();
         assert!(!markup.contains("private marker"));
-        assert_eq!(markup.matches("<option").count(), 6);
+        assert_eq!(markup.matches("<option").count(), 7);
+        assert!(markup.contains(r#"<option value="oldest">Start of transcript</option>"#));
         for (i, label) in [
             (0, "Request 1"),
             (1, "Tool 1"),

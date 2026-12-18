@@ -2,6 +2,24 @@
 use super::*;
 use dreaming_ui_contract::appearance::{Appearance, ChatTextSize, Motion, Theme};
 
+// The guide takes no project/provider inputs and has no report action.
+fn bug_report_guide() -> Html {
+    html! {
+        details #bug-report-guide.identities {
+            summary #bug-report-guide-summary { "Prepare a bug report" }
+            p { strong { "Preparation guide only." } " Nothing is collected, saved or sent." }
+            p { "Compiled Dreaming UI crate version: " code { (env!("CARGO_PKG_VERSION")) } }
+            p { "In your own report, include:" }
+            ol {
+                li { "The shortest steps to reproduce the problem. Use a disposable project if possible." }
+                li { "What you expected and what happened instead." }
+                li { "The exact on-screen error, with private details removed." }
+            }
+            p { "Before sharing separately, remove project paths, private repository URLs, account details, keys, pairing codes and chat or file contents. Review images and logs too." }
+        }
+    }
+}
+
 pub(crate) fn dialog(current: Appearance, desktop: bool) -> Html {
     html! {
         dialog #app-settings.settings-dialog aria-labelledby="settings-title" {
@@ -69,6 +87,7 @@ pub(crate) fn dialog(current: Appearance, desktop: bool) -> Html {
                     }
                 }
                 (super::shortcuts::help(desktop, current.quick_switch_key))
+                @if desktop { (bug_report_guide()) }
             }
             div.settings-footer {
                 p.meta #settings-status role="status" {}
@@ -100,4 +119,25 @@ fn modal_names_real_controls_and_never_exposes_authority() {
     assert!(!html.contains("Open a project folder"));
     let native = dialog(Appearance::default(), true).into_string();
     assert!(native.contains("Open a project folder") && native.contains("Windows desktop only."));
+}
+
+#[test]
+fn support_guide_is_local_and_has_no_report_handler() {
+    let plain = dialog(Appearance::default(), false).into_string();
+    assert!(!plain.contains("bug-report-guide"));
+    let guide = bug_report_guide().into_string();
+    assert!(guide.contains("Preparation guide only."));
+    assert!(guide.contains(&format!("<code>{}</code>", env!("CARGO_PKG_VERSION"))));
+    assert!(guide.contains("Nothing is collected, saved or sent."));
+    for forbidden in [
+        "href=",
+        "data-action=",
+        "<form",
+        "<input",
+        "<button",
+        "<textarea",
+        "contenteditable",
+    ] {
+        assert!(!guide.contains(forbidden));
+    }
 }

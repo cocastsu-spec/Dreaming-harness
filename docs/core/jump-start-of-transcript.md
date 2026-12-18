@@ -1,0 +1,8 @@
+# Start of transcript
+In a settled direct chat, select **Start of transcript** in **Jump in chat**, then activate **Jump**. The current conversation scrolls to its very beginning. Choosing the option alone does not scroll. The same native control works with a mouse or keyboard. Your draft and selection stay unchanged; the jump loads nothing and sends nothing.
+
+This is an exact scroll-to-start in the existing transcript, not a jump to the first request or a paged history load. Live or approval turns still do not offer this control. Existing Latest, numbered destinations, Find, and ordinary follow behavior are unchanged.
+
+Design reference only, no reused code or dependency: [Pi MIT license](https://github.com/earendil-works/pi/blob/23b38e60d3506a7fefc2b31db65e680f4d7a8350/LICENSE), [fullscreen top and bottom keybindings](https://github.com/earendil-works/pi/blob/23b38e60d3506a7fefc2b31db65e680f4d7a8350/packages/coding-agent/docs/keybindings.md#L102-L103), [primary scroll viewport actions](https://github.com/earendil-works/pi/blob/23b38e60d3506a7fefc2b31db65e680f4d7a8350/packages/tui/src/tui-alt-screen.ts#L492-L499), and [start semantics](https://github.com/earendil-works/pi/blob/23b38e60d3506a7fefc2b31db65e680f4d7a8350/packages/tui/src/components/scroll-view.ts#L153-L163). Dreaming does not import Pi’s terminal shortcut, streaming support or follow state.
+
+Run `ui/tests/chat_jump_start.py` with the same release/Chromium/fixture arguments as `ui/tests/chat_actions.py`. Set `DREAMING_EXPECT_START_OF_TRANSCRIPT_RED=1` when testing the exact parent. This verifies paired Chromium with a real Rust host, release WASM and controlled stdio; native Windows, live providers, streaming top navigation and performance are not qualified.

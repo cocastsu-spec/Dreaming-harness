@@ -13,6 +13,9 @@
 //! Compare only explicit reads under the same grant and repository anchor.
 mod git;
 mod identity;
+// This pure leaf is not reachable without a separately approved content boundary.
+#[allow(dead_code)]
+mod local_file_diff;
 mod repository;
 pub(crate) use identity::{identity, Identity};
 #[cfg(test)]
