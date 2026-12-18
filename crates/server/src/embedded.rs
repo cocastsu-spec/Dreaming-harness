@@ -586,8 +586,13 @@ mod tests {
             app.handle(WINDOW, post_json("send", denied)).await.status(),
             422
         );
+        assert_eq!(state(&app).await, snapshot);
         assert!(app.set_project_edits(true));
-        assert_eq!(state(&app).await["workspaceWriteAvailable"], true);
+        let granted = state(&app).await;
+        assert_eq!(granted["workspaceWriteAvailable"], true);
+        let initial_epoch = snapshot["forkDraftEpochV1"].as_str().unwrap();
+        let granted_epoch = granted["forkDraftEpochV1"].as_str().unwrap();
+        assert_ne!(initial_epoch, granted_epoch);
         for (key, value) in [("provider", "claude"), ("routerInstanceId", "cockpit")] {
             let mut req = send.clone();
             req[key] = json!(value);
@@ -595,8 +600,18 @@ mod tests {
             assert_eq!(res.status(), 422);
             assert!(String::from_utf8_lossy(res.body()).contains("desktop workspace authorization"));
         }
+        assert_eq!(state(&app).await, granted);
         assert!(app.set_project_edits(false));
-        assert_eq!(state(&app).await, snapshot);
+        let revoked = state(&app).await;
+        let revoked_epoch = revoked["forkDraftEpochV1"].as_str().unwrap();
+        assert_ne!(revoked_epoch, granted_epoch);
+        assert_ne!(revoked_epoch, initial_epoch);
+
+        // Restoring the denied state must not restore an old draft readback.
+        // Every other field must be identical to the original denied view.
+        let mut expected = snapshot;
+        expected["forkDraftEpochV1"] = json!(revoked_epoch);
+        assert_eq!(revoked, expected);
     }
 
     #[cfg(unix)]

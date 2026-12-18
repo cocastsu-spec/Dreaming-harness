@@ -1,6 +1,6 @@
 //! Private conversations are keyed by source and generation, never by title.
 use super::*;
-use maud::{html, Html};
+use maud::{Html, html};
 
 pub(crate) fn source(s: &Session) -> Option<&str> {
     if s.desktop {
@@ -79,31 +79,90 @@ pub(crate) fn peer_message(chat: &chat::Chat, raw: &str) -> Html {
         }
     }
 }
-fn inbox(s: &Session, id: &str) -> Html {
-    let messages = s
-        .chat
-        .snapshot
-        .iter()
-        .flat_map(|d| &d.inbox)
-        .filter(|v| v["recipientThreadId"] == id || v["senderThreadId"] == id);
+// This is the existing owner chat readback, not a recipient mailbox. An
+// empty slice may also mean the host did not report receipts.
+fn receipt_snapshot(s: &Session) -> Option<&[Value]> {
+    if !s.paired || s.desktop || s.notice.is_some() || s.chat.error.is_some() {
+        return None;
+    }
+    let project = &s.data.as_ref()?.project_id;
+    let snapshot = s.chat.snapshot.as_ref()?;
+    (snapshot.project_id == *project).then_some(snapshot.inbox.as_slice())
+}
+
+fn receipt(s: &Session, m: &Value) -> Html {
+    let stage = text(&m["stage"]);
+    let label = match stage {
+        "persisted" => Some("Persisted · delivery not confirmed"),
+        "sending" => Some("Delivery in progress"),
+        "unknown" => Some("Delivery unknown"),
+        "delivered" => Some("Delivered"),
+        "consumed" => Some("Consumed"),
+        "replied" => Some("Replied"),
+        "cancelled" => Some("Cancelled"),
+        _ => None,
+    };
     html! {
-        @for m in messages {
-            article {
-                div.title { strong { (actor_name(s,text(&m["senderThreadId"]))) " → " (actor_name(s,text(&m["recipientThreadId"]))) }
-                    small { (text(&m["stage"])) } }
-                p { (text(&m["text"])) }
-                details { summary { "Delivery receipt" }
-                    @for key in ["messageId","correlationId","replyTo"] {
-                        @if let Some(value)=m[key].as_str(){p { (key) " " code { (value) } } }
-                    }
-                    @for key in ["createdAtMs","persistedAtMs","deliveredAtMs","consumedAtMs"] {
-                        @if let Some(value)=m[key].as_u64(){p { (key) " · " (value) " UTC (ms)" } }
-                    }
+        article {
+            div.title { strong { (actor_name(s,text(&m["senderThreadId"]))) " → " (actor_name(s,text(&m["recipientThreadId"]))) }
+                small { (label.unwrap_or("Receipt status unavailable")) } }
+            p dir="auto" { (text(&m["text"])) }
+            details { summary { "Delivery receipt" }
+                @if label.is_some() { p { "Stage reported by host · " code { (stage) } } }
+                @for key in ["messageId","correlationId","replyTo"] {
+                    @if let Some(value)=m[key].as_str(){p { (key) " " code { (value) } } }
+                }
+                @for key in ["createdAtMs","persistedAtMs","deliveredAtMs","consumedAtMs"] {
+                    @if let Some(value)=m[key].as_u64(){p { (key) " · " (value) " UTC (ms)" } }
                 }
             }
         }
     }
 }
+
+pub(crate) const INBOX_UNAVAILABLE: &str =
+    "Inbox receipts are unavailable. Use Refresh activity to try again.";
+
+pub(crate) fn inbox_body(s: &Session, thread: &chat::Thread) -> Html {
+    let snapshot = receipt_snapshot(s)
+        .filter(|_| s.chat.open && !thread.id.is_empty() && thread.cockpit_pin.is_none());
+    html! {
+        @if let Some(snapshot) = snapshot {
+            p.meta { "Incoming receipts for this chat from the last confirmed chat snapshot. Opening this view does not acknowledge or consume messages." }
+            @let mut incoming = snapshot.iter().filter(|m| m["recipientThreadId"]==thread.id).peekable();
+            @if incoming.peek().is_none() {
+                p.meta { "No incoming receipts available in this snapshot." }
+            }
+            @for message in incoming { (receipt(s,message)) }
+        } @else {
+            p.meta { (INBOX_UNAVAILABLE) }
+        }
+    }
+}
+
+fn inbox(s: &Session, thread: &chat::Thread) -> Html {
+    html! {
+        details #relay-inbox {
+            summary #relay-inbox-toggle { "Inbox receipts (read-only)" }
+            div #relay-inbox-body { (inbox_body(s,thread)) }
+        }
+    }
+}
+
+pub(crate) fn exchange_receipts(s: &Session, sender: &chat::Thread, supervisor: bool) -> Html {
+    html! {
+        @for m in receipt_snapshot(s).into_iter().flatten().filter(|m|
+            if supervisor {
+                m["senderThreadId"] == sender.id || m["recipientThreadId"] == sender.id
+            } else {
+                m["senderThreadId"] == sender.id && m["recipientThreadId"] != sender.id
+            }
+        ) {
+            (receipt(s,m))
+        }
+    }
+}
+
 fn exchange(s: &Session, sender: &chat::Thread, supervisor: bool) -> Html {
     let a = attachment(s);
     let d = s.chat.snapshot.as_ref();
@@ -167,7 +226,9 @@ fn exchange(s: &Session, sender: &chat::Thread, supervisor: bool) -> Html {
             p.meta { @if sender.cockpit_pin.is_some() { "Peer exchanges require a direct CLI chat." }
                 @else { "Complete this chat and connect a second native session to exchange messages." } }
         }
-        (inbox(s,&sender.id))
+        div id=(if supervisor { "relay-supervisor-receipts" } else { "relay-outgoing-receipts" }) {
+            (exchange_receipts(s,sender,supervisor))
+        }
     }
 }
 
@@ -257,9 +318,10 @@ pub(crate) fn panel(s: &Session) -> Html {
                 }
                 @if enabled && a["allowSend"]==true { (exchange(s,t,true)) }
             }
-            @if let Some(chat)=s.chat.thread() {
+            @if let Some(chat)=s.chat.thread().filter(|_| s.chat.open) {
                 details #relay-peers {
                     summary { "Agent messages" }
+                    (inbox(s,chat))
                     (exchange(s,chat,false))
                 }
             }

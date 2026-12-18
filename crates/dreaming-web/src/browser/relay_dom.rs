@@ -119,17 +119,85 @@ pub(super) fn command(s: &Session, action: &str) -> Option<Value> {
     Some(body)
 }
 
+// Equal snapshots normally leave the panel alone. Restore only the read-only
+// projections cleared by an earlier failure, never the user's editable DOM.
+pub(super) fn recover_receipts(origin: Option<&str>) {
+    let Some(pane) = element("relay").filter(|e| e.has_attribute("data-receipts-unavailable"))
+    else {
+        return;
+    };
+    SESSION.with_borrow(|s| {
+        let Some(source) = relay::source(s) else {
+            return;
+        };
+        if !s.paired
+            || s.desktop
+            || !s.inspect
+            || s.panel != Panel::Supervisor
+            || s.notice.is_some()
+            || s.chat.error.is_some()
+            || origin != Some(source)
+            || pane.get_attribute("data-source").as_deref() != Some(source)
+            || !s.data.as_ref().zip(s.chat.snapshot.as_ref())
+                .is_some_and(|(w, snap)| w.project_id == snap.project_id)
+        {
+            return;
+        }
+        let generation = relay::attachment(s)
+            .and_then(|a| a["generation"].as_u64())
+            .unwrap_or_default()
+            .to_string();
+        if pane.get_attribute("data-generation").as_deref() != Some(generation.as_str()) {
+            return;
+        }
+        if let Some(thread) = s.chat.thread().filter(|_| s.chat.open) {
+            if let Some(body) = element("relay-inbox-body") {
+                body.set_inner_html(&relay::inbox_body(s, thread).into_string());
+            }
+            if let Some(body) = element("relay-outgoing-receipts") {
+                body.set_inner_html(&relay::exchange_receipts(s, thread, false).into_string());
+            }
+        }
+        if let Some((body, thread)) = element("relay-supervisor-receipts").zip(relay::private(s)) {
+            body.set_inner_html(&relay::exchange_receipts(s, thread, true).into_string());
+        }
+        if let Some(error) = element("relay-error") {
+            error.set_text_content(None);
+        }
+        let _ = pane.remove_attribute("data-receipts-unavailable");
+    });
+}
+
 pub(super) fn update(action: &str, origin: Option<&str>, configure: bool) {
     let Some(content) = element("detail-content").filter(|_| {
-        SESSION.with_borrow(|s| {
-            s.inspect && s.panel == Panel::Supervisor && !s.desktop && relay::source(s).is_some()
-        })
+        SESSION.with_borrow(|s| s.inspect && s.panel == Panel::Supervisor && !s.desktop)
     }) else {
         return;
     };
+    if SESSION.with_borrow(|s| relay::source(s).is_none()) {
+        // A readback can archive or remove the selected chat. Do not keep
+        // the previous source's controls or receipt contents on screen.
+        if element("relay").is_some() {
+            SESSION.with_borrow(|s| content.set_inner_html(&relay::panel(s).into_string()));
+        }
+        return;
+    }
     if let Some(reason) = SESSION.with_borrow(|s| s.chat.error.clone()) {
         if let Some(el) = element("relay-error") {
             el.set_text_content(Some(&reason));
+        }
+        if let Some(pane) = element("relay") {
+            let _ = pane.set_attribute("data-receipts-unavailable", "");
+        }
+        // The general chat view keeps its previous snapshot for recovery.
+        // Do not leave old receipt rows mounted for a failed relay readback.
+        if let Some(body) = element("relay-inbox-body") {
+            body.set_text_content(Some(relay::INBOX_UNAVAILABLE));
+        }
+        for id in ["relay-outgoing-receipts", "relay-supervisor-receipts"] {
+            if let Some(body) = element(id) {
+                body.set_text_content(None);
+            }
         }
         return;
     }
@@ -181,7 +249,12 @@ pub(super) fn update(action: &str, origin: Option<&str>, configure: bool) {
                 }
             }
         }
-        for id in ["relay-grants", "relay-observations", "relay-peers"] {
+        for id in [
+            "relay-grants",
+            "relay-observations",
+            "relay-peers",
+            "relay-inbox",
+        ] {
             if let Some(el) = element(id) {
                 opened.push((id, el.has_attribute("open")));
             }

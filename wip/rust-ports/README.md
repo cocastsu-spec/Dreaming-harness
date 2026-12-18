@@ -6,9 +6,13 @@ This branch preserves incremental Rust changes and pre-existing product assets. 
 |---|---|
 | Team 05 Command sources | Integrated unchanged from the submitted production patch; isolated candidate passed Rust web and Chromium gates. Not retested after combination here. |
 | Team 01 reasoning cycle | Integrated unchanged from the submitted patch; isolated browser and source review are separate from branch-wide testing. |
-| Team 03 Relay receipts | Exact source patch archived under `held/`, **not applied**. Author reproduced a reader regression: after one GET 503, a successful refresh with an identical authorized GET 200 projection may leave Inbox rows unavailable. Confirm freshness repair and original read-only scope before integration. |
+| Team 03 Relay receipts | Repaired read-only projection is applied. After a temporary read failure, an explicit refresh with a successful identical authorized snapshot restores the unavailable receipt bodies without replacing the draft form. The original failing patch is preserved under `held/` only. |
+| Desktop authority regression test | The test asserts the draft epoch changes at host grant and revocation, while rejected requests leave the view unchanged and revocation restores all other denied-state fields. No production authority change. |
 
 Team 03 original source candidate: `39ff9df19061c3379e7bf87d25c7c3ab1d8b5465`; archived patch SHA-256 `055543d34ccc032c5e0f28a1acfdef0af5aba5144c0ac20c3246f73edf9772e5`.
+The archived original reproduces the missing Inbox after a 503 and identical authorized 200; it is not the applied repair. The scoped regression driver is `ui/tests/relay_receipt_recovery.py`. It uses an authenticated disposable loopback workspace and synthetic local provider. It does not qualify native Windows/WebView2, real account or provider behavior, a live re-pair while a response is in flight, performance, capacity, or all Supervisor/Mission flows.
+
+Applied patch SHA-256: Relay repair and driver `22ede98fdcd459bbf05f73a5c5f783bdac346e17fe1395fb797c46d8e8490940`; Desktop authority test-only correction `3b1ffc461ee1974874edef5cee64bcd7d8e568c18b3c203057aca0b9f223f70e`.
 No reports, binary assets, credentials, or private runtime data are carried in this archive.
 
 ## Further received sources on this branch

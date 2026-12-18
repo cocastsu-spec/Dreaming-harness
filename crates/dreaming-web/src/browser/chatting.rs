@@ -854,6 +854,7 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         let mut retained = 0;
         let mut new_content = false;
         let mut relay_changed = relay_action;
+        let mut explicit_relay_read = false;
         let mut controls = !refresh && !relay_action;
         let mut rail = false;
         let mut selected_title_changed = false;
@@ -938,6 +939,8 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                 c.choice = chat::Choice::Confirm;
                 controls = true;
             }
+            explicit_relay_read = explicit_refresh && refresh && read_view == stop_view()
+                && view_project == Some(project.as_str());
             c.error = None;
             if relay_action {
                 c.relay_retry = None;
@@ -1132,6 +1135,8 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         archive::sync();
         if relay_changed || replace || SESSION.with_borrow(|s| s.chat.error.is_some()) {
             relay_dom::update(&action, relay_scope.as_deref(), configure);
+        } else if explicit_relay_read {
+            relay_dom::recover_receipts(relay_scope.as_deref());
         }
         // Completing a turn restores the composer and shrinks the feed.
         // Follow only after that resize, and only if already near the tail
