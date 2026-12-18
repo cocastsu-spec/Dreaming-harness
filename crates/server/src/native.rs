@@ -3,6 +3,8 @@
 mod archive;
 #[cfg(feature = "desktop")]
 pub(crate) mod fork_draft;
+#[cfg(feature = "desktop")]
+pub(crate) mod owner_direct;
 mod pin;
 pub(crate) mod prefix;
 mod prefix_text;
@@ -579,6 +581,27 @@ fn persist(host: &Host, data: &History) -> Result<(), Error> {
 }
 
 fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
+    let digest = dreaming_slp::sha256(&serde_json::to_vec(&request)?);
+    let selected = start_bound(host, data, request, digest, None, |history| {
+        persist(host, history)?;
+        Ok(None)
+    })?;
+    let mut view = host.native.snapshot(data);
+    view["selectedThreadId"] = json!(selected);
+    Ok(view)
+}
+
+// A successful commit is the admission boundary. The optional private
+// committer checks owner-only state and supplies ephemeral provider input;
+// it cannot alter the destination, model, grants, or stored user message.
+fn start_bound(
+    host: &Host,
+    data: &mut History,
+    request: SendRequest,
+    digest: String,
+    project_guard: Option<Arc<same_file::Handle>>,
+    commit: impl FnOnce(&History) -> Result<Option<String>, Error>,
+) -> Result<Option<String>, Error> {
     let chat = &host.native;
     if request.project_id != chat.project {
         return Err(Error::Conflict);
@@ -613,12 +636,9 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
     if request.expected_edit_v1.is_some() && request.mode != Some(Mode::WorkspaceWrite) {
         return Err(Error::Conflict);
     }
-    let digest = dreaming_slp::sha256(&serde_json::to_vec(&request)?);
     if let Some(prior) = data.receipts.get(&request.request_id) {
         if prior == &digest {
-            let mut view = chat.snapshot(data);
-            view["selectedThreadId"] = json!(data.selections.get(&request.request_id));
-            return Ok(view);
+            return Ok(data.selections.get(&request.request_id).cloned());
         }
         return Err(Error::Conflict);
     }
@@ -758,7 +778,7 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
         writable,
         &request.prompt,
     )?;
-    let turn = NativeTurn {
+    let mut turn = NativeTurn {
         provider: t.provider,
         cwd: chat.cwd.clone(),
         prompt,
@@ -768,7 +788,10 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
         writable,
         no_tools: false,
     };
-    let reports = Reports::direct(&t);
+    let reports = match project_guard {
+        Some(root) => Reports::OwnerDirect(root),
+        None => Reports::direct(&t),
+    };
     t.turn_id = turn_id.clone();
     t.usage = None;
     t.start_model = None;
@@ -776,6 +799,9 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
     t.retry_reported = false;
     t.status = "running".into();
     t.message("user", request.prompt);
+    if matches!(reports, Reports::OwnerDirect(_)) {
+        t.message("context", "Owner included a saved project note as user context for this turn. This is not a provider delivery receipt.".into());
+    }
     if let Some((index, _)) = &prior {
         data.threads.remove(*index);
     }
@@ -783,19 +809,21 @@ fn start(host: &Host, data: &mut History, request: SendRequest) -> ResultView {
         .insert(request.request_id.clone(), t.id.clone());
     data.threads.insert(0, t);
     data.receipts.insert(request.request_id.clone(), digest);
-    if let Err(e) = persist(host, data) {
-        data.threads.remove(0);
-        if let Some((index, t)) = prior {
-            data.threads.insert(index, t);
+    match commit(data) {
+        Ok(Some(input)) => turn.prompt = input,
+        Ok(None) => (),
+        Err(e) => {
+            data.threads.remove(0);
+            if let Some((index, t)) = prior {
+                data.threads.insert(index, t);
+            }
+            data.receipts.remove(&request.request_id);
+            data.selections.remove(&request.request_id);
+            return Err(e);
         }
-        data.receipts.remove(&request.request_id);
-        data.selections.remove(&request.request_id);
-        return Err(e);
     }
     launch(host, data, turn, turn_id, None, route, reports);
-    let mut view = chat.snapshot(data);
-    view["selectedThreadId"] = json!(data.threads[0].id);
-    Ok(view)
+    Ok(Some(data.threads[0].id.clone()))
 }
 
 fn launch(
@@ -839,15 +867,16 @@ fn launch(
         };
         let runtime = &worker.native.runtime;
         let result = match (system.as_deref(), route.as_ref()) {
+            _ if !reports.valid_project(&worker.native) => {
+                Err("Project changed before provider start.".into())
+            }
             (Some(_), Some(_)) => Err("Unsupported Cockpit route.".into()),
             (Some(instructions), None) => {
                 runtime
                     .run_supervisor(turn, rx, emit, instructions, &worker.native.scratch)
                     .await
             }
-            (None, None)
-                if matches!(reports, Reports::Direct(_)) && turn.provider == Provider::Codex =>
-            {
+            (None, None) if reports.is_direct() && turn.provider == Provider::Codex => {
                 runtime.run_direct_codex(turn, rx, emit, previous).await
             }
             (None, route) => runtime.run_routed(turn, rx, emit, None, route).await,
@@ -943,6 +972,9 @@ fn observe(
         NativeEvent::Session(id) => t.session = Some(id),
         NativeEvent::Sending if t.stopping => return Err("Cancelled before send.".into()),
         NativeEvent::Sending => {
+            if !reports.valid_project(&host.native) {
+                return Err("Project changed before send.".into());
+            }
             if t.mode == Mode::WorkspaceWrite
                 && (!edits_allowed
                     || t.provider != Provider::Codex
@@ -962,10 +994,7 @@ fn observe(
             return Ok(());
         }
         NativeEvent::ConfirmedTip(tip) => {
-            if direct_report
-                && matches!(reports, Reports::Direct(_))
-                && t.status == "running"
-                && t.approval.is_none()
+            if direct_report && reports.is_direct() && t.status == "running" && t.approval.is_none()
             {
                 t.direct_tip = Some(tip);
             }
@@ -976,7 +1005,7 @@ fn observe(
         NativeEvent::Text(text) | NativeEvent::Tool(text) if text.is_empty() => return Ok(()),
         NativeEvent::AnswerTail(_)
             if !direct_report
-                || !matches!(reports, Reports::Direct(_))
+                || !reports.is_direct()
                 || t.status != "running"
                 || t.approval.is_some()
                 || t.mode == Mode::WorkspaceWrite && !edits_allowed

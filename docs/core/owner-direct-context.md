@@ -1,0 +1,11 @@
+# One owner-selected note on a fresh Direct turn
+
+**Scope:** private Rust desktop core. This does not add a clickable Windows feature, renderer command or HTTP API. Ordinary Send does not look up a saved note. SLP is not involved.
+
+A trusted native host may read an owner-rule snapshot and call `prepare_owner_direct` with an explicit provider, model, optional reasoning effort, exact draft and unique request ID. Preparation neither writes a receipt nor starts a process. The native confirmation must show the destination, chosen settings and the complete `provider_input()`; cancelling drops the prepared value. Never expose the Rust handle through an IPC command. Only an explicit owner confirmation may call `confirm_owner_direct`. This launches only a **fresh** read-only Direct turn, never a resume, write, Mission, automated handoff or Cockpit route. Provider policy is unchanged.
+
+The host returns the **admitted thread ID**, not evidence of a provider reply. The selection is bound to one host, a physical directory, an enabled rule revision and a frozen operation. Revoking, editing or forgetting before admission prevents dispatch. Reconfirming the identical admitted handle returns the old thread ID without looking up the note or starting another process. Reusing its request ID with another prepared operation or ordinary Send conflicts. The native host can reconcile an acknowledgment lost to restart with `owner_direct_receipt` and the original draft and opaque operation ID; this is read-only. Crash recovery never claims that external inference happened exactly once.
+
+The owner note is supplied as **user context**; the saved transcript contains the original draft and local consent provenance, not a copy of the note. A provider may quote or retain earlier input: Forget cannot unsend it, redact its output, or erase external session history. Save still rejects raw CR and values over 2,048 UTF-8 bytes; the final composed input also has a 64 KiB limit. Native Windows input, WebView2, live inference and full application acceptance must be verified separately.
+
+Offline regression: `cargo test --locked -p dreaming-server --features desktop --test owner_rule_direct`. It exercises real local service and CLI pipes with a controlled provider only.

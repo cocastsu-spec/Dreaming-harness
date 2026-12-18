@@ -52,3 +52,8 @@ harness = false
 name = "controlled_edit"
 required-features = ["desktop"]
 harness = false
+
+[[test]]
+name = "owner_rule_direct"
+required-features = ["desktop"]
+harness = false

@@ -14,6 +14,10 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+mod direct;
+pub(crate) use direct::current_scope;
+pub use direct::{OwnerDirectDraft, PreparedOwnerDirect};
+
 struct Stamp {
     host: Weak<Handle>,
     version: i64,
@@ -89,7 +93,7 @@ fn object(_: &std::fs::File, _: &Metadata) -> Result<String, Error> {
     Err(Error::Invalid)
 }
 
-fn identity(path: &Path, handle: &Handle) -> Result<String, Error> {
+pub(crate) fn identity(path: &Path, handle: &Handle) -> Result<String, Error> {
     let current = Handle::from_path(path)?;
     if path.canonicalize()? != path || current != *handle {
         return Err(Error::Conflict);

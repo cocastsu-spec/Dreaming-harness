@@ -32,6 +32,8 @@ pub fn valid_skill_body(bytes: &[u8]) -> bool {
 
 pub struct Embedded {
     app: Router,
+    // Private native entry points only, never exported as renderer IPC.
+    native_host: Host,
     service: Arc<Mutex<Service>>,
     chat: native::Chat,
     project: Arc<same_file::Handle>,
@@ -153,6 +155,7 @@ impl Embedded {
             project,
             observing: AtomicBool::new(false),
             rotation: RwLock::new(()),
+            native_host: host.clone(),
             app: router(host, false),
         })
     }

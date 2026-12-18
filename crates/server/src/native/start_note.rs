@@ -6,6 +6,7 @@ use dreaming_providers::process::codex_model_label;
 pub(super) enum Reports {
     Relay,
     Direct(Option<Previous>),
+    OwnerDirect(std::sync::Arc<same_file::Handle>),
 }
 
 pub(super) struct Previous {
@@ -29,6 +30,26 @@ fn observed_default(t: &Thread) -> Option<(&str, &str)> {
 }
 
 impl Reports {
+    pub(super) fn is_direct(&self) -> bool {
+        !matches!(self, Self::Relay)
+    }
+
+    pub(super) fn valid_project(&self, chat: &super::Chat) -> bool {
+        match self {
+            #[cfg(feature = "desktop")]
+            Self::OwnerDirect(root) => {
+                crate::embedded::owner_rules::identity(&chat.cwd, root).is_ok()
+            }
+            // This variant is never constructed by a non-desktop ingress.
+            #[cfg(not(feature = "desktop"))]
+            Self::OwnerDirect(root) => {
+                let _ = (chat, root);
+                false
+            }
+            _ => true,
+        }
+    }
+
     pub(super) fn direct(t: &Thread) -> Self {
         Self::Direct(observed_default(t).filter(|_| t.status == "completed").map(
             |(session, model)| Previous {
@@ -44,7 +65,7 @@ impl Reports {
     /// request (even an acknowledged RPC) is not a terminal interruption.
     pub(super) fn stop_note(&self, t: &Thread, failure: Option<&str>) -> Option<&'static str> {
         if !t.stopping
-            || !matches!(self, Self::Direct(_))
+            || !self.is_direct()
             || t.provider != Provider::Codex
             || t.supervisor_for.is_some()
             || t.cockpit_pin.is_some()
