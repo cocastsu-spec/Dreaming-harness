@@ -250,11 +250,55 @@ async def limit_journey(dialog, status, results, query, step, sent, envelopes, w
     return {"scenario": "oversized", "savedObjectives": 129, "observedLimitStatuses": sent[:]}
 
 
+async def loading_journey(page, dialog, status, results, query, step, sent, envelopes, ready, release):
+    """Delay delivery of one genuine Embedded response; never fabricate a status or body."""
+    listed = dialog.get_by_role("button", name="List records", exact=True)
+    search = dialog.get_by_role("button", name="Search", exact=True)
+    await query.fill("Codec")
+    started = time.monotonic()
+    await listed.click()
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        assert sent == [200] and len(envelopes) == 1 and envelopes[0]["offset"] == 0
+        await expect(status).to_have_text("Reading this project's records…")
+        await expect(status).to_be_visible()
+        await expect(results).to_have_attribute("aria-busy", "true")
+        await expect(results.locator("li")).to_have_count(0)
+        await expect(listed).to_be_disabled()
+        await expect(search).to_be_disabled()
+        await expect(query).to_have_attribute("readonly", "true")
+
+        # Send actual mouse/keyboard input despite the aria-disabled guards.
+        # Using locator.click() on an aria-disabled control would merely wait.
+        await search.scroll_into_view_if_needed()
+        box = await search.bounding_box()
+        assert box, "no visible Search target for pointer check"
+        await page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        await listed.press("Enter")
+        await query.press("Enter")
+        await step("reading-single-pending-request", began=started)
+        assert sent == [200] and len(envelopes) == 1, "duplicate read while delivery was held"
+    finally:
+        released = time.monotonic()
+        release.set()
+    await expect(results.get_by_text(OBJECTIVE, exact=True)).to_be_visible()
+    await expect(results.locator("li")).to_have_count(1)
+    await expect(results).not_to_have_attribute("aria-busy", "true")
+    await expect(listed).to_be_enabled()
+    await expect(search).to_be_enabled()
+    await expect(query).to_be_editable()
+    await step("released-real-inventory-controls-ready", 200, began=released)
+    assert sent == [200] and len(envelopes) == 1, "duplicate or replayed read after release"
+    return {"scenario": "loading", "transportLatch": "one actual Embedded inventory response",
+            "requestsSeen": len(envelopes), "embeddedStatuses": sent[:]}
+
+
 async def record(args, child, assets, cases, errors):
     sent = []
     envelopes = []
     provenance = {}
     workspace = {}
+    ready, release = asyncio.Event(), asyncio.Event()
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(
             executable_path=args.chromium, headless=True, chromium_sandbox=True,
@@ -309,6 +353,10 @@ async def record(args, child, assets, cases, errors):
                     headers["content-type"] = response["content_type"]
                 if path == API:
                     sent.append(response["status"])
+                    if args.loading and len(envelopes) == 1:
+                        assert response["status"] == 200
+                        ready.set()
+                        await asyncio.wait_for(release.wait(), timeout=8)
                     if response["status"] in (403, 409, 422):
                         assert not any(
                             text in response["body"]
@@ -365,7 +413,11 @@ async def record(args, child, assets, cases, errors):
             assert sent == [], "opening dialog must not read knowledge implicitly"
             await step("explicit-open")
 
-            if args.paging:
+            if args.loading:
+                provenance = await loading_journey(
+                    page, dialog, status, results, query, step, sent, envelopes, ready, release,
+                )
+            elif args.paging:
                 provenance = await paging_journey(
                     dialog, status, results, query, locate, step, sent, envelopes, child,
                 )
@@ -478,6 +530,7 @@ def main():
     scenarios = parser.add_mutually_exclusive_group()
     scenarios.add_argument("--paging", action="store_true", help="use 33 persisted objectives")
     scenarios.add_argument("--oversized", action="store_true", help="exercise the 129-record corpus refusal")
+    scenarios.add_argument("--loading", action="store_true", help="hold delivery of a genuine inventory reply")
     args = parser.parse_args()
     assert re.fullmatch(r"[0-9a-f]{40}", args.revision), "pass a full candidate revision"
     root = Path(__file__).resolve().parents[2]
@@ -488,7 +541,8 @@ def main():
     cases, errors = [], []
     receipt = {
         "revision": args.revision, "browser": "headless Chromium",
-        "scenario": "paging" if args.paging else "oversized" if args.oversized else "single-record",
+        "scenario": ("paging" if args.paging else "oversized" if args.oversized else
+                     "loading" if args.loading else "single-record"),
         "route": "Embedded::handle via test-only stdio bridge",
         "capture": "Chromium compositor CDP frames in delivery order, host monotonic receive time",
         "windowsWebView2": False, "providerRun": False, "latencyClaim": False,

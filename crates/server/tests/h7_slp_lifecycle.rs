@@ -40,6 +40,8 @@ for line in sys.stdin:
                 "approvalPolicy":"never","approvalsReviewer":"user",
                 "sandbox":{"type":"readOnly","networkAccess":False},"model":p["model"]}
     elif method == "turn/start":
+        with pathlib.Path(__file__).resolve().with_name("all-turns").open("a", encoding="utf8") as out:
+            out.write("turn\n")
         assert p["environments"] == [] and p["approvalPolicy"] == "never"
         msg = "\n".join(item["text"] for item in p["input"] if item["type"] == "text")
         question = json.loads(msg.rsplit("\n", 1)[-1])
@@ -282,4 +284,66 @@ async fn typed_approval_isolates_two_missions_and_never_reopens_stopped_sibling(
     println!("cross-context=409; setup A accepted + exact replays; actor plan=2 engineer A=1 B=0");
     println!("old setup against new patch gate=409; stopped B=409 before and after reopen");
     println!("one additional worktree; primary HEAD and all fixture file bytes unchanged");
+
+    // Identical tree bytes must not make a saved proposal valid on a new commit.
+    // Move only the fixture's private worktree; the primary project is untouched.
+    let mut private = after_worktrees.lines().filter_map(|line| {
+        let path = Path::new(line.strip_prefix("worktree ")?);
+        (path != project.as_path()).then_some(path)
+    });
+    let work = private.next().unwrap();
+    assert!(private.next().is_none());
+    let approved_head = git(&root, work, &["rev-parse", "HEAD"]);
+    let original_tree = git(&root, work, &["rev-parse", "HEAD^{tree}"]);
+    let waiting_a = row(&persisted, A);
+    assert!(waiting_a["execution"]["approval"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains(approved_head.trim()));
+    git(&root, work, &[
+        "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", "same-tree fixture",
+    ]);
+    let moved = git(&root, work, &["rev-parse", "HEAD"]);
+    assert_ne!(moved, approved_head);
+    assert_eq!(git(&root, work, &["rev-parse", "HEAD^"]), approved_head);
+    assert_eq!(git(&root, work, &["rev-parse", "HEAD^{tree}"]), original_tree);
+    let after_move = git(&root, &project, &["worktree", "list", "--porcelain"]);
+    let all_turns = root.join("all-turns");
+    assert_eq!(fs::read_to_string(&all_turns).unwrap(), "turn\nturn\nturn\n");
+
+    let decision = command(
+        &persisted, waiting_a, "allow-a-proposal-after-private-drift", "mission.approval",
+        json!({"id":gate(waiting_a),"allow":true}),
+    );
+    assert_eq!(request(&reopened, "/api/v1/commands", Some(decision.clone()), &cookie).await.0, 200);
+    let blocked = timeout(Duration::from_secs(10), async {
+        loop {
+            let (status, ws, _) = request(&reopened, "/api/v1/workspace", None, &cookie).await;
+            assert_eq!(status, 200);
+            if row(&ws, A)["execution"]["phase"] == "blocked" {
+                break ws;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("pinned private proposal must block on Git drift");
+    let rejected = row(&blocked, A);
+    assert_eq!(rejected["execution"]["error"],
+        "Git could not verify the exact clean SLP checkout and its inputs. Inspect the retained branch.");
+    assert!(rejected["execution"]["approval"].is_null());
+    assert_eq!(rejected["execution"]["receipt"], waiting_a["execution"]["receipt"]);
+    assert_eq!(row(&blocked, B), row(&persisted, B));
+    let (status, replay, _) = request(&reopened, "/api/v1/commands", Some(decision), &cookie).await;
+    assert_eq!(status, 200);
+    assert_eq!(replay["missions"], blocked["missions"]);
+
+    assert_eq!(git(&root, work, &["rev-parse", "HEAD"]), moved);
+    assert_eq!(git(&root, work, &["rev-parse", "HEAD^{tree}"]), original_tree);
+    assert!(git(&root, work, &["status", "--porcelain"]).is_empty());
+    assert_eq!(fs::read_to_string(work.join("sample.txt")).unwrap(), "fixture\n");
+    assert_eq!(git(&root, &project, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&root, &project, &["worktree", "list", "--porcelain"]), after_move);
+    assert_eq!(fs::read_to_string(&all_turns).unwrap(), "turn\nturn\nturn\n");
+    assert_eq!(fs::read_to_string(&witness).unwrap(), format!("{initial_receipts}engineer-A\n"));
+    println!("proposal decision=200; same-tree new private HEAD blocked before edit or provider turn");
 }

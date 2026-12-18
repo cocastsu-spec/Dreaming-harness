@@ -198,3 +198,5 @@ impl Gate {
         Ok(invoke(&entry.operation))
     }
 }
+
+pub mod multi_resource;
