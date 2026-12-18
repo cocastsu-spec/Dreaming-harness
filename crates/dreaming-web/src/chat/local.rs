@@ -7,6 +7,7 @@ use crate::choices::LocalCatalog;
 pub(crate) struct Local {
     pub(crate) pending: Option<u32>,
     list: Option<(String, u64, LocalCatalog)>,
+    generation: u32,
     notice: Option<&'static str>,
 }
 impl Local {
@@ -94,6 +95,47 @@ impl Chat {
         })
     }
 
+    fn effort_step(&self, w: &Workspace) -> Option<(&str, &str, String)> {
+        if !self.direct() || self.confirm_provider || self.pending || self.local.pending.is_some() {
+            return None;
+        }
+        let model = self.catalog(w)?.models.iter().find(|m| m.id == self.model)?;
+        let levels = &model.reasoning;
+        if levels.len() < 2 {
+            return None;
+        }
+        let (current, index) = if self.effort.is_empty() {
+            let index = model
+                .default_reasoning
+                .as_ref()
+                .and_then(|level| levels.iter().position(|candidate| candidate == level));
+            (
+                index.map_or("Default", |i| levels[i].as_str()),
+                index.map_or(0, |i| (i + 1) % levels.len()),
+            )
+        } else {
+            let index = levels.iter().position(|level| level == &self.effort)?;
+            (self.effort.as_str(), (index + 1) % levels.len())
+        };
+        let next = levels[index].as_str();
+        // Bind the action to the rendered observation and pair. A refresh
+        // at the same workspace revision must not reinterpret an old click.
+        let rendered = serde_json::json!([self.local.generation, self.model, self.effort, next]);
+        Some((current, next, rendered.to_string()))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn cycle_local_effort(&mut self, w: &Workspace, rendered: &str) -> bool {
+        let Some((_, next, binding)) = self.effort_step(w) else {
+            return false;
+        };
+        if binding != rendered {
+            return false;
+        }
+        self.effort = next.to_owned();
+        true
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn accept_local(
         &mut self,
@@ -111,6 +153,7 @@ impl Chat {
         self.local = if let Some(catalog) = LocalCatalog::from_reply(data, project, revision) {
             Local {
                 list: Some((project.into(), revision, catalog)),
+                generation: id,
                 ..Local::default()
             }
         } else if data["projectId"] == project && data["revision"] == revision {
@@ -160,11 +203,25 @@ pub(super) fn fields(chat: &Chat, w: &Workspace) -> Html {
                     option value=(level) selected[level==&chat.effort] { (level) }
                 }
             }
+            @if let Some((current, next, binding)) = chat.effort_step(w) {
+                @let source = if chat.effort.is_empty() && current != "Default" { "catalog default " } else { "" };
+                button #chat-effort-next type="button" data-action="chat.effort-next" data-id=(binding)
+                    aria-label=(format!("Next reasoning: {next}. Current: {source}{current}")) {
+                    "Next reasoning: " (next)
+                }
+            } @else if selected.is_some_and(|m| m.reasoning.len() < 2) {
+                small { "No other listed effort" }
+            } @else if chat.model.is_empty() {
+                small { "Choose a listed model to cycle reasoning." }
+            }
         }
         @if direct {
             button #chat-discover type="button" data-action="chat.discover" disabled[loading || chat.pending]
                 title="Launch your configured local Codex CLI to read its model list. Sends no chat message." {
                 @if manual { "Local models" } @else if loading { "Checking…" } @else { "Refresh models" }
+            }
+            @if manual {
+                small { "Check local models to cycle reasoning." }
             }
             @if !manual {
                 button #chat-manual type="button" data-action="chat.manual" disabled[chat.pending] { "Enter ID" }

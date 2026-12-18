@@ -98,6 +98,19 @@ pub(super) fn action(name: &str, id: Option<String>) {
             insert::undo();
         }
         "chat.discover" => discover(),
+        "chat.effort-next" => {
+            if id.as_deref().is_some_and(|rendered| {
+                SESSION.with_borrow_mut(|s| {
+                    !s.start_stale
+                        && s.pending_revision.is_none()
+                        && s.data
+                            .as_ref()
+                            .is_some_and(|w| s.chat.cycle_local_effort(w, rendered))
+                })
+            }) {
+                render_controls();
+            }
+        }
         "chat.archive" => {
             let _ = archive::action(id.as_deref());
         }
