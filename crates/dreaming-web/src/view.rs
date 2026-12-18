@@ -1,4 +1,5 @@
 mod palette_names;
+mod palette_provenance;
 use super::*;
 use maud::{html, Html};
 
@@ -979,17 +980,18 @@ pub(crate) fn empty_palette(s: &Session, empty: bool) -> &'static str {
 pub(crate) fn palette_rows(s: &Session, w: &Workspace) -> Html {
     let mut names = palette_names::Names::collect(choices(s, w).map(|t| t.title.as_str()));
     let mixed = choices(s, w).next().is_some();
+    let actions = starters(s, w)
+        .filter_map(|action| palette_provenance::starter(action).map(|meta| (action, meta)));
     html! {
-        @for (i, action) in starters(s,w).enumerate() {
-            @let (label,path,hint) = match action {
-                "chat.new" => ("New chat", NEW_CHAT_ICON, "Alt C"),
-                "profiles" => ("Project profiles", PROFILES_ICON, ""),
-                _ => ("New mission", NEW_ICON, "Alt N"),
-            };
+        @for (i, (action, meta)) in actions.enumerate() {
+            @let origin = format!("action-origin-{i}");
             button id=(format!("action-result-{i}")) type="button" role="option" tabindex="-1"
-                aria-selected=(i == 0) data-action="palette.start" data-id=(action) title=(label) {
-                (icon(path)) span { (label) }
-                @if !hint.is_empty() { kbd aria-hidden="true" { (hint) } }
+                aria-selected=(i == 0) data-action="palette.start" data-id=(action) title=(meta.label)
+                aria-label=(meta.label) aria-describedby=(origin) {
+                (icon(meta.icon)) em.palette-builtin title=(meta.effect) { "Built-in" }
+                span { (meta.label) }
+                span id=(origin) hidden { "Built-in. " (meta.effect) }
+                @if !meta.hint.is_empty() { kbd aria-hidden="true" { (meta.hint) } }
             }
         }
         @for (i,row) in choices(s,w).enumerate() {
@@ -1052,6 +1054,9 @@ pub(crate) fn palette(s: &Session, w: &Workspace) -> Html {
             p.meta #no-matches role="status" hidden[first.is_some()] {
                 (empty_palette(s,first.is_none()))
             }
+            @if s.paired && !s.waiting_only {
+                (palette_provenance::disclosure())
+            }
             div.search-help {
                 kbd { "↑ ↓" } "Navigate"
                 kbd { "Enter" } "Open"
@@ -1092,6 +1097,14 @@ mod palette_tests {
         let ready = palette(&s, &w).into_string();
         assert!(ready.contains("Find an action") && !ready.contains("New mission"));
         assert!(!ready.contains("chat.send") && !ready.contains("chat.allow"));
+        assert_eq!(ready.matches(r#"class="palette-builtin""#).count(), 2);
+        assert!(ready.contains(r#"aria-label="New chat" aria-describedby="action-origin-0""#));
+        assert!(ready.contains("Built-in. Opens a draft without sending a message."));
+        assert!(!ready.contains("aria-description="));
+        s.waiting_only = true;
+        let waiting = palette(&s, &w).into_string();
+        assert!(!waiting.contains("palette-provenance") && !waiting.contains("palette-builtin"));
+        s.waiting_only = false;
         s.data.as_mut().unwrap().capabilities.clear();
         assert_eq!(starters(&s, &w).collect::<Vec<_>>(), ["chat.new"]);
         for alter in [
