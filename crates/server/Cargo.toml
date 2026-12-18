@@ -24,6 +24,9 @@ dreaming-supervisor = { path = "../supervisor" }
 dreaming-store = { path = "../store" }
 dreaming-ui-contract = { path = "../ui-contract" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

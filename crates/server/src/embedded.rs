@@ -1,6 +1,7 @@
 //! Private transport for one app-owned WebView2. Not a network handler:
 //! never expose the bridge through a listener or a general IPC command.
 //! Only the native process owns the Router and the grant for its database.
+pub mod owner_rules;
 use super::*;
 use axum::{
     body::{to_bytes, Body},

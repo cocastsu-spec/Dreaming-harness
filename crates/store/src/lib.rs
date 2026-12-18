@@ -3,6 +3,7 @@
 //! A claim is durable *before* launch and is never automatically retried after
 //! a crash. All process handoffs must run through the same serialized owner.
 pub mod archive;
+pub mod owner_rule;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
@@ -223,6 +224,13 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS chat (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 state BLOB NOT NULL
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS owner_rule_v1 (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                scope TEXT NOT NULL CHECK(length(scope)=71),
+                version INTEGER NOT NULL CHECK(version>0),
+                body TEXT CHECK(body IS NULL OR length(CAST(body AS BLOB)) BETWEEN 1 AND 2048),
+                enabled INTEGER NOT NULL CHECK(enabled IN (0,1) AND (enabled=0 OR body IS NOT NULL))
             ) STRICT;
             CREATE TABLE IF NOT EXISTS linked_checkout_receipts (
                 id TEXT PRIMARY KEY CHECK(length(id)=67),
