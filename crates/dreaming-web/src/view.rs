@@ -540,6 +540,15 @@ fn invalid_router_times_are_not_the_epoch_or_a_live_observation() {
     assert_eq!(cockpit_millis(&json!(253_402_300_800_000u64)), "Unknown");
 }
 
+// The pin's wire field `effective` is the ID from the advertised catalog,
+// not a receipt from the provider that served the turn.
+pub(super) fn cockpit_catalog_identity(pin: &Value) -> Html {
+    html! {
+        p { "Catalog alias: " code { (label(&pin["effective"])) } }
+        p { "Actual model and provider used: Unknown." }
+    }
+}
+
 pub(crate) fn router(s: &Session, w: &Workspace) -> Html {
     html! {
         div.title {
@@ -568,7 +577,7 @@ pub(crate) fn router(s: &Session, w: &Workspace) -> Html {
                 article {
                     strong { "Active run · " (label(&run["execution"])) }
                     p { "Requested · " (label(&run["requested"])) }
-                    p { "Effective · " (label(&run["effective"])) }
+                    (cockpit_catalog_identity(run))
                     @if let Some(e)=run["reasoning"].as_str() { p { "Reasoning · " (e) } }
                     small { "Pinned · " (cockpit_seconds(&run["observedAt"])) }
                 }

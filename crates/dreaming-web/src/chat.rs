@@ -651,7 +651,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 details.identities {
                     summary { "Cockpit · Native Codex" }
                     p { "Requested " code { (pin["requested"].as_str().unwrap_or("Unknown")) } }
-                    p { "Effective " code { (pin["effective"].as_str().unwrap_or("Unknown")) } }
+                    (crate::view::cockpit_catalog_identity(pin))
                     small { "Pinned · " (crate::view::cockpit_seconds(&pin["observedAt"])) }
                 }
             }
@@ -1003,6 +1003,33 @@ mod tests {
             "approval":{"id":"exact","description":"<img>"} }]
         })).unwrap()),..Default::default()}
     }
+    #[test]
+    fn cockpit_pin_reports_catalog_identity_not_execution_identity() {
+        let mut chat = active();
+        chat.selected = Some("t%3Aβ".into());
+        let pin = json!({"requested":"owner-choice","effective":"catalog<&λ",
+            "observedAt":42,"servedModel":"not-a-receipt"});
+        chat.snapshot.as_mut().unwrap().threads[0].cockpit_pin = Some(pin);
+        let w = workspace();
+        let markup = controls(&chat, &w).into_string();
+        for expected in [
+            "Requested <code>owner-choice</code>",
+            "Catalog alias: <code>catalog&lt;&amp;λ</code>",
+            "Actual model and provider used: Unknown.",
+        ] {
+            assert!(markup.contains(expected), "missing {expected}");
+        }
+        assert!(!markup.contains("Effective <code>"));
+        assert!(!markup.contains("not-a-receipt"));
+
+        chat.snapshot.as_mut().unwrap().threads[0].cockpit_pin = Some(json!({"requested":"x"}));
+        assert!(controls(&chat, &w)
+            .into_string()
+            .contains("Catalog alias: <code>Unknown</code>"));
+        chat.snapshot.as_mut().unwrap().threads[0].cockpit_pin = None;
+        assert!(!controls(&chat, &w).into_string().contains("Catalog alias:"));
+    }
+
     #[test]
     fn native_rule_draft_marker_is_limited_to_a_fresh_local_read_only_chat() {
         let mut c = active();

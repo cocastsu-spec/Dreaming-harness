@@ -954,7 +954,8 @@ mod tests {
             "offline",
             "Active run",
             "Requested · X",
-            "Effective · Y",
+            "Catalog alias: <code>Y</code>",
+            "Actual model and provider used: Unknown.",
             "Pinned · 30",
         ] {
             assert!(html.contains(label));
