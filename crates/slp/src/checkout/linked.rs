@@ -5,6 +5,8 @@ mod inventory;
 mod ownership;
 use super::*;
 pub use inventory::Inventory;
+#[cfg(target_os = "linux")]
+pub use ownership::LocalWorktreeSelection;
 pub use ownership::OwnershipReceipt;
 
 #[derive(Serialize)]

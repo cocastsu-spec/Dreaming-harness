@@ -5,6 +5,8 @@ mod custody;
 mod linked;
 pub mod mission;
 pub use custody::{Custody, CustodyError, Registration};
+#[cfg(target_os = "linux")]
+pub use linked::LocalWorktreeSelection;
 pub use linked::{Inventory, LinkedCheckout, LinkedOptions, OwnershipReceipt};
 
 use crate::{hex, sha256, text, Artifact};

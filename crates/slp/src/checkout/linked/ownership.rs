@@ -3,6 +3,10 @@
 use super::*;
 use serde::Deserialize;
 
+#[cfg(target_os = "linux")]
+mod selection;
+#[cfg(target_os = "linux")]
+pub use selection::LocalWorktreeSelection;
 mod status;
 mod verified;
 use status::{Inspection, StatusFailure};

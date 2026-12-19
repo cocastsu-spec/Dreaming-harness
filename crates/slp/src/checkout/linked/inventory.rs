@@ -127,6 +127,50 @@ fn rows(raw: &str, repository: &Path) -> Result<Vec<InventoryRow>> {
     Ok(all)
 }
 
+/// Resolve only a caller-named, currently eligible row in the primary Git's
+/// live inventory. Do not reconstruct a pathname from the opaque ID.
+#[cfg(target_os = "linux")]
+pub(super) fn live_directory(executable: &Path, repository: &Path, id: &str) -> Result<PathBuf> {
+    if id.len() != 67
+        || !id.strip_prefix("wt-").is_some_and(crate::hex)
+        || canonical(executable)? != executable
+        || canonical(repository)? != repository
+        || executable.starts_with(repository)
+        || !repository
+            .join(".git")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+    {
+        return Err(ReadError::Scope);
+    }
+    let git = Git {
+        executable,
+        dir: repository,
+        deadline: Instant::now() + Duration::from_secs(8),
+    };
+    let raw = git.lines(&["worktree", "list", "--porcelain", "-z"])?;
+    let row = rows(&raw, repository)?
+        .into_iter()
+        .find(|row| row.id == id)
+        .ok_or(ReadError::Changed)?;
+    if row.locked || row.prunable || row.missing || row.head.is_none() {
+        return Err(ReadError::Changed);
+    }
+    // Display may canonicalize Git's spelling. A physical selection must also
+    // see the exact canonical pathname in the actual registration: do not
+    // silently follow an alias through a symlinked ancestor.
+    let exact = raw
+        .split("\0\0")
+        .filter_map(|r| r.split('\0').next())
+        .filter_map(|first| first.strip_prefix("worktree "))
+        .filter(|path| std::ffi::OsStr::new(path) == row.path.as_os_str())
+        .count();
+    if exact != 1 {
+        return Err(ReadError::Scope);
+    }
+    Ok(row.path)
+}
+
 impl Inventory {
     pub fn linked_ids(&self) -> impl Iterator<Item = &str> {
         self.linked.iter().map(|r| r.id.as_str())

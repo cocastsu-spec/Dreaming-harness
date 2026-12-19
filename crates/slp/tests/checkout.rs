@@ -527,3 +527,7 @@ fn merge_preserves_prelocked_private_index() {
 
 #[path = "checkout/coordination_evidence.rs"]
 mod coordination_evidence;
+
+#[cfg(target_os = "linux")]
+#[path = "checkout/local_worktree_selection.rs"]
+mod local_worktree_selection;
