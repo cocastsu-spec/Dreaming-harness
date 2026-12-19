@@ -1,0 +1,26 @@
+# One owner-confirmed observation across process restarts (offline qualification)
+
+Candidate base: Dreaming rust-wip `8ccafec90133470a55f604aa9a3330e95c9aa419`.
+Only the test target and this note are new. This is not product memory or a saved rule. No production API, CLI, UI, grant, prompt composition, provider or background recall was added.
+
+## What actually runs
+
+From a Linux checkout on a local filesystem with a nonzero birth time and inode:
+
+    cargo test --locked --offline -p dreaming-store --test team04_confirmed_observation_restart -- --exact restart_scope_and_withdrawal --nocapture
+
+Requires the locked dependencies available locally. The parent uses a private temporary directory and a synthetic project. For every action it execs a fresh copy of the integration-test binary, waits for it to exit, then performs the next action. Workers inherit no credentials or other environment; only the temporary parent path and the synthetic case label are set. No installation, network, principal lookup, Git read or provider process at test runtime. All outputs describe case outcomes; none print observed content.
+
+- **No confirmation:** explicit inspection of a never-initialized fixture is empty. Missing confirmation, a confirmation bound to another open host, and an already-expired source cannot create the store.
+- **Confirm and reopen:** explicit synthetic owner choice commits the fixture body, source ID/revision and deadline at v1. A fresh process explicitly inspects the same physical directory and compares the exact Vietnamese body internally. It withholds it when the supplied source is unavailable, its revision differs, or its deadline has been reached.
+- **Same path, different object:** rename the original directory aside, create another at precisely the same name, and verify the physical IDs differ. The replacement cannot inspect or withdraw the original's record. Restore the original directory to its path; a new process confirms the record was not changed.
+- **Withdraw and reopen:** stale v0 withdrawal refuses; fresh v1 withdrawal commits v2 with no body. From another fresh process a replay of the original save returns only its old commit receipt, not the old body. Neither a new request against stale v0 nor an approval against v2 revives this tombstone.
+- **Independent disk check:** after all children exit, open the SQLite file with a read-only connection; check that its live workspace state is exactly the v2 tombstone, that no rules, chat, effects, streams or checkout receipts were written, and that both synthetic project directories have no files.
+
+## Persistence survey and boundaries
+
+- **Existing dependency actually exercised:** `crates/store/src/lib.rs` (`Store::open/read/mutate`, private SQLite lease, exact stored project+owner match, transaction, CAS and request receipt). No production schema migration or Store method change. In this prototype the dedicated private fixture DB's workspace blob stores only the one-element typed observation ledger; do **not** use the product's workspace blob for this ledger. Store startup also initializes its standard tables and does bookkeeping. An explicit inspect through the Store is not a physically read-only SQLite open; only the independent final verifier uses SQLite read-only mode.
+- **Reference only, new test-only Rust:** `crates/server/src/embedded/owner_rules.rs::identity/fingerprint` checks held directory identity/birth time. This test independently derives a separate observation domain key from real Linux directory metadata (device, inode, required birth time); verifies reopened and held handles plus canonical path, validates before/after, and has no path-only fallback. `crates/server/src/service.rs::open_with_runtime` uses a path-derived project key, insufficient by itself for this restart boundary. No reuse of owner-rule data, identifier namespace or mutation methods.
+- **Not wired/reused:** `crates/server/src/context/project_memory.rs` is an in-memory memory contract, not a persistence API. This fixture demonstrates only an explicitly approved synthetic source observation, not arbitrary ledger rehydration and not automatic source withdrawal. No external donor code/dependencies/assets were added; no new notices.
+- **Limits:** one owner, observation and source, fixed text/version, and a trusted private local state directory. Owner action, provenance, freshness, revision and clock inputs are synthetic; no authenticated native owner or source authority is demonstrated. A source-unavailable or expired view withholds content for that read; the fixture does not persist a clock high-water mark or promise irreversible source expiry if callers rewind or later revalidate those inputs. Only explicit owner withdrawal is durably terminal here. A logical tombstone does not promise forensic erasure from SQLite pages, previous copies or provider systems.
+- The tested replacement is a real directory swap with the old object kept alive. Cross-machine moves, filesystem rollback/cloning, privileged tampering or filesystems with ambiguous/reused identity are not qualified. The pre/post checks do not claim atomicity against every concurrent namespace race. Production end-to-end, UI, Windows, provider and latency: **NOT_RUN**. No UI surface changed; the subprocess trace is the evidence.

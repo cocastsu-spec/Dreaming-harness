@@ -83,3 +83,43 @@ the read-only window; it must add nothing. Reopened host state must match.
 The independent fake-HTTP control injects an extra POST to prove the counts
 can detect a duplicate. This does not validate real Codex, FreeLLMAPI,
 browser-side resending, or any gateway's handling of `Retry-After`.
+
+## Stop once while a Direct provider reply is late
+
+This is a new paired HTTP qualification case, not a replacement for
+`crates/providers/src/process/codex/stop05_tests.rs` (including the existing
+`direct_late_completion_is_not_interruption`). It exercises the direct-chat
+admission receipt and Stop command, not peer-mailbox consumption.
+
+    python3 -B tools/qualification/team03_comms/late_stop.py --fixture-control
+
+The standalone control launches only the synthetic child over real pipes.
+It deterministically holds the delayed interrupt ACK, late text and an
+unrelated terminal until the first barrier, then holds the matching completed
+terminal until the second. A separate negative injects a duplicate native
+interrupt after the first barrier, which exits with 73 before allowing the
+matching terminal. No Dreaming server or external service is opened.
+
+For the exact verified baseline (historical comparison: `680fd31`)
+`8ccafec90133470a55f604aa9a3330e95c9aa419`, bring up loopback only in an
+isolated Linux network namespace (no other network device or routes), then run:
+
+    python3 -B tools/qualification/team03_comms/late_stop.py \
+      --server "$server" --binary-sha256 "$digest" \
+      --product-source-ref 8ccafec90133470a55f604aa9a3330e95c9aa419
+
+Do not substitute a historical binary. Record the verified build provenance
+separately; the runner checks a supplied digest and declared ref, not the
+binary's source attestation. No provider/router configuration is changed.
+
+Expected at the paired host: one authenticated Stop accepted and one duplicate
+POST rejected with 409; one native interrupt and one provider turn/start.
+The late ACK, delta, and unrelated terminal must not settle the original
+turn or change the transcript. Both controlled delays are kept under the
+native five-second Stop budget. The exact matching `completed` notification
+must remain `completed` with one cancellation-not-confirmed note, not
+`interrupted`. Same-intent replay returns the original selection without
+opening a new provider turn. Authenticated readback after a host restart
+returns the same terminal state and transcript. No UI, real provider or
+gateway is involved. The standalone control does **not** prove this host
+behavior until the integrated run is executed on the exact build.
