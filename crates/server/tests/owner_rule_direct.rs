@@ -294,4 +294,8 @@ async fn main() {
         .owner_direct_receipt(&changed, p.operation_id())
         .is_err());
     println!("PASS: exact 2048-byte Vietnamese preview → chosen user input, concurrent admission, ordinary isolation, revoke/forget, same-store reopen, receipt/ineligible replay");
+    reopen::check().await;
 }
+
+#[path = "owner_rule_direct/reopen.rs"]
+mod reopen;
