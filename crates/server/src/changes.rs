@@ -20,6 +20,9 @@ mod repository;
 // No live reader or desktop route: staged content requires a separate grant.
 #[allow(dead_code)]
 mod staged_diff;
+// Private ticket ordering; only the offline fixture joins it to the reader.
+#[allow(dead_code)]
+mod staged_ticket;
 pub(crate) use identity::{identity, Identity};
 #[cfg(test)]
 mod tests;
