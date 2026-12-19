@@ -17,6 +17,9 @@ mod identity;
 #[allow(dead_code)]
 mod local_file_diff;
 mod repository;
+// No live reader or desktop route: staged content requires a separate grant.
+#[allow(dead_code)]
+mod staged_diff;
 pub(crate) use identity::{identity, Identity};
 #[cfg(test)]
 mod tests;
