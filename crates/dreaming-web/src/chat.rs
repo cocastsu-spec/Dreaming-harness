@@ -693,7 +693,12 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 }
             }
         } @else if chat.selected.is_none() || thread.is_some_and(|t|t.status=="completed") {
-            form.composer.chat-composer data-action="chat.send" {
+            @let owner_epoch = chat.snapshot.as_ref()
+                .filter(|s| s.local && s.project_id == w.project_id && chat.selected.is_none()
+                    && chat.choice == Choice::Read && chat.profile.is_none() && chat.route.is_none()
+                    && !chat.pending && !chat.confirm_provider && provider.is_some_and(|p| p.available))
+                .and_then(|s| s.fork_draft_epoch_v1.as_deref());
+            form.composer.chat-composer data-action="chat.send" data-owner-direct-epoch=[owner_epoch] {
                 textarea #message rows="3" required maxlength="65536" aria-label="Chat message"
                     placeholder="Ask a question or describe a change…" { "\n" (chat.drafts.get(&chat.selected).map_or("",String::as_str)) }
                 div.file-feedback {
@@ -998,6 +1003,38 @@ mod tests {
             "approval":{"id":"exact","description":"<img>"} }]
         })).unwrap()),..Default::default()}
     }
+    #[test]
+    fn native_rule_draft_marker_is_limited_to_a_fresh_local_read_only_chat() {
+        let mut c = active();
+        let w = workspace();
+        let mark = |c: &Chat| {
+            controls(c, &w)
+                .into_string()
+                .contains("data-owner-direct-epoch=")
+        };
+        c.snapshot.as_mut().unwrap().fork_draft_epoch_v1 = Some("an-epoch".into());
+        assert!(!mark(&c)); // network preview/browser
+        c.snapshot.as_mut().unwrap().local = true;
+        assert!(mark(&c));
+        c.pending = true;
+        assert!(!mark(&c));
+        c.pending = false;
+        c.choice = Choice::Edit;
+        assert!(!mark(&c));
+        c.choice = Choice::Read;
+        c.confirm_provider = true;
+        assert!(!mark(&c));
+        c.confirm_provider = false;
+        c.route = Some("pool".into());
+        assert!(!mark(&c));
+        c.route = None;
+        c.selected = Some("t%3Aβ".into());
+        assert!(!mark(&c));
+        c.selected = None;
+        c.snapshot.as_mut().unwrap().project_id = "other".into();
+        assert!(!mark(&c));
+    }
+
     #[test]
     fn focus_review_never_replaces_permission_approval_or_inflight_controls() {
         let mut c = active();

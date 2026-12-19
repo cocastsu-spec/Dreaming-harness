@@ -7,6 +7,14 @@ With Microsoft Edge WebView2 Runtime installed, extract the **entire** trusted b
 - Close the app and reopen it. The last successfully opened project and its saved missions return. **Project → Local workspace** returns to the first workspace. If a project is missing, restore its folder and select **Try again** or select another folder. If another copy holds the data, close it first.
 - Local planning is not model execution. Browser pairing, remote access and provider authorization are separate. No public URL is created.
 
+## One project rule for one new Direct chat (Windows desktop)
+
+Open a trusted project folder, then choose **Project → Project rule → View or edit project rule…**. Write a private rule (up to 2,048 UTF-8 bytes) and select **Save rule**. Saving is local; normal **Send** never uses this note.
+
+1. Start a **new**, read-only Direct chat. Select a configured local Codex or Claude Code provider, a specific model (not the CLI default), and optional reasoning. Type your request and finish any IME composition. Existing chats, profiles, workspace edits and Cockpit are intentionally excluded.
+2. Choose **Project → Project rule → Preview rule with current Direct draft…**. The native window shows the project, provider, model, reasoning and complete provider input. **Cancel** sends nothing. **Send once** starts a separate fresh Direct chat. An admission message is not a provider reply; check **Chats** for the result. Your original draft is left unchanged.
+3. To stop future use, choose **Enable or disable project rule…** or **Forget project rule…**. This cannot recall an already admitted turn. A stale preview, changed project or disabled rule requires a new preview. If admission is uncertain, check Chats before retrying.
+
 ## Direct coding without a Mission
 
 1. Configure a trusted, signed-in native Codex CLI outside the project, using the [supported policy](../crates/providers/README.md). Choose **Providers → Choose Codex executable…** in the open project, or set `DREAMING_CODEX_BIN` to its absolute executable path before launching Dreaming. A configured executable is not proof of an authenticated model.

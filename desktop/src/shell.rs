@@ -1,3 +1,4 @@
+mod owner_rule;
 mod navigation;
 mod recent;
 use crate::{
@@ -443,6 +444,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 true,
                 None::<&str>,
             )?;
+            let rules = owner_rule::submenu(app)?;
             let projects = recent::Projects::new(app)?;
             let project = Submenu::with_items(
                 app,
@@ -453,6 +455,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &projects.menu,
                     &home,
                     &install,
+                    &rules,
                     &status,
                     &off,
                     &allow,
@@ -505,6 +508,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .on_menu_event(move |window, event| {
                 if matches!(event.id().as_ref(), "allow-status" | "disable-status") {
                     status_menu(window, &controller, event.id().as_ref() == "allow-status");
+                    return;
+                }
+                if owner_rule::menu(window, controller.clone(), event.id().as_ref()) {
                     return;
                 }
                 if event.id().as_ref() == "install-skill" {

@@ -9,7 +9,7 @@ use dreaming_ui_contract::fork_draft::{
 };
 
 impl Chat {
-    pub(super) fn fork_draft_epoch(&self, revision: u64) -> Option<String> {
+    pub(crate) fn fork_draft_epoch(&self, revision: u64) -> Option<String> {
         let generation = self.read_generation.load(Ordering::Relaxed);
         (generation != u64::MAX).then(|| {
             dreaming_slp::sha256(

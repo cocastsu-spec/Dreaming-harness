@@ -75,6 +75,39 @@ impl PreparedOwnerDirect {
 }
 
 impl Embedded {
+    /// A public stale-view fence. Knowing this value grants no authority.
+    pub fn current_owner_composer(&self, epoch: &str) -> bool {
+        self.native_host
+            .native
+            .fork_draft_epoch(*self.native_host.revisions.borrow())
+            .as_deref()
+            == Some(epoch)
+    }
+
+    /// Original request identity is minted by the host, not the renderer.
+    pub fn prepare_owner_composer(
+        &self,
+        snapshot: &RuleSnapshot,
+        epoch: &str,
+        provider: Provider,
+        model: String,
+        effort: Option<String>,
+        prompt: String,
+    ) -> Result<PreparedOwnerDirect, Error> {
+        if !self.current_owner_composer(epoch) {
+            return Err(Error::Conflict);
+        }
+        self.prepare_owner_direct(
+            snapshot,
+            OwnerDirectDraft {
+                request_id: crate::key()?,
+                provider,
+                model,
+                effort,
+                prompt,
+            },
+        )
+    }
     pub fn prepare_owner_direct(
         &self,
         snapshot: &RuleSnapshot,
