@@ -123,3 +123,33 @@ opening a new provider turn. Authenticated readback after a host restart
 returns the same terminal state and transcript. No UI, real provider or
 gateway is involved. The standalone control does **not** prove this host
 behavior until the integrated run is executed on the exact build.
+
+## Restart before the terminal for a recorded Direct Stop
+
+This is one additional case on product
+`a863a7d3ca96cb0c771b27178994915bedabce27` (historical fixture base: `e1b297c`). It uses the existing
+`late_stop.py` actor and both latches without changing that case. It does not
+test restarting after a completed turn or reconstruct a provider ACK.
+
+Use an independently verified server built from that exact clean source and a
+disposable, isolated Linux network namespace with only loopback. Linux
+`pidfd_open` support is required to witness the original fixture actor exit.
+Never use a previously built historical binary:
+
+    python3 -B tools/qualification/team03_comms/stop_restart.py \
+      --server "$server" --binary-sha256 "$digest" \
+      --product-source-ref a863a7d3ca96cb0c771b27178994915bedabce27
+
+The paired Direct host must accept the original Stop with HTTP 200 and show
+one request note on the exact live turn. Record a single native interrupt and
+release only the late ACK/text/unrelated terminal latch. With the matching
+terminal still held, end the owned test host and verify its original fixture
+actor exits. Reopen the same scratch store and re-pair; do not release the
+matching-terminal latch, read a real provider, or resend a command.
+
+In the same project/chat/turn the readback must be `failed`, not
+`interrupted`, with `stopping=false`, the original requested-Stop note and
+one host-restart/not-replayed note. This is not provider cancellation evidence.
+No second app-server invocation, `turn/start`, or `turn/interrupt` is allowed.
+The test compares the original transcript prefix, not the generated
+restart note's time across two different host lifetimes.

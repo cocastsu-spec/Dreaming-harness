@@ -380,3 +380,6 @@ fn restart_scope_and_withdrawal() {
     assert_eq!(fs::read_dir(base.join("replacement")).unwrap().count(), 0);
     println!("PASS read-only SQLite audit: tombstone v2; no chat/rules/effects; no project files");
 }
+
+#[path = "team04_qualification/retention.rs"]
+mod retention;
