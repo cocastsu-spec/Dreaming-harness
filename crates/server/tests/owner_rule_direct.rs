@@ -102,6 +102,120 @@ async fn settle(app: &Embedded) -> Value {
     .await
     .unwrap()
 }
+// Capture at the child stdin boundary, not from the preview or the chat display.
+fn witness(root: &Path) -> Vec<String> {
+    fs::read_to_string(root.join("fixture-witness"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+async fn paired_projects_same_prompt() {
+    const PROMPT: &str = "  Kiểm tra bản nháp giả.\nGiữ nguyên dấu.  ";
+    const NOTES: [&str; 2] = [
+        "Dự án A: đánh dấu chiếc lá.\nChỉ dùng bản màu lục.",
+        "Dự án B: đánh dấu ngọn sóng.\nChỉ dùng bản màu lam.",
+    ];
+    let draft = |request_id: &str| OwnerDirectDraft {
+        request_id: request_id.into(),
+        prompt: PROMPT.into(),
+        provider: Provider::Claude,
+        model: "controlled".into(),
+        effort: None,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let roots = [tmp.path().join("A"), tmp.path().join("B")];
+    let apps = roots.each_ref().map(|root| {
+        fs::create_dir_all(root.join("project")).unwrap();
+        fs::write(root.join("owner-direct-test-marker"), b"synthetic fixture").unwrap();
+        open(root)
+    });
+    assert_ne!(
+        chat(&apps[0]).await["projectId"],
+        chat(&apps[1]).await["projectId"]
+    );
+    let chosen = draft("ab-chosen");
+    let previews = [0, 1].map(|i| {
+        let app = &apps[i];
+        app.save_owner_rule(&app.owner_rule().unwrap(), NOTES[i])
+            .unwrap();
+        let snap = app.owner_rule().unwrap();
+        assert!(snap.enabled);
+        app.prepare_owner_direct(&snap, chosen.clone()).unwrap()
+    });
+    // Independent byte oracle: do not take the expected frame from the preview.
+    let selected = NOTES.map(|note| format!(
+        "Owner-selected project note (user context, {} UTF-8 bytes):\n{}\n\nUser request ({} UTF-8 bytes):\n{}",
+        note.len(), note, PROMPT.len(), PROMPT
+    ));
+    // Same ordinary request in both stores despite a pending, enabled selection.
+    for i in 0..2 {
+        plain(&apps[i], &draft("ab-plain"), 200).await;
+        settle(&apps[i]).await;
+        assert_eq!(witness(&roots[i]), [PROMPT]);
+    }
+    // Try the *other* project's preview before either authorized send.
+    for i in 0..2 {
+        let foreign = &previews[1 - i];
+        let before = chat(&apps[i]).await["threads"].clone();
+        assert!(matches!(
+            apps[i].confirm_owner_direct(foreign).await,
+            Err(dreaming_store::Error::Conflict)
+        ));
+        assert!(apps[i]
+            .owner_direct_receipt(&chosen, foreign.operation_id())
+            .unwrap()
+            .is_none());
+        assert_eq!(chat(&apps[i]).await["threads"], before);
+    }
+    // Both destinations must work: rejecting all selections is not isolation.
+    for i in 0..2 {
+        assert_eq!(previews[i].provider_input(), selected[i]);
+        let receipt = apps[i].confirm_owner_direct(&previews[i]).await.unwrap();
+        settle(&apps[i]).await;
+        assert_eq!(
+            apps[i]
+                .owner_direct_receipt(&chosen, previews[i].operation_id())
+                .unwrap(),
+            Some(receipt)
+        );
+        assert_eq!(witness(&roots[i]), [PROMPT, selected[i].as_str()]);
+    }
+    // Each stale intent is fresh/unadmitted. Disable A; replace B's enabled rule.
+    // An error alone is insufficient: no new receipt, thread or child frame.
+    for i in 0..2 {
+        let app = &apps[i];
+        let snap = app.owner_rule().unwrap();
+        let stale_draft = draft("ab-stale");
+        let stale = app
+            .prepare_owner_direct(&snap, stale_draft.clone())
+            .unwrap();
+        if i == 0 {
+            app.enable_owner_rule(&snap, false).unwrap();
+        } else {
+            app.save_owner_rule(&snap, "Dự án B: đây là bản sửa chưa chọn.")
+                .unwrap();
+        }
+        let before = chat(app).await["threads"].clone();
+        assert!(matches!(
+            app.confirm_owner_direct(&stale).await,
+            Err(dreaming_store::Error::Conflict)
+        ));
+        assert!(app
+            .owner_direct_receipt(&stale_draft, stale.operation_id())
+            .unwrap()
+            .is_none());
+        assert_eq!(chat(app).await["threads"], before);
+        plain(app, &draft("ab-plain-after"), 200).await;
+        settle(app).await;
+    }
+    for i in 0..2 {
+        assert_eq!(witness(&roots[i]), [PROMPT, selected[i].as_str(), PROMPT]);
+    }
+    println!("PASS: same draft in A/B; per-project child stdin [plain, selected own Vietnamese rule exactly once, plain]; foreign (A→B/B→A), disabled A and replaced B refused without receipt or new thread");
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     if env::args().nth(1).as_deref() == Some("--print") {
@@ -113,6 +227,7 @@ async fn main() {
     fs::create_dir(root.join("project")).unwrap();
     env::remove_var("DREAMING_CODEX_BIN");
     env::set_var("DREAMING_CLAUDE_BIN", env::current_exe().unwrap());
+    paired_projects_same_prompt().await;
     let app = open(root);
     let d = OwnerDirectDraft {
         request_id: "owner-one".into(),
@@ -165,12 +280,7 @@ async fn main() {
     assert_eq!(app.confirm_owner_direct(&p).await.unwrap(), admitted);
     plain(&app, &plain_d, 200).await;
     settle(&app).await;
-    let records: Vec<String> = fs::read_to_string(root.join("fixture-witness"))
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(records, vec![input, d.prompt.clone()]);
+    assert_eq!(witness(root), [input, d.prompt.clone()]);
     drop(app);
     let restored = open(root);
     assert_eq!(
