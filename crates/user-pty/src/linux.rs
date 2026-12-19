@@ -4,7 +4,7 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
         unix::process::{CommandExt, ExitStatusExt},
     },
     path::Path,
@@ -37,9 +37,39 @@ impl PtyProcess {
         size: PtySize,
         env: &[(OsString, OsString)],
     ) -> io::Result<Self> {
+        if !cwd.is_absolute() {
+            return Err(invalid("absolute working directory required"));
+        }
+        Self::spawn_inner(program, args, Some(cwd), None, size, env)
+    }
+
+    pub(super) fn spawn_at(
+        program: &Path,
+        args: &[OsString],
+        cwd: BorrowedFd<'_>,
+        size: PtySize,
+    ) -> io::Result<Self> {
+        Self::spawn_inner(
+            program,
+            args,
+            None,
+            Some(cwd.try_clone_to_owned()?),
+            size,
+            &[],
+        )
+    }
+
+    fn spawn_inner(
+        program: &Path,
+        args: &[OsString],
+        cwd_path: Option<&Path>,
+        cwd_fd: Option<OwnedFd>,
+        size: PtySize,
+        env: &[(OsString, OsString)],
+    ) -> io::Result<Self> {
         checked_size(size)?;
-        if !program.is_absolute() || !cwd.is_absolute() {
-            return Err(invalid("absolute program and working directory required"));
+        if !program.is_absolute() {
+            return Err(invalid("absolute program required"));
         }
         // SAFETY: these syscalls return new owned descriptors. Opening the
         // slave from the master avoids a path-based slave lookup.
@@ -58,9 +88,11 @@ impl PtyProcess {
         };
         set_size(&master, size)?;
         let mut command = Command::new(program);
+        if let Some(path) = cwd_path {
+            command.current_dir(path);
+        }
         command
             .args(args)
-            .current_dir(cwd)
             .env_clear()
             .env("TERM", "xterm-256color")
             .env("LANG", "C.UTF-8")
@@ -71,7 +103,12 @@ impl PtyProcess {
         // SAFETY: stdio is installed before this hook; it does only narrow
         // post-fork syscall setup. Do not call process_group before setsid.
         unsafe {
-            command.pre_exec(child_setup);
+            command.pre_exec(move || {
+                if let Some(fd) = cwd_fd.as_ref() {
+                    cvt(libc::fchdir(fd.as_raw_fd()))?;
+                }
+                child_setup()
+            });
         }
         let child = command.spawn()?;
         drop(command); // Command retained its slave descriptor setup.

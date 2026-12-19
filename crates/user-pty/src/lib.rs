@@ -60,3 +60,8 @@ pub struct DrainReceipt {
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::PtyProcess;
+
+#[cfg(target_os = "linux")]
+mod owner;
+#[cfg(target_os = "linux")]
+pub use owner::{CloseSummary, OwnerTerminals, PreparedTerminal, TerminalSessionId};
