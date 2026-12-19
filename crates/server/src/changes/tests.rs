@@ -447,3 +447,31 @@ fn preserve_real_unmerged_states_through_merge_and_rebase() {
         assert!(!root.join(".git/index.lock").exists());
     }
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn identical_index_replacement_during_status_rejects_only_that_observation() {
+    use std::os::unix::fs::PermissionsExt;
+    let (project, scratch) = setup();
+    let wrapper_dir = tempfile::tempdir().unwrap();
+    let wrapper = wrapper_dir.path().join("fixture-git");
+    // Perform a normal atomic replacement in the disposable fixture, between
+    // snapshots. Only the test supplies a wrapper; production resolves system Git.
+    fs::write(
+        &wrapper,
+        b"#!/bin/sh\nset -eu\nfor arg do\n if [ \"$arg\" = status ]; then\n  i=\"$GIT_WORK_TREE/.git/index\"\n  /bin/cp -- \"$i\" \"$i.fixture-new\"\n  /bin/mv -- \"$i.fixture-new\" \"$i\"\n fi\ndone\nexec /usr/bin/git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let root = project.path();
+    let index = root.join(".git/index");
+    let original = fs::read(&index).unwrap();
+    let pin = same_file::Handle::from_path(&index).unwrap();
+    let scan = |git: &Path| repository::read(root, git, scratch.path());
+    assert!(scan(Path::new("/usr/bin/git")).is_some());
+    assert!(scan(&wrapper).is_none());
+    assert_ne!(pin, same_file::Handle::from_path(&index).unwrap());
+    assert_eq!(original, fs::read(&index).unwrap());
+    assert!(scratch.path().read_dir().unwrap().next().is_none());
+    assert!(scan(Path::new("/usr/bin/git")).is_some());
+}

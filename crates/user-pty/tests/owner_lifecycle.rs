@@ -220,6 +220,79 @@ fn locked_worktree_is_fenced_before_any_input() {
     assert!(window.activate(&l).is_err());
 }
 
+fn check_cwd(window: &mut OwnerTerminals, id: &TerminalSessionId, expected: &Path, pid: u32) {
+    let result = window
+        .input(id, b"where\n", Instant::now() + Duration::from_secs(2))
+        .unwrap();
+    assert_eq!((result.accepted, result.end), (6, InputEnd::Complete));
+    assert_eq!(
+        receive(window, id, "CWD:"),
+        format!("CWD:{}:{pid}", expected.display())
+    );
+}
+
+// Registration can change legitimately while a PTY is open. The old handle
+// must not follow the directory; only a new, explicit selection may use it.
+#[test]
+fn moving_running_linked_worktree_retires_only_its_old_session() {
+    let repo = Repo::new();
+    let (primary, linked) = repo.ids();
+    let mut window = repo.owner();
+    let b = start(&mut window, &primary);
+    let b_pid = pid(&receive(&mut window, &b, "READY:PRIMARY:"));
+    let old_a = start(&mut window, &linked);
+    let old_pid = pid(&receive(&mut window, &old_a, "READY:LINKED:"));
+    assert_ne!(b_pid, old_pid);
+    let old_preview = window.preview_worktree(&linked).unwrap();
+    // An accepted write to the old process is not a permit to read after move.
+    assert_eq!(send(&mut window, &old_a).unwrap().end, InputEnd::Complete);
+    let moved = repo.child.with_file_name("moved worktree ư");
+    repo.run(&[
+        "worktree",
+        "move",
+        "--",
+        repo.child.to_str().unwrap(),
+        moved.to_str().unwrap(),
+    ]);
+    assert!(!repo.child.exists() && moved.is_dir());
+
+    assert_eq!(
+        window
+            .read(&old_a, 1024, Instant::now() + Duration::from_secs(1))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied,
+    );
+    gone(old_pid);
+    assert_eq!(
+        window
+            .start_from_native_action(old_preview, PtySize::default())
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(send(&mut window, &old_a).is_err());
+
+    window.activate(&b).unwrap();
+    check_cwd(&mut window, &b, &repo.main, b_pid);
+    let (_, fresh_linked) = repo.ids();
+    let fresh_a = start(&mut window, &fresh_linked);
+    let fresh_pid = pid(&receive(&mut window, &fresh_a, "READY:LINKED:"));
+    assert!(send(&mut window, &old_a).is_err());
+    check_cwd(&mut window, &fresh_a, &moved, fresh_pid);
+    assert!(window.close(&fresh_a).unwrap().is_some());
+    gone(fresh_pid);
+    window.activate(&b).unwrap();
+    assert_eq!(send(&mut window, &b).unwrap().end, InputEnd::Complete);
+    assert_eq!(
+        receive(&mut window, &b, "ACK:PRIMARY:"),
+        format!("ACK:PRIMARY:{b_pid}")
+    );
+    assert!(window.close(&b).unwrap().is_some());
+    gone(b_pid);
+}
+
 #[test]
 #[ignore = "only spawned through the fixed test host"]
 fn local_fixture() {
@@ -231,10 +304,11 @@ fn local_fixture() {
     let pid = process::id();
     println!("READY:{marker}:{pid}");
     for line in io::stdin().lock().lines() {
-        if line.as_deref().ok() != Some("ping") {
-            break;
+        match line.as_deref() {
+            Ok("ping") => println!("ACK:{marker}:{pid}"),
+            Ok("where") => println!("CWD:{}:{pid}", env::current_dir().unwrap().display()),
+            _ => break,
         }
-        println!("ACK:{marker}:{pid}");
         io::stdout().flush().unwrap();
     }
 }

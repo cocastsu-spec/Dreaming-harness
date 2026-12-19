@@ -187,10 +187,65 @@ fn read_head(root: &Path) -> Option<Head> {
     })
 }
 
+// Keep this descriptor alive for one observation, not between separate status
+// requests. A Git index can be atomically replaced with byte-identical contents.
+// Comparing bytes alone would then accept two different underlying files.
+#[derive(PartialEq)]
+struct IndexSnapshot {
+    file: same_file::Handle,
+    bytes: Vec<u8>,
+}
+
+fn index_snapshot(path: &Path) -> Option<Option<IndexSnapshot>> {
+    let Some(named) = plain(path)? else {
+        return Some(None);
+    };
+    if !named.is_file() || named.len() > LIMIT as u64 {
+        return None;
+    }
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = same_file::Handle::from_file(options.open(path).ok()?).ok()?;
+    let metadata = file.as_file().metadata().ok()?;
+    if !metadata.is_file() || metadata.len() != named.len() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (named.dev(), named.ino()) != (metadata.dev(), metadata.ino()) {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    file.as_file()
+        .take(LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 != metadata.len() {
+        return None;
+    }
+    Some(Some(IndexSnapshot { file, bytes }))
+}
+
 #[derive(PartialEq)]
 struct Inputs {
     head: Head,
-    index: Option<Vec<u8>>,
+    index: Option<IndexSnapshot>,
     exclude: Option<Vec<u8>>,
     config: Vec<u8>,
 }
@@ -220,7 +275,7 @@ fn snapshot(root: &Path) -> Option<Inputs> {
     }
     Some(Inputs {
         head: read_head(root)?,
-        index: file(&root.join("index"), LIMIT)?,
+        index: index_snapshot(&root.join("index"))?,
         exclude: file(&root.join("info/exclude"), 128 * 1024)?,
         config: file(&root.join("config"), 128 * 1024)??,
     })
@@ -330,7 +385,7 @@ pub(super) fn read(project: &Path, program: &Path, scratch: &Path) -> Option<(He
         before.head.tip().unwrap_or(b"ref: refs/heads/unborn\n"),
     )?;
     if let Some(index) = &before.index {
-        staged.write(scratch.join("index"), index)?;
+        staged.write(scratch.join("index"), &index.bytes)?;
     }
     if let Some(exclude) = &before.exclude {
         staged.write(scratch.join("info/exclude"), exclude)?;
@@ -360,7 +415,8 @@ pub(super) fn read(project: &Path, program: &Path, scratch: &Path) -> Option<(He
         ],
         LIMIT,
     )?;
-    // Detect branch switches even at the same tip, ref and index changes.
+    // Detect branch switches even at the same tip, ref changes, and a change
+    // in either index contents or its physical file during this one scan.
     // This does not detect concurrent arbitrary content edits.
     // This is an observation, not an atomic snapshot of a live worktree.
     if before != snapshot(&root)? || Instant::now() >= git.deadline {
