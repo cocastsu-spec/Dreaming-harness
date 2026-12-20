@@ -531,3 +531,79 @@ mod coordination_evidence;
 #[cfg(target_os = "linux")]
 #[path = "checkout/local_worktree_selection.rs"]
 mod local_worktree_selection;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn named_base_id_cannot_cross_repos_with_identical_branch_and_oid() {
+    let a = Repo::new();
+    let b = Repo::new();
+    let name = "fixture/shared";
+    let oid = a.base.as_str();
+
+    // Import the actual seed commit bytes into B without a remote. The fixture
+    // seed tree already exists in B; do not rely on two commit times matching.
+    let seed = b.root.join("seed-commit");
+    fs::write(&seed, a.raw(&a.main, &["cat-file", "commit", oid])).unwrap();
+    assert_eq!(
+        b.run(
+            &b.main,
+            &["hash-object", "-t", "commit", "-w", "--", seed.to_str().unwrap()],
+        ),
+        oid
+    );
+    for repo in [&a, &b] {
+        repo.run(&repo.main, &["branch", name, oid]);
+        assert_eq!(
+            repo.run(&repo.main, &["rev-parse", "refs/heads/fixture/shared"]),
+            oid
+        );
+    }
+
+    let id_for = |repo: &Repo| {
+        let inventory = Inventory::inspect(&repo.git, &repo.main).unwrap();
+        let inventory = serde_json::to_value(inventory).unwrap();
+        assert_eq!(inventory["canCreateWorktree"], true);
+        let row = inventory["localBases"]["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["label"] == name)
+            .unwrap();
+        assert_eq!(row["commit"], oid);
+        row["id"].as_str().unwrap().to_owned()
+    };
+    let a_id = id_for(&a);
+    let b_id = id_for(&b);
+    assert_ne!(a_id, b_id);
+
+    let data = b.root.join("test-data");
+    fs::create_dir(&data).unwrap();
+    let capture = |repo: &Repo| {
+        (
+            repo.raw(&repo.main, &["for-each-ref"]),
+            repo.raw(&repo.main, &["worktree", "list", "--porcelain", "-z"]),
+            fs::read(repo.main.join(".git/HEAD")).unwrap(),
+            fs::read(repo.main.join(".git/index")).unwrap(),
+            fs::read(repo.main.join("seed")).unwrap(),
+            fs::read_dir(&repo.root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>(),
+        )
+    };
+    let before = (capture(&a), capture(&b));
+
+    assert_eq!(
+        LinkedOptions::inspect_from(
+            &b.git,
+            &b.main,
+            &data,
+            Some("00000000-0000-4000-8000-000000000047"),
+            Some(oid),
+            Some(&a_id),
+        )
+        .err(),
+        Some(ReadError::Changed)
+    );
+    assert_eq!((capture(&a), capture(&b)), before);
+}
