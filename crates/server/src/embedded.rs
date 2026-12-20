@@ -639,6 +639,9 @@ mod tests {
 mod changes_admission {
     use super::*;
 
+    // Both tests exercise the same process-wide native status slot.
+    static STATUS_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn request(value: &serde_json::Value) -> Request<Vec<u8>> {
         Request::post("dreaming://localhost/api/v1/chat/changes")
             .header(MARKER, "workspace")
@@ -660,6 +663,7 @@ mod changes_admission {
 
     #[tokio::test]
     async fn working_tree_requires_native_admission_and_live_epoch_without_path_inputs() {
+        let _status_test = STATUS_TEST.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path().join("project");
         fs::create_dir(&project).unwrap();
@@ -725,6 +729,87 @@ mod changes_admission {
         }
         assert!(app.set_status_access(false));
         assert!(chat(&app).await.get("workspaceStatusScope").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn git_ignored_only_stays_clean_across_tracked_edit_and_restore() {
+        let _status_test = STATUS_TEST.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("ignored-project");
+        fs::create_dir(&project).unwrap();
+        fixture_git(&project, &["init", "--template=", "-b", "fixture-ignored"]);
+        fs::write(project.join(".gitignore"), b"/ignored-output.log\n").unwrap();
+        fs::write(project.join("tracked.rs"), b"original tracked bytes\n").unwrap();
+        fixture_git(&project, &["add", "--", ".gitignore", "tracked.rs"]);
+        fixture_git(&project, &["commit", "-m", "fixture"]);
+        fs::write(project.join("ignored-output.log"), b"ignored-fixture-canary\n").unwrap();
+
+        let app = Embedded::new(
+            Service::open(&tmp.path().join("ignored-data"), &project).unwrap(),
+            [b"asset"; 5],
+        )
+        .unwrap()
+        .with_local_status();
+        assert!(app.set_status_access(true));
+        let initial = chat(&app).await;
+        let mut query = json!({
+            "projectId": initial["projectId"],
+            "expectedRevision": 0,
+            "expectedStatusScope": initial["workspaceStatusScope"],
+        });
+        let capture = || {
+            [
+                ".git/HEAD",
+                ".git/index",
+                ".git/refs/heads/fixture-ignored",
+                ".gitignore",
+                "tracked.rs",
+                "ignored-output.log",
+            ]
+            .map(|path| fs::read(project.join(path)).unwrap())
+        };
+        let inspect = async |q: &serde_json::Value| {
+            let before = capture();
+            let reply = app.handle(WINDOW, request(q)).await;
+            assert_eq!(reply.status(), 200);
+            assert_eq!(before, capture());
+            assert!(!project.join(".git/index.lock").exists());
+            let value: serde_json::Value = serde_json::from_slice(reply.body()).unwrap();
+            assert!(value["checkId"].as_str().is_some_and(|id| id.len() == 64));
+            assert_eq!(value["changes"]["omitted"], 0);
+            let serialized = value.to_string();
+            assert!(!serialized.contains("ignored-output.log"));
+            assert!(!serialized.contains("ignored-fixture-canary"));
+            value
+        };
+        let clean = inspect(&query).await;
+        assert_eq!(clean["changes"]["repository"]["dirty"], false);
+        assert_eq!(clean["changes"]["files"], json!([]));
+        assert!(clean["comparison"].is_null());
+        query["previousCheck"] = clean["checkId"].clone();
+
+        fs::write(project.join("tracked.rs"), b"edited tracked bytes\n").unwrap();
+        let dirty = inspect(&query).await;
+        assert_eq!(dirty["changes"]["repository"]["dirty"], true);
+        assert_eq!(
+            dirty["changes"]["files"],
+            json!([{"path":"tracked.rs","index":"unchanged","worktree":"modified"}])
+        );
+        assert_eq!(
+            dirty["comparison"],
+            json!({"newlyListed":[0],"statusChanged":[],"noLongerListed":0})
+        );
+        query["previousCheck"] = dirty["checkId"].clone();
+
+        fs::write(project.join("tracked.rs"), b"original tracked bytes\n").unwrap();
+        let restored = inspect(&query).await;
+        assert_eq!(restored["changes"]["repository"]["dirty"], false);
+        assert_eq!(restored["changes"]["files"], json!([]));
+        assert_eq!(
+            restored["comparison"],
+            json!({"newlyListed":[],"statusChanged":[],"noLongerListed":1})
+        );
     }
 
     #[cfg(target_os = "linux")]
