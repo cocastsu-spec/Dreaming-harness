@@ -719,33 +719,132 @@ mod changes_admission {
         // Keep the positive path in this same test: the bounded scanner
         // allows one outstanding inspection for the entire process.
         #[cfg(target_os = "linux")]
-        inspect_fixture(&app, &project, &mut q).await;
+        {
+            inspect_fixture(&app, &project, &mut q).await;
+            inspect_staged_listing_cap().await;
+        }
         assert!(app.set_status_access(false));
         assert!(chat(&app).await.get("workspaceStatusScope").is_none());
     }
 
     #[cfg(target_os = "linux")]
-    async fn inspect_fixture(app: &Embedded, project: &Path, query: &mut serde_json::Value) {
+    fn fixture_git(project: &Path, args: &[&str]) -> Vec<u8> {
         use std::process::Command;
+        let result = Command::new("/usr/bin/git")
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .current_dir(project)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=owner@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        result.stdout
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn inspect_staged_listing_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("cap-project");
+        fs::create_dir(&project).unwrap();
+        fixture_git(&project, &["init", "--template=", "-b", "fixture-cap"]);
+        fixture_git(&project, &["commit", "--allow-empty", "-m", "fixture"]);
+
+        let app = Embedded::new(
+            Service::open(&tmp.path().join("cap-data"), &project).unwrap(),
+            [b"asset"; 5],
+        )
+        .unwrap()
+        .with_local_status();
+        assert!(app.set_status_access(true));
+        let initial = chat(&app).await;
+        let mut query = json!({
+            "projectId": initial["projectId"],
+            "expectedRevision": 0,
+            "expectedStatusScope": initial["workspaceStatusScope"],
+        });
+        let reply = app.handle(WINDOW, request(&query)).await;
+        assert_eq!(reply.status(), 200);
+        let clean: serde_json::Value = serde_json::from_slice(reply.body()).unwrap();
+        assert_eq!(clean["changes"]["repository"]["dirty"], false);
+        assert_eq!(clean["changes"]["omitted"], 0);
+        assert!(clean["checkId"].as_str().is_some_and(|id| id.len() == 64));
+        query["previousCheck"] = clean["checkId"].clone();
+
+        let names: Vec<_> = (0..65).map(|i| format!("cap-{i:02}.rs")).collect();
+        for name in &names {
+            fs::write(project.join(name), format!("fixture {name}\n")).unwrap();
+        }
+        fixture_git(&project, &["add", "--", "."]);
+        let capture = || {
+            [".git/HEAD", ".git/index", ".git/refs/heads/fixture-cap"]
+                .into_iter()
+                .chain(names.iter().map(String::as_str))
+                .map(|name| fs::read(project.join(name)).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let before = capture();
+        let porcelain = fixture_git(
+            &project,
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+                "--ignore-submodules=all",
+                "--",
+            ],
+        );
+        let expected: Vec<_> = porcelain
+            .strip_suffix(b"\0")
+            .unwrap()
+            .split(|&byte| byte == 0)
+            .map(|row| std::str::from_utf8(row.strip_prefix(b"A  ").unwrap()).unwrap())
+            .collect();
+        assert_eq!(expected.len(), 65);
+        let reply = app.handle(WINDOW, request(&query)).await;
+        assert_eq!(reply.status(), 200);
+        let capped: serde_json::Value = serde_json::from_slice(reply.body()).unwrap();
+        let changes = &capped["changes"];
+        assert_eq!(
+            changes["repository"],
+            json!({"headKind": "attached", "branch": "fixture-cap", "dirty": true})
+        );
+        assert_eq!(changes["omitted"], 1);
+        let files = changes["files"].as_array().unwrap();
+        assert_eq!(files.len(), 64);
+        let mut seen = std::collections::BTreeSet::new();
+        for (row, expected_path) in files.iter().zip(&expected[..64]) {
+            let name = row["path"].as_str().unwrap();
+            assert_eq!(name, *expected_path);
+            assert!(names.iter().any(|candidate| candidate == name));
+            assert!(seen.insert(name));
+            assert_eq!(row["index"], "added");
+            assert_eq!(row["worktree"], "unchanged");
+        }
+        assert!(!seen.contains(expected[64]));
+        assert_eq!(capped["comparisonOmitted"], true);
+        assert!(capped["comparison"].is_null());
+        assert_eq!(capture(), before);
+        assert!(!project.join(".git/index.lock").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn inspect_fixture(app: &Embedded, project: &Path, query: &mut serde_json::Value) {
         let run = |args: &[&str]| {
-            let result = Command::new("/usr/bin/git")
-                .env_clear()
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .current_dir(project)
-                .args([
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=owner@example.invalid",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                ])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(result.status.success());
+            fixture_git(project, args);
         };
         let initial = chat(app).await;
         query["expectedStatusScope"] = initial["workspaceStatusScope"].clone();
