@@ -19,6 +19,8 @@ This is an unofficial project derived from T3 Code. It is not affiliated with, e
 
 Install [Git](https://git-scm.com/downloads/) and stable [Rust with rustup](https://rustup.rs/). The build needs no JavaScript package manager. Start in a private directory. The commands below use Cargo’s default target directory and build both components from the same revision. Stop on any error.
 
+**Choose one source path.** For the `main` baseline, use the clone below. If you need the pinned Rust WIP, **skip this clone** and follow **Optional: build the pinned Rust WIP from source** in the Windows section.
+
 ```sh
 git clone --depth 1 --branch main https://github.com/cocastsu-spec/Dreaming-harness.git
 cd Dreaming-harness
@@ -29,6 +31,30 @@ cd Dreaming-harness
 **Using a Windows build?** Extract the whole folder, keep any supplied DLL beside **Dreaming.exe**, and double-click it. WebView2 is required. No terminal or code is needed. Choose **Project → Open project folder…** to change folders. On restart Dreaming reopens the last project. See the [desktop guide](desktop/README.md).
 
 Use **Developer PowerShell** with the [MSVC C++ build tools](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup), the Windows SDK and the stable MSVC Rust toolchain. Browser mode needs **no WSL** and does not build Tauri. These are source build instructions, not evidence of a Windows or WebView2 test.
+
+### Optional: build the pinned Rust WIP from source
+
+The clone above follows the `main` baseline. To build the exact Rust WIP below instead, run this in Developer PowerShell from a private parent directory where `Dreaming-harness-rust-wip` does not exist. The new clone keeps enough history to verify the pin even if the branch has advanced. Do not run these steps in an existing checkout.
+
+```powershell
+git clone --no-checkout --single-branch --branch rust-wip https://github.com/cocastsu-spec/Dreaming-harness.git Dreaming-harness-rust-wip
+if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
+
+$Repo = 'Dreaming-harness-rust-wip'
+$Pin = '8ea86cd059ca21982e0219f5184500ebe156ca24'
+$Branch = git -C $Repo branch --show-current
+if ($LASTEXITCODE -ne 0 -or $Branch -ne 'rust-wip') { throw 'Wrong source branch' }
+git -C $Repo merge-base --is-ancestor $Pin refs/remotes/origin/rust-wip
+if ($LASTEXITCODE -ne 0) { throw 'Pin not reachable from origin/rust-wip' }
+
+git -C $Repo switch --detach $Pin
+if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
+$Commit = git -C $Repo rev-parse --verify HEAD
+if ($LASTEXITCODE -ne 0 -or $Commit -ne $Pin) { throw 'Wrong HEAD' }
+Set-Location -LiteralPath $Repo
+```
+
+The pinned commit is a reproducible source snapshot, not the latest Rust WIP. The branch check runs before pinning. A detached HEAD is expected afterward; it keeps the build at this commit instead of the moving branch tip. Continue with the build steps below only after both checks pass. This pins source only: a successful build here is not a qualified Windows/WebView2 run or a verified Windows release package.
 
 ```powershell
 $ErrorActionPreference = 'Stop'

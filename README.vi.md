@@ -23,6 +23,8 @@ Việc chạy trên Windows/WebView2 và lập trình bằng mô hình thật v�
 
 Cài [Git](https://git-scm.com/downloads/) và [Rust stable qua rustup](https://rustup.rs/). Quá trình biên dịch không cần trình quản lý gói JavaScript. Mở terminal tại thư mục riêng của bạn. Các lệnh bên dưới dùng thư mục đầu ra mặc định của Cargo và biên dịch cả máy chủ lẫn giao diện từ cùng một phiên bản. Nếu có lỗi, dừng tại bước đó.
 
+**Chọn một cách lấy mã nguồn.** Nếu dùng bản cơ sở từ `main`, chạy khối lệnh ngay dưới đây. Nếu cần Rust WIP đã ghim, **bỏ qua khối clone này** và làm theo mục **Tùy chọn: dựng bản Rust WIP đúng commit từ mã nguồn** trong phần Windows.
+
 ```sh
 git clone --depth 1 --branch main https://github.com/cocastsu-spec/Dreaming-harness.git
 cd Dreaming-harness
@@ -33,6 +35,30 @@ cd Dreaming-harness
 **Đã có bản Windows?** Giải nén toàn bộ thư mục, giữ tệp DLL đi kèm cạnh **Dreaming.exe** rồi nhấp đúp vào ứng dụng. Máy cần có WebView2. Không cần mở terminal hay nhập mã. Chọn **Project → Open project folder…** để đổi thư mục. Khi mở lại, Dreaming khôi phục dự án vừa dùng. Xem [hướng dẫn desktop](desktop/README.md).
 
 Mở **Developer PowerShell** với [MSVC C++ Build Tools](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup), Windows SDK và Rust stable bản MSVC. Chạy trên trình duyệt **không cần WSL** và không phải biên dịch Tauri. Đây là hướng dẫn biên dịch từ mã nguồn, chưa phải kết quả kiểm thử trên Windows hay WebView2.
+
+### Tùy chọn: dựng bản Rust WIP đúng commit từ mã nguồn
+
+Lệnh clone ở trên lấy bản cơ sở từ `main`. Nếu cần dựng đúng bản Rust WIP bên dưới, hãy chạy các lệnh này trong Developer PowerShell từ một thư mục cha riêng, nơi chưa có `Dreaming-harness-rust-wip`. Bản clone mới giữ đủ lịch sử để kiểm tra commit đã ghim ngay cả khi nhánh có commit mới. Không chạy các bước này trong checkout đang dùng.
+
+```powershell
+git clone --no-checkout --single-branch --branch rust-wip https://github.com/cocastsu-spec/Dreaming-harness.git Dreaming-harness-rust-wip
+if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
+
+$Repo = 'Dreaming-harness-rust-wip'
+$Pin = '8ea86cd059ca21982e0219f5184500ebe156ca24'
+$Branch = git -C $Repo branch --show-current
+if ($LASTEXITCODE -ne 0 -or $Branch -ne 'rust-wip') { throw 'Wrong source branch' }
+git -C $Repo merge-base --is-ancestor $Pin refs/remotes/origin/rust-wip
+if ($LASTEXITCODE -ne 0) { throw 'Pin not reachable from origin/rust-wip' }
+
+git -C $Repo switch --detach $Pin
+if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
+$Commit = git -C $Repo rev-parse --verify HEAD
+if ($LASTEXITCODE -ne 0 -or $Commit -ne $Pin) { throw 'Wrong HEAD' }
+Set-Location -LiteralPath $Repo
+```
+
+Commit đã ghim là snapshot mã nguồn để tái lập, không phải bản Rust WIP mới nhất. Lệnh kiểm tra nhánh chạy trước khi ghim commit. Sau đó, HEAD tách khỏi nhánh là trạng thái dự kiến: bản dựng dùng đúng commit này thay vì commit mới nhất của nhánh. Chỉ tiếp tục các bước biên dịch bên dưới khi cả hai kiểm tra đều đạt. Việc ghim nguồn hay biên dịch thành công không chứng minh ứng dụng đã chạy đạt trên Windows/WebView2 hoặc gói phát hành Windows đã được nghiệm thu.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
