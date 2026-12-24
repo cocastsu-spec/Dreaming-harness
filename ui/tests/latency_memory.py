@@ -165,29 +165,137 @@ def actions(page, origin, n):
     return rows, frames
 
 
-def memory(page):
+INCOMPLETE_PSS = "Incomplete process tree; cannot report a PSS total"
+
+
+def _descendant_inventory(owner):
+    # Only the isolated runner's descendants. Store psutil identities (PID +
+    # creation time), not just PIDs, and reject observed exit/reuse races.
+    try:
+        inventory = {}
+        for child in owner.children(recursive=True):
+            parent_pid = child.ppid()
+            if not child.is_running():
+                raise RuntimeError(INCOMPLETE_PSS)
+            inventory[child.pid] = (child, parent_pid)
+        return inventory
+    except psutil.Error:
+        raise RuntimeError(INCOMPLETE_PSS) from None
+
+
+def _lineage(pid, inventory, owner_pid):
+    seen = set()
+    while pid != owner_pid:
+        if pid in seen or pid not in inventory:
+            raise RuntimeError(INCOMPLETE_PSS)
+        seen.add(pid)
+        pid = inventory[pid][1]
+    return seen
+
+
+class PssSampler:
+    """Track the two exact executable roots and their attached descendants."""
+
+    def __init__(self, owner, server_path, chromium_path):
+        self.owner = owner
+        server_path, chromium_path = (str(Path(path).resolve()) for path in (server_path, chromium_path))
+        if server_path == chromium_path:
+            raise RuntimeError(INCOMPLETE_PSS)
+        inventory = _descendant_inventory(owner)
+        ancestry = {pid: _lineage(pid, inventory, owner.pid) for pid in inventory}
+        server, browser, matched = [], [], set()
+        try:
+            # Visit ancestors first, then stop inspecting executable paths
+            # below matched roots. Renderer/zygote executables may be the
+            # same as Chromium, but all are attributed via parent linkage.
+            for pid in sorted(inventory, key=lambda pid: len(ancestry[pid])):
+                if (ancestry[pid] - {pid}) & matched:
+                    continue
+                child, parent_pid = inventory[pid]
+                exe = child.exe()
+                if not child.is_running():
+                    raise RuntimeError(INCOMPLETE_PSS)
+                if exe == server_path and parent_pid == owner.pid:
+                    server.append(pid)
+                    matched.add(pid)
+                if exe == chromium_path:
+                    browser.append(pid)
+                    matched.add(pid)
+        except psutil.Error:
+            raise RuntimeError(INCOMPLETE_PSS) from None
+        if len(server) != 1 or len(browser) != 1:
+            raise RuntimeError(INCOMPLETE_PSS)
+        self.roots = {"server": inventory[server[0]][0], "chromium": inventory[browser[0]][0]}
+        self.executables = {"server": server_path, "chromium": chromium_path}
+
+    def capture_groups(self):
+        inventory = _descendant_inventory(self.owner)
+        groups = {key: [] for key in self.roots}
+        try:
+            for key, root in self.roots.items():
+                current = inventory.get(root.pid, (None, None))[0]
+                # A fresh Process object also checks the executable in case
+                # the same live PID has exec'd a different program.
+                if current != root or current.exe() != self.executables[key] or not current.is_running():
+                    raise RuntimeError(INCOMPLETE_PSS)
+        except psutil.Error:
+            raise RuntimeError(INCOMPLETE_PSS) from None
+        if inventory[self.roots["server"].pid][1] != self.owner.pid:
+            raise RuntimeError(INCOMPLETE_PSS)
+        for pid, (child, _) in inventory.items():
+            ancestry = _lineage(pid, inventory, self.owner.pid)
+            matches = [name for name, root in self.roots.items() if root.pid in ancestry]
+            if len(matches) > 1:
+                raise RuntimeError(INCOMPLETE_PSS)
+            if matches:
+                groups[matches[0]].append(child)
+        return groups
+
+    @staticmethod
+    def sum_groups(groups):
+        # This is a sequential point sample, not an atomic/high-water sample.
+        # An observed disappearance or missing PSS invalidates the point.
+        sums = {}
+        try:
+            for name, children in groups.items():
+                total = 0
+                for child in children:
+                    if not child.is_running():
+                        raise RuntimeError(INCOMPLETE_PSS)
+                    pss = getattr(child.memory_full_info(), "pss", None)
+                    if not isinstance(pss, int) or pss <= 0 or not child.is_running():
+                        raise RuntimeError(INCOMPLETE_PSS)
+                    total += pss
+                if not total:
+                    raise RuntimeError(INCOMPLETE_PSS)
+                sums[name] = total
+        except psutil.Error:
+            raise RuntimeError(INCOMPLETE_PSS) from None
+        return {"serverPss": sums["server"], "chromiumPss": sums["chromium"],
+                "serverProcesses": len(groups["server"]), "browserProcesses": len(groups["chromium"]),
+                "totalPss": sums["server"] + sums["chromium"]}
+
+    def point(self):
+        groups = self.capture_groups()
+        sums = self.sum_groups(groups)
+        # Check membership again: a new child, exit or branch move observed
+        # across the read invalidates it. This still cannot see transient
+        # processes born and gone between inventories.
+        after = self.capture_groups()
+        if any(set(groups[key]) != set(after[key]) for key in groups):
+            raise RuntimeError(INCOMPLETE_PSS)
+        return sums
+
+
+def memory(page, server_path, chromium_path):
     # Separate workload: sampling /proc during official click latency would
-    # contaminate it. Count only this test's descendants, not other worktrees.
+    # contaminate it. Pin the launched roots; do not count other branches.
     snapshots = []
-    proc = psutil.Process()
+    sampler = PssSampler(psutil.Process(), server_path, chromium_path)
     cdp = page.context.new_cdp_session(page)
 
     def point(phase, count):
-        sums = {"serverPss": 0, "chromiumPss": 0, "browserProcesses": 0}
-        for process in proc.children(recursive=True):
-            try:
-                name = process.name()
-                if name.startswith("dreaming-server"):
-                    sums["serverPss"] += process.memory_full_info().pss
-                elif name.startswith(("chromium", "chrome", "headless_shell")):
-                    sums["chromiumPss"] += process.memory_full_info().pss
-                    sums["browserProcesses"] += 1
-            except psutil.NoSuchProcess:
-                continue
-        if not sums["serverPss"] or not sums["chromiumPss"]:
-            raise RuntimeError("Incomplete process tree; cannot report a PSS total")
-        snapshots.append({"phase": phase, "count": count, **sums,
-                          "totalPss": sums["serverPss"] + sums["chromiumPss"],
+        snapshots.append({"phase": phase, "count": count, **sampler.point(),
                           "domCounters": cdp.send("Memory.getDOMCounters"),
                           "markCount": page.evaluate('performance.getEntriesByType("mark").length')})
 
@@ -264,7 +372,7 @@ def main():
                         clicks, frames = actions(page, origin, samples)
                         rows.extend(clicks)
                     else:
-                        ram = memory(page)
+                        ram = memory(page, args.server, args.chromium)
                 finally:
                     browser.close()
     trace = args.out / "samples.json"
@@ -279,7 +387,7 @@ def main():
         "launch": "Clock begins before service spawn, includes fresh Chromium, first pairing prompt, automated pairing and confirmed usable workspace (including automation overhead).",
         "navigation": "Already paired, zero Missions. Clear HTTP cache once per cold/warm pair; browser process remains open.",
         "actions": "Trusted click timestamp to product mark, confirmed DOM and frame+task opportunity, not display hardware. Two initial local planning Missions, then one extra stopped Mission per Start/Stop pair.",
-        "memory": "Separate run. Sampled Linux PSS bytes, not high-water or leak proof. One service plus browser tree. 24 concurrent planning states, 96 switches, all stopped and history retained for 3 s. Zero model processes.",
+        "memory": "Separate run: sequential Linux PSS point samples from the tracked service and Chromium executable roots plus their attached descendants. Playwright controller, other branches, detached/orphaned processes are excluded. An observed incomplete tree invalidates the sample. Not atomic, peak, leak or live-agent RAM proof. 24 local planning states, 96 switches, all stopped and history retained for 3 s; zero model processes. Verdict below covers timing budgets only.",
         "peakSample": max(ram, key=lambda r: r["totalPss"]),
         "verdict": "TARGET_NOT_MET" if any(r["misses"] for r in metrics.values()) else "WITHIN_SAMPLE_ONLY",
     }
