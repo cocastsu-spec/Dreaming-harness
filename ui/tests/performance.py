@@ -10,6 +10,33 @@ import tempfile
 from time import perf_counter
 from playwright.sync_api import sync_playwright
 
+# Local planning fixture: confirm a heading inside the selected detail body,
+# not just an active tab button or an arbitrary article from the old panel.
+PANEL_CASES = {
+    "profiles": ('nav [data-action="profiles"]', "section.profiles h2#profiles-title", "Agent profiles"),
+    "router": ('aside [data-action="router"]', "h2.cockpit-title", "Cockpit"),
+    "supervisor": ('aside [data-action="supervisor"]', "section.advisor h2", "Supervisor"),
+}
+
+# Shared by both timing probes. A frame/task is only an opportunity to present;
+# require a current, non-hidden destination heading at that opportunity.
+PANEL_VISIBILITY = """
+const panelVisible = (selector, text) => {
+  const target = document.querySelector(selector);
+  if (!target?.isConnected || target.textContent.trim() !== text ||
+      getComputedStyle(target).visibility !== "visible" || !target.getClientRects().length) return false;
+  for (let node = target; node; node = node.parentElement) {
+    if (Number(getComputedStyle(node).opacity) === 0) return false;
+  }
+  const rect = target.getBoundingClientRect();
+  const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+  const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+  return right > left && bottom > top &&
+    target.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2));
+};
+"""
+
+
 # Each mark is emitted by the product. Input timing uses the original trusted
 # event timestamp. A frame + task is an opportunity to present, not proof
 # photons reached a physical display in this headless build.
@@ -19,7 +46,8 @@ SCRIPT = """
   const mark = key => performance.getEntriesByName("dreaming:" + key).at(-1)?.startTime;
   const ready = () => document.querySelector("nav") &&
     document.querySelector("#objective:not(:disabled),main .objective");
-  window.arm = (mode, selector, text, kind) => {
+  window.arm = (mode, selector, text, kind, visiblePanel = false) => {
+""" + PANEL_VISIBILITY + """
     window.proof = new Promise((resolve, reject) => {
       let start = mode === "navigation" ? 0 : null;
       const begin = e => {
@@ -63,7 +91,12 @@ SCRIPT = """
         awaiting?.disconnect();
         requestAnimationFrame(t => setTimeout(() => {
           clearTimeout(cutoff);
-          resolve({...bounds, ...pending, frameTimestamp:t, frameTaskMs:now()-start});
+          const frameTaskMs = now()-start;
+          if (visiblePanel && !panelVisible(selector, text)) {
+            reject(Error("Panel destination not visible at frame: " + selector));
+            return;
+          }
+          resolve({...bounds, ...pending, frameTimestamp:t, frameTaskMs});
         }, 0));
       });
       observer.observe({type:"mark",buffered:mode==="navigation"});
@@ -74,10 +107,19 @@ SCRIPT = """
 """
 
 
-def trial(page, name, mode, selector, action, text="", kind="click"):
-    page.evaluate("argv=>window.arm(...argv)", [mode, selector, text, kind])
+def trial(page, name, mode, selector, action, text="", kind="click", *, visible_panel=False):
+    page.evaluate("argv=>window.arm(...argv)", [mode, selector, text, kind, visible_panel])
     action()
     return {"scenario": name, **page.evaluate("window.proof")}
+
+
+def panel_trial(page, name, panel):
+    source, heading, text = PANEL_CASES[panel]
+    selector = (f'#workspace[data-inspect=true] #inspector:not([inert])'
+                f':has(#detail-tab-{panel}[aria-pressed=true]) '
+                f'#detail-content[aria-labelledby="detail-tab-{panel}"] {heading}')
+    return trial(page, name, "local", selector, page.locator(source).first.click,
+                 text, visible_panel=True)
 
 
 def stats(values, budget):
@@ -146,10 +188,10 @@ def run(args, p, root, samples, launches):
             stop.click()
             page.get_by_text("stopped", exact=True).wait_for()
             for i in range(samples):
+                for name, panel in (("profile-panel", "profiles"), ("router-panel", "router"),
+                                    ("supervisor-panel", "supervisor")):
+                    rows.append({"sample": i, **panel_trial(page, name, panel)})
                 for name, source, target in (
-                    ("profile-panel", 'nav [data-action="profiles"]', "aside article"),
-                    ("router-panel", 'aside [data-action="router"]', 'aside [data-action="router"][aria-pressed=true]'),
-                    ("supervisor-panel", 'aside [data-action="supervisor"]', 'aside [data-action="supervisor"][aria-pressed=true]'),
                     ("dismiss-panel", 'aside [data-action="inspect"]', '.shell[data-inspect=false]'),
                     ("new", 'nav [data-action="new"]', "#objective"),
                     ("search", 'nav [data-action="palette"]', "#search"),

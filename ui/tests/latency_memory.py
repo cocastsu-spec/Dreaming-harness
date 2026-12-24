@@ -18,13 +18,14 @@ import psutil
 from playwright.sync_api import expect, sync_playwright
 
 from browser import connect, digest, isolated, options, service
-from performance import stats, trial
+from performance import PANEL_VISIBILITY, panel_trial, stats, trial
 
 # A mark alone is not success: confirm the rendered target too. Queue the
 # frame directly from the mutation checkpoint, not a PerformanceObserver task.
 # Neither requestAnimationFrame nor a subsequent task proves physical display.
 PROBE = """
-window.arm = (mode, selector, text, kind) => {
+window.arm = (mode, selector, text, kind, visiblePanel = false) => {
+""" + PANEL_VISIBILITY + """
   window.proof = new Promise((resolve, reject) => {
     const opening = mode === "navigation";
     const latest = name => performance.getEntriesByName("dreaming:" + name).at(-1)?.startTime;
@@ -48,8 +49,9 @@ window.arm = (mode, selector, text, kind) => {
       requestAnimationFrame(() => setTimeout(() => {
         clearTimeout(cutoff);
         result.frameTaskMs = performance.now()-start;
-        if (!target.isConnected || !target.getClientRects().length ||
-            (text && target.textContent.trim() !== text)) {
+        if (visiblePanel ? !panelVisible(selector, text) :
+            (!target.isConnected || !target.getClientRects().length ||
+             (text && target.textContent.trim() !== text))) {
           reject(Error("Target not present at frame: " + selector));
         } else resolve(result);
       }, 0));
@@ -142,9 +144,9 @@ def actions(page, origin, n):
         click("switch", f'nav .row[title="Local mission {i % 2}"]',
               "main .objective", f"Local mission {i % 2}")
     for i in range(n):
-        click("profiles", 'nav [data-action="profiles"]', 'aside [data-action="profiles"][aria-pressed=true]')
-        click("cockpit", 'aside [data-action="router"]', 'aside [data-action="router"][aria-pressed=true]')
-        click("supervisor", 'aside [data-action="supervisor"]', 'aside [data-action="supervisor"][aria-pressed=true]')
+        for name, panel in (("profiles", "profiles"), ("cockpit", "router"),
+                            ("supervisor", "supervisor")):
+            rows.append({"sample": i, **panel_trial(page, name, panel)})
         click("dismiss", 'aside [data-action="inspect"]', '.shell[data-inspect=false]')
         click("new", 'nav [data-action="new"]', "#objective")
         click("search", 'nav [data-action="palette"]', "#search")
