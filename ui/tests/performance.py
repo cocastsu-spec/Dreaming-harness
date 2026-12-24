@@ -180,10 +180,15 @@ def main():
     args = options()
     if args.profile != "release":
         raise SystemExit("Benchmark requires the same revision release service and UI")
-    with tempfile.TemporaryDirectory(prefix="dreaming-perf-") as d, sync_playwright() as pw:
-        load = os.getloadavg() if hasattr(os, "getloadavg") else None
+    try:
         samples = int(os.environ.get("DREAMING_TRIALS", "100"))
         launches = int(os.environ.get("DREAMING_LAUNCHES", "20"))
+    except ValueError:
+        raise SystemExit("DREAMING_TRIALS and DREAMING_LAUNCHES must be positive integers") from None
+    if min(samples, launches) < 1:
+        raise SystemExit("DREAMING_TRIALS and DREAMING_LAUNCHES must be positive integers")
+    with tempfile.TemporaryDirectory(prefix="dreaming-perf-") as d, sync_playwright() as pw:
+        load = os.getloadavg() if hasattr(os, "getloadavg") else None
         rows, version, frames = run(args, pw, Path(d), samples, launches)
     traces = args.out / "timing-traces.jsonl"
     traces.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
