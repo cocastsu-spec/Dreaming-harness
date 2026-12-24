@@ -56,6 +56,50 @@ The last case is an API assertion, indexed in JSON rather than a visual
 transition: the paired browser requests a desktop editing turn, which must
 be denied by the host before any thread exists. Never use a live CLI here.
 
+
+## Verify a newly reviewed direct-journey receipt offline
+
+Use the separate validator for the **direct** `core_journey.py` entry point,
+not its catalog/other driver variants or the historical packet below. After
+independent review of the run and its already qualified source/build inputs,
+retain a private JSON manifest with these exact fields:
+
+- `schema`: 1; `kind`: `dreaming-core-journey-receipt`;
+  `candidate` and `tree`: the full independently expected product Git IDs.
+- `profile`: `release`; `platform` and `browser`: the reviewed Linux and
+  Chromium version strings, exactly as recorded.
+- `caseIds`: the seven direct cases, in order: `chat-approve`,
+  `chat-decline`, `chat-continue`, `chat-interrupt`, `chat-loss`,
+  `chat-reopen`, `chat-revoked`.
+- `server`, `fixture`, `driver` (core_journey.py), `helper` (browser.py),
+  `report` (cases.json), `video` (journey.webm): an object containing the
+  independently reviewed positive integer `bytes` and lowercase `sha256`.
+- `assets`: exactly `index.html`, `app.css`, `boot.js`,
+  `dreaming_web.js`, `dreaming_web_bg.wasm`, each with the same pin object.
+
+The reviewer supplies the exact manifest SHA-256 and expected candidate/tree
+separately. Do not create or replace pins from an unreviewed receipt to make
+it pass. The command reads only explicit local regular files and the fixed
+names under these directories; symlinks, hardlinks, traversal, missing/empty
+or oversized files, duplicate JSON keys, stale pins, unsupported case plans,
+incomplete cases and digest mismatches are rejected. Use stable private
+copies with canonical paths; size ceilings are 64 KiB manifest, 2 MiB report
+or source, 64 MiB per UI asset, and 256 MiB per binary or film.
+
+```sh
+python3 -B tools/qualification/browser_receipt.py "$REVIEWED_MANIFEST" \
+  --manifest-sha256 "$REVIEWED_MANIFEST_SHA256" \
+  --candidate "$REVIEWED_PRODUCT_COMMIT" --tree "$REVIEWED_PRODUCT_TREE" \
+  --packet "$OUTPUT_DIR" --server "$REVIEWED_SERVER" --dist "$REVIEWED_DIST" \
+  --fixture "$REVIEWED_PROCESS_FIXTURE" --drivers "$REVIEWED_DRIVER_DIR"
+python3 -B tools/qualification/test_browser_receipt.py
+```
+
+This checks exact reviewed bytes and receipt structure; it does not build,
+launch, play, inspect or attest to a browser, media validity, the correctness
+of the original observations, source-to-build provenance, Windows or
+performance. The tests use synthetic bytes, not actual product recordings.
+
 ## Record local model discovery
 
 Build the controlled `catalog_loopback` test executable instead of
