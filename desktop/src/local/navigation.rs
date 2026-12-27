@@ -7,6 +7,8 @@ pub mod recent;
 
 pub struct Origin {
     root: PathBuf,
+    owner: Weak<()>,
+    saved: SavedSelection,
     selected: Option<PathBuf>,
     // Retain the selection allocation's weak identity even without a host.
     // Never keep a directory handle, service or Store lease alive for a dialog.
@@ -16,7 +18,11 @@ pub struct Origin {
 
 pub struct Destination {
     path: PathBuf,
-    directory: Option<Handle>,
+    directory: Option<Arc<Handle>>,
+    binding: Option<String>,
+    owner: Weak<()>,
+    saved: SavedSelection,
+    migrate: bool,
     home: bool,
 }
 
@@ -29,6 +35,8 @@ impl Desktop {
         }
         Some(Origin {
             root: self.root.clone(),
+            owner: Arc::downgrade(&self.selection_owner),
+            saved: self.saved().ok()?,
             selected: current.as_ref().map(|p| p.path.clone()),
             approved: current.as_ref().map(|p| Arc::downgrade(&p.approved)),
             instance: host.map(Arc::downgrade),
@@ -38,20 +46,19 @@ impl Desktop {
     // Called under the exclusive Controller lock. Changes via UI requests,
     // provider replacement, reconnect or a nested menu cannot race this step.
     pub fn navigate(&self, origin: &Origin, next: &Destination) -> bool {
-        if !self.origin().is_some_and(|active| origin.same(&active)) {
+        if !self.origin().is_some_and(|active| origin.same(&active))
+            || !next.owner.ptr_eq(&origin.owner)
+            || next.saved != origin.saved
+        {
             return false;
         }
-        match &next.directory {
-            Some(expected)
-                if canonical(&next.path).is_ok_and(|p| p == next.path)
-                    && Handle::from_path(&next.path).is_ok_and(|h| h == *expected) => {}
-            None if next.home && missing(&next.path) => {}
-            _ => return false,
-        }
-        if next.home {
-            self.home().is_ok()
-        } else {
-            self.choose(&next.path).is_ok()
+        match (&next.directory, &next.binding) {
+            (Some(expected), Some(binding)) => self.open_bound(
+                &next.path, true, Some(Arc::clone(expected)), Some(binding), &next.saved, next.migrate,
+            ).is_ok(),
+            (None, None) if next.home && !next.migrate && missing(&next.path)
+                && next.path == self.root.join("Workspace") => self.create_home(&next.saved).is_ok(),
+            _ => false,
         }
     }
 }
@@ -70,6 +77,8 @@ impl Origin {
             _ => false,
         };
         self.root == now.root
+            && self.owner.ptr_eq(&now.owner)
+            && self.saved == now.saved
             && self.selected == now.selected
             && same_selection
             && match (&self.instance, &now.instance) {
@@ -94,34 +103,47 @@ impl Origin {
         if !provider::displayable(&path) {
             return Err(invalid());
         }
-        if Some(&path) == self.selected.as_ref() {
+        let directory = if Some(&path) == self.selected.as_ref() {
+            let approved = self.approved.as_ref().and_then(Weak::upgrade).ok_or_else(invalid)?;
+            let binding = project_binding(&path,&approved)?;
+            self.saved.admit(&path,&binding,false,false)?;
             if let Some(instance) = &self.instance {
-                let approved = self
-                    .approved
-                    .as_ref()
-                    .and_then(Weak::upgrade)
-                    .ok_or_else(invalid)?;
-                verify_project(&path, &approved)?;
-                if !instance
-                    .upgrade()
-                    .is_some_and(|host| host.matches_project(&approved))
-                {
+                if !instance.upgrade().is_some_and(|host| {
+                    host.matches_saved_project(&path,&approved,&binding)
+                }) {
                     return Err(invalid());
                 }
                 return Ok(None);
             }
-        }
-        let directory = if home && missing(&path) {
-            None
-        } else {
-            if canonical(&path)? != path {
+            Some(approved)
+        } else if home && missing(&path) {
+            // A saved Home that moved or vanished is not a new Home.
+            if self.saved.same_path(&path) {
                 return Err(invalid());
             }
-            Some(Handle::from_path(&path)?)
+            None
+        } else {
+            if canonical(&path)?.as_os_str() != path.as_os_str() {
+                return Err(invalid());
+            }
+            Some(Arc::new(Handle::from_path(&path)?))
         };
+        let binding = directory.as_ref().map(|approved| project_binding(&path,approved)).transpose()?;
+        // Only an explicit native confirmation from an unavailable cold
+        // selection may migrate that exact legacy spelling. Never treat
+        // a retry, recent shortcut, or ordinary chooser as implicit proof.
+        let migrate = self.selected.is_none() && self.instance.is_none()
+            && self.saved.legacy_for(&path) && binding.is_some();
+        if let Some(binding) = &binding {
+            self.saved.admit(&path,binding,true,migrate)?;
+        }
         Ok(Some(Destination {
             path,
             directory,
+            binding,
+            owner: self.owner.clone(),
+            saved: self.saved.clone(),
+            migrate,
             home,
         }))
     }
@@ -138,6 +160,11 @@ impl Destination {
         } else {
             self.path.display().to_string()
         };
+        if self.migrate {
+            // Native UI already shows this modal with Cancel as its default.
+            // The old record proves only a path, never the original object.
+            return format!("Confirm the original project folder:\n{}\n\nDreaming saved only the path in an older version. Its physical directory cannot be verified from that old preference. Confirm only if you know this is the original folder; its saved history will be reopened. Cancel preserves the old selection and database.\n\n{warning}\n\nNo edit or local status permission is restored.",self.path.display());
+        }
         format!("Switch to {name}?\n\n{warning}\n\nThe current project's edit and local status permissions will end.")
     }
 }

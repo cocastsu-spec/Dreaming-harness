@@ -81,10 +81,15 @@ impl Recent {
             .find(|(n, _)| self.id(*n) == id)
             .map(|(_, f)| f)
             .ok_or_else(invalid)?;
+        if !saved.owner.ptr_eq(&origin.owner) {
+            return Err(invalid());
+        }
         let Some(candidate) = origin.choose(Some(saved.path.clone()))? else {
             return Ok(None);
         };
-        if candidate.path != saved.path || candidate.directory != saved.directory {
+        if candidate.migrate || candidate.path != saved.path
+            || candidate.directory != saved.directory || candidate.binding != saved.binding {
+
             return Err(invalid());
         }
         Ok(Some(candidate))
@@ -174,6 +179,29 @@ mod tests {
         assert!(recent.resolve(&now, &rows[1].id).is_err());
         assert!(!desk.navigate(&now, &old));
         assert!(now.same(&desk.origin().unwrap()));
+    }
+
+    #[test]
+    fn recent_destination_is_not_a_cold_legacy_confirmation_or_new_desktop_owner() {
+        let (tmp, desk, mut recent)=open();
+        let folder=tmp.path().join("old project");
+        fs::create_dir(&folder).unwrap();
+        let rows=go(&desk,&mut recent,Some(&folder));
+        let old=desk.origin().unwrap();
+        let pointer=desk.root.join("last-project");
+        let root=desk.root.clone();
+        let legacy=folder.canonicalize().unwrap().to_str().unwrap().as_bytes().to_vec();
+        drop(desk);
+        fs::write(&pointer,&legacy).unwrap();
+        let reopened=Desktop::new(&root).unwrap();
+        assert!(reopened.current().is_none());
+        let now=reopened.origin().unwrap();
+        assert!(!old.same(&now));
+        assert!(recent.resolve(&now,&rows[0].id).is_err());
+        let explicit=now.choose(Some(folder)).unwrap().unwrap();
+        assert!(explicit.migrate);
+        assert!(explicit.prompt(provider::Preflight::Clear).contains("only the path"));
+        assert_eq!(fs::read(pointer).unwrap(),legacy);
     }
 
     #[cfg(unix)]

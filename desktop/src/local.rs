@@ -1,10 +1,10 @@
 //! One private authority per OS user. Paths originate in the native shell,
 //! never in a URL, WebView command, environment project override or CWD.
-use dreaming_server::{embedded::Embedded, service::Service};
+use dreaming_server::{embedded::{owner_rules::saved_project_binding, Embedded}, service::Service};
 use http::{Request, Response, StatusCode};
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
@@ -56,25 +56,8 @@ fn directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn local(path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        if !matches!(path.components().next(), Some(Component::Prefix(p))
-            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-        {
-            return false;
-        }
-    }
-    path.is_absolute()
-        && path.parent().is_some()
-        && path
-            .to_str()
-            .is_some_and(|s| !s.chars().any(char::is_control))
-        && !path
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-}
+mod selection;
+use selection::{local, Record};
 
 fn canonical(path: &Path) -> io::Result<PathBuf> {
     if !local(path) {
@@ -121,11 +104,56 @@ struct Project {
     approved: Arc<same_file::Handle>,
 }
 
-fn verify_project(path: &Path, approved: &same_file::Handle) -> io::Result<()> {
-    if canonical(path)? != path || same_file::Handle::from_path(path)? != *approved {
+#[derive(Clone, PartialEq, Eq)]
+struct SavedSelection {
+    raw: Option<Vec<u8>>,
+    record: Option<Record>,
+}
+impl SavedSelection {
+    fn same_path(&self, path: &Path) -> bool {
+        self.record.as_ref().is_some_and(|record| record.path() == path)
+    }
+
+    fn legacy_for(&self, path: &Path) -> bool {
+        matches!(&self.record, Some(Record::Legacy(old))
+            if old.as_os_str() == path.as_os_str())
+    }
+
+    fn admit(&self, path: &Path, binding: &str, remember: bool, migrate: bool) -> io::Result<()> {
+        if self.same_path(path) {
+            let record = self.record.as_ref().ok_or_else(invalid)?;
+            if record.path().as_os_str() != path.as_os_str() {
+                return Err(invalid());
+            }
+            match record {
+                Record::Bound { binding: expected, .. } if expected == binding && !migrate => Ok(()),
+                Record::Legacy(_) if remember && migrate => Ok(()),
+                _ => Err(invalid()),
+            }
+        } else if remember && !migrate {
+            // A legacy alias that resolves to this candidate is not a
+            // distinct new selection. Old records were canonical spellings;
+            // do not reopen their path-keyed Store by avoiding the warning.
+            if matches!(&self.record, Some(Record::Legacy(old))
+                if old.canonicalize().is_ok_and(|resolved| resolved == path)) {
+                return Err(invalid());
+            }
+            Ok(())
+        } else {
+            Err(invalid())
+        }
+    }
+}
+
+fn project_binding(path: &Path, approved: &same_file::Handle) -> io::Result<String> {
+    if canonical(path)?.as_os_str() != path.as_os_str() {
         return Err(invalid());
     }
-    Ok(())
+    saved_project_binding(path, approved).map_err(|_| invalid())
+}
+
+fn verify_project(path: &Path, approved: &same_file::Handle) -> io::Result<()> {
+    project_binding(path, approved).map(|_| ())
 }
 
 pub(crate) mod navigation;
@@ -136,6 +164,7 @@ pub struct Desktop {
     root: PathBuf,
     active: RwLock<Option<Project>>,
     _owner: File,
+    selection_owner: Arc<()>,
 }
 
 impl Desktop {
@@ -161,6 +190,7 @@ impl Desktop {
             root,
             active: RwLock::new(None),
             _owner: owner,
+            selection_owner: Arc::new(()),
         };
         // An unavailable saved project never falls back to an unrelated one.
         // The owner can retry or choose a different folder from the native menu.
@@ -168,69 +198,145 @@ impl Desktop {
         Ok(this)
     }
 
-    fn restore(&self) -> io::Result<()> {
-        let file = self.root.join("last-project");
-        match ordinary(&file, false) {
-            Ok(meta) if meta.len() <= 128 * 1024 => {
-                let path = PathBuf::from(fs::read_to_string(file)?);
-                if canonical(&path)? != path {
+    fn saved(&self) -> io::Result<SavedSelection> {
+        let path = self.root.join("last-project");
+        match ordinary(&path, false) {
+            Ok(meta) if meta.len() <= selection::LIMIT as u64 => {
+                let file = File::open(path)?;
+                if !file.metadata()?.is_file() {
                     return Err(invalid());
                 }
-                self.open(&path, false)
+                let mut raw = Vec::new();
+                file.take((selection::LIMIT + 1) as u64).read_to_end(&mut raw)?;
+                let record = selection::decode(&raw)?;
+                Ok(SavedSelection { raw: Some(raw), record: Some(record) })
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => self.home(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound =>
+                Ok(SavedSelection { raw: None, record: None }),
             _ => Err(invalid()),
         }
     }
 
+    fn restore(&self) -> io::Result<()> {
+        let saved = self.saved()?;
+        match &saved.record {
+            Some(Record::Bound { path, .. }) => {
+                // Unlike the legacy path-only pointer, this is evidence
+                // about the physical folder that the owner actually selected.
+                // Do not canonicalize a different spelling into a new pin.
+                if canonical(path)?.as_os_str() != path.as_os_str() {
+                    return Err(invalid());
+                }
+                self.open_bound(path, false, None, None, &saved, false)
+            }
+            Some(Record::Legacy(_)) => Err(invalid()),
+            None => self.home_from(&saved),
+        }
+    }
+
     pub fn home(&self) -> io::Result<()> {
+        self.home_from(&self.saved()?)
+    }
+
+    fn home_from(&self, saved: &SavedSelection) -> io::Result<()> {
         let path = self.root.join("Workspace");
-        directory(&path)?;
-        self.open(&path, true)
+        match ordinary(&path, true) {
+            Ok(_) => {
+                let resolved = canonical(&path)?;
+                self.open_bound(&resolved, true, None, None, saved, false)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.create_home(saved),
+            Err(e) => Err(e),
+        }
+    }
+
+    // An absent Home is only a new selection when no saved witness names it.
+    // A native confirmation of absence must not adopt a folder that appeared.
+    fn create_home(&self, saved: &SavedSelection) -> io::Result<()> {
+        let path = self.root.join("Workspace");
+        if &self.saved()? != saved || saved.same_path(&path) {
+            return Err(invalid());
+        }
+        fs::create_dir(&path)?;
+        let resolved = canonical(&path)?;
+        self.open_bound(&resolved, true, None, None, saved, false)
     }
 
     pub fn choose(&self, folder: &Path) -> io::Result<()> {
         self.open(folder, true)
     }
 
+    // Ordinary selection/recovery cannot migrate a path-only record. The
+    // native confirmation owns the alternate, held-destination entry below.
     fn open(&self, path: &Path, remember: bool) -> io::Result<()> {
         let path = canonical(path)?;
-        if (path.starts_with(&self.root) && path != self.root.join("Workspace"))
-            || self.root.starts_with(&path)
+        let saved = self.saved()?;
+        self.open_bound(&path, remember, None, None, &saved, false)
+    }
+
+    fn open_bound(
+        &self, path: &Path, remember: bool, held: Option<Arc<same_file::Handle>>,
+        expected_binding: Option<&str>, saved: &SavedSelection, migrate: bool,
+    ) -> io::Result<()> {
+        if canonical(path)?.as_os_str() != path.as_os_str()
+            || (path.starts_with(&self.root) && path != self.root.join("Workspace").as_path())
+            || self.root.starts_with(path)
+            || held.is_some() != expected_binding.is_some()
         {
             return Err(invalid());
         }
         let mut active = self.active.write().map_err(|_| invalid())?;
+        if &self.saved()? != saved || (migrate && (active.is_some() || held.is_none())) {
+            return Err(invalid());
+        }
+
+        let approved = match active.as_ref().filter(|p| p.path == path) {
+            Some(selected) => {
+                // A retired host still owns the old directory pin. An
+                // explicit same-spelling selection cannot re-pin a replacement.
+                let pinned = project_binding(path, &selected.approved)?;
+                if let Some(candidate) = &held {
+                    if project_binding(path, candidate)? != pinned {
+                        return Err(invalid());
+                    }
+                }
+                Arc::clone(&selected.approved)
+            }
+            None if !remember && active.is_some() => return Err(invalid()),
+            // Cold restore takes a pin, verifies it against the stored
+            // binding BEFORE touching Store, and carries it to publication.
+            None => match held {
+                Some(handle) => handle,
+                None => Arc::new(same_file::Handle::from_path(path)?),
+            },
+        };
+        let binding = project_binding(path, &approved)?;
+        if expected_binding.is_some_and(|expected| expected != binding) {
+            return Err(invalid());
+        }
+        saved.admit(path, &binding, remember, migrate)?;
         if let Some(selected) = active.as_ref().filter(|p| p.path == path) {
             if let Some(host) = &selected.host {
-                // A no-op still requires the exact physical directory and
-                // existing service, not only the selected path spelling.
-                verify_project(&path, &selected.approved)?;
-                return host
-                    .matches_project(&selected.approved)
-                    .then_some(())
-                    .ok_or_else(invalid);
+                // A no-op is not a new selection or migration.
+                saved.admit(path, &binding, false, false)?;
+                return host.matches_saved_project(path, &approved, &binding)
+                    .then_some(()).ok_or_else(invalid);
             }
         }
-        if active
-            .as_ref()
-            .and_then(|p| p.host.as_ref())
-            .is_some_and(|h| !h.chat_idle())
-        {
+        if active.as_ref().and_then(|p| p.host.as_ref()).is_some_and(|h| !h.chat_idle()) {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
-        let approved = match active.as_ref() {
-            Some(p) if !remember => {
-                if p.path != path {
-                    return Err(invalid());
-                }
-                verify_project(&path, &p.approved)?;
-                Arc::clone(&p.approved)
+        let next_record = remember.then(|| selection::encode(path,&binding)).transpose()?;
+        let verify = || -> io::Result<()> {
+            if &self.saved()? != saved || project_binding(path, &approved)? != binding {
+                return Err(invalid());
             }
-            // Explicit native selection, or initial cold restore. This
-            // in-process pin is deliberately not persisted in last-project.
-            _ => Arc::new(same_file::Handle::from_path(&path)?),
+            Ok(())
         };
+        // In the deterministic mismatch case no Store directory, provider
+        // configuration or database is touched. This is a point-in-time
+        // fence on ordinary paths, not an OS-level atomic path lease.
+        verify()?;
         let stores = self.root.join("Stores");
         directory(&stores)?;
         let name = path.to_str().ok_or_else(invalid)?;
@@ -249,36 +355,53 @@ impl Desktop {
                 }
             }
         }
-        let runtime = provider::runtime(&self.root, &path);
-        verify_project(&path, &approved)?;
-        let service = Service::open_with_runtime(&data, &path, runtime).map_err(|_| invalid())?;
+        let runtime = provider::runtime(&self.root, path);
+        verify()?;
+        let service = Service::open_with_runtime(&data, path, runtime).map_err(|_| invalid())?;
         let host = Embedded::new(service, ASSETS).map_err(|_| invalid())?;
         let host = if path.starts_with(&self.root) {
             host
         } else {
             let host=host.with_local_status();
-            if provider::displayable(&path) {
+            if provider::displayable(path) {
                 host.with_project_notes().with_agent_enrollment().with_agent_memory()
             } else { host }
         };
-        // Embedded::new captured its own native object, independently of
-        // this selection. Never publish a host bound to a different one.
-        if !host.matches_project(&approved) {
+        // Verify both the original held selection and Embedded's independent
+        // full native identity. Do not publish a different physical object.
+        verify()?;
+        if !host.matches_saved_project(path, &approved, &binding) {
             return Err(invalid());
         }
-        verify_project(&path, &approved)?;
-        if remember {
-            // Commit the selection only AFTER opening the matching database.
-            // One file replace, never truncate the last good selection in place.
+        if let Some(raw) = &next_record {
+            // Atomically replace the record only after opening the matching
+            // database. Legacy migration uses exactly the prior raw bytes
+            // approved by the native confirmation, not the currently guessed path.
             let dest = self.root.join("last-project");
             check_optional(&dest, false)?;
             let mut next = tempfile::NamedTempFile::new_in(&self.root)?;
-            next.write_all(name.as_bytes())?;
+            next.write_all(raw)?;
             next.as_file_mut().sync_all()?;
+            verify()?;
+            if !host.matches_saved_project(path, &approved, &binding) {
+                return Err(invalid());
+            }
             next.persist(dest)?;
+            if self.saved()?.raw.as_deref() != Some(raw.as_slice()) {
+                return Err(invalid());
+            }
+        }
+        // A race observed after opening/replacing the pointer never publishes
+        // this host. This is not a promise to roll back OS-level racing writes.
+        let expected_raw = next_record.as_deref().or(saved.raw.as_deref());
+        if project_binding(path, &approved)? != binding
+            || !host.matches_saved_project(path, &approved, &binding)
+            || self.saved()?.raw.as_deref() != expected_raw
+        {
+            return Err(invalid());
         }
         *active = Some(Project {
-            path,
+            path: path.to_owned(),
             host: Some(Arc::new(host)),
             approved,
         });
@@ -746,6 +869,66 @@ mod tests {
             app.active.read().unwrap().as_ref().unwrap().path,
             other.canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn legacy_home_migrates_only_through_the_warned_native_home_destination() {
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().join("Desktop");
+        drop(Desktop::new(&root).unwrap());
+        let pointer=root.join("last-project");
+        let prior=fs::read(&pointer).unwrap();
+        let home=root.join("Workspace").canonicalize().unwrap();
+        let legacy=home.to_str().unwrap().as_bytes().to_vec();
+        fs::write(&pointer,&legacy).unwrap();
+        let desk=Desktop::new(&root).unwrap();
+        assert!(desk.current().is_none());
+        assert!(desk.home().is_err());
+        let origin=desk.origin().unwrap();
+        let pending=origin.choose(None).unwrap().unwrap();
+        assert!(pending.prompt(provider::Preflight::Clear).contains(home.to_str().unwrap()));
+        assert!(pending.prompt(provider::Preflight::Clear).contains("only the path"));
+        drop(pending);
+        assert_eq!(fs::read(&pointer).unwrap(),legacy);
+        let origin=desk.origin().unwrap();
+        let pending=origin.choose(None).unwrap().unwrap();
+        assert!(desk.navigate(&origin,&pending));
+        assert_eq!(fs::read(&pointer).unwrap(),prior);
+        assert!(desk.current().is_some());
+    }
+
+    #[test]
+    fn cold_replaced_built_in_home_is_not_recreated_or_adopted_by_home_action() {
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().join("Desktop");
+        drop(Desktop::new(&root).unwrap());
+        let home=root.join("Workspace");
+        let away=root.join("Original home");
+        let empty=root.join("Replacement home");
+        let pointer=root.join("last-project");
+        let prior=fs::read(&pointer).unwrap();
+        let canonical_home=home.canonicalize().unwrap();
+        let data=store_path(&root.join("Stores"),canonical_home.to_str().unwrap()).unwrap();
+        let db=data.join("dreaming.sqlite3");
+        let before=fs::read(&db).unwrap();
+        fs::rename(&home,&away).unwrap();
+        let desk=Desktop::new(&root).unwrap();
+        assert!(desk.current().is_none());
+        assert!(desk.home().is_err());
+        assert!(desk.origin().unwrap().choose(None).is_err());
+        assert!(!home.exists(),"missing saved Home must not be recreated");
+        fs::create_dir(&home).unwrap();
+        assert!(desk.home().is_err());
+        assert!(desk.origin().unwrap().choose(None).is_err());
+        assert!(desk.restore().is_err());
+        assert!(desk.current().is_none());
+        assert_eq!(fs::read(&db).unwrap(),before);
+        assert_eq!(fs::read(&pointer).unwrap(),prior);
+        fs::rename(&home,&empty).unwrap();
+        fs::rename(&away,&home).unwrap();
+        desk.restore().unwrap();
+        assert!(desk.current().is_some());
+        assert_eq!(fs::read(&pointer).unwrap(),prior);
     }
 
     #[test]

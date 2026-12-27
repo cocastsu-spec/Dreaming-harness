@@ -131,6 +131,67 @@ fn fingerprint(handle: &Handle) -> Result<String, Error> {
     Ok(dreaming_slp::sha256(key.as_bytes()))
 }
 
+/// A native-only, private last-project witness. The existing owner-rule
+/// fingerprint includes the held filesystem object's complete identifier and
+/// birth time. Bind it to the exact canonical spelling in a separate domain;
+/// no owner-rule storage identifier or native authorization is changed.
+pub fn saved_project_binding(path: &Path, approved: &Handle) -> Result<String, Error> {
+    let name = path.to_str().ok_or(Error::Invalid)?;
+    if name.chars().any(char::is_control)
+        || path.canonicalize()?.as_os_str() != path.as_os_str()
+    {
+        return Err(Error::Invalid);
+    }
+    let physical = identity(path, approved)?;
+    let mut material = b"desktop-last-project-v1\0".to_vec();
+    material.extend_from_slice(name.as_bytes());
+    material.push(0);
+    material.extend_from_slice(physical.as_bytes());
+    Ok(dreaming_slp::sha256(&material))
+}
+
+impl Embedded {
+    /// Native host publication fence, not a route/IPC command. The host has
+    /// its own held handle; both that handle and the chooser's original
+    /// handle must agree with the complete path-bound witness.
+    pub fn matches_saved_project(
+        &self, path: &Path, approved: &Handle, expected: &str,
+    ) -> bool {
+        self.matches_project(approved)
+            && saved_project_binding(path, approved).is_ok_and(|value| value == expected)
+            && saved_project_binding(path, &self.project).is_ok_and(|value| value == expected)
+    }
+}
+
+#[cfg(test)]
+mod saved_project_binding_tests {
+    use super::*;
+
+    #[test]
+    fn separate_saved_binding_is_exact_to_held_object_and_canonical_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("owner-a");
+        let b = temp.path().join("owner-b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let (a,b) = (a.canonicalize().unwrap(), b.canonicalize().unwrap());
+        let held = Handle::from_path(&a).unwrap();
+        let other = Handle::from_path(&b).unwrap();
+        let original_rule = identity(&a,&held).unwrap();
+        let binding = saved_project_binding(&a,&held).unwrap();
+        let exact = format!("desktop-last-project-v1\0{}\0{}",a.to_str().unwrap(),original_rule);
+        assert_eq!(binding,dreaming_slp::sha256(exact.as_bytes()));
+        assert_ne!(binding,original_rule);
+        assert_ne!(binding,saved_project_binding(&b,&other).unwrap());
+        assert!(saved_project_binding(&a,&other).is_err());
+        assert!(saved_project_binding(&b,&held).is_err());
+        // Ordinary edits neither change the native object nor owner-rule key.
+        std::fs::write(a.join("ordinary-edit"),b"fixture").unwrap();
+        assert_eq!(saved_project_binding(&a,&held).unwrap(),binding);
+        assert_eq!(identity(&a,&held).unwrap(),original_rule);
+    }
+}
+
 impl Embedded {
     // A directory replaced during a committed mutation may make the post-check
     // fail. The old physical scope owns that write. Refresh rather than

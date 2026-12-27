@@ -4,7 +4,8 @@ With Microsoft Edge WebView2 Runtime installed, extract the **entire** trusted b
 
 - The first window opens a local workspace. For a provider-free planning check, choose **New mission** (Alt+N), select **Local planning**, enter an objective and press **Ctrl+Enter**. Wait for **Planning** before using **Stop mission**.
 - Choose **Project → Open project folder…** (**Ctrl+O**) to switch to a trusted local folder. The switch discards unsaved drafts after confirmation. A Git project with a commit is needed for linked worktrees; opening the folder does not initialize Git.
-- Close the app and reopen it. The last successfully opened project and its saved missions return. **Project → Local workspace** returns to the first workspace. If a project is missing, restore its folder and select **Try again** or select another folder. If another copy holds the data, close it first.
+- Close the app and reopen it. The last successfully opened project and its saved missions return when the same physical folder is still at the saved path. No pairing code is needed. **Project → Local workspace** returns to the first workspace. If the saved folder is missing or replaced, restore the original folder at its saved path and select **Try again**, or choose a different trusted folder. Dreaming will not reopen the old history against a replacement at the same path. If another copy holds the data, close it first.
+- After upgrading from a version that saved only a folder path, use **Project → Open project folder…** (or **Local workspace** for the built-in folder) and confirm the one-time native warning only if you know this is the original folder. Cancel leaves the old preference and database unchanged. This is a folder identity confirmation, not a login, token, or routine pairing step. A malformed saved preference is not treated as a legacy path; restore a known-good private backup instead of guessing.
 - Local planning is not model execution. Browser pairing, remote access and provider authorization are separate. No public URL is created.
 
 ## One project rule for one new Direct chat (Windows desktop)
@@ -39,7 +40,7 @@ another, separate option.
 
 ## Return to a folder during this session
 
-After opening an external folder with **Ctrl+O**, use **Project → Recent projects** to return to one of the last five folders you opened in this window. The list shows folder names only. Check the full path at the confirmation, especially if two projects share a name. A switch discards unsent text and ends the old edit and local status permissions. Cancel to copy a draft first. For a moved or replaced folder, verify its location and choose it again with **Ctrl+O**.
+After opening an external folder with **Ctrl+O**, use **Project → Recent projects** to return to one of the last five folders you opened in this window. The list shows folder names only. Check the full path at the confirmation, especially if two projects share a name. A switch discards unsent text and ends the old edit and local status permissions. Cancel to copy a draft first. For a moved or replaced saved folder, restore the original object at the saved path or choose a different trusted folder with **Ctrl+O**. A recent shortcut cannot migrate an older path-only preference.
 
 **Clear recent list** forgets these shortcuts only. Closing Dreaming also forgets them. Neither action deletes projects, saved conversations or the last-project preference. The browser has no access to this list.
 
@@ -78,7 +79,7 @@ With default Cargo paths, open `desktop\target\release\Dreaming.exe`. Never poin
 
 ## Storage and trust boundary
 
-The local shell owns the embedded Rust service. The private root is normally `%LOCALAPPDATA%\dev.dreaming.slp\Desktop`. It holds a process lease, the default Workspace folder, an atomically replaced last-project path and a separate SQLite store per canonical project path. It never reads an old browser or T3 database automatically. Do not share this directory. Close Dreaming before backing it up. No model or shell permission follows from opening a folder.
+The local shell owns the embedded Rust service. The private root is normally `%LOCALAPPDATA%\dev.dreaming.slp\Desktop`. It holds a process lease, the default Workspace folder, an atomically replaced private versioned last-project record and a separate SQLite store per canonical project path. The record binds the exact canonical spelling to a separate native filesystem identity (volume, complete file ID and birth time on Windows). The app does not display that binding or use it as a login credential. The guard checks the saved last selection before reopening its database; ordinary same-spelling replacement fails closed. It is not a general identity registry for every previously visited Store after switching away, and it does not make path operations atomic against hostile OS-level races. Unsupported filesystem identity checks fail closed. It never reads an old browser or T3 database automatically. Do not share this directory. Close Dreaming before backing it up. No model or shell permission follows from opening a folder.
 
 New project stores are in `Stores/<64 hex digits>`, without the `sha256:` prefix of the project ID. Existing Unix test stores with a prefixed name reopen in place. If both names exist, Dreaming refuses to guess which database to use. When backing up, include the optional `skills` folder. Only pinned `<64 hex digits>.md` skill files belong there; unrelated entries, links and reparse points can prevent reopening.
 
@@ -88,7 +89,7 @@ The request marker and origin are not credentials. The shell holds the private s
 
 ## Recovery
 
-A failed service is retired in the app process. A trusted workspace read can reopen the same project and database. The native renderer retries interrupted reads after 300 ms and 1 s, then stops. If a command reply is lost, it performs one read to reconcile the visible state, never replays the write, and leaves the action unconfirmed. Access denials are not retried. An unavailable folder requires an explicit retry or project selection. A full process exit requires reopening Dreaming.
+A failed service is retired in the app process. A trusted workspace read can reopen only the same pinned project and database, with an unchanged valid saved preference. The native renderer retries interrupted reads after 300 ms and 1 s, then stops. If a command reply is lost, it performs one read to reconcile the visible state, never replays the write, and leaves the action unconfirmed. Access denials are not retried. An unavailable folder requires an explicit retry or project selection. A full process exit requires reopening Dreaming.
 
 ## Validation boundary
 

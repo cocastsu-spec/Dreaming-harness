@@ -264,6 +264,200 @@ mod tests {
         assert_eq!(fs::read(&saved).unwrap(), b"../untrusted");
     }
 
+    // Read only disposable fixture files after closing their Store owner.
+    // Denied cold restoration must not touch the old database or create a
+    // second path-keyed Store. Nothing here uses a real provider or user data.
+    fn stored_bytes(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn walk(
+            base: &std::path::Path, at: &std::path::Path,
+            rows: &mut std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
+        ) {
+            for entry in fs::read_dir(at).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let relative = path.strip_prefix(base).unwrap().to_owned();
+                let ty = entry.file_type().unwrap();
+                if ty.is_dir() {
+                    rows.insert(relative,None);
+                    walk(base,&path,rows);
+                } else {
+                    assert!(ty.is_file());
+                    rows.insert(relative,Some(fs::read(path).unwrap()));
+                }
+            }
+        }
+        let mut rows = std::collections::BTreeMap::new();
+        let stores = root.join("Stores");
+        walk(&stores,&stores,&mut rows);
+        rows
+    }
+
+    async fn stopped_history(root: &std::path::Path, folder: &std::path::Path) -> Value {
+        let app=Controller::new(root.to_owned());
+        assert_eq!(app.dispatch(WINDOW,page()).await.status(),200);
+        assert!(app.select(Some(folder.to_owned())));
+        let open=read(&app).await;
+        let started=command(&app,json!({"action":"start","requestId":"cold-start","projectId":open["projectId"],
+            "expectedRevision":0,"payload":{"objective":"Pinned cold history","profileId":"local-planning","profileVersion":1}})).await;
+        let mission=&started["missions"][0];
+        let stopped=command(&app,json!({"action":"stop","requestId":"cold-stop","projectId":open["projectId"],
+            "missionId":mission["id"],"expectedRevision":mission["revision"],
+            "generation":mission["generation"],"payload":{}})).await;
+        assert_eq!(stopped["revision"],2);
+        assert_eq!(stopped["missions"][0]["status"],"stopped");
+        let target=app.edit_target().unwrap();
+        assert!(app.allow_edits(&target,true));
+        assert!(app.allow_status(app.status_target().unwrap(),true));
+        drop(app);
+        stopped
+    }
+
+    #[tokio::test]
+    async fn cold_same_spelling_replacement_never_reopens_saved_store_until_original_returns() {
+        let temp=tempfile::tempdir().unwrap();
+        let root=temp.path().join("Desktop");
+        let folder=temp.path().join("Original β");
+        let away=temp.path().join("Moved");
+        let replacement=temp.path().join("Empty");
+        fs::create_dir(&folder).unwrap();
+        let expected=stopped_history(&root,&folder).await;
+        let pointer=root.join("last-project");
+        let raw=fs::read(&pointer).unwrap();
+        assert!(raw.starts_with(b"Dreaming-last-project-v1\nsha256:"));
+        let before=stored_bytes(&root);
+        fs::rename(&folder,&away).unwrap();
+        fs::create_dir(&folder).unwrap();
+        let app=Controller::new(root.clone());
+        assert_ne!(app.dispatch("wrong",page()).await.status(),200);
+        assert_eq!(app.dispatch(WINDOW,page()).await.status(),503);
+        assert!(app.origin().unwrap().unavailable());
+        assert!(app.origin().unwrap().choose(Some(folder.clone())).is_err());
+        assert!(!app.select(Some(folder.clone())));
+        assert_eq!(app.dispatch(WINDOW,page()).await.status(),503);
+        let attempt=Request::get("dreaming://localhost/api/v1/workspace")
+            .header("x-dreaming-view","workspace").body(vec![]).unwrap();
+        assert_eq!(app.dispatch(WINDOW,attempt).await.status(),503);
+        assert_eq!(fs::read(&pointer).unwrap(),raw);
+        assert_eq!(stored_bytes(&root),before);
+        assert!(fs::read_dir(&folder).unwrap().next().is_none());
+        // Restore the exact physical object to its original canonical name.
+        fs::rename(&folder,&replacement).unwrap();
+        fs::rename(&away,&folder).unwrap();
+        assert_ne!(app.dispatch("wrong",page()).await.status(),200);
+        assert_eq!(stored_bytes(&root),before);
+        assert_eq!(app.dispatch(WINDOW,page()).await.status(),200);
+        assert_eq!(read(&app).await,expected);
+        let chat=chat_view(&app).await;
+        assert_eq!(chat["workspaceWriteAvailable"],false);
+        assert!(chat["workspaceStatusScope"].is_null());
+        assert_eq!(fs::read(&pointer).unwrap(),raw);
+        assert!(fs::read_dir(replacement).unwrap().next().is_none());
+        let binding=std::str::from_utf8(&raw).unwrap().lines().nth(1).unwrap();
+        assert!(!chat.to_string().contains(binding));
+    }
+
+    #[tokio::test]
+    async fn legacy_pointer_only_migrates_after_confirming_the_current_held_native_destination() {
+        let temp=tempfile::tempdir().unwrap();
+        let root=temp.path().join("Desktop");
+        let folder=temp.path().join("Saved");
+        let other=temp.path().join("Other");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&other).unwrap();
+        let expected=stopped_history(&root,&folder).await;
+        let pointer=root.join("last-project");
+        let prior=fs::read(&pointer).unwrap();
+        let legacy=folder.canonicalize().unwrap().to_str().unwrap().as_bytes().to_vec();
+        // Test fixture: the exact historical record, without an object stamp.
+        fs::write(&pointer,&legacy).unwrap();
+        let before=stored_bytes(&root);
+        let app=Controller::new(root.clone());
+        assert_ne!(app.dispatch("wrong",page()).await.status(),200);
+        assert_eq!(app.dispatch(WINDOW,page()).await.status(),503);
+        assert!(!app.select(Some(folder.clone())));
+        let cancelled=app.origin().unwrap();
+        let pending=cancelled.choose(Some(folder.clone())).unwrap().unwrap();
+        let message=pending.prompt(crate::local::provider::Preflight::Clear);
+        assert!(message.contains("only the path") && message.contains("original folder"));
+        assert!(message.contains(folder.canonicalize().unwrap().to_str().unwrap()));
+        drop(pending); // Native Cancel has no navigation/mutation.
+        assert_eq!(fs::read(&pointer).unwrap(),legacy);
+        assert_eq!(stored_bytes(&root),before);
+
+        // The old pointer's exact preimage belongs to the confirmation.
+        let stale=app.origin().unwrap();
+        let pending=stale.choose(Some(folder.clone())).unwrap().unwrap();
+        let changed=other.canonicalize().unwrap().to_str().unwrap().as_bytes().to_vec();
+        fs::write(&pointer,&changed).unwrap();
+        assert!(!app.navigate(&stale,&pending));
+        assert_eq!(fs::read(&pointer).unwrap(),changed);
+        assert_eq!(stored_bytes(&root),before);
+        drop(pending);
+        fs::write(&pointer,&legacy).unwrap();
+
+        // A held native destination must still be that exact filesystem
+        // object. The rename while a handle is held is exercised on Unix;
+        // Windows cold replacement has its separate real fixture above.
+        #[cfg(unix)]
+        {
+            let stale=app.origin().unwrap();
+            let pending=stale.choose(Some(folder.clone())).unwrap().unwrap();
+            let away=temp.path().join("Held original");
+            let empty=temp.path().join("Held replacement");
+            fs::rename(&folder,&away).unwrap();
+            fs::create_dir(&folder).unwrap();
+            assert!(!app.navigate(&stale,&pending));
+            assert_eq!(fs::read(&pointer).unwrap(),legacy);
+            assert_eq!(stored_bytes(&root),before);
+            assert!(fs::read_dir(&folder).unwrap().next().is_none());
+            fs::rename(&folder,&empty).unwrap();
+            fs::rename(&away,&folder).unwrap();
+            drop(pending);
+        }
+
+        let confirmed=app.origin().unwrap();
+        let pending=confirmed.choose(Some(folder.clone())).unwrap().unwrap();
+        assert!(app.navigate(&confirmed,&pending));
+        assert_eq!(read(&app).await,expected);
+        // The same original physical directory now has the same exact
+        // versioned identity and will automatically restore next launch.
+        assert_eq!(fs::read(&pointer).unwrap(),prior);
+        drop(pending);
+        drop(app);
+        let reopened=Controller::new(root);
+        assert_eq!(reopened.dispatch(WINDOW,page()).await.status(),200);
+        assert_eq!(read(&reopened).await,expected);
+    }
+
+    #[tokio::test]
+    async fn malformed_saved_preference_is_not_migrated_or_overwritten_by_generic_selection() {
+        let temp=tempfile::tempdir().unwrap();
+        let root=temp.path().join("Desktop");
+        let folder=temp.path().join("Original");
+        let other=temp.path().join("Different");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&other).unwrap();
+        let expected=stopped_history(&root,&folder).await;
+        let pointer=root.join("last-project");
+        let good=fs::read(&pointer).unwrap();
+        let malformed=b"Dreaming-last-project-v2\nbad";
+        fs::write(&pointer,malformed).unwrap();
+        let before=stored_bytes(&root);
+        let app=Controller::new(root);
+        assert_eq!(app.dispatch(WINDOW,page()).await.status(),503);
+        assert!(app.origin().is_none());
+        assert!(!app.select(Some(folder)));
+        assert!(!app.select(Some(other)));
+        assert!(!app.select(None));
+        assert_eq!(fs::read(&pointer).unwrap().as_slice(),malformed);
+        assert_eq!(stored_bytes(pointer.parent().unwrap()),before);
+        fs::write(&pointer,&good).unwrap();
+        assert_ne!(app.dispatch("wrong",page()).await.status(),200);
+        assert_eq!(stored_bytes(pointer.parent().unwrap()),before);
+        assert_eq!(app.dispatch(WINDOW,page()).await.status(),200);
+        assert_eq!(read(&app).await,expected);
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_links_for_private_files_and_the_project() {
