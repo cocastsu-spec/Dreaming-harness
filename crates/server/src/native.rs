@@ -170,6 +170,24 @@ enum Mode {
 }
 
 impl Thread {
+    // The saved proof is already a prerequisite for ordinary direct Codex
+    // continuation. Expose only the known negative, never the private tip,
+    // native session, positive readiness or live provider verification.
+    fn continuation_unavailable(&self) -> bool {
+        self.provider == Provider::Codex
+            && self.status == "completed"
+            && self.profile.is_none()
+            && self.supervisor_for.is_none()
+            && self.cockpit_pin.is_none()
+            && !self.archived
+            && !self.stopping
+            && self.approval.is_none()
+            && !self.id.is_empty()
+            && !self.turn_id.is_empty()
+            && self.session.is_some()
+            && self.direct_tip.is_none()
+    }
+
     fn message(&mut self, role: &str, text: String) {
         if role == "assistant" {
             if let Some(last) = self.messages.last_mut().filter(|m| m.role == role) {
@@ -344,6 +362,9 @@ impl Chat {
             "model":t.model,"effort":t.effort,"cockpitPin":t.cockpit_pin,"stopping":t.stopping,"supervisorFor":t.supervisor_for});
                 if archive_dependencies.contains(t.id.as_str()) {
                     row["archiveBlocked"] = json!(true);
+                }
+                if t.continuation_unavailable() {
+                    row["continuationUnavailableV1"] = json!(true);
                 }
                 if t.retry_reported && t.provider == Provider::Codex
                     && t.supervisor_for.is_none() && t.cockpit_pin.is_none()
@@ -1207,6 +1228,89 @@ mod usage_projection_tests {
         public_usage: Value,
         stored_valid: Option<bool>,
         direct: bool,
+    }
+
+    #[test]
+    fn direct_continuation_projection_is_negative_only_and_prefix_safe() {
+        let blocked = thread("blocked", Value::Null);
+        let mut writable = thread("write-blocked", Value::Null);
+        writable["mode"] = json!("workspace-write");
+        let mut verified = thread("present-proof", Value::Null);
+        verified["directTip"] = json!(DirectTip::observed(
+            "synthetic-resume-present-proof", "PRIVATE-native-turn"
+        ).unwrap());
+        let mut cases = vec![(blocked, true), (writable, true), (verified, false)];
+        let digest = dreaming_slp::sha256(b"unrelated fixture profile");
+        for (id, field, value) in [
+            ("legacy", "session", Value::Null),
+            ("claude", "provider", json!("claude")),
+            ("failed", "status", json!("failed")),
+            ("interrupted", "status", json!("interrupted")),
+            ("archived", "archived", json!(true)),
+            ("stopping", "stopping", json!(true)),
+            ("approval", "approval", json!({"id":"PRIVATE-approval","description":"fixture"})),
+            ("supervisor", "supervisorFor", json!("synthetic-supervision")),
+            ("cockpit", "cockpitPin", json!({"instanceId":"synthetic-instance",
+                "execution":"native_codex","requested":"fixture-requested",
+                "effective":"fixture-effective","reasoning":null,"observedAt":1})),
+            ("profile", "profile", json!({"id":"fixture-profile","version":1,"name":"fixture",
+                "manifestDigest":digest,"contextDigest":digest,"injection":dreaming_slp::Injection::System,
+                "requested":[],"effective":[],"loadedSkills":0,"omittedOptional":0,"sent":true})),
+        ] {
+            let mut row = thread(id, Value::Null);
+            row[field] = value;
+            cases.push((row, false));
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut service = Service::open(&tmp.path().join("data"), &project).unwrap();
+        let seed = json!({"receipts":{},"threads":cases.iter().map(|(row,_)| row.clone()).collect::<Vec<_>>()});
+        service.store.chat_write(&seed).unwrap();
+        let stored_before: Value = service.store.chat_read().unwrap();
+        let chat = Chat::new(&service).unwrap();
+        let history = chat.state.lock().unwrap();
+        let before = serde_json::to_value(&*history).unwrap();
+        let full = chat.snapshot(&history);
+        let rows = full["threads"].as_array().unwrap();
+        assert_eq!(rows.len(), cases.len());
+        for (row, (input, blocked)) in rows.iter().zip(&cases) {
+            assert_eq!(row["id"], input["id"]);
+            if *blocked {
+                assert_eq!(row.get("continuationUnavailableV1"), Some(&Value::Bool(true)));
+            } else {
+                assert!(row.get("continuationUnavailableV1").is_none());
+            }
+            assert!(row.get("session").is_none() && row.get("directTip").is_none());
+            assert!(!row.to_string().contains("synthetic-resume-")
+                && !row.to_string().contains("PRIVATE-native-turn"));
+        }
+        let first = chat.snapshot_with_prefix(&history, Some(("v1", 0)));
+        assert_eq!(first["threads"], full["threads"]);
+        let key = first["messagePrefix"]["id"].as_str().unwrap();
+        let reused = chat.snapshot_with_prefix(&history, Some((key, 0)));
+        assert_eq!(reused["messagePrefix"]["reused"], true);
+        let mut reconstructed = reused["threads"].clone();
+        for (row, full) in reconstructed.as_array_mut().unwrap().iter_mut().zip(rows) {
+            assert_eq!(row["messages"], json!([]));
+            assert_eq!(row.get("continuationUnavailableV1"), full.get("continuationUnavailableV1"));
+            row["messages"] = full["messages"].clone();
+        }
+        assert_eq!(reconstructed, full["threads"]);
+        // Full metadata must follow the same accepted reused transcript,
+        // not be cached by the unchanged prefix/turn/role positions.
+        let mut changed = history.clone();
+        changed.threads[0].direct_tip = DirectTip::observed("synthetic-resume-blocked", "PRIVATE-new-tip");
+        changed.threads[2].direct_tip = None;
+        let corrected = chat.snapshot_with_prefix(&changed, Some((key, 0)));
+        assert_eq!(corrected["messagePrefix"]["reused"], true);
+        assert_eq!(corrected["messagePrefix"]["id"], key);
+        assert!(corrected["threads"][0].get("continuationUnavailableV1").is_none());
+        assert_eq!(corrected["threads"][2]["continuationUnavailableV1"], true);
+        assert_eq!(serde_json::to_value(&*history).unwrap(), before);
+        let stored_after: Value = service.store.chat_read().unwrap();
+        assert_eq!(stored_after, stored_before);
+        assert!(!before.to_string().contains("continuationUnavailableV1"));
     }
 
     #[test]

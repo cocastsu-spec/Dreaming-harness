@@ -1505,6 +1505,7 @@ fn request_inner(action: &str, explicit_refresh: bool, trailing: bool, direct_ro
             controls |= (decisions && refresh)
                 || prev.map(signature) != now.map(signature)
                 || prev.map(|t| &t.turn_id) != now.map(|t| &t.turn_id)
+                || prev.map(|t| t.continuation_unavailable_v1) != now.map(|t| t.continuation_unavailable_v1)
                 || prev.map(|t| (t.archived, t.archive_blocked))
                     != now.map(|t| (t.archived, t.archive_blocked))
                 || prev.and_then(|t| t.usage.as_ref()) != now.and_then(|t| t.usage.as_ref())

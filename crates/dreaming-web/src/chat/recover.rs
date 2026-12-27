@@ -84,6 +84,7 @@ impl Chat {
             || t.approval.is_some()
             || !(matches!(t.status.as_str(), "interrupted" | "failed")
                 || withdrawn
+                || self.continuation_unavailable(w)
                 || self.profile_block(w) == Some(access::Block::Archived) && t.model.is_some())
             || !matches!(t.provider.as_str(), "codex" | "claude")
             || !matches!(t.mode.as_str(), "read-only" | "workspace-write")
@@ -131,7 +132,8 @@ impl Chat {
     pub(crate) fn can_recover(&self, w: &Workspace) -> bool {
         self.drafts
             .get(&self.selected)
-            .is_some_and(|d| !d.is_empty() && (!d.trim().is_empty() || !self.withdrawn_pin(w)))
+            .is_some_and(|d| !d.is_empty() && (!d.trim().is_empty()
+                || !self.withdrawn_pin(w) && !self.continuation_unavailable(w)))
             && self.destination(w).is_ok()
     }
 
@@ -159,10 +161,11 @@ impl Chat {
 
     #[cfg(any(target_arch = "wasm32", test))]
     fn copy_draft(&mut self, w: &Workspace, reselect: bool) -> bool {
+        let require_nonblank = reselect || self.continuation_unavailable(w);
         let Some(draft) = self
             .drafts
             .get(&self.selected)
-            .filter(|d| !d.is_empty() && (!reselect || !d.trim().is_empty()))
+            .filter(|d| !d.is_empty() && (!require_nonblank || !d.trim().is_empty()))
             .cloned()
         else {
             return false;
@@ -266,6 +269,62 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn continuation_unavailable_copies_only_current_unsent_draft_to_read_only_new_chat() {
+        for mode in ["read-only", "workspace-write"] {
+            let (mut c, w) = fixture();
+            let t = &mut c.snapshot.as_mut().unwrap().threads[0];
+            t.mode = mode.into();
+            t.status = "completed".into();
+            t.profile = None;
+            t.continuation_unavailable_v1 = true;
+            t.messages = serde_json::from_value(json!([{"role":"user","text":"old question"},
+                {"role":"assistant","text":"old answer"}])).unwrap();
+            c.drafts.insert(c.selected.clone(), "Unsent Việt β".into());
+            c.draft_positions.insert(c.selected.clone(), (2, 7, "backward".into()));
+            assert!(c.continuation_unavailable(&w));
+            assert!(c.can_recover(&w));
+            assert!(!c.can_send(&w));
+            assert!(c.command(&w,"chat.send","Unsent Việt β","fresh").is_none());
+            assert!(!c.copy_to_new(&w,Some("foreign")));
+            for case in ["occupied","retry","relay-retry","pending","error","white","foreign-project"] {
+                let mut current = Workspace { project_id:"p".into(), ..Default::default() };
+                match case {
+                    "occupied" => { c.drafts.insert(None, "Existing draft".into()); }
+                    "retry" => c.retry=Some(json!({"requestId":"unknown"})),
+                    "relay-retry" => c.relay_retry=Some(json!({})),
+                    "pending" => c.pending=true,
+                    "error" => c.error=Some("Delivery uncertain".into()),
+                    "white" => { c.drafts.insert(c.selected.clone()," \t".into()); }
+                    "foreign-project" => current.project_id="other".into(),
+                    _ => unreachable!(),
+                }
+                assert!(!c.can_recover(&current), "{case}");
+                assert!(!c.copy_to_new(&current,Some("t")), "{case}");
+                if case=="occupied" { assert_eq!(c.drafts[&None],"Existing draft"); }
+                else { assert!(!c.drafts.contains_key(&None)); }
+                c.drafts.remove(&None);
+                c.retry=None; c.relay_retry=None; c.pending=false; c.error=None;
+                c.drafts.insert(c.selected.clone(),"Unsent Việt β".into());
+            }
+            assert!(c.copy_to_new(&w,Some("t")));
+            assert_eq!(c.drafts[&c.selected], "Unsent Việt β");
+            assert_eq!(c.drafts[&None], "Unsent Việt β");
+            assert_eq!(c.draft_positions[&None], (2,7,"backward".to_owned()));
+            assert_eq!(c.thread().unwrap().messages[0].text.as_str(),"old question");
+            assert_eq!(c.thread().unwrap().messages[1].text.as_str(),"old answer");
+            assert!(c.route.is_none() && c.profile.is_none() && c.choice==Choice::Read);
+            assert!(c.retry.is_none());
+            c.selected=None; // browser's explicit New chat action, no send
+            let new=controls(&c,&w).into_string();
+            assert!(!new.contains("old question") && !new.contains("old answer"));
+            assert!(new.contains("Unsent Việt β"));
+            let request=c.command(&w,"chat.send","Unsent Việt β","explicit").unwrap();
+            assert_eq!(request,json!({"projectId":"p","provider":"codex","prompt":"Unsent Việt β",
+                "model":"selected","effort":"high","requestId":"explicit"}));
+        }
     }
 
     #[test]

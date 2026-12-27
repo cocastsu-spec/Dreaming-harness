@@ -96,6 +96,10 @@ pub struct Thread {
     pub supervisor_for: Option<String>,
     pub turn_id: String,
     pub status: String,
+    // Optional negative-only owner projection. Missing/false is not proof
+    // of readiness and does not replace native live continuation checks.
+    #[serde(default)]
+    pub(crate) continuation_unavailable_v1: bool,
     pub stopping: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -304,8 +308,32 @@ impl Chat {
         (self.selected.is_some() || !self.review_settings) && self.destination_ready(w)
     }
 
+    pub(super) fn continuation_unavailable(&self, w: &Workspace) -> bool {
+        let (Some(snapshot), Some(t)) = (&self.snapshot, self.thread()) else {
+            return false;
+        };
+        t.continuation_unavailable_v1
+            && self.open
+            && !w.project_id.is_empty()
+            && snapshot.project_id == w.project_id
+            && t.provider == "codex"
+            && t.status == "completed"
+            && matches!(t.mode.as_str(), "read-only" | "workspace-write")
+            && t.profile.is_none()
+            && t.supervisor_for.is_none()
+            && t.cockpit_pin.is_none()
+            && !t.archived
+            && !t.stopping
+            && t.approval.is_none()
+            && !t.id.is_empty()
+            && !t.turn_id.is_empty()
+            && snapshot.threads.iter().filter(|row| row.id == t.id || row.turn_id == t.turn_id)
+                .count() == 1
+    }
+
     fn destination_ready(&self, w: &Workspace) -> bool {
         (self.selected.is_some() || !self.confirm_provider)
+            && !(self.retry.is_none() && self.continuation_unavailable(w))
             && self.access_valid(w)
             && self.valid_model(w)
             && !self.pending
@@ -384,7 +412,14 @@ impl Chat {
             old.remove("expectedEditV1");
             old.remove("expectedArchiveRevision");
         }
-        body["requestId"] = if old == body {
+        let replay = old == body;
+        // An admitted request with a lost acknowledgment may still be
+        // reconciled using its exact earlier intent/ID. No new request is
+        // allowed just because a different draft uses that same chat.
+        if !replay && self.continuation_unavailable(w) {
+            return None;
+        }
+        body["requestId"] = if replay {
             previous_id?
         } else {
             json!(request_id)
@@ -1130,6 +1165,15 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                     button type="button" data-action="refresh" disabled[chat.pending] { "Refresh workspace" }
                 }
             }
+        } @else if chat.continuation_unavailable(w) && chat.retry.is_none() && !chat.pending {
+            section.composer.chat-composer aria-label="Unsent draft" {
+                small #chat-draft-note role="status" {
+                    "This chat’s previous Codex turn has no saved verification for continuation. Keep your draft here or copy it into a separate read-only chat."
+                }
+                textarea #message rows="3" maxlength="65536" aria-label="Unsent message"
+                    aria-describedby="chat-draft-note" { "\n" (chat.drafts.get(&chat.selected).map_or("",String::as_str)) }
+                (recover::view(chat,w))
+            }
         } @else if chat.selected.is_none() || thread.is_some_and(|t|t.status=="completed") {
             @let owner_epoch = chat.snapshot.as_ref()
                 .filter(|s| s.local && s.project_id == w.project_id && chat.selected.is_none()
@@ -1140,6 +1184,11 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 textarea #message rows="3" required maxlength="65536" aria-label="Chat message"
                     aria-describedby="chat-send-budget-note"
                     placeholder="Ask a question or describe a change…" { "\n" (chat.drafts.get(&chat.selected).map_or("",String::as_str)) }
+                @if chat.continuation_unavailable(w) && chat.retry.is_some() {
+                    small role="status" {
+                        "Only the same earlier request can be checked here. Changing the draft will not send a new follow-up while the previous turn is unverified."
+                    }
+                }
                 // Same layout/folding behavior as the other local draft feedback.
                 small.file-feedback #chat-send-budget-note role="alert" hidden {}
                 div.file-feedback {
@@ -1709,6 +1758,202 @@ mod tests {
             "approval":{"id":"exact","description":"<img>"} }]
         })).unwrap()),..Default::default()}
     }
+    fn continuation_fixture(marker: Option<bool>) -> Chat {
+        let mut raw = json!({
+            "projectId":"p","providers":[{"provider":"codex","detail":"fixture","available":true}],
+            "threads":[{"id":"current","provider":"codex","title":"Retained",
+                "turnId":"turn","status":"completed","stopping":false,"messages":[
+                    {"role":"user","text":"old question"},{"role":"assistant","text":"old answer"}
+                ]}]
+        });
+        if let Some(marker) = marker {
+            raw["threads"][0]["continuationUnavailableV1"] = json!(marker);
+        }
+        let mut c = Chat {
+            open:true, selected:Some("current".into()),
+            snapshot:Some(serde_json::from_value(raw).unwrap()), ..Default::default()
+        };
+        c.drafts.insert(c.selected.clone(), "Unsent Việt β".into());
+        c.draft_positions.insert(c.selected.clone(), (2, 7, "backward".to_owned()));
+        c
+    }
+
+    #[test]
+    fn continuation_negative_marker_vetoes_fresh_send_but_not_exact_replay() {
+        let w = workspace();
+        for legacy in [None, Some(false)] {
+            let mut c = continuation_fixture(legacy);
+            assert!(c.can_send(&w));
+            assert!(!c.continuation_unavailable(&w));
+            let first = c.command(&w, "chat.send", "Unsent Việt β", "known").unwrap();
+            assert_eq!(first["threadId"], "current");
+            // Same status, role count, project, thread and turn; only the
+            // accepted negative marker changes. The old intent stays frozen.
+            c.snapshot.as_mut().unwrap().threads[0].continuation_unavailable_v1 = true;
+            assert!(c.continuation_unavailable(&w));
+            assert_eq!(c.command(&w, "chat.send", "Unsent Việt β", "unused"), Some(first.clone()));
+            assert!(c.command(&w, "chat.send", "Changed draft", "known").is_none());
+            assert_eq!(c.retry.as_ref(), Some(&first));
+            assert!(!c.can_recover(&w));
+            let pending = controls(&c, &w).into_string();
+            assert!(pending.contains("Only the same earlier request can be checked here."));
+            c.pending = true;
+            assert!(c.command(&w, "chat.send", "Unsent Việt β", "unused").is_none());
+            assert_eq!(c.retry.as_ref(), Some(&first));
+            c.pending = false;
+            c.retry = None;
+            assert!(!c.can_send(&w));
+            assert_eq!(c.prepare_send(&w, "Unsent Việt β", "fresh"), Ok(None));
+            assert!(c.command(&w, "chat.send", "Unsent Việt β", "fresh").is_none());
+            assert!(c.retry.is_none());
+            assert_eq!(c.drafts[&c.selected], "Unsent Việt β");
+            assert_eq!(c.draft_positions[&c.selected], (2, 7, "backward".into()));
+            let blocked = controls(&c, &w).into_string();
+            assert!(blocked.contains("no saved verification for continuation."));
+            assert!(blocked.contains("Unsent Việt β") && blocked.contains("id=\"message\""));
+            assert!(!blocked.contains("data-action=\"chat.send\""));
+            assert!(blocked.contains("data-action=\"chat.recover\""));
+            assert!(!history(&c).into_string().contains("Unsent Việt β"));
+            c.snapshot.as_mut().unwrap().threads[0].continuation_unavailable_v1 = false;
+            assert!(c.can_send(&w));
+        }
+    }
+
+    #[test]
+    fn continuation_negative_marker_needs_exact_plain_current_chat() {
+        let w = workspace();
+        for case in ["legacy","other-project","closed","wrong-selection","duplicate-id",
+                     "duplicate-turn","profile","cockpit","supervisor","claude","running",
+                     "failed","interrupted","stopping","approval","archived","empty-turn","invalid-mode"] {
+            let mut c = continuation_fixture(Some(true));
+            let mut current = workspace();
+            let s = c.snapshot.as_mut().unwrap();
+            let first = &mut s.threads[0];
+            match case {
+                "legacy" => first.continuation_unavailable_v1 = false,
+                "other-project" => current.project_id = "other".into(),
+                "closed" => c.open = false,
+                "wrong-selection" => c.selected = Some("other".into()),
+                "duplicate-id" | "duplicate-turn" => {
+                    let duplicate: Thread = serde_json::from_value(json!({
+                        "id":if case=="duplicate-id" {"current"} else {"other"},
+                        "provider":"codex","title":"Other","turnId":
+                        if case=="duplicate-turn" {"turn"} else {"other-turn"},
+                        "status":"completed","stopping":false,"messages":[]
+                    })).unwrap();
+                    s.threads.push(duplicate);
+                }
+                "profile" => first.profile = Some(json!({})),
+                "cockpit" => first.cockpit_pin = Some(json!({})),
+                "supervisor" => first.supervisor_for = Some("internal".into()),
+                "claude" => first.provider = "claude".into(),
+                "running" | "failed" | "interrupted" => first.status = case.into(),
+                "stopping" => first.stopping = true,
+                "approval" => first.approval = Some(Approval{id:"pending".into(),description:"fixture".into()}),
+                "archived" => first.archived = true,
+                "empty-turn" => first.turn_id.clear(),
+                "invalid-mode" => first.mode = "unknown".into(),
+                _ => unreachable!(),
+            }
+            assert!(!c.continuation_unavailable(&current), "{case}");
+            assert!(!controls(&c,&current).into_string().contains("no saved verification for continuation."), "{case}");
+        }
+        let mut c = continuation_fixture(Some(true));
+        c.selected = None;
+        assert!(c.command(&w, "chat.send", "Explicit separate draft", "new-chat").is_some());
+    }
+
+    #[test]
+    fn continuation_marker_follows_reused_prefix_without_rewriting_draft_or_retry() {
+        let w = workspace();
+        let frame = |reused: bool, marker: Option<bool>| -> Snapshot {
+            let messages = if reused {
+                json!([])
+            } else {
+                json!([{"role":"user","text":"old question"},{"role":"assistant","text":"old answer"}])
+            };
+            let mut raw = json!({
+                "projectId":"p","providers":[{"provider":"codex","detail":"fixture","available":true}],
+                "messagePrefix":{"id":format!("sha256:{}", "a".repeat(64)),"counts":[2],"reused":reused},
+                "threads":[{"id":"current","provider":"codex","title":"Retained",
+                    "turnId":"turn","status":"completed","stopping":false,"messages":messages}]
+            });
+            if let Some(marker) = marker {
+                raw["threads"][0]["continuationUnavailableV1"] = json!(marker);
+            }
+            serde_json::from_value(raw).unwrap()
+        };
+        for has_retry in [false, true] {
+            let mut c = continuation_fixture(None);
+            let mut full = frame(false, None);
+            assert!(full.restore_prefix(None));
+            let _ = c.replace_snapshot(full);
+            let original = c.thread().unwrap().messages.clone();
+            let retained_retry = has_retry.then(|| {
+                c.command(&w, "chat.send", "Unsent Việt β", "prior").unwrap()
+            });
+            let unchanged = |c: &Chat| {
+                assert_eq!(c.selected.as_deref(), Some("current"));
+                let t = c.thread().unwrap();
+                assert_eq!((t.id.as_str(),t.turn_id.as_str(),t.status.as_str()),
+                    ("current","turn","completed"));
+                assert!(t.messages == original);
+                assert!(t.messages.iter().zip(&original).all(|(a,b)|
+                    Rc::ptr_eq(&a.text,&b.text)));
+                assert_eq!(c.drafts[&c.selected], "Unsent Việt β");
+                assert_eq!(c.draft_positions[&c.selected], (2,7,"backward".to_owned()));
+                assert_eq!(c.retry, retained_retry);
+            };
+            unchanged(&c);
+            assert!(!c.continuation_unavailable(&w));
+            let mut blocked = frame(true, Some(true));
+            assert!(blocked.restore_prefix(c.snapshot.as_ref()));
+            let before = c.replace_snapshot(blocked).unwrap();
+            assert!(!before.threads[0].continuation_unavailable_v1);
+            unchanged(&c);
+            assert!(c.continuation_unavailable(&w));
+            if has_retry {
+                assert_eq!(c.command(&w,"chat.send","Unsent Việt β","unused"), retained_retry);
+                assert!(c.command(&w,"chat.send","Altered","prior").is_none());
+                assert!(!c.can_recover(&w));
+                assert!(controls(&c,&w).into_string().contains("Only the same earlier request can be checked here."));
+            } else {
+                assert!(c.prepare_send(&w,"Unsent Việt β","fresh").unwrap().is_none());
+                assert!(!controls(&c,&w).into_string().contains("data-action=\"chat.send\""));
+                assert!(controls(&c,&w).into_string().contains("no saved verification for continuation."));
+            }
+            unchanged(&c);
+            for bad in ["project", "turn"] {
+                let mut foreign = frame(true, None);
+                if bad=="project" { foreign.project_id="foreign".into(); }
+                else { foreign.threads[0].turn_id="other-turn".into(); }
+                assert!(!foreign.restore_prefix(c.snapshot.as_ref()), "{bad}");
+                unchanged(&c);
+                assert!(c.continuation_unavailable(&w));
+            }
+            // Pending uncertainty remains local. A same-prefix inverse
+            // update retires the negative-only marker, not delivery state.
+            c.pending = true;
+            assert!(c.command(&w,"chat.send","Unsent Việt β","unused").is_none());
+            let mut legacy = frame(true, None);
+            assert!(legacy.restore_prefix(c.snapshot.as_ref()));
+            let previous = c.replace_snapshot(legacy).unwrap();
+            assert!(previous.threads[0].continuation_unavailable_v1);
+            assert!(c.pending);
+            assert!(c.command(&w,"chat.send","Unsent Việt β","unused").is_none());
+            unchanged(&c);
+            assert!(!c.continuation_unavailable(&w));
+            c.pending = false;
+            let legacy = controls(&c,&w).into_string();
+            assert!(legacy.contains("data-action=\"chat.send\""));
+            assert!(!legacy.contains("no saved verification for continuation."));
+            assert!(!legacy.contains("Only the same earlier request can be checked here."));
+            // An absent marker restores the legacy form, never a new
+            // provider receipt or a claim that native continuation is ready.
+            unchanged(&c);
+        }
+    }
+
     #[test]
     fn send_budget_counts_utf8_and_preserves_the_unsent_draft_and_prior_retry() {
         let w = workspace();
