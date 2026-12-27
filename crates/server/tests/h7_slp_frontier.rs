@@ -84,6 +84,9 @@ for line in sys.stdin:
             if task!="seed":
                 assert question["files"]["seed.txt"][0]=="fixture update: seed\n"
                 assert list(question["inputs"])==["seed"]
+                expected = json.loads(pathlib.Path(__file__).resolve()
+                                      .with_name("accepted-seed-artifact.json").read_text(encoding="utf8"))
+                assert question["inputs"] == {"seed":expected}
             answer={"type":"submit","edits":{task+".txt":"fixture update: "+task+"\n"}}
             label="engineer:"+task
         elif operation=="review":
@@ -254,6 +257,18 @@ async fn arm(valid: bool) {
     assert_eq!(seed["status"], "accepted");
     let seed_pin = seed["candidate"].as_str().unwrap();
     assert_eq!(git(&root, &project, &["show", &format!("{seed_pin}:seed.txt")]), "fixture update: seed\n");
+    // The accepted task's actual owner-projected Pass row binds both parts of
+    // its Artifact. The separate criterion receiptDigests are not input pins.
+    let reviews = seed["reviews"].as_array().unwrap();
+    assert_eq!(reviews.len(), 1);
+    let review = &reviews[0];
+    assert_eq!(review["decision"], "pass");
+    assert_eq!(review["accepted"], true);
+    assert_eq!(review["commit"], seed_pin);
+    let seed_digest = review["digest"].as_str().unwrap();
+    let raw_digest = seed_digest.strip_prefix("sha256:").unwrap();
+    assert_eq!(raw_digest.len(), 64);
+    assert!(raw_digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
     let queued_trees = git(&root, &project, &["worktree", "list", "--porcelain"]);
     // One original checkout and only the seed Engineer and Reviewer setup trees.
     assert_eq!(queued_trees.lines().filter(|s|s.starts_with("worktree ")).count(), 3);
@@ -265,6 +280,11 @@ async fn arm(valid: bool) {
         assert_eq!(task(&decided,"left")["status"], "running");
         assert_eq!(task(&decided,"right")["status"], "running");
         assert_eq!(task(&decided,"blocked")["status"], "pending");
+        // Fixture-only witness, outside the project/worktrees. Create exactly
+        // once before either Engineer is released; both read the same pin.
+        let pin_witness = fs::OpenOptions::new().write(true).create_new(true)
+            .open(root.join("accepted-seed-artifact.json")).unwrap();
+        serde_json::to_writer(pin_witness, &json!({"commit":seed_pin, "digest":seed_digest})).unwrap();
         allow(&app, &cookie, &decided, "pair-setup", &setup).await;
         let pending = gate_after(&app, &cookie, &setup).await;
         let patch = approval(&pending, "Apply and commit", &["left", "right"]);

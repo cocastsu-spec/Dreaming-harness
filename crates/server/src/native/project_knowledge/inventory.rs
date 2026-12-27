@@ -220,8 +220,19 @@ impl Inventory {
                 let (display_line, display_truncated) = if row.suppress_text {
                     (None, false)
                 } else if let Some(line) = r.text.lines().find(|line| displayable(line)) {
-                    let (line, truncated) = clip(line, None);
-                    (Some(line.to_owned()), truncated)
+                    let prefix = clip(line, None);
+                    // The complete line was already admitted. If the byte
+                    // prefix contains only whitespace, keep an unchanged
+                    // excerpt around its first visible scalar instead.
+                    let (excerpt, truncated) = if prefix.0.trim().is_empty() {
+                        line.char_indices()
+                            .find(|(_, ch)| !ch.is_whitespace())
+                            .map(|(at, ch)| clip(line, Some((at, ch.len_utf8()))))
+                            .unwrap_or(prefix)
+                    } else {
+                        prefix
+                    };
+                    (Some(excerpt.to_owned()), truncated)
                 } else {
                     (None, false)
                 };
@@ -457,5 +468,74 @@ mod tests {
             inventory.search(&"x".repeat(MAX_QUERY_BYTES + 1), 1),
             Err(Error::Limit)
         );
+    }
+
+    #[test]
+    fn listing_whitespace_prefix_keeps_first_visible_utf8_excerpt_and_scope() {
+        for (leading, visible) in [
+            (" ".repeat(384), "Mục tiêu"),
+            (" ".repeat(383), "đích"),
+            ("\u{3000}".repeat(128), "🚀 Việt"),
+        ] {
+            let line = format!("{leading}{visible}");
+            let text = format!("{line}\nLater line");
+            // Prove the original prefix was a genuine whitespace-only clip.
+            let prefix = clip(&line, None);
+            assert!(prefix.1 && prefix.0.trim().is_empty());
+            let row = record(17, Kind::TaskObjective, &text);
+            let source = row.source_id.clone();
+            let mission = row.mission_id.clone();
+            let task = row.task_id.clone();
+            let inv = Inventory::build(vec![row]).unwrap();
+            let page = inv.list(0, 1).unwrap();
+            assert_eq!(page.total, 1);
+            let item = &page.items[0];
+            assert_eq!(item.source_id, source);
+            assert_eq!(item.mission_id, mission);
+            assert_eq!(item.task_id, task);
+            assert_eq!(item.kind, Kind::TaskObjective);
+            assert_eq!(item.line_count, 2);
+            assert!(item.display_truncated);
+            let excerpt = item.display_line.as_deref().unwrap();
+            assert!(!excerpt.trim().is_empty());
+            assert!(excerpt.ends_with(visible));
+            assert!(line.ends_with(excerpt) && excerpt.len() <= MAX_EXCERPT_BYTES);
+            assert!(!excerpt.contains("Later line"));
+            assert_eq!(inv.rows[0].record.text, text);
+
+            let matches = inv.search(visible, 1).unwrap();
+            assert_eq!(matches.matches.len(), 1);
+            assert!(!matches.has_more);
+            let hit = &matches.matches[0];
+            assert_eq!(hit.source_id, item.source_id);
+            assert_eq!(hit.mission_id, item.mission_id);
+            assert_eq!(hit.task_id, item.task_id);
+            assert_eq!(hit.kind, item.kind);
+            assert_eq!(hit.line, 1);
+            assert!(hit.excerpt_truncated);
+            assert_eq!(hit.excerpt, excerpt);
+        }
+
+        let normal = format!("Ordinary {}", "đ".repeat(300));
+        let prefix = clip(&normal, None);
+        assert!(prefix.1 && !prefix.0.trim().is_empty());
+        let inv = Inventory::build(vec![record(18, Kind::MissionObjective, &normal)]).unwrap();
+        let page = inv.list(0, 1).unwrap();
+        assert_eq!(page.items[0].display_line.as_deref(), Some(prefix.0));
+        assert_eq!(page.items[0].display_truncated, prefix.1);
+
+        let hidden = format!("{}\u{202e}hidden-only", " ".repeat(384));
+        let blocked = format!("{}suppressed-first\nACCESS_TOKEN=fixture-redaction", " ".repeat(384));
+        let inv = Inventory::build(vec![
+            record(19, Kind::MissionObjective, &hidden),
+            record(20, Kind::MissionObjective, &blocked),
+        ]).unwrap();
+        let page = inv.list(0, 2).unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.items[0].line_count, 1);
+        assert_eq!(page.items[1].line_count, 2);
+        assert!(page.items.iter().all(|row| row.display_line.is_none() && !row.display_truncated));
+        assert!(inv.search("hidden-only", 2).unwrap().matches.is_empty());
+        assert!(inv.search("suppressed-first", 2).unwrap().matches.is_empty());
     }
 }
