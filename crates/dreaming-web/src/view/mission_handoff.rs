@@ -460,6 +460,12 @@ mod tests {
                 candidate_commit: "private setup candidate".into(),
                 candidate_digest: "private setup digest".into(),
             }),
+            mission_budget_readback: Some(dreaming_ui_contract::MissionBudgetReadback::Configured {
+                limits: dreaming_ui_contract::MissionBudgetPolicy {
+                    version:1,max_elapsed_ms:123456789,max_turns:42,max_depth:3,
+                    parallel_missions:true,cost:None,
+                },
+            }),
         });
         b.tasks[0].worktree = Some("/private/path".into());
         b.tasks[1].waiting_on_prerequisites = vec!["UNKNOWN".repeat(CAP), "first-by-name".into(),
@@ -525,6 +531,7 @@ mod tests {
                     candidate_commit: "private setup candidate".into(),
                     candidate_digest: "private setup digest".into(),
                 }),
+                mission_budget_readback: None,
             });
             assert_eq!(legacy, packet(&m));
         }

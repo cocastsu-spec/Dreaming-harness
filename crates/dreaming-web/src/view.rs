@@ -271,6 +271,41 @@ fn reviews(label: &str, rows: &[dreaming_ui_contract::ReviewRow], criteria_allow
         }
     }
 }
+/// Static selected Mission policy only. Shared owner/readback fence also
+/// excludes stale, duplicate or unselected Mission rows. No new request.
+fn mission_budget_readback(s: &Session) -> Html {
+    use dreaming_ui_contract::MissionBudgetReadback;
+    let Some(row) = s.data.as_ref().and_then(|w| handoff_row(s, w)) else {
+        return html! {};
+    };
+    let Some(run) = &row.mission.execution else { return html! {}; };
+    html! {
+        section.requested aria-label="Saved Mission budget" {
+            h3 { "Saved Mission budget" }
+            @match &run.mission_budget_readback {
+                Some(MissionBudgetReadback::Configured { limits }) if limits.valid() => {
+                    p { "Elapsed allowance (queue and owner wait included): " strong { (limits.max_elapsed_ms) " ms" } }
+                    p { "Role-turn allowance: " strong { (limits.max_turns) } }
+                    p { "Maximum task dependency depth: " strong { (limits.max_depth) } }
+                    p { "Parallel Mission opt-in: " strong { (if limits.parallel_missions { "On" } else { "Off" }) } }
+                    @if let Some(cost) = &limits.cost {
+                        p { "Scheduler cost allowance: " strong { (cost.max_units) " units" } }
+                        p.meta { "Lead " (cost.lead) " · Engineer " (cost.engineer) " · Reviewer " (cost.reviewer) " units per role turn" }
+                    } @else {
+                        p.meta { "No optional scheduler cost-unit limit." }
+                    }
+                    p.meta { "Saved owner policy from the last workspace readback. Not remaining allowance, billing, token usage, or a guarantee of parallel execution." }
+                }
+                Some(MissionBudgetReadback::NoOptionalBudget {}) => {
+                    p { "No optional Mission budget (legacy exclusive scheduling)." }
+                }
+                None => { p.meta { "Saved budget policy not reported by this host." } }
+                _ => { p.meta { "Saved budget policy unavailable." } }
+            }
+        }
+    }
+}
+
 fn track(s: &Session) -> Html {
     html! {
         @if let Some(m) = s.mission() {
@@ -287,6 +322,7 @@ fn track(s: &Session) -> Html {
                     div.run-progress {
                         strong { "Reported workflow phase: " (run.phase.replace('.', " · ").replace('_'," ")) }
                         p.meta { "Last workspace readback; not proof of a live worker." }
+                        (mission_budget_readback(s))
                         @if let Some(gate)=run.approval.as_ref().filter(|_|run.phase=="awaiting_approval" && s.allowed("mission.approval")) {
                             section.approval aria-label="Mission approval" {
                                 pre { (gate.summary) }
@@ -357,6 +393,56 @@ fn track(s: &Session) -> Html {
                 p.meta { "Start a mission to see its tasks and reviews here." }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mission_budget_readback_tests {
+    use super::*;
+    use dreaming_ui_contract::{ExecutionRow, MissionBudgetCost, MissionBudgetPolicy, MissionBudgetReadback, MissionRow};
+
+    #[test]
+    fn selected_mission_budget_uses_saved_owner_policy_never_draft_or_other_mission() {
+        let limits = |turns| MissionBudgetPolicy {
+            version:1, max_elapsed_ms:60001, max_turns:turns, max_depth:3,
+            parallel_missions:true, cost:Some(MissionBudgetCost {
+                max_units:u64::MAX, lead:2, engineer:5, reviewer:4,
+            }),
+        };
+        let row = |id:&str, readback| MissionRow {
+            id:id.into(), generation:1, revision:1,
+            execution:Some(ExecutionRow { phase:"blocked".into(), mission_budget_readback:readback,
+                ..Default::default() }), ..Default::default()
+        };
+        let mut s=Session { paired:true,ready:true,selected:Some("a".into()),
+            data:Some(Workspace { project_id:"current-project".into(),revision:12,
+                missions:vec![row("a",Some(MissionBudgetReadback::Configured { limits:limits(12) })),
+                    row("b",Some(MissionBudgetReadback::Configured { limits:limits(87) })),
+                    row("old",None),row("off",Some(MissionBudgetReadback::NoOptionalBudget {})),
+                    row("bad",Some(MissionBudgetReadback::Unavailable {}))],
+                ..Default::default() }), ..Default::default() };
+        let card=|s:&Session| mission_budget_readback(s).into_string();
+        let a=card(&s);
+        assert!(a.contains("60001 ms") && a.contains("<strong>12</strong>") && !a.contains("<strong>87</strong>"));
+        assert!(a.contains("18446744073709551615 units") && a.contains("Parallel Mission opt-in") && a.contains("<strong>On</strong>"));
+        assert!(a.contains("Not remaining allowance, billing, token usage") && !a.contains("data-action="));
+        let rendered=track(&s).into_string();
+        assert!(rendered.contains(&a));
+        s.selected=Some("b".into());
+        assert!(card(&s).contains("<strong>87</strong>") && !card(&s).contains("<strong>12</strong>"));
+        for (id,label) in [("old","not reported by this host"),("off","No optional Mission budget"),("bad","policy unavailable")] {
+            s.selected=Some(id.into());let markup=card(&s);
+            assert!(markup.contains(label) && !markup.contains("60001"));
+        }
+        s.selected=Some("a".into());
+        s.chat.open=true;assert!(card(&s).is_empty());s.chat.open=false;
+        s.drafting=true;assert!(card(&s).is_empty());s.drafting=false;
+        s.start_stale=true;assert!(card(&s).is_empty());s.start_stale=false;
+        s.pending_revision=Some(13);assert!(card(&s).is_empty());s.pending_revision=None;
+        s.paired=false;assert!(card(&s).is_empty());s.paired=true;
+        s.ready=false;assert!(card(&s).is_empty());s.ready=true;
+        let w=s.data.as_mut().unwrap();
+        w.missions.push(w.missions[0].clone());assert!(card(&s).is_empty());
     }
 }
 

@@ -263,6 +263,9 @@ impl Service {
             },
             receipt: exec.receipt.clone(),
             task_review_setup_target,
+            // Same exact owner-authorized native execution snapshot. This
+            // reads its immutable policy; it never changes admission or time.
+            mission_budget_readback: Some(exec.budget_readback()),
         }))
     }
 

@@ -127,6 +127,68 @@ pub struct TaskReviewSetupTarget {
     pub candidate_digest: String,
 }
 
+/// Saved owner policy, not current remaining allowance, a spend meter, or
+/// a permission to dispatch. Old hosts may omit this projection entirely.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "camelCase", deny_unknown_fields)]
+pub enum MissionBudgetReadback {
+    NoOptionalBudget {},
+    Configured { limits: MissionBudgetPolicy },
+    Unavailable {},
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MissionBudgetPolicy {
+    pub version: u8,
+    pub max_elapsed_ms: u32,
+    pub max_turns: u32,
+    pub max_depth: u8,
+    pub parallel_missions: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<MissionBudgetCost>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MissionBudgetCost {
+    pub max_units: u64,
+    pub lead: u32,
+    pub engineer: u32,
+    pub reviewer: u32,
+}
+
+impl MissionBudgetPolicy {
+    /// Display validation only. The native scheduler still owns admission.
+    pub fn valid(&self) -> bool {
+        self.version == 1 && self.max_elapsed_ms != 0 && self.max_turns != 0
+            && (1..=32).contains(&self.max_depth)
+            && self.cost.as_ref().is_none_or(|c|
+                c.max_units != 0 && c.lead != 0 && c.engineer != 0 && c.reviewer != 0)
+    }
+}
+
+// A damaged optional presentation must not invalidate the rest of the
+// Workspace (including its existing Stop and approval controls). Preserve
+// absence/null as legacy, reject unknown/malformed fields in the typed form.
+fn budget_readback<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<MissionBudgetReadback>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Typed(MissionBudgetReadback),
+        Unknown(serde::de::IgnoredAny),
+    }
+    Ok(Option::<Wire>::deserialize(deserializer)?.map(|wire| match wire {
+        Wire::Typed(MissionBudgetReadback::Configured { limits }) if limits.valid() =>
+            MissionBudgetReadback::Configured { limits },
+        Wire::Typed(MissionBudgetReadback::NoOptionalBudget {}) =>
+            MissionBudgetReadback::NoOptionalBudget {},
+        Wire::Typed(_) | Wire::Unknown(_) => MissionBudgetReadback::Unavailable {},
+    }))
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionRow {
@@ -137,6 +199,8 @@ pub struct ExecutionRow {
     pub receipt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_review_setup_target: Option<TaskReviewSetupTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "budget_readback")]
+    pub mission_budget_readback: Option<MissionBudgetReadback>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -361,6 +425,64 @@ mod tests {
         }
         let legacy: LegacyExecutionRow = from_value(wire).unwrap();
         assert_eq!(serde_json::to_string(&legacy).unwrap(), old);
+    }
+
+    #[test]
+    fn mission_budget_readback_distinguishes_saved_policy_off_and_unavailable_from_legacy() {
+        let old = json!({"phase":"blocked","receipt":"old-receipt","error":"old-error",
+            "approval":{"id":"old-gate","summary":"old summary"}});
+        let mut row = from_value::<ExecutionRow>(old.clone()).unwrap();
+        assert!(row.mission_budget_readback.is_none());
+        assert_eq!(to_value(&row).unwrap(), old);
+        let mut null = old.clone();
+        null["missionBudgetReadback"] = Value::Null;
+        assert_eq!(to_value(from_value::<ExecutionRow>(null).unwrap()).unwrap(), old);
+
+        let configured = json!({"state":"configured","limits":{"version":1,
+            "maxElapsedMs":60001,"maxTurns":12,"maxDepth":3,"parallelMissions":true,
+            "cost":{"maxUnits":u64::MAX,"lead":2,"engineer":5,"reviewer":4}}});
+        let mut wire = old.clone();
+        wire["missionBudgetReadback"] = configured.clone();
+        row = from_value(wire.clone()).unwrap();
+        assert_eq!(to_value(&row).unwrap(), wire);
+        assert_eq!(row.receipt.as_deref(), Some("old-receipt"));
+        assert_eq!(row.approval.as_ref().unwrap().id, "old-gate");
+
+        for malformed in [
+            json!({"state":"future"}), json!(true), json!({"state":"configured"}),
+            json!({"state":"noOptionalBudget","limits":configured["limits"]}),
+            json!({"state":"unavailable","extra":true}),
+        ] {
+            let mut bad = old.clone();
+            bad["missionBudgetReadback"] = malformed;
+            let mut got = from_value::<ExecutionRow>(bad).unwrap();
+            assert_eq!(got.mission_budget_readback, Some(MissionBudgetReadback::Unavailable {}));
+            got.mission_budget_readback = None;
+            assert_eq!(to_value(got).unwrap(), old);
+        }
+        for (field, value) in [("version",json!(2)),("maxTurns",json!(0)),
+            ("maxElapsedMs",json!(0)),("maxDepth",json!(33)),("parallelMissions",json!("true")),
+            ("cost",json!({"maxUnits":7,"lead":0,"engineer":1,"reviewer":1})),
+            ("extra",json!("private"))] {
+            let mut bad = wire.clone();
+            bad["missionBudgetReadback"]["limits"][field] = value;
+            assert_eq!(from_value::<ExecutionRow>(bad).unwrap().mission_budget_readback,
+                Some(MissionBudgetReadback::Unavailable {}), "{field}");
+        }
+        let duplicate = wire.to_string().replace("\"maxTurns\":12", "\"maxTurns\":12,\"maxTurns\":13");
+        assert_eq!(serde_json::from_str::<ExecutionRow>(&duplicate).unwrap().mission_budget_readback,
+            Some(MissionBudgetReadback::Unavailable {}));
+        wire["missionBudgetReadback"] = json!({"state":"noOptionalBudget"});
+        assert_eq!(to_value(from_value::<ExecutionRow>(wire.clone()).unwrap()).unwrap(), wire);
+        // The old reader still ignores the additive projection.
+        #[derive(Deserialize, Serialize)]
+        struct OldExecution {
+            approval: Option<MissionApproval>,
+            phase: String,
+            error: Option<String>,
+            receipt: Option<String>,
+        }
+        assert_eq!(to_value(from_value::<OldExecution>(wire).unwrap()).unwrap(), old);
     }
 
     #[test]

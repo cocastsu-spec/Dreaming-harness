@@ -599,6 +599,7 @@ mod tests {
                 candidate_commit: "PRIVATE_SETUP_CANDIDATE".into(),
                 candidate_digest: "PRIVATE_SETUP_DIGEST".into(),
             }),
+            mission_budget_readback: None,
         }
     }
 
