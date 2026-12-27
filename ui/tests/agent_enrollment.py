@@ -136,6 +136,7 @@ LOST_CASES = (
     "actual-original-window-denial-scrubs-detached-enrollment",
 )
 REMOTE_CASE = "paired-browser-marker-absent-actual-route-refusal"
+W2_CASE = "two-active-physical-project-enrollments-distinct-and-a-revoke-keeps-b"
 
 class Unqualified(Exception):
     pass
@@ -1268,6 +1269,90 @@ def lost_journey(page,ledger,scripts,mark):
     ledger.quiet(4);mark(LOST_CASES[2])
 
 
+def w2_journey(page, ledger, scripts, mark):
+    # A separate disposable real-store scenario. Home denial/readback is
+    # the existing non-loss Ledger precondition, not another scored case.
+    home=load(page,ledger,initial=True)
+    check("agentEnrollmentV1" not in home and "projectNotesV1" not in home,"w2-home-marker-absent")
+    close(popup(page,ledger,False))
+    ledger.native_probe({"operation":"inspect","projectId":home["projectId"],"expectedRevision":"0","selection":None},403)
+    refresh_home_after_denial(page,ledger,home)
+
+    a=switch(page,ledger,scripts,"a");project_a=a["projectId"]
+    check(a.get("agentEnrollmentV1") is True and project_a!=home["projectId"] and a["revision"]==0,"w2-a-scope")
+    first_a=selection("a","b",4)
+    choose(page,ledger,FIRST,"a"*64,"b"*64)
+    dialog=popup(page,ledger);old=covered_attributes(dialog);enter(dialog,ledger)
+    eligible_a=inspect(page,ledger,dialog,0,"eligible",first_a)
+    review(dialog,ledger,"enroll")
+    row=action(page,ledger,ENROLLMENT,"enroll",ctl(dialog,"confirm-action").click)
+    check(row["query"]==mutation_query(project_a,"enroll",first_a,eligible_a["ticket"]),"w2-a-exact-enroll")
+    identity_a=accepted(row,1,selected=first_a)
+    expect(ctl(dialog,"status")).to_contain_text("Enrollment confirmed")
+    no_panel_ids(dialog,ledger.rows)
+    active_a=inspect(page,ledger,dialog,1,"enrolled",first_a,"selected",identity_a)
+    check(active_a["ticket"]!=eligible_a["ticket"],"w2-a-fresh-active-ticket")
+    back(dialog,ledger,old)
+
+    b=switch(page,ledger,scripts,"b");project_b=b["projectId"]
+    check(b.get("agentEnrollmentV1") is True and project_b not in (project_a,home["projectId"])
+          and b["revision"]==a["revision"]==0,"w2-b-distinct-scope-same-workspace-revision")
+    first_b=selection("5","6",4)
+    # Identical actual displayed title, different selected thread/turn and
+    # different physical project. An equal local epoch is not identity.
+    choose(page,ledger,FIRST,"5"*64,"6"*64)
+    dialog=popup(page,ledger);old=covered_attributes(dialog);enter(dialog,ledger)
+    eligible_b=inspect(page,ledger,dialog,0,"eligible",first_b)
+    review(dialog,ledger,"enroll")
+    row=action(page,ledger,ENROLLMENT,"enroll",ctl(dialog,"confirm-action").click)
+    check(row["query"]==mutation_query(project_b,"enroll",first_b,eligible_b["ticket"]),"w2-b-exact-enroll")
+    identity_b=accepted(row,1,selected=first_b)
+    check(identity_a["agentId"]!=identity_b["agentId"] and identity_a["lifetimeId"]!=identity_b["lifetimeId"],
+          "w2-same-title-and-epoch-independent-identities")
+    expect(ctl(dialog,"status")).to_contain_text("Enrollment confirmed")
+    no_panel_ids(dialog,ledger.rows)
+    active_b=inspect(page,ledger,dialog,1,"enrolled",first_b,"selected",identity_b)
+    check(active_b["ticket"] not in (eligible_b["ticket"],active_a["ticket"]),"w2-b-fresh-active-ticket")
+
+    # Two actual native denials, not lost responses. First a foreign
+    # ticket, then B's matching ticket with the foreign identity. The
+    # latter may consume that ticket before identity rejection; never
+    # use it again, and explicitly inspect B for its durable active state.
+    before=ledger.posts()
+    ledger.native_probe(mutation_query(project_b,"revoke",identity_a,active_a["ticket"]),409)
+    ledger.native_probe(mutation_query(project_b,"revoke",identity_a,active_b["ticket"]),409)
+    ledger.quiet(before)
+    after_denied=inspect(page,ledger,dialog,1,"enrolled",first_b,"selected",identity_b)
+    check(after_denied["ticket"] not in (active_a["ticket"],active_b["ticket"]),"w2-b-still-active-fresh-ticket-after-denials")
+    back(dialog,ledger,old)
+
+    returned=switch(page,ledger,scripts,"a")
+    check(returned==a,"w2-return-exact-a-workspace")
+    choose(page,ledger,FIRST,"a"*64,"b"*64)
+    dialog=popup(page,ledger);old=covered_attributes(dialog);enter(dialog,ledger)
+    current_a=inspect(page,ledger,dialog,1,"enrolled",first_a,"selected",identity_a)
+    check(current_a["ticket"] not in (active_a["ticket"],after_denied["ticket"]),"w2-a-new-current-ticket")
+    review(dialog,ledger,"revoke")
+    row=action(page,ledger,ENROLLMENT,"revoke",ctl(dialog,"confirm-action").click)
+    check(row["query"]==mutation_query(project_a,"revoke",identity_a,current_a["ticket"]),"w2-a-only-exact-revoke")
+    accepted(row,2,expected_id=identity_a)
+    expect(ctl(dialog,"status")).to_contain_text("Revocation confirmed")
+    no_panel_ids(dialog,ledger.rows)
+    retired=inspect(page,ledger,dialog,2,"eligible",first_a)
+    check("enrollment" not in retired,"w2-a-retired-without-identity")
+    back(dialog,ledger,old)
+
+    returned=switch(page,ledger,scripts,"b")
+    check(returned==b,"w2-return-exact-b-workspace")
+    choose(page,ledger,FIRST,"5"*64,"6"*64)
+    dialog=popup(page,ledger);old=covered_attributes(dialog);enter(dialog,ledger)
+    unchanged=inspect(page,ledger,dialog,1,"enrolled",first_b,"selected",identity_b)
+    check(unchanged["ticket"] not in (active_a["ticket"],active_b["ticket"],after_denied["ticket"],current_a["ticket"]),
+          "w2-b-reopened-original-active-lifetime-fresh-ticket")
+    no_panel_ids(dialog,ledger.rows);back(dialog,ledger,old)
+    mark(W2_CASE)
+
+
 def expected_main():
     f="forwarded"; h="held-then-forwarded"
     return ([('inspect',200,f),('list-notes',200,f),('knowledge',200,h),('inspect',200,f),('enroll',200,h),
@@ -1282,6 +1367,15 @@ def expected_lost():
     f="forwarded"
     return ([('inspect',200,f),('enroll',200,'aborted-after-actual-200'),('inspect',200,f),('inspect',403,f)],
             [('enroll',409)],['select','deny_next'])
+
+
+def expected_w2():
+    f="forwarded"
+    return ([('inspect',200,f),('enroll',200,f),('inspect',200,f),
+             ('inspect',200,f),('enroll',200,f),('inspect',200,f),('inspect',200,f),
+             ('inspect',200,f),('revoke',200,f),('inspect',200,f),('inspect',200,f)],
+            [('inspect',403),('revoke',409),('revoke',409)],
+            ['select','select','select','select'])
 
 
 def private_case(args,browser,root,name,journey,ids,expected,pins,loss=False):
@@ -1305,6 +1399,15 @@ def private_case(args,browser,root,name,journey,ids,expected,pins,loss=False):
                 except Exception:pass
             context.close()
         bridge.finish()
+
+def w2_case(args,browser,root,pins):
+    result=private_case(args,browser,root,"two-active-projects",w2_journey,(W2_CASE,),expected_w2,pins)
+    # This scenario never advances or archives either seeded conversation.
+    # State evidence is from the actual scoped reads and the fixture's
+    # closed-store checks, not an inferred database or provider success.
+    result["fixtureCheck"]="actual closed stores/workspace, unchanged seeded synthetic chat, no later-turn or archive, no Notes saves, current owner rule empty, canary and eligible native SLP queued-head hint only; no full queue or DB byte-equality claim"
+    return result
+
 
 def remote_case(args, browser, root, helpers, pins):
     scratch = root / "paired-negative"
@@ -1562,6 +1665,7 @@ def main():
                     ("lost", lambda: private_case(args, browser, args.out, "lost", lost_journey,
                                                   LOST_CASES, expected_lost, pins, loss=True)),
                     ("paired-negative", lambda: remote_case(args, browser, args.out, helpers, pins)),
+                    ("two-active-projects", lambda: w2_case(args, browser, args.out, pins)),
                 ]:
                     try:
                         result = fn()
@@ -1588,7 +1692,7 @@ def main():
             row["verdict"] = result["verdict"]
             report["cases"].append(row)
         report["scenarios"].append(result)
-    expected = (*MAIN_CASES, *LOST_CASES, REMOTE_CASE)
+    expected = (*MAIN_CASES, *LOST_CASES, REMOTE_CASE, W2_CASE)
     report["complete"] = (qualified and "runnerFailure" not in report
                           and tuple(row["id"] for row in report["cases"]) == expected
                           and all(row["verdict"] == "PASS" for row in report["cases"]))

@@ -112,7 +112,7 @@ PRODUCT_PINS = {
     "ui/conversations.css": "4d93c7e00c6bc99f320019c84e285fc81499e0be0e9ca5115075c01f76a7d4bc",
 }
 QA_REFS = {
-    "ui/tests/agent_enrollment.py": "1f786f876ab6f92b3bda7e21ff36e13696025674201f586a8c1bc144e980be0c",
+    "ui/tests/agent_enrollment.py": "1f724a85ee85c316863e0dca804e8ac7eb4a22031138dcc2e483236dc21160d4",
     "ui/tests/browser.py": "7295a7bf7c7c6520dc2c81a9a231ae801119aaf9ba8beda4be4201cfb9279ada",
     "tools/qualification/browser_kit_preflight.py": "d11dbd12f12f1615c4f7ff158299363c9f1f575412007f45f5027bfe149626d6",
     "ui/tests/project_notes.py": "76a375d68d6029cefeb97192f2930a584bd6e12d42d204496abed512b85aa6cd",
