@@ -106,6 +106,9 @@ fn body_matches(body: &str, summary: &Summary) -> bool {
 pub(crate) fn rows(list: &Listing, selected: Option<usize>) -> Html {
     html! {
         p { strong { "Notes revision " (list.revision) } " · " (list.notes.len()) " of " (MAX_LIVE) " saved" }
+        @if list.notes.len() == MAX_LIVE {
+            p { "This list shows all note slots occupied. Saving another note requires a confirmed withdrawal and then List / refresh notes." }
+        }
         @if list.notes.is_empty() {
             p { "No owner-saved notes yet." }
         } @else {
@@ -386,6 +389,50 @@ mod tests {
         let raw=format!("{}x"," ".repeat(MAX_PREVIEW_BYTES));
         let clipped=Summary{id:id(1),preview:" ".repeat(MAX_PREVIEW_BYTES),body_bytes:raw.len(),preview_truncated:true};
         assert!(summary_valid(&clipped) && body_matches(&raw,&clipped));
+    }
+
+    #[test]
+    fn notes_capacity_notice_follows_only_accepted_live_list() {
+        let c=context();
+        let cap=MAX_LIVE as i64;
+        let notice="This list shows all note slots occupied.";
+        let draft="Next owner statement";
+        let mut m=Model::default();
+        let first=m.list(&c).unwrap();
+        let notes=(1..cap).map(|n|summary(n,"Owner")).collect();
+        assert!(matches!(m.accept(&first,list_reply(&c,'c',cap-1,notes)),Some(Outcome::Listed)));
+        assert!(!rows(m.listing().unwrap(),None).into_string().contains(notice));
+        let review=m.review_save(draft.into()).unwrap();
+        let save=m.confirm(&c,review,draft).unwrap();
+        assert!(matches!(m.accept(&save,Reply::Save{project_id:c.project.clone(),
+            revision:c.revision.to_string(),note_revision:cap.to_string(),ticket:ticket('c'),
+            note_id:id(cap)}),Some(Outcome::Saved)));
+        assert!(m.listing().is_none() && !m.can_save());
+
+        let refresh=m.list(&c).unwrap();
+        let notes=(1..=cap).map(|n|summary(n,"Owner")).collect();
+        assert!(matches!(m.accept(&refresh,list_reply(&c,'d',cap,notes)),Some(Outcome::Listed)));
+        assert!(rows(m.listing().unwrap(),None).into_string().contains(notice));
+        assert!(m.review_save(draft.into()).is_none());
+        assert_eq!(m.select(0),Some(true));
+        let read=m.read(&c).unwrap();
+        assert!(matches!(m.accept(&read,Reply::Read{project_id:c.project.clone(),
+            revision:c.revision.to_string(),note_revision:cap.to_string(),ticket:ticket('d'),
+            note_id:id(1),body:"Owner".into(),provenance:Provenance::OwnerStatement}),Some(Outcome::Read(_))));
+        let review=m.review_withdraw("Owner".into()).unwrap();
+        let withdraw=m.confirm(&c,review,"Owner").unwrap();
+        assert!(matches!(m.accept(&withdraw,Reply::Withdraw{project_id:c.project.clone(),
+            revision:c.revision.to_string(),note_revision:(cap+1).to_string(),ticket:ticket('d'),
+            note_id:id(1)}),Some(Outcome::Withdrawn)));
+        assert!(m.listing().is_none() && !m.can_save());
+
+        let refresh=m.list(&c).unwrap();
+        let notes=(2..=cap).map(|n|summary(n,"Owner")).collect();
+        assert!(matches!(m.accept(&refresh,list_reply(&c,'e',cap+1,notes)),Some(Outcome::Listed)));
+        assert!(!rows(m.listing().unwrap(),None).into_string().contains(notice));
+        assert!(m.review_save(draft.into()).is_some());
+        let refresh=m.list(&c).unwrap();
+        assert!(m.fail(refresh.sequence) && m.listing().is_none() && !m.can_save());
     }
 
     #[test]

@@ -695,6 +695,38 @@ mod criterion_receipt_view_tests {
     }
 
     #[test]
+    fn task_review_renders_each_distinct_receipt_beside_its_criterion() {
+        // Typed renderer input, not a browser or a fabricated HTTP response.
+        // Same A/B fixture digests as the owner's persisted review test.
+        let a = "sha256:028a1f3b47ad12101e67d72cdeb45e9f31d0b319707d2017144e251451f79704";
+        let b = "sha256:c4ec0c556cec8c5fdd31f2f98b31543f6d72ffd2159af5df96476e55d34fe3ae";
+        assert_ne!(a, b);
+        let row = ReviewRow {
+            receipt_digests: vec![b.into(), a.into()],
+            criterion_receipts: Some(vec![
+                CriterionReceiptRow { criterion_id: "B".into(), receipt_digest: b.into() },
+                CriterionReceiptRow { criterion_id: "A".into(), receipt_digest: a.into() },
+            ]),
+            ..passed(&[])
+        };
+        let markup = reviews("Task reviews", &[row], true).into_string();
+        // Assert complete paragraphs: two IDs and two digests somewhere in
+        // the disclosure would still pass if the receipts were transposed.
+        let expected = |id: &str, digest: &str| {
+            let label = format!("\"{id}\"");
+            html! {
+                p { "Criterion " code dir="ltr" { (label) } " · Receipt " code dir="ltr" { (digest) } }
+            }.into_string()
+        };
+        let (bb, aa) = (expected("B", b), expected("A", a));
+        assert_eq!(markup.matches("<p>Criterion ").count(), 2);
+        assert!(markup.contains(&format!("{bb}{aa}")));
+        assert!(!markup.contains(&expected("B", a)) && !markup.contains(&expected("A", b)));
+        assert!(markup.contains("<summary>Receipts · 2</summary>"));
+        assert!(markup.contains(REVIEWER_PASS_ONLY) && !markup.contains(LEAD_ACCEPTED));
+    }
+
+    #[test]
     fn criterion_receipt_workspace_cap_omits_all_new_mapping_rendering() {
         let id = "x".repeat(4096);
         let row = passed(&[&id]);

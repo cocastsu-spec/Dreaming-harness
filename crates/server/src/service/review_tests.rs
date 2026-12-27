@@ -13,6 +13,14 @@ fn reviewed_with(id: &str, criteria: &[String]) -> Mission {
 }
 
 fn reviewed_with_receipt(id: &str, criteria: &[String], receipt: String) -> Mission {
+    reviewed_with_receipts(id, criteria, |_| receipt.clone())
+}
+
+fn reviewed_with_receipts(
+    id: &str,
+    criteria: &[String],
+    receipt_for: impl Fn(&str) -> String,
+) -> Mission {
     let mut mission = Mission::new(id.into(), "Goal".into(), "lead".into(), 2).unwrap();
     let pin = ManifestPin {
         profile_id: "private-pin".into(),
@@ -95,7 +103,7 @@ fn reviewed_with_receipt(id: &str, criteria: &[String], receipt: String) -> Miss
                 evidence: criteria.iter().rev().map(|id| Evidence {
                     criterion: id.clone(),
                     artifact: artifact.clone(),
-                    receipt: receipt.clone(),
+                    receipt: receipt_for(id),
                 }).collect(),
             },
         },
@@ -231,4 +239,48 @@ fn owner_criterion_pairs_keep_separate_projects_even_with_identical_labels() {
         assert!(!wire.contains(&receipts[1-i]));
         assert!(!wire.contains("private-oracle") && !wire.contains("private-checkout") && !wire.contains("private-pin"));
     }
+}
+
+#[test]
+fn owner_task_review_preserves_distinct_receipts_in_evidence_order() {
+    // Plan A,B; the fixture applies a real Review with evidence in reverse.
+    // Bind the two distinct receipts by criterion ID, not by position.
+    let a = sha256(b"criterion-A-receipt");
+    let b = sha256(b"criterion-B-receipt");
+    assert_ne!(a, b);
+    let mission = reviewed_with_receipts("two-criteria", &["A".into(), "B".into()], |id| {
+        match id {
+            "A" => a.clone(),
+            "B" => b.clone(),
+            _ => panic!("unexpected fixture criterion"),
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("app");
+    let project = dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut host = Service::open(&data, &project).unwrap();
+    host.store.mutate(OWNER, "two-receipts", &"review", |state: &mut Snapshot<Project>, tx| {
+        tx.begin(mission.id())?;
+        state.state.missions.push(mission);
+        Ok(())
+    }).unwrap();
+    drop(host);
+
+    let host = Service::open(&data, &project).unwrap();
+    let view = host.view().unwrap();
+    let [mission] = view.missions.as_slice() else { panic!("expected one mission") };
+    assert_eq!(mission.id, "two-criteria");
+    assert!(mission.reviews.is_empty()); // No staging review in this fixture.
+    let [task] = mission.tasks.as_slice() else { panic!("expected one task") };
+    assert_eq!(task.id, "scope%3A一");
+    let [row] = task.reviews.as_slice() else { panic!("expected one review") };
+    assert_eq!(row.decision, "pass");
+    assert!(!row.accepted);
+    assert_eq!(row.receipt_digests, [b.clone(), a.clone()]);
+    let pairs: Vec<_> = row.criterion_receipts.as_ref().unwrap().iter()
+        .map(|p| (p.criterion_id.as_str(), p.receipt_digest.as_str())).collect();
+    assert_eq!(pairs, [("B", b.as_str()), ("A", a.as_str())]);
+    assert!(!pairs.contains(&("B", a.as_str())) && !pairs.contains(&("A", b.as_str())));
 }

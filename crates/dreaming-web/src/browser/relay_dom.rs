@@ -540,6 +540,22 @@ pub(super) fn recover_receipts(origin: Option<&str>) {
     });
 }
 
+// Selection belongs to the focused peer editor and its exact mounted recipient.
+fn focused_peer_draft(origin: Option<&str>) -> Option<(HtmlTextAreaElement, String, String)> {
+    let pane = element("relay")?;
+    let active = document().active_element()?;
+    if pane.get_attribute("data-source").as_deref()? != origin?
+        || active.id() != "peer-request" || !pane.contains(Some(&active))
+    {
+        return None;
+    }
+    let editor = active.dyn_into::<HtmlTextAreaElement>().ok()?;
+    let recipient = pane.query_selector("#peer-recipient").ok()??
+        .dyn_into::<HtmlSelectElement>().ok()?.value();
+    if recipient.is_empty() { return None; }
+    Some((editor, pane.get_attribute("data-generation")?, recipient))
+}
+
 pub(super) fn update(action: &str, origin: Option<&str>, configure: bool) {
     let Some(content) = element("detail-content").filter(|_| {
         SESSION.with_borrow(|s| s.inspect && s.panel == Panel::Supervisor && !s.desktop)
@@ -638,6 +654,12 @@ pub(super) fn update(action: &str, origin: Option<&str>, configure: bool) {
         .active_element()
         .filter(|e| content.contains(Some(e)))
         .map(|e| e.id());
+    let peer_selection = if same && action != "relay.peer" && focus_id.as_deref() == Some("peer-request") {
+        focused_peer_draft(origin).and_then(|(editor, generation, recipient)| {
+            Some((generation, recipient, editor.selection_start().ok()??,
+                editor.selection_end().ok()??, editor.selection_direction().ok()??))
+        })
+    } else { None };
     let scroll = content.scroll_top();
     SESSION.with_borrow(|s| content.set_inner_html(&relay::panel(s).into_string()));
     sync_role_controls();
@@ -683,6 +705,13 @@ pub(super) fn update(action: &str, origin: Option<&str>, configure: bool) {
     if let Some(id) = focus_id {
         if !id.is_empty() && (!id.starts_with("relay-role-") || same_role) {
             focus(&id);
+        }
+    }
+    if let Some((generation, recipient, start, end, direction)) = peer_selection {
+        if let Some((editor, _, _)) = focused_peer_draft(origin)
+            .filter(|(_, g, r)| g == &generation && r == &recipient)
+        {
+            let _ = editor.set_selection_range_with_direction(start, end, &direction);
         }
     }
     content.set_scroll_top(scroll);
