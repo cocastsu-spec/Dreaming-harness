@@ -379,7 +379,25 @@ mod tests{
         assert!(window.contains("project_notes::rebind_blocked() || agent_enrollment::rebind_blocked()")&&window.contains("agent_enrollment::blocks_navigation(&dialog)"));
         let enter=&child[child.find("fn enter(").unwrap()..child.find("fn back(").unwrap()];assert!(!enter.contains("send(")&&!enter.contains(".list(")&&enter.contains("p.model.clear()"));
         let async_part=&child[child.find("let response=send(ROUTE").unwrap()..];assert!(async_part.find("editor_dom::denied(pairing,r.status())").unwrap()<async_part.find("mount.current(").unwrap());
-        assert!(child.contains("self.dom.draft.value()")&&child.contains("self.dom.body.value()")&&child.contains("c.model.confirm(scope,r,&raw)")&&child.contains("if field.value()!=self.value{return;}")&&child.contains("self.draft.set_value(\"\")"));
+        assert!(child.contains("self.dom.draft.value()")&&child.contains("self.dom.body.value()")&&child.contains("if field.value()!=self.value{return;}")&&child.contains("self.draft.set_value(\"\")"));
+        // Inspect the current confirmation path, not a historical local
+        // variable name: exact owned Review and raw field, visible labels,
+        // then one guarded confirmation and dispatch only of its Some result.
+        let action=&child[child.find("fn action(").unwrap()..child.find("fn failed(").unwrap()];
+        let confirm=&action[action.find("CONFIRM=>{").unwrap()..action.find("\n                _=>{}").unwrap()];
+        let ordered=[
+            "if withdrawing&&!self.guard_selected_row(dialog,scope){return;}",
+            "let review=self.state.borrow_mut().review.take();",
+            "let raw=if r.change==Change::Save{self.dom.draft.value()}else{self.dom.body.value()};",
+            "let (message,label)=review_copy(r.change);",
+            "let valid=self.dom.get(REVIEW_MESSAGE).and_then(|e|e.text_content()).as_deref()==Some(message)",
+            "&&self.dom.get(CONFIRM).and_then(|e|e.text_content()).as_deref()==Some(label);",
+            "let n=if valid{self.state.borrow_mut().model.confirm(scope,r,&raw)}else{None};(n,op)",
+            "if let Some(n)=n{self.dispatch(dialog,parent,state,scope,n,op);}",
+        ].map(|marker|confirm.find(marker).unwrap());
+        assert!(ordered.windows(2).all(|pair|pair[0]<pair[1]));
+        assert_eq!(confirm.matches(".model.confirm(scope,r,&raw)").count(),1);
+        assert_eq!(child.matches("send(ROUTE").count(),1);
         assert!(!child.contains("local_storage(")&&!child.contains("session_storage(")&&!child.contains("data-ticket")&&!child.contains("/api/v1/chat/send"));
     }
     #[test]
@@ -494,7 +512,18 @@ mod tests{
         let draft=markup.find("id=\"agent-memory-draft\"").unwrap();
         let copy=markup.find("id=\"agent-memory-copy-draft\"").unwrap();
         assert!(read<copy&&copy<draft);
-        assert!(markup.contains("id=\"agent-memory-copy-draft\" disabled")&&markup.contains("The original is unchanged."));
+        // Maud orders shorthand IDs before named attributes; initial
+        // disabled state must be a real standalone attribute on this button,
+        // independent of whether type appears before or after it.
+        let copy_id="id=\"agent-memory-copy-draft\"";
+        assert_eq!(markup.matches(copy_id).count(),1);
+        let tag=&markup[markup[..copy].rfind('<').unwrap()..];
+        let opening=tag.split_once('>').unwrap().0;
+        let mut attrs=opening.split_ascii_whitespace();
+        assert_eq!(attrs.next(),Some("<button"));
+        let attrs=attrs.collect::<Vec<_>>();
+        assert!(attrs.contains(&copy_id)&&attrs.contains(&"type=\"button\"")&&attrs.contains(&"disabled"));
+        assert!(markup.contains("The original is unchanged."));
         assert!(!markup.contains("data-action")&&!markup.contains("autofocus"));
         let child=include_str!("../../../browser/workspace/agent_enrollment/memory.rs");
         let parent=include_str!("../../../browser/workspace/agent_enrollment.rs");

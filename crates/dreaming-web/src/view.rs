@@ -711,12 +711,29 @@ mod task_review_setup_mount_tests {
         next.revision = 13;
         next.missions[0].revision = 10;
         next.missions[0].execution.as_mut().unwrap().approval.as_mut().unwrap().id = format!("sha256:{}", "d".repeat(64));
-        next.missions[0].execution.as_mut().unwrap().task_review_setup_target.as_mut().unwrap().candidate_commit = "d".repeat(40);
+        // The artifact digest binds the changed commit. Keep the fixture's
+        // new candidate coherent; do not mistake a digest substring for a
+        // stale commit rendered on its own.
+        let next_target = next.missions[0].execution.as_mut().unwrap()
+            .task_review_setup_target.as_mut().unwrap();
+        next_target.candidate_commit = "d".repeat(40);
+        next_target.candidate_digest = format!("sha256:{}", "d".repeat(64));
         assert!(s.receive(next));
         let accepted = report(&s).unwrap();
         assert_ne!(original, accepted);
-        assert!(task_review_setup_body(&accepted).into_string().contains(&"d".repeat(40)));
-        assert!(!task_review_setup_body(&accepted).into_string().contains(&"b".repeat(40)));
+        assert_eq!(accepted.target.base_commit, original.target.base_commit);
+        assert_eq!(accepted.target.candidate_commit, "d".repeat(40));
+        assert_eq!(accepted.target.candidate_digest, format!("sha256:{}", "d".repeat(64)));
+        let markup = task_review_setup_body(&accepted).into_string();
+        assert!(markup.contains(&"d".repeat(40)));
+        assert!(!markup.contains(&"b".repeat(40)));
+        for current in [&accepted.target.base_commit, &accepted.target.candidate_commit,
+                        &accepted.target.candidate_digest] {
+            assert!(markup.contains(&format!("<code>{current}</code>")));
+        }
+        for retired in [&original.target.candidate_commit, &original.target.candidate_digest] {
+            assert!(!markup.contains(&format!("<code>{retired}</code>")));
+        }
         s.selected = Some("private-mission-b".into());
         let second = report(&s).unwrap();
         assert_ne!(accepted, second);
@@ -768,8 +785,14 @@ mod task_review_setup_mount_tests {
         let prepare = rebind.split_once("fn prepare()").unwrap().1.split_once("fn release()").unwrap().0;
         let accepted_provider = prepare.split_once("Some(held) => {").unwrap().1;
         assert_eq!(prepare.matches("task_review_setup_retire();").count(), 1);
-        assert!(accepted_provider.contains("PREPARING.set(Some(PAIRING.get()));\n            mission_handoff::retire();\n            task_review_setup_retire();\n            let _ = root.set_attribute(\"inert\", \"\");"));
+        // Loaded-message search is another owned top-layer lifetime: it
+        // must be retired in the accepted preparation before inert, without
+        // removing either of the existing retirement fences.
+        assert_eq!(prepare.matches("palette::loaded_rebind();").count(), 1);
+        assert!(accepted_provider.contains("PREPARING.set(Some(PAIRING.get()));\n            palette::loaded_rebind();\n            mission_handoff::retire();\n            task_review_setup_retire();\n            let _ = root.set_attribute(\"inert\", \"\");"));
         let project = rebind.split_once("fn before_switch()").unwrap().1.split_once("fn cancel_switch()").unwrap().0;
+        assert_eq!(project.matches("palette::loaded_rebind();").count(), 1);
+        assert!(project.contains("palette::loaded_rebind();\n    if root.set_attribute(\"inert\", \"\").is_ok() {"));
         let accepted_project = project.split_once("if root.set_attribute(\"inert\", \"\").is_ok() {").unwrap().1;
         assert_eq!(project.matches("task_review_setup_retire();").count(), 1);
         assert!(accepted_project.contains("SWITCHING.set(true);\n        mission_handoff::retire();\n        task_review_setup_retire();"));
