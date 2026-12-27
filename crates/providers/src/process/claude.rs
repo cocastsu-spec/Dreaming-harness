@@ -162,8 +162,10 @@ pub(super) async fn run(
             {
                 return Err("Claude session, model or tool policy did not match.".into());
             }
+            // Verify the complete init evidence before publishing either event.
+            let started = identity(&v["uuid"])?;
             emit(NativeEvent::Session(id.clone()))?;
-            emit(NativeEvent::Started(identity(&v["uuid"])?))?;
+            emit(NativeEvent::Started(started))?;
             session = Some(id);
             continue;
         }

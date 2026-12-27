@@ -1045,9 +1045,28 @@ fn claude() {
         assert!(args.windows(2).any(|p| p == ["--resume", UUID]));
     }
     assert_eq!(input["message"]["role"], "user");
-    send(
-        json!({"type":"system","subtype":"init","session_id":UUID,"tools":[],"uuid":"event-uuid","model":"fixture"}),
-    );
+    let prompt = input["message"]["content"].as_str().unwrap();
+    // The native input is closed after the single user message; no second
+    // Send can be hidden by an immediate init failure in this process.
+    let mut extra = String::new();
+    assert_eq!(io::stdin().read_line(&mut extra).unwrap(), 0, "{prompt}");
+    let mut init = json!({"type":"system","subtype":"init","session_id":UUID,
+        "tools":[],"uuid":"event-uuid","model":"fixture"});
+    match prompt {
+        "claude-init-missing-uuid" => {
+            init.as_object_mut().unwrap().remove("uuid");
+        }
+        "claude-init-null-uuid" => init["uuid"] = Value::Null,
+        "claude-init-invalid-uuid" => init["uuid"] = json!(""),
+        "claude-init-resume-mismatch" => {
+            init["session_id"] = json!("72b90ed1-3af8-45c6-9b7a-f14a803ee2ab");
+        }
+        _ => {}
+    }
+    send(init);
+    if prompt.starts_with("claude-init-") {
+        return;
+    }
     send(
         json!({"type":"stream_event","session_id":UUID,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"OK 字"}}}),
     );
@@ -1258,6 +1277,10 @@ async fn main() {
         (Provider::Claude, "initial", None),
         (Provider::Claude, "continue", Some(UUID)),
         (Provider::Claude, "invalid", Some("../session.json")),
+        (Provider::Claude, "claude-init-missing-uuid", None),
+        (Provider::Claude, "claude-init-null-uuid", Some(UUID)),
+        (Provider::Claude, "claude-init-invalid-uuid", None),
+        (Provider::Claude, "claude-init-resume-mismatch", Some(UUID)),
     ];
     for (provider, prompt, resume) in cases {
         let (tx, rx) = mpsc::channel(4);
@@ -1605,6 +1628,16 @@ async fn main() {
             ("default", Some(_)) => assert_eq!(start_models, ["fixture-resumed"]),
             _ => assert!(start_models.is_empty(), "{prompt}"),
         }
+        if prompt.starts_with("claude-init-") {
+            let expected = if prompt == "claude-init-resume-mismatch" {
+                "Claude session, model or tool policy did not match."
+            } else {
+                "Invalid or uncorrelated native provider response."
+            };
+            assert_eq!(result.unwrap_err(), expected, "{prompt}");
+            assert_eq!(events, [NativeEvent::Sending, NativeEvent::Sent], "{prompt}");
+            continue;
+        }
         if matches!(prompt, "disconnect" | "invalid") {
             assert!(result.is_err());
             assert!(!events.contains(&NativeEvent::Completed));
@@ -1760,6 +1793,15 @@ async fn main() {
                     NativeEvent::Sent
                 ]
             );
+        } else {
+            assert_eq!(events, [
+                NativeEvent::Sending,
+                NativeEvent::Sent,
+                NativeEvent::Session(UUID.into()),
+                NativeEvent::Started("event-uuid".into()),
+                NativeEvent::Text("OK 字".into()),
+                NativeEvent::Completed,
+            ], "{prompt}: exact initial/resumed Claude order");
         }
     }
     #[cfg(target_os = "linux")]
