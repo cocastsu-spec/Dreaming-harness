@@ -2160,6 +2160,7 @@ pub(crate) fn loaded_search_offered(s: &Session, w: &Workspace) -> bool {
         && starters(s, w).next().is_none()
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn loaded_search_scope(s: &Session, w: &Workspace) -> bool {
     loaded_search_offered(s, w)
         && !s.start_stale && s.pending_revision.is_none() && s.notice.is_none()
@@ -2171,6 +2172,7 @@ pub(crate) fn loaded_search_scope(s: &Session, w: &Workspace) -> bool {
             snapshot.local && !w.project_id.is_empty() && snapshot.project_id == w.project_id)
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn loaded_search_inputs<'a>(
     s: &'a Session,
     w: &'a Workspace,
@@ -2217,6 +2219,7 @@ pub(crate) fn loaded_search_inputs<'a>(
 
 // The title is already owner-visible; cap it without copying or rendering a
 // message body, hidden ID, span, provider metadata or query as result markup.
+#[cfg(any(target_arch = "wasm32", test))]
 fn loaded_search_title(value: &str) -> String {
     let mut chars = value.chars();
     let mut title: String = chars.by_ref().take(80).map(|c| {
@@ -2228,6 +2231,7 @@ fn loaded_search_title(value: &str) -> String {
     if title.trim().is_empty() { "Untitled chat".into() } else { title }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn loaded_search_rows(
     s: &Session,
     hits: &crate::palette_query::content::Results,

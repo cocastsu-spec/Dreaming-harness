@@ -308,7 +308,7 @@ mod tests{
         let c=scope();let body="🧪".repeat(1024);let mut m=listed(&c,None,true);
         assert!(m.review_save(&c,&format!("{body}x")).is_none());assert!(m.review_save(&c,"x\u{202e}").is_none());
         let r=m.review_save(&c,&body).unwrap();assert!(m.confirm(&c,r.clone(),"other").is_none());let mut wrong=c.clone();wrong.context.pairing+=1;assert!(m.confirm(&wrong,r.clone(),&body).is_none());
-        let n=m.confirm(&c,r,&body).unwrap();let q:Query=serde_json::from_str(&m.wire(&c,n).unwrap()).unwrap();assert!(matches!(q,Query::Save{body:actual,selection,..} if actual==body&&Some(selection)==c.context.selected.candidate));
+        let n=m.confirm(&c,r,&body).unwrap();let q:Query=serde_json::from_str(&m.wire(&c,n).unwrap()).unwrap();assert!(matches!(q,Query::Save{body:actual,selection,..} if actual==body&&Some(&selection)==c.context.selected.candidate.as_ref()));
         assert!(matches!(m.accept(&c,n,save(&c,1,1)),Some(Outcome::Saved(v)) if v==body));assert!(m.listing().is_none()&&m.review_save(&c,&body).is_none());
         let mut m=listed(&c,None,true);let r=m.review_save(&c,"raw draft").unwrap();let n=m.confirm(&c,r,"raw draft").unwrap();assert!(m.accept(&c,n,save(&c,3,1)).is_none());assert!(m.wire(&c,n).is_none()&&!m.can_save(&c));
         let mut m=listed(&c,None,true);let r=m.review_save(&c,"raw draft").unwrap();let n=m.confirm(&c,r,"raw draft").unwrap();assert!(m.fail(n)&&m.wire(&c,n).is_none()&&!m.can_save(&c));

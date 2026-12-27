@@ -290,8 +290,13 @@ mod raw_frame_tests {
             created_at_ms: 2, payload: Payload::Question("Ready?".into()),
         }, 2).unwrap().seq;
         let delivery = mailbox.claim(&outbound, seq, Activity::Idle).unwrap().unwrap();
-        assert_eq!(delivery.epoch, 1);
-        assert!(bridge.offer(&a, &outbound, &mailbox, &delivery, 3).is_ok());
+        // Observe the admitted wire attempt instead of accessing the private
+        // mailbox claim epoch from this sibling module.
+        let offered = bridge.offer(&a, &outbound, &mailbox, &delivery, 3).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&offered).unwrap(),
+            json!({"message": &delivery.message, "attempt": 1})
+        );
         let before = serde_json::to_value(&mailbox).unwrap();
         for invalid in [
             br#"{"message_id":"wrong","message_id":"question","attempt":1,"stage":"delivered"}"#.as_slice(),

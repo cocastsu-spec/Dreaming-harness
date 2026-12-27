@@ -686,7 +686,12 @@ fn activity_excerpt(source: &str) -> (&str, bool) {
 
 /// Render escaped observations, not inferred outcomes. A provider-reported
 /// diff is neither a filesystem check nor a promise that a patch applied.
+#[cfg(test)]
 fn activity(raw: &str) -> Html {
+    activity_in_context(raw, false)
+}
+
+fn activity_in_context(raw: &str, ordinary_read_only_codex: bool) -> Html {
     let (kind, label, body) = match raw.split_once('\n') {
         Some(("Command", body)) => ("command", "Command", body),
         Some(("Result", body)) => ("result", "Result", body),
@@ -696,7 +701,8 @@ fn activity(raw: &str) -> Html {
         Some(("Policy", body)) => ("policy", "Policy", body),
         _ => ("tool", "Tool activity", raw),
     };
-    let preview = approval::summary(raw);
+    let mut details = None;
+    let preview = approval::summarize(raw, ordinary_read_only_codex.then_some(&mut details));
     let (label, excerpt) = preview
         .as_ref()
         .map_or((label, body), |(label, cmd)| (*label, cmd.as_str()));
@@ -704,6 +710,11 @@ fn activity(raw: &str) -> Html {
     html! {
         details.tool data-kind=(kind) {
             summary { strong { (label) } " " bdi { (excerpt) @if clipped { "…" } } }
+            @if let Some(report)=details {
+                (report)
+                small.context-note { "Raw activity record (unchanged)" }
+            }
+            // Preserve the existing No wrap label + raw code adjacency.
             @if matches!(kind, "command" | "result" | "files" | "output") {
                 label.tool-line-layout {
                     input type="checkbox";
@@ -822,6 +833,58 @@ mod activity_excerpt_tests {
             assert_eq!(activity(&raw).into_string(), expected);
         }
     }
+
+    #[test]
+    fn retained_command_output_requires_ordinary_read_only_codex_history_context() {
+        let raw = r#"item/completed {"type":"commandExecution","command":"fixture","aggregatedOutput":"one\ntwo"}"#;
+        for (provider, mode, cockpit, profile, role, duplicate, expected) in [
+            ("codex", "read-only", Value::Null, Value::Null, "tool", false, true),
+            ("codex", "workspace-write", Value::Null, Value::Null, "tool", false, false),
+            ("claude", "read-only", Value::Null, Value::Null, "tool", false, false),
+            ("codex", "read-only", json!({}), Value::Null, "tool", false, false),
+            // A contradictory or legacy profile-bearing read-only row is
+            // not ordinary presentation eligibility, irrespective of what
+            // a native producer would admit to run.
+            ("codex", "read-only", Value::Null, json!({"id":"profile"}), "tool", false, false),
+            ("codex", "read-only", Value::Null, Value::Null, "assistant", false, false),
+            ("codex", "unknown", Value::Null, Value::Null, "tool", false, false),
+            ("codex", "read-only", Value::Null, Value::Null, "tool", true, false),
+        ] {
+            let mut chat = Chat {
+                selected: Some("fixture-thread".into()),
+                snapshot: Some(serde_json::from_value(json!({
+                    "projectId":"fixture", "providers":[],
+                    "threads":[{"id":"fixture-thread","turnId":"fixture-turn","title":"Fixture",
+                        "provider":provider,"mode":mode,"status":"completed","stopping":false,
+                        "cockpitPin":cockpit,"profile":profile,"messages":[{"role":role,"text":raw}]}]
+                })).unwrap()),
+                ..Default::default()
+            };
+            if duplicate {
+                let duplicate = serde_json::from_value(json!({
+                    "id":"fixture-thread","turnId":"other-turn","title":"Other fixture","provider":"codex",
+                    "mode":"read-only","status":"completed","stopping":false,"messages":[]
+                })).unwrap();
+                chat.snapshot.as_mut().unwrap().threads.push(duplicate);
+            }
+            let markup = history(&chat).into_string();
+            assert_eq!(markup.contains("reported-command-output"), expected);
+            if role == "tool" {
+                assert_eq!(markup.matches("<code ").count(), 1);
+                assert!(markup.contains(&html! { (raw) }.into_string()));
+            }
+        }
+        // A real old numbered result continues to have one untouched raw
+        // code and an immediately preceding No wrap label. No second code
+        // or hidden report may break the CSS adjacent-sibling selector.
+        let numbered = "Result\n#1 · completed · exit 0 · 1 ms\ncwd: .\nold";
+        let old = activity(numbered).into_string();
+        let rendered = activity_in_context(numbered, true).into_string();
+        assert_eq!(rendered, old);
+        assert!(rendered.contains("</label><code "));
+        assert_eq!(rendered.matches("<code ").count(), 1);
+        assert!(!rendered.contains("reported-command-details"));
+    }
 }
 
 pub fn history(chat: &Chat) -> Html {
@@ -833,13 +896,21 @@ pub fn history(chat: &Chat) -> Html {
 pub(crate) fn history_from(chat: &Chat, skip: usize) -> Html {
     html! {
         @if let Some(t)=chat.thread() {
+            // The typed compatibility read-only history context gates
+            // the new presentation only. Older readback can omit mode
+            // (the historical decoder defaults to read-only); neither
+            // this context nor the text shape proves execution or grants.
+            @let ordinary_read_only_codex = t.provider == "codex" && t.mode == "read-only"
+                && t.profile.is_none() && t.supervisor_for.is_none() && t.cockpit_pin.is_none()
+                && !t.id.is_empty() && !t.turn_id.is_empty()
+                && chat.threads().iter().filter(|row| row.id == t.id).take(2).count() == 1;
             @for m in t.messages.iter().skip(skip) {
                 @match m.role.as_str() {
                     "user" => { p.objective dir="auto" { (m.text) } }
                     "assistant" => { div.answer { strong { (name(&t.provider)) } p dir="auto" { (m.text) } } }
                     "context" => { small.context-note role="note" dir="auto" { (m.text) } }
                     "peer" => { (relay::peer_message(chat,&m.text)) }
-                    "tool" => { (activity(&m.text)) }
+                    "tool" => { (activity_in_context(&m.text, ordinary_read_only_codex)) }
                     "system" => { (approval::decision(&m.text)) }
                     _ => { p.warning dir="auto" { (m.text) } }
                 }

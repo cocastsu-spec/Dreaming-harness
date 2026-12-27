@@ -123,7 +123,7 @@ pub(crate) fn list(project: &str, revision: u64, data: Value) -> Option<(usize, 
                 label { "Project skill"
                     select #installed-skill data-project=(project) data-revision=(revision) {
                         option value="" selected { "Choose a digest…" }
-                        @for row in rows {
+                        @for row in &rows {
                             option value=(&row.digest) title=(&row.digest) data-bytes=(row.bytes) {
                                 (caption(row, &rows))
                             }

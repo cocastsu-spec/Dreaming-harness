@@ -493,6 +493,9 @@ pub(super) async fn run(
                 let matches = acknowledged.is_none()
                     && frame.get("method").is_none()
                     && frame.get("error").is_none()
+                    // A correlated reply cannot also carry notification/request params.
+                    // Explicit null is still an envelope member, not an absent one.
+                    && frame.get("params").is_none()
                     && response["error"].is_null()
                     && response["items"].is_array()
                     && matches!(

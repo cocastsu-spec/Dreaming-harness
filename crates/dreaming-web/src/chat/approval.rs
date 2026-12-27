@@ -359,54 +359,54 @@ fn projected_file_activity(
 }
 
 // Only the bounded read-only command activity projection may contribute a
-// reported outcome. A terminal event or exit zero is not a success verdict.
-// Keep the Command label and put the explicit report before the clipped text.
-fn projected_command_activity(
+// reported outcome or a readable view of the retained fields. A terminal
+// event or exit zero is not a success verdict.
+const COMMAND_ACTIVITY_FRAME: usize = 16 * 1024;
+const COMMAND_ACTIVITY_DISPLAY: usize = 64 * 1024;
+
+fn present_command_field<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum CommandStatus {
+    InProgress,
+    Completed,
+    Failed,
+    Declined,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommandReport {
+    #[serde(rename = "type")]
+    kind: String,
+    command: String,
+    #[serde(default, deserialize_with = "present_command_field")]
+    status: Option<CommandStatus>,
+    #[serde(default, deserialize_with = "present_command_field")]
+    cwd: Option<String>,
+    #[serde(default, deserialize_with = "present_command_field")]
+    exit_code: Option<i32>,
+    #[serde(default, deserialize_with = "present_command_field")]
+    duration_ms: Option<i64>,
+    #[serde(rename = "aggregatedOutput", default, deserialize_with = "present_command_field")]
+    output: Option<String>,
+}
+
+fn read_command_activity(
     raw: &str,
     event: &str,
     payload: &str,
     data: &Value,
-) -> Option<(&'static str, String)> {
-    if event != "item/completed" || raw.len() > 16 * 1024 || !data.is_object() {
+) -> Option<CommandReport> {
+    if event != "item/completed" || raw.len() > COMMAND_ACTIVITY_FRAME || !data.is_object() {
         return None;
-    }
-
-    fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-        T: serde::Deserialize<'de>,
-    {
-        T::deserialize(deserializer).map(Some)
-    }
-
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    enum Status {
-        InProgress,
-        Completed,
-        Failed,
-        Declined,
-    }
-
-    // Reparse the original JSON to reject duplicate (including decoded
-    // duplicate) members, unknown fields, nulls and invalid numeric types.
-    // This is shape validation, not provenance or execution authority.
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Report {
-        #[serde(rename = "type")]
-        kind: String,
-        command: String,
-        #[serde(default, deserialize_with = "present")]
-        status: Option<Status>,
-        #[serde(default, deserialize_with = "present")]
-        cwd: Option<String>,
-        #[serde(default, deserialize_with = "present")]
-        exit_code: Option<i32>,
-        #[serde(default, deserialize_with = "present")]
-        duration_ms: Option<i64>,
-        #[serde(rename = "aggregatedOutput", default, deserialize_with = "present")]
-        _output: Option<String>,
     }
 
     // The producer emits only a bounded project-relative directory label
@@ -425,7 +425,11 @@ fn projected_command_activity(
             && !label.split(['/', '\\']).any(|part| part == "..")
     }
 
-    let report: Report = serde_json::from_str(payload).ok()?;
+    // Reparse the original JSON to reject duplicate (including decoded
+    // duplicate) members, unknown fields, nulls and invalid numeric types.
+    // The root object check excludes positional serde struct sequences.
+    // This is shape validation, not provenance or execution authority.
+    let report: CommandReport = serde_json::from_str(payload).ok()?;
     if report.kind != "commandExecution"
         || report.command.trim().is_empty()
         || report.command.contains('\0')
@@ -434,22 +438,138 @@ fn projected_command_activity(
     {
         return None;
     }
-
-    let outcome = match (report.status, report.exit_code) {
-        (Some(Status::Failed), None) => "Reported failed".into(),
-        (Some(Status::Failed), Some(code)) if code != 0 =>
-            format!("Reported failed · exit code {code}"),
-        (Some(Status::Declined), None) => "Reported declined".into(),
-        (None | Some(Status::Completed), Some(code)) if code != 0 =>
-            format!("Reported exit code {code}"),
-        // In-progress terminal rows, conflicting failure/zero or
-        // decline/exit fields, and zero or absent outcome stay generic.
-        _ => return None,
-    };
-    Some(("Command", format!("{outcome} · {}", visible(&report.command))))
+    Some(report)
 }
 
+// Bounded visible representation, not byte-for-byte decoded terminal
+// rendering. Use the same fixed Unicode 15.1 Cf + Default_Ignorable_Code_Point
+// policy as file proposals, plus Cc and line/paragraph separators. A literal
+// backslash remains distinguishable from an escaped control. Only the output
+// preserves LF and tab. This is not a homograph or terminal emulator check.
+fn command_report_text(text: &str, lines: bool, room: &mut usize) -> Option<String> {
+    let mut out = String::with_capacity(text.len().min(*room));
+    for c in text.chars() {
+        let before = out.len();
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' | '\t' if lines => out.push(c),
+            '\u{00ad}'
+            | '\u{034f}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}' => out.extend(c.escape_unicode()),
+            _ if c.is_control() => out.extend(c.escape_unicode()),
+            _ => out.push(c),
+        }
+        *room = room.checked_sub(out.len() - before)?;
+    }
+    Some(out)
+}
+
+impl CommandReport {
+    fn summary(&self) -> Option<(&'static str, String)> {
+        let outcome = match (self.status, self.exit_code) {
+            (Some(CommandStatus::Failed), None) => "Reported failed".into(),
+            (Some(CommandStatus::Failed), Some(code)) if code != 0 =>
+                format!("Reported failed · exit code {code}"),
+            (Some(CommandStatus::Declined), None) => "Reported declined".into(),
+            (None | Some(CommandStatus::Completed), Some(code)) if code != 0 =>
+                format!("Reported exit code {code}"),
+            // In-progress terminal rows, conflicting failure/zero or
+            // decline/exit fields, and zero or absent outcome stay generic.
+            _ => return None,
+        };
+        Some(("Command", format!("{outcome} · {}", visible(&self.command))))
+    }
+
+    // A historical report, never correlation with a start, a rerun control,
+    // provider admission or a claim that all output was retained. Preserve
+    // the old raw-only presentation for contradictory terminal fields.
+    fn details(&self) -> Option<Html> {
+        if matches!(self.status, Some(CommandStatus::InProgress))
+            || matches!((self.status, self.exit_code), (Some(CommandStatus::Failed), Some(0)))
+            || (matches!(self.status, Some(CommandStatus::Declined))
+                && (self.exit_code.is_some() || self.duration_ms.is_some() || self.output.is_some()))
+            || (self.status.is_none() && self.cwd.is_none() && self.exit_code.is_none()
+                && self.duration_ms.is_none() && self.output.is_none())
+        {
+            return None;
+        }
+        let mut room = COMMAND_ACTIVITY_DISPLAY;
+        let command = command_report_text(&self.command, false, &mut room)?;
+        let cwd = match self.cwd.as_deref() {
+            Some(text) => Some(command_report_text(text, false, &mut room)?),
+            None => None,
+        };
+        let output = match self.output.as_deref() {
+            Some(text) => Some(command_report_text(text, true, &mut room)?),
+            None => None,
+        };
+        let status = match self.status {
+            Some(CommandStatus::Completed) => "Completed",
+            Some(CommandStatus::Failed) => "Failed",
+            Some(CommandStatus::Declined) => "Declined",
+            _ => "Not reported",
+        };
+        Some(html! {
+            div.reported-command-details role="group" aria-label="Retained command observation" {
+                p.context-note { "Provider-reported fields, not verified execution or a complete terminal transcript." }
+                p.context-note { strong { "Reported command: " } bdi { (command) } }
+                p.context-note { strong { "Reported status: " } (status) }
+                p.context-note { strong { "Reported working folder: " } bdi { (cwd.as_deref().unwrap_or("Not reported")) } }
+                p.context-note { strong { "Reported exit code: " }
+                    @if let Some(code)=self.exit_code { (code) } @else { "Not reported" }
+                }
+                p.context-note { strong { "Reported duration: " }
+                    @if let Some(ms)=self.duration_ms { (ms) " ms" } @else { "Not reported" }
+                }
+                @match output.as_deref() {
+                    None => { p.context-note { "Output not reported." } }
+                    Some("") => { p.context-note { "Output empty as reported." } }
+                    Some(text) => {
+                        p.context-note { "Retained reported output (may be incomplete)." }
+                        // HTML removes the first LF after a PRE opening tag.
+                        // Supply one so the original leading LF is retained.
+                        pre.reported-command-output dir="ltr" tabindex="0" aria-label="Retained reported command output" {
+                            ("\n") (text)
+                        }
+                    }
+                }
+                small.context-note { "Backslashes and control/format characters are escaped; output line feeds and tabs are retained." }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
 pub(super) fn summary(raw: &str) -> Option<(&'static str, String)> {
+    summarize(raw, None)
+}
+
+pub(super) fn summarize(
+    raw: &str,
+    details: Option<&mut Option<Html>>,
+) -> Option<(&'static str, String)> {
     if let Some((kind, data)) = operation(raw) {
         return match kind {
             COMMAND => Some(("Approval requested", visible(data["command"].as_str()?))),
@@ -463,8 +583,14 @@ pub(super) fn summary(raw: &str) -> Option<(&'static str, String)> {
     }
     let data: Value = serde_json::from_str(payload).ok()?;
     match data["type"].as_str()? {
-        "commandExecution" => projected_command_activity(raw, event, payload, &data)
-            .or_else(|| Some(("Command", visible(data["command"].as_str()?)))),
+        "commandExecution" => {
+            let report = read_command_activity(raw, event, payload, &data);
+            if let (Some(slot), Some(report)) = (details, report.as_ref()) {
+                *slot = report.details();
+            }
+            report.as_ref().and_then(CommandReport::summary)
+                .or_else(|| Some(("Command", visible(data["command"].as_str()?))))
+        }
         "fileChange" => projected_file_activity(raw, payload, &data).or_else(|| {
             // Unsupported, ambiguous, legacy and over-bound records retain
             // the previous summary (or generic activity/raw fallback).
@@ -1301,5 +1427,119 @@ mod tests {
         let above = frame(&(output + "x"));
         assert_eq!(above.len(), 16 * 1024 + 1);
         assert_file_activity_summary(&above, "Command", "check");
+    }
+
+    #[test]
+    fn read_only_command_details_decode_actual_retained_fields_without_a_success_claim() {
+        let raw = format!("item/completed {}", json!({
+            "type":"commandExecution", "status":"completed", "command":"test <β>",
+            "cwd":".", "exitCode":0, "durationMs":28, "aggregatedOutput":"\nfixture output\nsecond & line"
+        }));
+        let markup = super::super::activity_in_context(&raw, true).into_string();
+        let prior = super::super::activity(&raw).into_string();
+        assert_eq!(markup.split_once("</summary>").unwrap().0, prior.split_once("</summary>").unwrap().0);
+        assert!(markup.contains("Reported status: </strong>Completed"));
+        assert!(markup.contains("Reported exit code: </strong>0"));
+        assert!(markup.contains("Reported duration: </strong>28 ms"));
+        assert!(markup.contains("Reported working folder: </strong><bdi>.</bdi>"));
+        assert!(markup.contains("not verified execution or a complete terminal transcript"));
+        assert!(!markup.contains("Succeeded") && !markup.contains("data-action"));
+        let pre = html! {
+            pre.reported-command-output dir="ltr" tabindex="0" aria-label="Retained reported command output" {
+                ("\n\nfixture output\nsecond & line")
+            }
+        }.into_string();
+        assert!(markup.contains(&pre));
+        let raw_code = prior[prior.find("<code ").unwrap()..prior.find("</code>").unwrap()+7].to_owned();
+        assert_eq!(markup.matches("<code ").count(), 1);
+        assert!(markup.contains(&raw_code) && !markup.contains("<β>"));
+        assert!(markup.find("reported-command-output").unwrap() < markup.find("<code ").unwrap());
+
+        for (extra, expected) in [
+            (json!({"status":"declined"}), "Output not reported."),
+            (json!({"aggregatedOutput":""}), "Output empty as reported."),
+            (json!({"exitCode":0}), "Reported exit code: </strong>0"),
+            (json!({"status":"completed","exitCode":7,"aggregatedOutput":"retained\n[truncated]"}),
+                "Retained reported output (may be incomplete)."),
+        ] {
+            let mut row = json!({"type":"commandExecution","command":"test"});
+            for (k,v) in extra.as_object().unwrap() { row[k] = v.clone(); }
+            let raw = format!("item/completed {row}");
+            let rendered = super::super::activity_in_context(&raw, true).into_string();
+            assert!(rendered.contains(expected), "{expected}: {rendered}");
+            assert!(!rendered.contains("Succeeded") && rendered.matches("<code ").count() == 1);
+        }
+    }
+
+    #[test]
+    fn read_only_command_details_fail_closed_for_unprojected_or_contradictory_records() {
+        let row = |extra: Value| {
+            let mut row = json!({"type":"commandExecution","command":"test","aggregatedOutput":"sample"});
+            for (k,v) in extra.as_object().unwrap() { row[k] = v.clone(); }
+            format!("item/completed {row}")
+        };
+        let malformed = [
+            "Command\n#1 · legacy command\ncwd: .".into(),
+            "Result\n#1 · completed · exit 0 · 1 ms\ncwd: .\nold".into(),
+            r#"item/completed {"type":"commandExecution","command":"test"}"#.into(),
+            "item/started {\"type\":\"commandExecution\",\"command\":\"test\",\"aggregatedOutput\":\"sample\"}".to_owned(),
+            r#"item/completed ["commandExecution","test"]"#.into(),
+            r#"item/completed {"type":"commandExecution","command":"test","aggregatedOutput":"a","aggregated\u004futput":"b"}"#.into(),
+            r#"item/completed {"type":"commandExecution","command":"test","aggregatedOutput":"sample","command":"again"}"#.into(),
+            r#"item/completed {"type":"commandExecution","aggregatedOutput":"sample"}"#.into(),
+            row(json!({"aggregatedOutput":null})),
+            row(json!({"aggregatedOutput":{"native":"unknown"}})),
+            row(json!({"status":"unknown"})),
+            row(json!({"status":"inProgress"})),
+            row(json!({"status":"failed","exitCode":0})),
+            row(json!({"status":"declined","exitCode":3})),
+            row(json!({"status":"declined"})),
+            row(json!({"durationMs":-1})),
+            row(json!({"exitCode":1.5})),
+            row(json!({"cwd":"../outside"})),
+            row(json!({"providerId":"opaque"})),
+            row(json!({"aggregatedOutput":"x".repeat(COMMAND_ACTIVITY_FRAME)})),
+        ];
+        for raw in malformed {
+            let old = super::super::activity(&raw).into_string();
+            let new = super::super::activity_in_context(&raw, true).into_string();
+            assert_eq!(old, new, "{raw}");
+        }
+    }
+
+    #[test]
+    fn read_only_command_details_escape_hidden_text_and_bound_total_expansion() {
+        let source = "\nline\t<&> \\u{e0061}\u{e0061}\u{e0100}\u{202e}\u{1bca0}\u{7f}\r";
+        let mut room = COMMAND_ACTIVITY_DISPLAY;
+        let escaped = command_report_text(source, true, &mut room).unwrap();
+        assert_eq!(escaped, "\nline\t<&> \\\\u{e0061}\\u{e0061}\\u{e0100}\\u{202e}\\u{1bca0}\\u{7f}\\u{d}");
+        assert_eq!(room, COMMAND_ACTIVITY_DISPLAY - escaped.len());
+        let mut room = 5;
+        assert_eq!(command_report_text("βabc", true, &mut room).as_deref(), Some("βabc"));
+        assert_eq!(room, 0);
+        assert!(command_report_text("x", true, &mut room).is_none());
+        let raw = format!("item/completed {}", json!({
+            "type":"commandExecution","command":"test","aggregatedOutput":source
+        }));
+        let markup = super::super::activity_in_context(&raw, true).into_string();
+        assert!(markup.contains(&html! {
+            pre.reported-command-output dir="ltr" tabindex="0" aria-label="Retained reported command output" {
+                ("\n") (escaped)
+            }
+        }.into_string()));
+        let details = &markup[markup.find("<div class=\"reported-command-details\"").unwrap()..markup.find("<code ").unwrap()];
+        assert!(!details.contains('\u{e0061}') && !details.contains('\u{202e}'));
+        // The sole raw code remains the original escaped JSON, which may
+        // retain those literal characters for inspection as before.
+        let old = super::super::activity(&raw).into_string();
+        assert_eq!(&markup[markup.find("<code ").unwrap()..], &old[old.find("<code ").unwrap()..]);
+
+        // A valid bounded wire string can expand beyond the new display cap.
+        // Reject only the new decode; retain the entire original raw record.
+        let raw = format!("item/completed {{\"type\":\"commandExecution\",\"command\":\"test\",\"aggregatedOutput\":\"{}\"}}",
+            "\u{7f}".repeat(12_000));
+        assert!(raw.len() <= COMMAND_ACTIVITY_FRAME);
+        let old = super::super::activity(&raw).into_string();
+        assert_eq!(super::super::activity_in_context(&raw, true).into_string(), old);
     }
 }

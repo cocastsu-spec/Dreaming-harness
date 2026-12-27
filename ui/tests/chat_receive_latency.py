@@ -45,7 +45,7 @@ EPS = 0.1
 CLOCK_LIMIT = 2.0
 PRODUCT_PINS = {
     "crates/providers/src/process.rs": "b2c7b6ca5acedc1309189e393b1ed6126d90fa150201c5dd4828f233b6c28b02",
-    "crates/providers/src/process/codex.rs": "cd60876cab45ad7a34a47f3fcfca89a189c00873fbdaacb187ee358adaa06b28",
+    "crates/providers/src/process/codex.rs": "f7008ba47e4bbe581cc0ed94232ecfc6b76732ff85fe4a2945207e39391d7019",
     "crates/server/src/lib.rs": "4e33a686a88c0fc52201307fa6a3ee6c027d9911feed87e5ea047d725fb850c0",
     "crates/dreaming-web/src/chat/local.rs": "446ea52443837c29d3e40318c447a59ab7c30fe1752b9bb5d68c571227d88149",
     "crates/dreaming-web/src/chat/prefix.rs": "4799b229a8aaa1ec795665e5ba801510fc7385837a18a0ef9abef1cfa7ec2a9e",
@@ -61,12 +61,12 @@ PRODUCT_PINS = {
     "crates/dreaming-web/src/browser/workspace/agent_enrollment/memory.rs": "8ba2305b964d93334b91d84bec661d79036824d5720c031d363148f5a8aa5bf9",
     "crates/dreaming-web/src/browser/chatting.rs": "c76f06bcf624c35da2ac2c08df6dc3becdb9fe0ed18eb18adf10216f221692b6",
     "crates/dreaming-web/src/browser/palette.rs": "f2d8e31d537fbb5e41dd339b68c3051d3b14e07583874cf1badc7ab1af3dea0c",
-    "crates/dreaming-web/src/chat.rs": "542ce4660adcf327c145654edbcff46cfc0a989233582c15198800563304fb18",
+    "crates/dreaming-web/src/chat.rs": "7019f3890628d177a3ac6e85cd1fa0c141b62a93ba69fec34b15f61a396a2f72",
     "desktop/src/shell.rs": "afdaa5b2114c92560f69492f0254669263f23872b79c9ef42500cb835fb00a52",
     "crates/server/src/service.rs": "eeb595aecde8ff2cdec10c753ad7648cb2bf15a40a933c67d5c9e3f5e280e1e3",
     "crates/ui-contract/src/lib.rs": "b33416e49db8bd9f18fe7462f60ee97e63519dc2acf96c269d51e1f90475e127",
     "crates/dreaming-web/src/lib.rs": "5f0984a830c18c67e6dc8866e8e1fe102cc752390b579fefcb27f978deb525d7",
-    "crates/dreaming-web/src/view.rs": "69d77605447741d91beff84da081891517fbcde7aff5362af9471edf0934a0fd",
+    "crates/dreaming-web/src/view.rs": "d18fb12e63de2be887126807fdd50551c6b8088cb35d76d6d074c4cb0656bdc1",
 }
 QA_REFS = {
     "ui/tests/core_p20.py": "fb07ac983160aa61e6d68c0b26796babc5baf92f541a3ec9fd184fc8bbafd763",

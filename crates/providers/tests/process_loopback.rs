@@ -517,6 +517,10 @@ fn codex() {
         Some("bad-ack") => ack["result"]["turn"]["status"] = json!("failed"),
         Some("minimal-ack") => ack["result"]["turn"] = json!({"id":TURN}),
         Some("duplicate-ack") => send(ack.clone()),
+        Some("ack-hybrid-params-null") => ack["params"] = Value::Null,
+        Some("ack-hybrid-params-object") => {
+            ack["params"] = json!({"threadId":THREAD,"turnId":TURN});
+        }
         _ => {}
     }
     let mut started =
@@ -544,6 +548,21 @@ fn codex() {
     }
     if prompt != "meter-before-ack" {
         send(started);
+    }
+    if matches!(prompt.as_str(), Some("ack-hybrid-params-null" | "ack-hybrid-params-object")) {
+        // The only malformed frame is the correlated ACK above. All later
+        // reports, streamed text and the terminal are independently clean.
+        // No tool or approval request is issued by this isolated child.
+        send(json!({"method":"turn/plan/updated","params":{
+            "threadId":THREAD,"turnId":TURN,
+            "plan":[{"step":"Fixture plan","status":"inProgress"}]}}));
+        send(json!({"method":"error","params":{
+            "threadId":THREAD,"turnId":TURN,"willRetry":true,
+            "error":{"message":"PRIVATE-HYBRID-ACK-RETRY"}}}));
+        send(json!({"method":"item/completed","params":{
+            "threadId":THREAD,"turnId":TURN,
+            "item":{"type":"contextCompaction","id":"fixture-compaction"}}}));
+        return usage_fixture("ack-hybrid-params");
     }
     #[cfg(target_os = "linux")]
     if let Some(name) = prompt.as_str().filter(|p| LEDGER_CASES.contains(p)) {
@@ -1058,6 +1077,8 @@ async fn main() {
         (Provider::Codex, "bad-ack", None),
         (Provider::Codex, "duplicate-ack", None),
         (Provider::Codex, "foreign-ack", None),
+        (Provider::Codex, "ack-hybrid-params-null", None),
+        (Provider::Codex, "ack-hybrid-params-object", Some(THREAD)),
         (Provider::Codex, "observations", None),
         (Provider::Codex, "isolated", None),
         (Provider::Codex, "disconnect", None),
@@ -1092,6 +1113,11 @@ async fn main() {
                 if prompt == "cancel-at-send" && event == NativeEvent::Sending {
                     tx.try_send(NativeControl::Interrupt).unwrap();
                     return Err("Cancelled before send.".into());
+                }
+                if matches!(prompt, "ack-hybrid-params-null" | "ack-hybrid-params-object")
+                    && matches!(&event, NativeEvent::Tool(_) | NativeEvent::Approval { .. })
+                {
+                    return Err("Unexpected activity in hybrid ACK fixture.".into());
                 }
                 match &event {
                     NativeEvent::Approval { id, .. } => {
@@ -1136,6 +1162,19 @@ async fn main() {
                     && reason.contains("Draft with Codex")
                     && !reason.contains(THREAD)
             );
+            continue;
+        }
+        if matches!(prompt, "ack-hybrid-params-null" | "ack-hybrid-params-object") {
+            // Do not classify the real streamed answer or later clean terminal
+            // as invalid merely because the preceding receipt was unconfirmed.
+            // The full event vector excludes a ConfirmedTip, StartModel, Usage,
+            // ContextCompacted, even a temporary ReportedPlan or RetryReported.
+            result.unwrap();
+            assert_eq!(events, [
+                NativeEvent::Session(THREAD.into()), NativeEvent::Sending,
+                NativeEvent::Sent, NativeEvent::Started(TURN.into()),
+                NativeEvent::Text("OK 字".into()), NativeEvent::Completed,
+            ], "{prompt}: hybrid ACK must not mint a receipt or live report");
             continue;
         }
         if matches!(

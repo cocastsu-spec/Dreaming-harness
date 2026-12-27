@@ -657,7 +657,8 @@
 .tool { margin: 10px 0; padding: 8px 0; border-block: 1px solid var(--line); }
 .tool summary { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tool summary strong { color: var(--text); margin-inline-end: 6px; }
-.tool code {
+.tool code,
+.tool pre.reported-command-output {
   display: block;
   margin-block-start: 8px;
   max-height: min(40vh, 28rem);
