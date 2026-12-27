@@ -274,7 +274,17 @@ impl Service {
         if provider == Provider::Codex && self.runtime.available(provider) {
             return json!({"id":provider,"label":label,"status":"cli_configured","available":true});
         }
-        let status = match self.clients.readiness(provider) {
+        let readiness = self.clients.readiness(provider);
+        // A configured native Claude CLI serves restricted direct chat. It
+        // does not establish a profile transport, and must not look missing
+        // simply because its owner-pinned binary is not on PATH.
+        if provider == Provider::Claude
+            && readiness != Readiness::Ready
+            && self.runtime.available(provider)
+        {
+            return json!({"id":provider,"label":label,"status":"cli_chat_only","available":false});
+        }
+        let status = match readiness {
             Readiness::NotDetected => "not_detected",
             Readiness::NotApproved => "not_approved",
             Readiness::Disconnected => "disconnected",
@@ -520,6 +530,121 @@ mod ordinary_options_expiry_tests {
             assert_eq!(host.option_readers.available_permits(),4);
             assert_eq!(state(&host),unchanged);
             assert_eq!(std::fs::read_dir(&project).unwrap().count(),0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn profile_options_distinguish_configured_claude_chat_from_launchable_profiles() {
+        use dreaming_providers::process::{LocalImage, NativeRuntime};
+        use std::os::unix::fs::PermissionsExt;
+
+        // No real configured application or peer is inspected or invoked.
+        for name in ["DREAMING_CODEX_BIN", "DREAMING_CLAUDE_BIN", "DREAMING_PEER_BIN"] {
+            assert!(std::env::var_os(name).is_none(), "isolated provider-free test required");
+        }
+        for configured in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let project = root.join("options-project");
+            std::fs::create_dir(&project).unwrap();
+            // These non-PATH-named images are owner-inspected and pinned.
+            // Any accidental launch leaves an exact fixture-local marker.
+            let codex = root.join("owner-codex-pin");
+            let claude = root.join("owner-claude-pin");
+            for image in [&codex, &claude] {
+                std::fs::write(image, b"#!/bin/sh\nprintf 'unexpected launch' > \"$0.launched\"\nexit 91\n").unwrap();
+                std::fs::set_permissions(image, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            assert!(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .all(|dir| dir.canonicalize().ok().as_ref() != Some(&root)));
+            let runtime = NativeRuntime::from_env()
+                .with_image(Provider::Codex, Some(LocalImage::inspect(&codex).unwrap()))
+                .with_image(Provider::Claude, configured.then(|| LocalImage::inspect(&claude).unwrap()));
+            assert!(runtime.available(Provider::Codex));
+            assert_eq!(runtime.available(Provider::Claude), configured);
+            let service = Service::open_with_runtime(&root.join("data"), &project, runtime).unwrap();
+            // A new NativeClients has no approved slots. PATH detection may
+            // differ on hosts, so assert the exact old fallback for that host.
+            let fallback = match service.clients.readiness(Provider::Claude) {
+                Readiness::NotDetected => "not_detected",
+                Readiness::NotApproved => "not_approved",
+                _ => panic!("new fixture unexpectedly has a transport"),
+            };
+            let current = service.view().unwrap();
+            let code = crate::key().unwrap();
+            let host = Host {
+                native: crate::native::Chat::new(&service).unwrap(),
+                #[cfg(feature = "desktop")]
+                knowledge_root: None,
+                worktree_writer: Arc::new(Mutex::new(())),
+                option_readers: Arc::new(tokio::sync::Semaphore::new(4)),
+                revisions: service.subscribe(),
+                subscribers: Arc::new(tokio::sync::Semaphore::new(crate::events::MAX_STREAMS)),
+                service: Arc::new(Mutex::new(service)),
+                authority: AUTHORITY.into(),
+                origin: ORIGIN.into(),
+                assets: Arc::new(Default::default()),
+                pairing: Arc::new(Mutex::new(crate::Pairing {
+                    code: Some(code.clone()), session: None, issued: Instant::now(),
+                })),
+            };
+            let app = crate::router(host.clone(), true);
+            let query = json!({"projectId":current.project_id,"expectedRevision":current.revision});
+            let denied = app.clone().oneshot(post("/api/v1/profile-options", query.clone(), None))
+                .await.unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+            let paired = app.clone().oneshot(post("/api/v1/pair", json!({"token":code}), None))
+                .await.unwrap();
+            assert_eq!(paired.status(), StatusCode::OK);
+            let raw = paired.headers()[header::SET_COOKIE].to_str().unwrap();
+            let mut cookie = HeaderValue::from_str(raw.split(';').next().unwrap()).unwrap();
+            cookie.set_sensitive(true);
+            drop(paired);
+            let unchanged = state(&host);
+            let mut foreign = query.clone();
+            foreign["projectId"] = json!("foreign-fixture-project");
+            let denied = app.clone().oneshot(post("/api/v1/profile-options", foreign, Some(&cookie)))
+                .await.unwrap();
+            assert_eq!(denied.status(), StatusCode::CONFLICT);
+            let options = app.clone().oneshot(post("/api/v1/profile-options", query.clone(), Some(&cookie)))
+                .await.unwrap();
+            assert_eq!(options.status(), StatusCode::OK);
+            let options: Value = serde_json::from_slice(&to_bytes(options.into_body(), 128 * 1024).await.unwrap()).unwrap();
+            assert_eq!(options["projectId"], query["projectId"]);
+            assert_eq!(options["revision"], query["expectedRevision"]);
+            assert_eq!(options["runtimes"], json!([
+                {"id":"planning","label":"Local planning","available":true,"status":"local"},
+                {"id":"codex","label":"Codex","available":true,"status":"cli_configured"},
+                {"id":"claude","label":"Claude","available":false,
+                 "status":if configured {"cli_chat_only"} else {fallback}}
+            ]));
+            let read = Request::get("/api/v1/chat")
+                .header(header::HOST, AUTHORITY)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::COOKIE, cookie.clone())
+                .body(Body::empty()).unwrap();
+            let chat = app.oneshot(read).await.unwrap();
+            assert_eq!(chat.status(), StatusCode::OK);
+            let chat: Value = serde_json::from_slice(&to_bytes(chat.into_body(), 128 * 1024).await.unwrap()).unwrap();
+            assert_eq!(chat["projectId"], query["projectId"]);
+            assert_eq!(chat["threads"], json!([]));
+            assert_eq!(chat["providers"][0]["provider"], "codex");
+            assert_eq!(chat["providers"][0]["available"], true);
+            assert_eq!(chat["providers"][1], json!({
+                "provider":"claude","available":configured,
+                "detail":if configured {
+                    "Configured. Claude Code restricted chat with tools disabled. CLI login checked on send."
+                } else {
+                    "Configure DREAMING_CLAUDE_BIN with an absolute native executable path."
+                }
+            }));
+            assert!(host.native.idle());
+            assert_eq!(host.option_readers.available_permits(), 4);
+            assert_eq!(state(&host), unchanged);
+            assert_eq!(std::fs::read_dir(&project).unwrap().count(), 0);
+            assert!(!root.join("owner-codex-pin.launched").exists());
+            assert!(!root.join("owner-claude-pin.launched").exists());
         }
     }
 }

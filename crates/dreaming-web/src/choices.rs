@@ -476,6 +476,7 @@ impl Choices {
             let mut item = Item::option(id, label, !ready);
             if !ready {
                 item.label.push_str(match text(&row["status"]) {
+                    "cli_chat_only" if id == "claude" => " · Configured · Direct chat only (profiles unsupported)",
                     "not_approved" => " · Not approved",
                     "disconnected" => " · Disconnected",
                     "not_detected" => " · Not detected",
@@ -1739,5 +1740,72 @@ mod tests {
         // A late reply cannot revive the retired owner's local observation.
         c.finish_discovery(&local_reply(), "p", 3);
         no_timestamp(&c);
+    }
+
+    #[test]
+    fn configured_claude_chat_only_is_visible_but_not_a_profile_choice() {
+        let mut snapshot = live();
+        snapshot["runtimes"][1] =
+            json!({"id":"codex","label":"Codex","available":true,"status":"cli_configured"});
+        let mut c = direct();
+        assert!(c.choose("model", "manual%3Aβ") && c.choose("reasoning", "medium"));
+        let tree = selected(&c.worktree).to_owned();
+        let label = "Claude · Configured · Direct chat only (profiles unsupported)";
+        for available in [false, true] {
+            // The new state is not launchable even if a malformed response
+            // carries available=true. The existing readiness whitelist stays.
+            snapshot["runtimes"][2] =
+                json!({"id":"claude","label":"Claude","available":available,"status":"cli_chat_only"});
+            c.apply(&snapshot);
+            let claude = c.runtime.iter().find(|i| i.id == "claude").unwrap();
+            assert!(claude.disabled && !claude.selected);
+            assert_eq!(claude.label, label);
+            let html = crate::editor_view::launch_fields(&c).into_string();
+            let tag = html.split_once("value=\"claude\"").unwrap().1.split('>').next().unwrap();
+            assert!(tag.contains(" disabled") && !tag.contains(" checked"));
+            assert!(html.contains(label));
+            assert!(!c.choose("runtime", "claude"));
+            assert!(c.native());
+            assert_eq!(selected(&c.runtime), "codex");
+            assert_eq!((c.model_id(), selected(&c.reasoning), selected(&c.worktree)),
+                       ("manual%3Aβ", "medium", tree.as_str()));
+
+            // Retain a previously saved (now unavailable) exact selection,
+            // not an automatic switch to the owner's configured Codex.
+            let mut saved = profile();
+            saved["runtime"] = json!("claude");
+            saved["model"] = json!("saved%3Aβ");
+            saved["reasoning"] = json!("deep");
+            let mut saved = Choices::loading(&saved);
+            saved.apply(&snapshot);
+            assert!(saved.runtime.iter().any(|i| i.id == "claude" && i.selected && i.disabled && i.label == label));
+            assert!(!saved.choose("runtime", "claude") && !saved.native());
+            assert_eq!(selected(&saved.runtime), "claude");
+            assert_eq!((saved.model_id(), selected(&saved.reasoning), selected(&saved.worktree)),
+                       ("saved%3Aβ", "deep", "none"));
+            let html = crate::editor_view::launch_fields(&saved).into_string();
+            let tag = html.split_once("value=\"claude\"").unwrap().1.split('>').next().unwrap();
+            assert!(tag.contains(" disabled") && tag.contains(" checked"));
+            assert!(!html.contains("id=\"discover-local\""));
+        }
+        for (status, expected) in [("not_detected", "Not detected"),
+            ("not_approved", "Not approved"), ("disconnected", "Disconnected")] {
+            snapshot["runtimes"][2] =
+                json!({"id":"claude","label":"Claude","available":false,"status":status});
+            c.apply(&snapshot);
+            let claude = c.runtime.iter().find(|i| i.id == "claude").unwrap();
+            assert!(claude.disabled);
+            assert_eq!(claude.label, format!("Claude · {expected}"));
+            assert!(!c.choose("runtime", "claude"));
+        }
+        // Existing positive approved-transport semantics remain distinct;
+        // this does not turn the native chat-only pin into a profile grant.
+        snapshot["runtimes"][2] =
+            json!({"id":"claude","label":"Claude","available":true,"status":"transport_ready"});
+        c.apply(&snapshot);
+        let claude = c.runtime.iter().find(|i| i.id == "claude").unwrap();
+        assert!(!claude.disabled);
+        assert_eq!(claude.label, "Claude");
+        assert!(c.choose("runtime", "claude") && !c.native());
     }
 }
