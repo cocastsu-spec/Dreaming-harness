@@ -109,7 +109,7 @@ PRODUCT_PINS = {
     "crates/dreaming-web/src/lib.rs": "5f0984a830c18c67e6dc8866e8e1fe102cc752390b579fefcb27f978deb525d7",
     "crates/server/Cargo.toml": "fbf6a0d8a2eb87c052d9cd866cbfba664decaba04b435b50c09f2ff669bb4fbe",
     "Cargo.lock": "da4779f087b15c1916ccfc6a0706c2d0630f3cefbd694f159f4e8fce5da1cc32",
-    "ui/conversations.css": "4d93c7e00c6bc99f320019c84e285fc81499e0be0e9ca5115075c01f76a7d4bc",
+    "ui/conversations.css": "ab8f484774868875f6037f839cd6a2658b11898edffc2a0c865f12f953c9cb55",
 }
 QA_REFS = {
     "ui/tests/agent_enrollment.py": "af7bfe51d4b6aedcdd4b463fdc7f0ff69665dd55ca069d4bb3af672191a1f8b2",

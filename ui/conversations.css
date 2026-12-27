@@ -701,6 +701,38 @@
     min-inline-size: 0;
   }
 }
+
+/* The decoded retained report is a separate pre, not the legacy raw code.
+   Its local switch must not affect another report or the raw activity row. */
+.tool > .reported-command-details > .reported-output-line-layout { display: none; }
+@supports selector(label:has(> input:checked)) {
+  .tool > .reported-command-details > .reported-output-line-layout {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 26px;
+    margin-block-start: 4px;
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .tool > .reported-command-details > .reported-output-line-layout > input {
+    flex: none;
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    cursor: pointer;
+  }
+  .tool > .reported-command-details > .reported-output-line-layout + pre.reported-command-output {
+    margin-block-start: 4px;
+  }
+  .tool > .reported-command-details > .reported-output-line-layout:has(> input:checked) + pre.reported-command-output {
+    white-space: pre;
+    overflow-wrap: normal;
+    max-inline-size: 100%;
+    min-inline-size: 0;
+  }
+}
 #failure-nav { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; margin-top: 4px; font-variant-numeric: tabular-nums; }
 #failure-nav button { padding: 3px 5px; min-height: 26px; color: var(--focus); font-size: inherit; }
 #failure-origin { margin-block-start: 8px; }

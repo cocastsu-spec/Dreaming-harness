@@ -77,7 +77,7 @@ PRODUCT_PINS = {
     "crates/dreaming-web/src/browser/switch.rs": "d21c224486718437734aa67323350816d9d263e365bac9672dae448c13933bdf",
     "crates/dreaming-web/src/browser/rebind.rs": "b8fcff455492d43a2ac73e42500f9aee4b82927ee0e0716c8590638ae9ea3351",
     "ui/app.css": "8bea0c37afb8d273b7720fd398556581ae7b3938d915e3b84ef9b3a46879fa5b",
-    "ui/conversations.css": "4d93c7e00c6bc99f320019c84e285fc81499e0be0e9ca5115075c01f76a7d4bc",
+    "ui/conversations.css": "ab8f484774868875f6037f839cd6a2658b11898edffc2a0c865f12f953c9cb55",
     "crates/dreaming-web/src/lib.rs": "5f0984a830c18c67e6dc8866e8e1fe102cc752390b579fefcb27f978deb525d7",
     "crates/dreaming-web/src/browser/mission_draft.rs": "80216b1420c7f0c1fdae0b1568c9f2ff738fac8bc292d87821e9c22585e57fbf",
 }

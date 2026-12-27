@@ -550,6 +550,12 @@ impl CommandReport {
                         p.context-note { "Retained reported output (may be incomplete)." }
                         // HTML removes the first LF after a PRE opening tag.
                         // Supply one so the original leading LF is retained.
+                        // This view-local choice changes only how the retained
+                        // output is drawn. The raw activity record stays fixed.
+                        label.reported-output-line-layout {
+                            input type="checkbox";
+                            "No wrap reported output"
+                        }
                         pre.reported-command-output dir="ltr" tabindex="0" aria-label="Retained reported command output" {
                             ("\n") (text)
                         }
@@ -1541,5 +1547,48 @@ mod tests {
         assert!(raw.len() <= COMMAND_ACTIVITY_FRAME);
         let old = super::super::activity(&raw).into_string();
         assert_eq!(super::super::activity_in_context(&raw, true).into_string(), old);
+    }
+
+    #[test]
+    fn nonempty_retained_reported_output_has_an_independent_local_wrap_control() {
+        let output = "\ncolumn\tβ<&> ".to_owned() + &"wide-column-".repeat(80) + "\nnext\trow";
+        let raw = format!("item/completed {}", json!({
+            "type":"commandExecution", "status":"completed", "command":"check",
+            "aggregatedOutput":output
+        }));
+        let prior = super::super::activity(&raw).into_string();
+        let markup = super::super::activity_in_context(&raw, true).into_string();
+        let label = html! {
+            label.reported-output-line-layout {
+                input type="checkbox";
+                "No wrap reported output"
+            }
+        }.into_string();
+        let pre = html! {
+            pre.reported-command-output dir="ltr" tabindex="0" aria-label="Retained reported command output" {
+                ("\n") (&output)
+            }
+        }.into_string();
+        assert!(markup.contains(&format!("{label}{pre}")));
+        assert_eq!(markup.matches("class=\"reported-output-line-layout\"").count(), 1);
+        assert_eq!(markup.matches("<input ").count(), 1);
+        assert!(!label.contains("checked") && !markup.contains("data-action="));
+        assert_eq!(markup.split_once("<code ").unwrap().1, prior.split_once("<code ").unwrap().1);
+        assert_eq!(markup.split_once("</summary>").unwrap().0, prior.split_once("</summary>").unwrap().0);
+        assert!(!prior.contains("reported-output-line-layout"));
+
+        // Nonempty retained output and the already-admitted display context
+        // are required. The chooser cannot appear on a raw-only fallback.
+        for raw in [
+            r#"item/completed {"type":"commandExecution","command":"check","status":"completed"}"#,
+            r#"item/completed {"type":"commandExecution","command":"check","aggregatedOutput":""}"#,
+            r#"item/completed {"type":"commandExecution","command":"check","aggregatedOutput":null}"#,
+            r#"item/started {"type":"commandExecution","command":"check","aggregatedOutput":"sample"}"#,
+            r#"item/completed {"type":"commandExecution","command":"check","status":"declined","aggregatedOutput":"sample"}"#,
+            "Result\n#1 · completed · exit 0 · 1 ms\ncwd: .\nold",
+        ] {
+            let markup = super::super::activity_in_context(raw, true).into_string();
+            assert!(!markup.contains("reported-output-line-layout"), "{raw}");
+        }
     }
 }
