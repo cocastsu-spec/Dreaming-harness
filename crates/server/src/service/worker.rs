@@ -83,12 +83,37 @@ struct Active {
 
 const SLOTS: usize = 2;
 
+// The channel is a capacity-one doorbell; only the owner under its Service
+// mutex can merge/drain reasons. Force dominates any coalesced tail appends.
+#[derive(Clone, Copy)]
+enum Reason {
+    Append { first: u64, last: u64 },
+    Force,
+}
+
+// Proof of one *denial*, never a claim, retirement, permission or timer.
+// Only the revisions of consecutive fresh tail inserts can advance it.
+struct Denial {
+    workspace: u64,
+    effect: String,
+    head: String,
+    held: String,
+    instance: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 pub(super) struct Scheduler {
+    pending: Option<Reason>,
+    denial: Option<Denial>,
     sender: Option<mpsc::Sender<()>>,
     active: std::collections::BTreeMap<String, Active>,
     #[cfg(test)]
     before_step: Option<Arc<dyn Fn() + Send + Sync>>,
+    // Per-owner diagnostic taps. Neither is an admission or wake source.
+    #[cfg(test)]
+    claim_read: Option<Arc<dyn Fn(&str, usize, std::time::Duration) + Send + Sync>>,
+    #[cfg(test)]
+    pump_waiting: Option<Arc<dyn Fn() + Send + Sync>>,
     // Witness only a real blocked positive-budget head, never a fake claim.
     #[cfg(test)]
     blocked_head: Option<Arc<dyn Fn(&str, Instant) + Send + Sync>>,
@@ -104,7 +129,24 @@ impl Scheduler {
         self.active.is_empty()
             || (parallel && self.active.len() < SLOTS && self.active.values().all(|a| a.parallel))
     }
-    pub(super) fn wake(&self) {
+    pub(super) fn invalidate_denial(&mut self) {
+        self.denial = None;
+        self.pending = Some(Reason::Force);
+    }
+    pub(super) fn wake(&mut self) {
+        self.invalidate_denial();
+        self.ring();
+    }
+    pub(super) fn wake_append(&mut self, revision: u64) {
+        self.pending = Some(match self.pending {
+            None => Reason::Append { first: revision, last: revision },
+            Some(Reason::Append { first, last }) if last.checked_add(1) == Some(revision) =>
+                Reason::Append { first, last: revision },
+            _ => Reason::Force,
+        });
+        self.ring();
+    }
+    fn ring(&self) {
         if let Some(tx) = &self.sender {
             let _ = tx.try_send(());
         }
@@ -355,19 +397,49 @@ impl Service {
 
     #[cfg(test)]
     fn claim_step(&mut self, observe: orchestration::Observe) -> Result<Option<Running>, Error> {
-        self.claim_step_with_wake(observe, &mut None)
+        self.claim_step_with_wake(observe, &mut None, false)
     }
 
     fn claim_step_with_wake(
         &mut self,
         observe: orchestration::Observe,
         wake_at: &mut Option<Instant>,
+        from_doorbell: bool,
     ) -> Result<Option<Running>, Error> {
         *wake_at = None;
+        let reason = self.scheduler.pending.take();
+        // Early return, lookup error, forced probe, or different identity all
+        // discard the old certificate. Still consult the actual eligible head.
+        let previous = self.scheduler.denial.take();
         let Some((id, stream)) = self.store.next_queued(KIND)? else {
             return Ok(None);
         };
-        let mut state = self.store.read::<Project>()?.state;
+        if let (true, Some(Reason::Append { first, last }), Some(mut memo)) =
+            (from_doorbell, reason, previous)
+        {
+            if memo.workspace.checked_add(1) == Some(first)
+                && memo.effect == id && memo.head == stream
+                && self.scheduler.active.len() == 1
+                && self.scheduler.active.get(&memo.held).is_some_and(|a| {
+                    !a.parallel && Arc::ptr_eq(&a.cancel, &memo.instance)
+                        && !a.cancel.load(Ordering::Acquire)
+                })
+                && self.store.project_notes_workspace_revision().ok() == Some(last)
+            {
+                memo.workspace = last;
+                self.scheduler.denial = Some(memo);
+                return Ok(None);
+            }
+        }
+        #[cfg(test)]
+        let read_started = self.scheduler.claim_read.as_ref().map(|_| std::time::Instant::now());
+        let snapshot = self.store.read::<Project>()?;
+        let workspace = snapshot.revision;
+        let mut state = snapshot.state;
+        #[cfg(test)]
+        if let (Some(report), Some(t)) = (&self.scheduler.claim_read, read_started) {
+            report(&stream, state.missions.len(), t.elapsed());
+        }
         let mission = state
             .missions
             .into_iter()
@@ -394,6 +466,28 @@ impl Service {
         // therefore still runs exclusively even beside opted-in Missions.
         let parallel = exec.parallel();
         if !self.scheduler.admits(parallel) {
+            // Only certify the stable, unbudgeted singleton-exclusive case.
+            // Unknown/finite budgets (including a failed clock read), revoked
+            // policy, cancellation or ambiguous state retain full revalidation.
+            if !parallel && exec.budget.is_none()
+                && matches!(mission.status(), Status::Planning | Status::Running | Status::Integrating)
+                && exec.plan.current(&state.profiles)
+                && self.scheduler.active.len() == 1
+                && id.len() <= 256 && stream.len() <= 256
+            {
+                if let Some((held, a)) = self.scheduler.active.first_key_value() {
+                    if held.len() <= 256 && !a.parallel && !a.cancel.load(Ordering::Acquire)
+                        && state.executions.get(held).is_some_and(|x| {
+                            x.budget.is_none() && x.error.is_none() && x.plan.current(&state.profiles)
+                        })
+                    {
+                        self.scheduler.denial = Some(Denial {
+                            workspace, effect: id.clone(), head: stream.clone(),
+                            held: held.clone(), instance: a.cancel.clone(),
+                        });
+                    }
+                }
+            }
             // There is room for one opted-in successor, but the exact
             // unclaimed exclusive FIFO head blocks it. A positive, known
             // elapsed allowance may wake the pump; it cannot retire a row.
@@ -492,6 +586,7 @@ impl Service {
         revision: u64,
         result: Result<Outcome, &'static str>,
     ) -> Result<(), Error> {
+        self.scheduler.invalidate_denial();
         self.scheduler.active.remove(stream);
         let receipt = match &result {
             Ok(outcome) => outcome.receipt.clone(),
@@ -569,6 +664,8 @@ pub(crate) fn attach(
     service: &Arc<Mutex<Service>>,
     observe: orchestration::Observe,
 ) -> Result<(), Error> {
+    #[cfg(test)]
+    let waiting;
     let (sender, mut wake) = mpsc::channel(1);
     {
         let mut owner = service.lock().map_err(|_| Error::Invalid)?;
@@ -580,7 +677,10 @@ pub(crate) fn attach(
         {
             return Ok(());
         }
+        #[cfg(test)]
+        { waiting = owner.scheduler.pump_waiting.clone(); }
         let queued = owner.store.next_queued(KIND)?.is_some();
+        owner.scheduler.invalidate_denial();
         owner.scheduler.sender = Some(sender);
         if queued {
             owner.scheduler.wake();
@@ -591,12 +691,13 @@ pub(crate) fn attach(
         let mut jobs = JoinSet::new();
         let mut wake_at = None;
         loop {
-            tokio::select! {
-                event = wake.recv() => if event.is_none() { return; },
+            let mut from_doorbell = tokio::select! {
+                event = wake.recv() => if event.is_none() { return; } else { true },
                 done = jobs.join_next(), if !jobs.is_empty() => {
                     if !matches!(done, Some(Ok(Ok(())))) {
                         eprintln!("SLP settlement failed. The handoff requires recovery.");
                     }
+                    false
                 },
                 // Exactly one optional monotonic wake. No retained owner or
                 // per-row timer task. On any event re-read the real FIFO head.
@@ -604,8 +705,8 @@ pub(crate) fn attach(
                     if let Some(at) = wake_at {
                         tokio::time::sleep_until(at).await;
                     }
-                }, if wake_at.is_some() => {},
-            }
+                }, if wake_at.is_some() => false,
+            };
             wake_at = None;
             while jobs.len() < SLOTS {
                 let Some(owner) = weak.upgrade() else { return };
@@ -614,14 +715,17 @@ pub(crate) fn attach(
                 let attempt = tokio::task::spawn_blocking(move || {
                     let mut next_wake = None;
                     let job = read.lock().map_err(|_| Error::Invalid)?
-                        .claim_step_with_wake(observe, &mut next_wake)?;
+                        .claim_step_with_wake(observe, &mut next_wake, from_doorbell)?;
                     Ok::<_, Error>((job, next_wake))
                 })
                 .await;
+                from_doorbell = false;
                 match attempt {
                     Ok(Ok((Some(job), _))) => { jobs.spawn(job.settle(owner)); }
                     Ok(Ok((None, next_wake))) => {
                         wake_at = next_wake;
+                        #[cfg(test)]
+                        if let Some(report) = &waiting { report(); }
                         break;
                     }
                     _ => {

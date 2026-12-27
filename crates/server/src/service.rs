@@ -568,6 +568,7 @@ impl Service {
         let inspected = self.inspect_checkout(&cmd)?;
         let mut interrupts = Vec::new();
         let mut wake = false;
+        let mut appended_native = false;
         let committed = self.store.mutate(
             OWNER,
             &cmd.request_id,
@@ -707,6 +708,7 @@ impl Service {
                                 .with_limits(body.budget)?;
                             snap.state.executions.insert(mission.id().into(), execution);
                             snap.state.missions.push(mission);
+                            appended_native = true;
                             wake = true;
                             return Ok(());
                         }
@@ -778,8 +780,16 @@ impl Service {
             for id in interrupts {
                 self.scheduler.interrupt(&id);
             }
-            if wake {
+            if appended_native {
+                // Only the fresh native Start above enqueued a new stream at
+                // the tail. A request, duplicate or failed transaction cannot
+                // certify this transition.
+                self.scheduler.wake_append(revision);
+            } else if wake {
                 self.scheduler.wake();
+            } else {
+                // Preserve the original silent non-Start commit.
+                self.scheduler.invalidate_denial();
             }
             self.revisions.send_replace(revision);
         }

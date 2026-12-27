@@ -92,8 +92,8 @@ PRODUCT_PINS = {
     "crates/server/src/native/fork_draft.rs": "994db0cc5ef87c496138dc3afcad6c698d7c1f0691e3499d695f416dda4168cb",
     "crates/server/src/native/project_knowledge.rs": "708bd1abe58d0385b1ee0d20fd305dedbb513601bf3b7c4be47aead30da3fd35",
     "crates/server/src/native/project_notes.rs": "1517df1892841ee89ed947fa195963dc24f7161bea2b9989add5c530099f600b",
-    "crates/server/src/service.rs": "c093c4807f2f8717d22194eb2a714d6dbab079ab2ffc6ab12cfa6333550ffd34",
-    "crates/server/src/service/worker.rs": "a1d3ec0ac930619fdd27c78416e1144b8aa022984e67eaaabdbcc82e86469741",
+    "crates/server/src/service.rs": "81eae16dec03d2882b9d8bd90b3f19f99a3d0136a5666dd30ecd2780bc2d08c8",
+    "crates/server/src/service/worker.rs": "02a665bbc0437bb1f20ea96cf2728ebc66b23bd23939aeb4d24543d6e376fff2",
     "crates/store/src/agent_enrollment.rs": "6c08b7bcc662bbe70dd9094eef36890f77b97291116b6ee9970a4d3021d40ed3",
     "crates/store/src/agent_enrollment/memory.rs": "184f3106b7db02439b4d293fcc6583d96a994af9d2dd37f25ad01b244f37f5fc",
     "crates/store/src/lib.rs": "411ad835abda073463d51d2daa1bcff19137947a8c36c31a7923cb89540847a5",
@@ -112,10 +112,10 @@ PRODUCT_PINS = {
     "ui/conversations.css": "ab8f484774868875f6037f839cd6a2658b11898edffc2a0c865f12f953c9cb55",
 }
 QA_REFS = {
-    "ui/tests/agent_enrollment.py": "7e1e37b65f4c6ea910641480ca1cee46e4d3f8bf86245d9cb87c56126756aa22",
+    "ui/tests/agent_enrollment.py": "f9029fb8b4eefb92138a9d34d186ba57536098795db5b0a6cf57b2a679f56177",
     "ui/tests/browser.py": "7295a7bf7c7c6520dc2c81a9a231ae801119aaf9ba8beda4be4201cfb9279ada",
     "tools/qualification/browser_kit_preflight.py": "d11dbd12f12f1615c4f7ff158299363c9f1f575412007f45f5027bfe149626d6",
-    "ui/tests/project_notes.py": "677bddb24f49ebc920cf48a556416d1b0fb7aac84416af3ce23e8d6adea5f4fd",
+    "ui/tests/project_notes.py": "ade53795bc74412f5b4d0fc83c716bdc4b37497023d94e8ac14d09381f9a02e3",
     "crates/server/examples/project_notes_preview.rs": "d3049cba4b19ed4f4f1cddd1999691314dc909b4219b327edc174340ff756b7f",
     "ui/tests/project_knowledge.py": "1970c20886aabdd84b37136b48723d7857e97707eee4163baf5219f9a7c6fbf1",
     "crates/server/examples/project_knowledge_preview.rs": "e9f1e31e8e4e850bb18869b95b937b14a9afc039e7f506fc5ef14604577587b7",
