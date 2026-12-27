@@ -169,7 +169,61 @@ fn lead_accepted(row: &dreaming_ui_contract::ReviewRow) -> bool {
     row.accepted && row.decision == "pass" && row.reason.is_none() && row.finding.is_none()
 }
 
-fn reviews(label: &str, rows: &[dreaming_ui_contract::ReviewRow]) -> Html {
+fn review_digest(value: &str) -> bool {
+    let hex = value.strip_prefix("sha256:").unwrap_or(value);
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+// The raw ID has the existing domain text bound. Quoting and escaping each
+// scalar is reversible even for Vietnamese combining forms, literal escape
+// spellings, controls and bidi; do not normalize or use as a DOM identity.
+fn quoted_criterion_id(id: &str) -> String {
+    let mut out = String::from("\"");
+    out.extend(id.chars().flat_map(char::escape_default));
+    out.push('"');
+    out
+}
+
+fn review_criterion_pairs(
+    row: &dreaming_ui_contract::ReviewRow,
+    allowed: bool,
+) -> Option<&[dreaming_ui_contract::CriterionReceiptRow]> {
+    let pairs = row.criterion_receipts.as_deref()?;
+    if !allowed || row.decision != "pass" || row.reason.is_some() || row.finding.is_some()
+        || !matches!(row.commit.len(), 40 | 64)
+        || !row.commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !review_digest(&row.digest)
+        || !(1..=12).contains(&pairs.len()) || pairs.len() != row.receipt_digests.len()
+    {
+        return None;
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    // These are already explicit stored pairs, not an inferred zip.
+    // The legacy receipt vector must agree exactly, including duplicates.
+    pairs.iter().zip(&row.receipt_digests).all(|(pair, legacy)| {
+        !pair.criterion_id.trim().is_empty() && pair.criterion_id.len() <= 4096
+            && !pair.criterion_id.contains('\0') && ids.insert(pair.criterion_id.as_str())
+            && review_digest(&pair.receipt_digest) && pair.receipt_digest == *legacy
+    }).then_some(pairs)
+}
+
+fn review_criteria_within_workspace(w: &Workspace) -> bool {
+    let mut budget = dreaming_ui_contract::ReviewCriterionBudget::default();
+    for row in w.missions.iter().flat_map(|mission| {
+        mission.reviews.iter().chain(mission.tasks.iter().flat_map(|task| task.reviews.iter()))
+    }) {
+        if let Some(pairs) = &row.criterion_receipts {
+            if !budget.reserve(pairs.iter().map(|p| (p.criterion_id.as_str(), p.receipt_digest.as_str())))
+                && budget.exceeded()
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn reviews(label: &str, rows: &[dreaming_ui_contract::ReviewRow], criteria_allowed: bool) -> Html {
     html! {
         @if !rows.is_empty() {
             details.review-log {
@@ -197,7 +251,16 @@ fn reviews(label: &str, rows: &[dreaming_ui_contract::ReviewRow]) -> Html {
                         @if !row.receipt_digests.is_empty(){
                             details {
                                 summary { "Receipts · " (row.receipt_digests.len()) }
-                                @for receipt in &row.receipt_digests { p { code { (receipt) } } }
+                                @if let Some(pairs) = review_criterion_pairs(row, criteria_allowed) {
+                                    p.meta { "Recorded criterion receipts for this review; not proof of acceptance." }
+                                    @for pair in pairs {
+                                        p { "Criterion " code dir="ltr" { (quoted_criterion_id(&pair.criterion_id)) }
+                                            " · Receipt " code dir="ltr" { (pair.receipt_digest) } }
+                                    }
+                                } @else {
+                                    @if row.decision == "pass" { p.meta { "Criterion association unavailable in this readback." } }
+                                    @for receipt in &row.receipt_digests { p { code { (receipt) } } }
+                                }
                             }
                         }
                         @if lead_accepted(row) {strong { (LEAD_ACCEPTED) }}
@@ -212,6 +275,8 @@ fn track(s: &Session) -> Html {
     html! {
         @if let Some(m) = s.mission() {
             @let visible_prerequisites = task_prerequisites::visible(m);
+            @let criteria_allowed = s.paired && s.ready
+                && s.data.as_ref().is_some_and(review_criteria_within_workspace);
             section.mission-thread aria-label="Mission record" {
                 p.objective dir="auto" { (m.objective) }
                 div.title.run-heading {
@@ -250,7 +315,7 @@ fn track(s: &Session) -> Html {
                         }
                     }
                 }
-                (reviews("Staging reviews",&m.reviews))
+                (reviews("Staging reviews",&m.reviews,criteria_allowed))
                 @if m.tasks.is_empty() {
                     div.plan-note {
                         (icon("M4 5h2v2H4z M10 6h10 M4 11h2v2H4z M10 12h10 M4 17h2v2H4z M10 18h10"))
@@ -274,7 +339,7 @@ fn track(s: &Session) -> Html {
                                 @if let Some(path) = &task.worktree { code { (path) } }
                                 @if let Some(sha) = &task.candidate { p { "Candidate " code { (sha) } } }
                                 @if let Some(n) = task.review_rounds { small { "Review " (n) " / 6" } }
-                                (reviews("Task reviews",&task.reviews))
+                                (reviews("Task reviews",&task.reviews,criteria_allowed))
                             }
                         }
                     }
@@ -475,6 +540,91 @@ pub(super) fn task_review_setup_body(report: &TaskReviewSetupReport) -> Html {
         p { "Intended candidate commit: " code { (t.candidate_commit) } }
         p { "Candidate digest: " code { (t.candidate_digest) } }
         p.meta { "Recorded setup target; checkout not verified here." }
+    }
+}
+
+#[cfg(test)]
+mod criterion_receipt_view_tests {
+    use super::*;
+    use dreaming_ui_contract::{CriterionReceiptRow, MissionRow, ReviewRow};
+
+    fn passed(ids: &[&str]) -> ReviewRow {
+        let hash = format!("sha256:{}", "a".repeat(64));
+        ReviewRow {
+            commit: "b".repeat(40), digest: format!("sha256:{}", "c".repeat(64)), decision: "pass".into(),
+            receipt_digests: ids.iter().map(|_| hash.clone()).collect(),
+            criterion_receipts: Some(ids.iter().map(|id| CriterionReceiptRow {
+                criterion_id: (*id).into(), receipt_digest: hash.clone(),
+            }).collect()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn criterion_receipt_labels_are_exact_reversible_and_legacy_fallback_is_honest() {
+        let nfc = "cà";
+        let nfd = "ca\u{300}";
+        let literal = r"ca\u{300}";
+        let hidden = "x\u{202e}y";
+        let row = passed(&[nfd, nfc, literal, hidden]);
+        let pairs = review_criterion_pairs(&row, true).unwrap();
+        assert_eq!(pairs.iter().map(|p|p.criterion_id.as_str()).collect::<Vec<_>>(), [nfd,nfc,literal,hidden]);
+        assert_ne!(quoted_criterion_id(nfc), quoted_criterion_id(nfd));
+        assert_ne!(quoted_criterion_id(nfd), quoted_criterion_id(literal));
+        assert!(quoted_criterion_id(hidden).contains(r"\u{202e}"));
+        let markup = reviews("Task reviews", &[row.clone()], true).into_string();
+        assert!(markup.contains("Recorded criterion receipts") && markup.contains("Receipt "));
+        assert!(!markup.contains(hidden) && !markup.contains("Lead accepted"));
+        let fallback = reviews("Task reviews", &[row.clone()], false).into_string();
+        assert!(fallback.contains("Criterion association unavailable") && !fallback.contains("Recorded criterion receipts"));
+        assert_eq!(fallback.matches(row.receipt_digests[0].as_str()).count(), 4);
+        let mut broken = row.clone();
+        broken.criterion_receipts.as_mut().unwrap()[1].criterion_id = nfd.into();
+        assert!(review_criterion_pairs(&broken, true).is_none());
+        let mut broken = row.clone();
+        broken.criterion_receipts.as_mut().unwrap()[0].receipt_digest = format!("sha256:{}", "d".repeat(64));
+        assert!(review_criterion_pairs(&broken, true).is_none());
+        let mut interrupted = row.clone();
+        interrupted.reason = Some("quota".into());
+        interrupted.decision = "interrupted".into();
+        assert!(review_criterion_pairs(&interrupted, true).is_none());
+        let mut malformed_id = row.clone();
+        malformed_id.criterion_receipts.as_mut().unwrap()[0].criterion_id = "  ".into();
+        assert!(review_criterion_pairs(&malformed_id, true).is_none());
+        let mut missing = row.clone();
+        missing.criterion_receipts = None;
+        assert!(review_criterion_pairs(&missing, true).is_none());
+        missing.criterion_receipts = Some(Vec::new());
+        assert!(review_criterion_pairs(&missing, true).is_none());
+        let mut reordered = passed(&[nfc,nfd]);
+        let distinct_receipt = format!("sha256:{}", "d".repeat(64));
+        reordered.receipt_digests[1] = distinct_receipt.clone();
+        reordered.criterion_receipts.as_mut().unwrap()[1].receipt_digest = distinct_receipt;
+        assert!(review_criterion_pairs(&reordered, true).is_some());
+        reordered.receipt_digests.swap(0,1);
+        assert!(review_criterion_pairs(&reordered, true).is_none());
+        let long = "界".repeat(1365) + "x";
+        let long = passed(&[&long]);
+        assert!(review_criterion_pairs(&long, true).is_some());
+    }
+
+    #[test]
+    fn criterion_receipt_workspace_cap_omits_all_new_mapping_rendering() {
+        let id = "x".repeat(4096);
+        let row = passed(&[&id]);
+        let mut w = Workspace::default();
+        w.missions = (0..3).map(|_| MissionRow {
+            reviews: vec![row.clone()], ..Default::default()
+        }).collect();
+        assert!(review_criteria_within_workspace(&w));
+        w.missions.push(MissionRow {reviews: vec![row.clone()],..Default::default()});
+        let allowed = review_criteria_within_workspace(&w);
+        assert!(!allowed);
+        for m in &w.missions {
+            let html = reviews("Staging reviews", &m.reviews, allowed).into_string();
+            assert!(!html.contains("Recorded criterion receipts") && html.contains("Criterion association unavailable"));
+            assert!(html.contains(row.receipt_digests[0].as_str()));
+        }
     }
 }
 

@@ -193,7 +193,65 @@ pub struct ReviewRow {
     pub finding: Option<String>,
     pub reason: Option<String>,
     pub receipt_digests: Vec<String>,
+    // Optional owner-only association. Legacy hash list stays exact; the
+    // presence of this field is not evidence of acceptance or execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criterion_receipts: Option<Vec<CriterionReceiptRow>>,
     pub accepted: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CriterionReceiptRow {
+    pub criterion_id: String,
+    pub receipt_digest: String,
+}
+
+/// Bounds only the new optional presentation across a complete Workspace.
+/// The conservative cost covers both escaped JSON and visible, quoted text
+/// plus fixed row markup. No extra alias/normalization or domain limit.
+pub const MAX_REVIEW_CRITERION_PAIRS: usize = 128;
+pub const MAX_REVIEW_CRITERION_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+pub struct ReviewCriterionBudget {
+    pairs: usize,
+    bytes: usize,
+    exceeded: bool,
+}
+
+impl ReviewCriterionBudget {
+    pub fn exceeded(&self) -> bool { self.exceeded }
+
+    /// Reserve complete owner rows before cloning or rendering. The first
+    /// overflow latches the whole Workspace's new association off. Existing
+    /// legacy receipt lists remain independent of this presentation budget.
+    pub fn reserve<'a>(&mut self, pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
+        if self.exceeded { return false; }
+        let next = (|| {
+            let mut count = self.pairs;
+            let mut bytes = self.bytes.checked_add(256)?;
+            for (criterion, receipt) in pairs {
+                count = count.checked_add(1)?;
+                let cost = criterion.len().checked_mul(16)?
+                    .checked_add(receipt.len().checked_mul(2)?)?.checked_add(512)?;
+                bytes = bytes.checked_add(cost)?;
+                if count > MAX_REVIEW_CRITERION_PAIRS || bytes > MAX_REVIEW_CRITERION_BYTES {
+                    return None;
+                }
+            }
+            Some((count, bytes))
+        })();
+        match next {
+            Some((count, bytes)) if count > self.pairs => {
+                self.pairs = count;
+                self.bytes = bytes;
+                true
+            }
+            Some(_) => false,
+            None => { self.exceeded = true; false }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -215,6 +273,39 @@ pub struct Command {
 mod tests {
     use super::*;
     use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn criterion_receipts_are_optional_owner_metadata_and_aggregate_budget_is_checked() {
+        let old = json!({"round":1,"reviewer":"r","attemptId":"a","commit":"c","digest":"d",
+            "decision":"pass","finding":null,"reason":null,"receiptDigests":["hash"],"accepted":false});
+        let mut row = from_value::<ReviewRow>(old.clone()).unwrap();
+        assert!(row.criterion_receipts.is_none());
+        assert_eq!(to_value(&row).unwrap(), old);
+        let mut nullable = old.clone();
+        nullable["criterionReceipts"] = Value::Null;
+        assert_eq!(to_value(from_value::<ReviewRow>(nullable).unwrap()).unwrap(), old);
+        row.criterion_receipts = Some(vec![CriterionReceiptRow {
+            criterion_id: "cà".into(), receipt_digest: "hash".into(),
+        }]);
+        let mut expected = old.clone();
+        expected["criterionReceipts"] = json!([{"criterionId":"cà","receiptDigest":"hash"}]);
+        assert_eq!(to_value(&row).unwrap(), expected);
+        assert_eq!(from_value::<ReviewRow>(expected).unwrap(), row);
+
+        let mut budget = ReviewCriterionBudget::default();
+        for _ in 0..MAX_REVIEW_CRITERION_PAIRS {
+            assert!(budget.reserve([("id", "hash")]));
+        }
+        assert!(!budget.exceeded());
+        assert!(!budget.reserve([("extra", "hash")]));
+        assert!(budget.exceeded() && !budget.reserve([("small", "hash")]));
+        let mut budget = ReviewCriterionBudget::default();
+        let long = "x".repeat(4096);
+        for _ in 0..3 { assert!(budget.reserve([(long.as_str(), "hash")])); }
+        assert!(!budget.exceeded());
+        assert!(!budget.reserve([(long.as_str(), "hash")]));
+        assert!(budget.exceeded());
+    }
 
     #[test]
     fn command_preserves_opaque_ids_and_exact_receipt_scope() {

@@ -5,8 +5,8 @@ use dreaming_slp::{
 };
 use dreaming_store::{Error, Snapshot, Store};
 use dreaming_ui_contract::{
-    Command, Eligibility, MissionRow, ProfileRow, RequestedReasoning, ReviewRow, RunProfileView,
-    TaskRow, Workspace,
+    Command, CriterionReceiptRow, Eligibility, MissionRow, ProfileRow, RequestedReasoning,
+    ReviewCriterionBudget, ReviewRow, RunProfileView, TaskRow, Workspace,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -98,7 +98,15 @@ fn label(status: impl Serialize) -> Result<String, Error> {
 
 /// Project only the fields already authorized for the paired project owner.
 /// Verdict and acceptance come from different transitions in the domain.
-fn review_row(line: ReviewLine<'_>) -> Result<ReviewRow, Error> {
+fn review_row(line: ReviewLine<'_>, budget: &mut ReviewCriterionBudget) -> Result<ReviewRow, Error> {
+    // The domain accessor is intentionally absent from provider serialization.
+    // Reserve this complete owner's row before cloning any new metadata.
+    let criterion_receipts = line.criterion_receipts().filter(|pairs| {
+        budget.reserve(pairs.iter().map(|pair| (pair.criterion_id, pair.receipt_digest)))
+    }).map(|pairs| pairs.iter().map(|pair| CriterionReceiptRow {
+        criterion_id: pair.criterion_id.into(),
+        receipt_digest: pair.receipt_digest.into(),
+    }).collect());
     Ok(ReviewRow {
         round: line.round,
         reviewer: line.reviewer.into(),
@@ -109,6 +117,7 @@ fn review_row(line: ReviewLine<'_>) -> Result<ReviewRow, Error> {
         finding: line.finding.map(Into::into),
         reason: line.reason.map(label).transpose()?,
         receipt_digests: line.receipt_digests.into_iter().map(Into::into).collect(),
+        criterion_receipts,
         accepted: line.accepted,
     })
 }
@@ -117,7 +126,7 @@ fn review_row(line: ReviewLine<'_>) -> Result<ReviewRow, Error> {
 // both the visible rows and predecessor lookup. The new field includes
 // no hidden/missing ID or raw worker wait reason. It explains known unmet
 // prerequisites only; it does not authorize or predict assignment.
-fn task_rows(mission: &Mission) -> Result<Vec<TaskRow>, Error> {
+fn task_rows(mission: &Mission, budget: &mut ReviewCriterionBudget) -> Result<Vec<TaskRow>, Error> {
     let visible = mission.tasks();
     visible
         .iter()
@@ -149,7 +158,7 @@ fn task_rows(mission: &Mission) -> Result<Vec<TaskRow>, Error> {
                 reviews: t
                     .review_history()
                     .into_iter()
-                    .map(review_row)
+                    .map(|line| review_row(line, budget))
                     .collect::<Result<_, _>>()?,
                 candidate: t.artifact.as_ref().map(|p| p.commit.clone()),
                 waiting_on_prerequisites,
@@ -203,7 +212,7 @@ mod task_projection_tests {
     fn only_known_unmet_prerequisites_of_pending_tasks_are_projected() {
         let mission = fixture_mission("running");
         let before = serde_json::to_value(&mission).unwrap();
-        let rows = task_rows(&mission).unwrap();
+        let rows = task_rows(&mission, &mut ReviewCriterionBudget::default()).unwrap();
         let row = |id: &str| rows.iter().find(|t| t.id == id).unwrap();
         assert_eq!(row("blocked").status, "pending");
         // The declaration order survives even though the task map is sorted.
@@ -227,7 +236,7 @@ mod task_projection_tests {
         assert!(!wire.to_string().contains("UNKNOWN_ID"));
         assert_eq!(serde_json::to_value(&mission).unwrap(), before);
         for status in ["planning", "stopping", "stopped", "completed"] {
-            assert!(task_rows(&fixture_mission(status))
+            assert!(task_rows(&fixture_mission(status), &mut ReviewCriterionBudget::default())
                 .unwrap()
                 .iter()
                 .all(|row| row.waiting_on_prerequisites.is_empty()));
@@ -393,13 +402,14 @@ impl Service {
                 .advisor
                 .projection(OWNER, &self.id, &snapshot.state.profiles);
         let mut lead_projection = snapshot.state.profiles.lead_projection();
-        let missions = snapshot
+        let mut criterion_budget = ReviewCriterionBudget::default();
+        let mut missions: Vec<MissionRow> = snapshot
             .state
             .missions
             .iter()
             .rev()
             .map(|mission| {
-                let tasks = task_rows(mission)?;
+                let tasks = task_rows(mission, &mut criterion_budget)?;
                 Ok(MissionRow {
                     execution: self.execution_row(&snapshot.state, mission, snapshot.revision)?,
                     supervisor: Some(supervisor(Some(mission))?),
@@ -431,12 +441,23 @@ impl Service {
                     reviews: mission
                         .integration_history()
                         .into_iter()
-                        .map(review_row)
+                        .map(|line| review_row(line, &mut criterion_budget))
                         .collect::<Result<_, _>>()?,
                     tasks,
                 })
             })
             .collect::<Result<_, Error>>()?;
+        // No partial Workspace association on an overflow. The legacy
+        // rows, digest order and acceptance fields are not affected.
+        if criterion_budget.exceeded() {
+            for mission in &mut missions {
+                for row in mission.reviews.iter_mut().chain(
+                    mission.tasks.iter_mut().flat_map(|task| task.reviews.iter_mut())
+                ) {
+                    row.criterion_receipts = None;
+                }
+            }
+        }
         Ok(Workspace {
             project_id: self.id.clone(),
             project_path: self.path.clone(),

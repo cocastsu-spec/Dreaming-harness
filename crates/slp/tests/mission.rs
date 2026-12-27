@@ -908,6 +908,7 @@ fn checked_mission_reverifies_checkout_and_every_staged_task_before_completion()
     assert_eq!(before[0].reason, Some(Interruption::Quota));
     assert_eq!(before[0].decision, ReviewDecision::Interrupted);
     assert_eq!(before[0].receipt_digests, [sha256(b"integration quota")]);
+    assert!(before[0].criterion_receipts().is_none());
     assert_eq!(before[1].decision, ReviewDecision::Pass);
     assert_eq!(before[1].commit, merged.commit);
     assert_ne!(before[0].attempt_id, before[1].attempt_id);
@@ -918,6 +919,7 @@ fn checked_mission_reverifies_checkout_and_every_staged_task_before_completion()
     assert!(after[1].accepted);
     let reached = m.task("x").unwrap().review_history();
     assert_eq!(reached[0].receipt_digests, [sha256(b"quota")]);
+    assert!(reached[0].criterion_receipts().is_none());
     assert_eq!(reached[0].attempt_id, reached[1].attempt_id);
     assert_eq!(reached[1].commit, candidate.commit);
     assert!(reached[1].accepted);
@@ -1152,6 +1154,7 @@ fn history_is_scoped_and_a_verdict_is_not_an_acceptance() {
     let before = serde_json::to_vec(&m).unwrap();
     let lines = m.task("x").unwrap().review_history();
     assert!(lines.iter().all(|line| !line.accepted));
+    assert!(lines[0].criterion_receipts().is_none()); // RequestChanges
     let public = serde_json::to_value(lines).unwrap();
     assert_eq!(
         public,
@@ -1811,3 +1814,83 @@ fn pending_review_candidate_with_engineer_exact_revised_attempt_not_old_intent()
 
 #[path = "mission/revision.rs"]
 mod revision;
+
+
+#[test]
+fn scoped_criterion_pairs_preserve_exact_evidence_and_old_domain_history_wire() {
+    let nfc = "cà";
+    let nfd = "ca\u{300}";
+    let stage_id = nfc; // same raw ID, distinct staging artifact/receipt
+    let mut m = start();
+    let mut spec = task("x", &[]);
+    spec.criteria = [nfc, nfd].into_iter().map(|id| Criterion { id: id.into(), ..criterion() }).collect();
+    run(&mut m, LEAD, Plan {
+        tasks: vec![spec],
+        integration: vec![Criterion { id: stage_id.into(), ..criterion() }],
+    });
+    run(&mut m, LEAD, assign("x", "codex%3A:1", "one"));
+    submit(&mut m, 1);
+    run(&mut m, LEAD, review(1, "reviewer"));
+    let duplicate_receipt = sha256(b"same-recorded-receipt");
+    let duplicate = decision(&m, 1, Verdict::Pass { evidence: [nfc,nfc].into_iter().map(|id| Evidence {
+        criterion:id.into(),artifact:artifact(1),receipt:duplicate_receipt.clone(),
+    }).collect() });
+    fail(&mut m, "reviewer", duplicate, Error::Stale);
+    let wrong_subject = decision(&m, 1, Verdict::Pass { evidence: vec![
+        Evidence { criterion:nfc.into(),artifact:artifact(9),receipt:duplicate_receipt.clone() },
+        Evidence { criterion:nfd.into(),artifact:artifact(1),receipt:duplicate_receipt.clone() },
+    ] });
+    fail(&mut m, "reviewer", wrong_subject, Error::Stale);
+    let verdict = Verdict::Pass { evidence: [nfd, nfc].into_iter().map(|id| Evidence {
+        criterion: id.into(), artifact: artifact(1), receipt: duplicate_receipt.clone(),
+    }).collect() };
+    let action = decision(&m, 1, verdict);
+    run(&mut m, "reviewer", action);
+    let persisted = serde_json::to_value(&m).unwrap();
+    let rows = m.task("x").unwrap().review_history();
+    let pairs = rows[0].criterion_receipts().unwrap();
+    assert_eq!(pairs.iter().map(|p|p.criterion_id).collect::<Vec<_>>(), [nfd,nfc]);
+    assert_eq!(pairs.iter().map(|p|p.receipt_digest).collect::<Vec<_>>(), [duplicate_receipt.as_str(),duplicate_receipt.as_str()]);
+    assert!(!rows[0].accepted);
+    assert!(serde_json::to_value(&rows).unwrap()[0].get("criterionReceipts").is_none());
+    assert_eq!(serde_json::to_value(&m).unwrap(), persisted);
+    let mut malformed = persisted.clone();
+    malformed["tasks"]["x"]["reviews"][0]["decision"]["evidence"][1]["criterion"] = serde_json::json!(nfd);
+    let malformed: Mission = serde_json::from_value(malformed).unwrap();
+    let rows = malformed.task("x").unwrap().review_history();
+    assert!(rows[0].criterion_receipts().is_none());
+    assert_eq!(rows[0].receipt_digests, [duplicate_receipt.as_str(),duplicate_receipt.as_str()]);
+    let mut foreign = persisted.clone();
+    foreign["tasks"]["x"]["reviews"][0]["decision"]["evidence"][0]["artifact"] =
+        serde_json::to_value(artifact(9)).unwrap();
+    let foreign: Mission = serde_json::from_value(foreign).unwrap();
+    assert!(foreign.task("x").unwrap().review_history()[0].criterion_receipts().is_none());
+    let mut missing = persisted.clone();
+    missing["tasks"]["x"]["reviews"][0]["decision"]["evidence"].as_array_mut().unwrap().pop().unwrap();
+    let missing: Mission = serde_json::from_value(missing).unwrap();
+    assert!(missing.task("x").unwrap().review_history()[0].criterion_receipts().is_none());
+
+    run(&mut m, LEAD, Accept {task:"x".into(),artifact:artifact(1)});
+    run(&mut m, LEAD, Stage {writer:"writer".into(),worktree:"staging".into(),manifest:pin()});
+    run(&mut m, "writer", Staged {
+        inputs:BTreeMap::from([("x".into(),artifact(1))]), artifact:artifact(2),
+    });
+    run(&mut m, LEAD, RequestIntegrationReview {
+        reviewer:"independent".into(),checkout:"qa".into(),manifest:pin(),artifact:artifact(2),
+    });
+    run(&mut m, "independent", ReviewIntegration {
+        artifact:artifact(2),verdict:Verdict::Pass {evidence:vec![Evidence{
+            criterion:stage_id.into(),artifact:artifact(2),receipt:sha256(b"stage-receipt"),
+        }]},
+    });
+    let history=m.integration_history();
+    let mapping=history[0].criterion_receipts().unwrap();
+    assert_eq!(mapping.len(),1);
+    assert_eq!(mapping[0].criterion_id,stage_id);
+    assert_eq!(mapping[0].receipt_digest,sha256(b"stage-receipt"));
+    let task_history=m.task("x").unwrap().review_history();
+    assert_eq!(task_history[0].criterion_receipts().unwrap()[1].criterion_id,stage_id);
+    assert_eq!(task_history[0].criterion_receipts().unwrap()[1].receipt_digest,duplicate_receipt);
+    assert!(!history[0].accepted && task_history[0].accepted);
+    assert!(serde_json::to_value(&history).unwrap()[0].get("criterionReceipts").is_none());
+}

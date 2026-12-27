@@ -11,6 +11,19 @@ pub enum ReviewDecision {
     Pass,
 }
 
+/// Borrowed owner presentation metadata, not a serialized domain/provider
+/// history field and not evidence that a new action or check ran.
+pub struct CriterionReceiptLine<'a> {
+    pub criterion_id: &'a str,
+    pub receipt_digest: &'a str,
+}
+
+impl std::fmt::Debug for CriterionReceiptLine<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CriterionReceiptLine(<owner metadata>)")
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewLine<'a> {
@@ -24,11 +37,25 @@ pub struct ReviewLine<'a> {
     pub finding: Option<&'a str>,
     pub reason: Option<Interruption>,
     pub receipt_digests: Vec<&'a str>,
+    // Workflow prompts still serialize the original ReviewLine exactly.
+    // Only the paired owner service uses this separate borrowed accessor.
+    #[serde(skip)]
+    criterion_receipts: Option<Vec<CriterionReceiptLine<'a>>>,
     /// A reviewer PASS alone never constitutes acceptance.
     pub accepted: bool,
 }
 
-fn lines<'a>(reviews: &'a [Review], accepted: Option<&Artifact>) -> Vec<ReviewLine<'a>> {
+impl<'a> ReviewLine<'a> {
+    pub fn criterion_receipts(&self) -> Option<&[CriterionReceiptLine<'a>]> {
+        self.criterion_receipts.as_deref()
+    }
+}
+
+fn lines<'a>(
+    reviews: &'a [Review],
+    accepted: Option<&Artifact>,
+    criteria: &[Criterion],
+) -> Vec<ReviewLine<'a>> {
     reviews
         .iter()
         .enumerate()
@@ -43,6 +70,7 @@ fn lines<'a>(reviews: &'a [Review], accepted: Option<&Artifact>) -> Vec<ReviewLi
                 finding: None,
                 reason: None,
                 receipt_digests: Vec::new(),
+                criterion_receipts: None,
                 accepted: false,
             };
             match (&review.decision, &review.interrupted) {
@@ -58,6 +86,21 @@ fn lines<'a>(reviews: &'a [Review], accepted: Option<&Artifact>) -> Vec<ReviewLi
                 (Some(Verdict::Pass { evidence }), None) => {
                     line.decision = ReviewDecision::Pass;
                     line.receipt_digests = evidence.iter().map(|e| e.receipt.as_str()).collect();
+                    // Validate the entire historical verdict against this
+                    // exact scoped, immutable criterion set. Never zip
+                    // independently ordered ID and receipt arrays. A valid
+                    // repeated receipt for distinct criteria stays explicit.
+                    if reviews.len() <= MAX_REVIEW_ROUNDS as usize
+                        && (1..=12).contains(&criteria.len())
+                        && review.artifact.valid()
+                        && check_criteria(criteria).is_ok()
+                        && check_evidence(evidence, &review.artifact, criteria).is_ok()
+                    {
+                        line.criterion_receipts = Some(evidence.iter().map(|e| CriterionReceiptLine {
+                            criterion_id: &e.criterion,
+                            receipt_digest: &e.receipt,
+                        }).collect());
+                    }
                     line.accepted =
                         line.round == reviews.len() && accepted == Some(&review.artifact);
                 }
@@ -78,7 +121,7 @@ impl Task {
                     .last()
                     .is_some_and(|r| r.attempt_id == self.attempt_id)
         });
-        lines(&self.reviews, accepted)
+        lines(&self.reviews, accepted, &self.spec.criteria)
     }
 }
 
@@ -296,6 +339,6 @@ impl Mission {
             .artifact
             .as_ref()
             .filter(|_| self.status == Status::Completed);
-        lines(&stage.reviews, accepted)
+        lines(&stage.reviews, accepted, &self.integration)
     }
 }
