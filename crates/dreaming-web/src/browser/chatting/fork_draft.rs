@@ -15,6 +15,52 @@ const INCLUDE: &str = "fork-draft-context";
 const PREVIEW: &str = "fork-draft-preview";
 const CONFIRM: &str = "fork-draft-confirm";
 const CURRENT: &str = "fork-draft-confirm-current";
+const OLDER: &str = "fork-draft-older";
+const NEWER: &str = "fork-draft-newer";
+
+#[derive(Clone, Copy)]
+enum BrowseStep {
+    Older,
+    Newer,
+}
+
+impl BrowseStep {
+    fn selector(self) -> &'static str {
+        match self {
+            Self::Older => "#fork-draft-older",
+            Self::Newer => "#fork-draft-newer",
+        }
+    }
+}
+
+// Listing order is the host's descending, unique message ordinals. It is
+// not a locally inferred transcript history or a wrapping index.
+fn adjacent(listing: &Listing, source: &Source, step: BrowseStep) -> Option<u32> {
+    if !listing.valid() || !source.valid() || listing.anchor != source.anchor() {
+        return None;
+    }
+    let at = listing.choices.iter().position(|choice| choice.message_index == source.message_index)?;
+    let index = match step {
+        BrowseStep::Older => at.checked_add(1)?,
+        BrowseStep::Newer => at.checked_sub(1)?,
+    };
+    listing.choices.get(index).map(|choice| choice.message_index)
+}
+
+fn picker_markup(listing: &Listing, selected: Option<u32>) -> maud::Markup {
+    html! {
+        label for="fork-draft-message" { "Choose a recent user message" }
+        select #fork-draft-message {
+            option value="" { "Choose a message" }
+            @for choice in &listing.choices {
+                option value=(choice.message_index) selected[selected == Some(choice.message_index)] { (choice.label) }
+            }
+        }
+        button #fork-draft-preview type="button" data-action="fork-draft.preview" {
+            "Review earlier dialogue"
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Destination {
@@ -33,10 +79,50 @@ struct CurrentTarget {
     form: Element,
 }
 
-struct Review {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ReviewScope {
     token: u32,
     pairing: u32,
-    listed: Vec<usize>,
+    navigation: u32,
+}
+
+impl ReviewScope {
+    fn live(token: u32) -> Self {
+        Self { token, pairing: PAIRING.get(), navigation: NAVIGATION.get() }
+    }
+}
+
+#[derive(Clone)]
+struct Mount {
+    scope: ReviewScope,
+    dialog: HtmlDialogElement,
+    stage: Element,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ownership { Foreign, RetiredNavigation, Current }
+
+// Equal chat/anchor/receipt text is not evidence that the same navigation
+// still owns the request: a palette switch to the same chat is navigation.
+fn ownership(
+    opened: ReviewScope, recorded: Option<(ReviewScope, bool)>, live: ReviewScope,
+    pending: bool, exact_mount: bool,
+) -> Ownership {
+    if !exact_mount || recorded != Some((opened, pending))
+        || live.token != opened.token || live.pairing != opened.pairing
+    {
+        Ownership::Foreign
+    } else if live.navigation != opened.navigation {
+        Ownership::RetiredNavigation
+    } else {
+        Ownership::Current
+    }
+}
+
+struct Review {
+    mount: Mount,
+    // The accepted bounded labels are retained only until this review closes.
+    listing: Option<Listing>,
     receipt: Option<Receipt>,
     current: Option<CurrentTarget>,
     pending: bool,
@@ -206,8 +292,43 @@ fn listing_current(listing: &Listing) -> bool {
 }
 
 fn active_dialog() -> Option<HtmlDialogElement> {
-    let dialog = element(DIALOG)?.dyn_into::<HtmlDialogElement>().ok()?;
+    let dialog = unique("#fork-draft-dialog")?.dyn_into::<HtmlDialogElement>().ok()?;
     dialog.open().then_some(dialog)
+}
+
+fn mounted() -> Option<Mount> {
+    REVIEW.with_borrow(|r| r.as_ref().map(|v| v.mount.clone()))
+}
+
+impl Mount {
+    fn same_nodes(&self) -> bool {
+        unique("#fork-draft-dialog").is_some_and(|node| node.is_same_node(Some(&self.dialog)))
+            && unique("#fork-draft-stage").as_ref() == Some(&self.stage)
+            && self.stage.parent_element().is_some_and(|node| node.is_same_node(Some(&self.dialog)))
+            && self.dialog.parent_element().is_some_and(|node| {
+                document().body().is_some_and(|body| node.is_same_node(Some(&body)))
+            })
+    }
+
+    fn current(&self, pending: bool) -> bool {
+        let recorded = REVIEW.with_borrow(|r| {
+            let v = r.as_ref()?;
+            (v.mount.dialog == self.dialog && v.mount.stage == self.stage)
+                .then_some((v.mount.scope, v.pending))
+        });
+        match ownership(self.scope, recorded, ReviewScope::live(SERIAL.get()), pending,
+            self.dialog.open() && self.same_nodes()) {
+            Ownership::Current => true,
+            Ownership::Foreign => false,
+            Ownership::RetiredNavigation => {
+                // No close()/focus()/status on a later view. Remove only the
+                // connected sibling this exact Review owns, not an ID lookup.
+                REVIEW.take();
+                self.dialog.remove();
+                false
+            }
+        }
+    }
 }
 
 fn status(message: &str) {
@@ -223,22 +344,24 @@ fn outer_status(message: &str) {
 }
 
 fn close(restore: bool) {
-    REVIEW.take();
-    if let Some(dialog) = element(DIALOG).and_then(|d| d.dyn_into::<HtmlDialogElement>().ok()) {
-        if dialog.open() {
-            dialog.close();
-        }
-        dialog.remove();
+    let Some(review) = REVIEW.take() else { return };
+    let mount = review.mount;
+    let same_view = mount.scope == ReviewScope::live(SERIAL.get()) && mount.same_nodes();
+    if same_view && mount.dialog.open() {
+        mount.dialog.close();
     }
-    if restore {
+    mount.dialog.remove();
+    if restore && same_view && mount.scope == ReviewScope::live(SERIAL.get())
+        && matches!(document().query_selector("dialog[open], [aria-modal=true]"), Ok(None))
+    {
         focus(OPEN);
     }
 }
 
 pub(in crate::browser) fn closed(event: &Event) {
-    if let Some(dialog) = element(DIALOG) {
-        if event.target().as_ref().and_then(|e| e.dyn_ref::<Element>()) == Some(&dialog)
-            && !dialog.has_attribute("open")
+    if let Some(mount) = mounted() {
+        if event.target().and_then(|e| e.dyn_into::<HtmlDialogElement>().ok()).as_ref() == Some(&mount.dialog)
+            && !mount.dialog.open()
         {
             close(true);
         }
@@ -247,13 +370,18 @@ pub(in crate::browser) fn closed(event: &Event) {
 
 pub(super) fn invalidate() {
     if REVIEW.with_borrow(Option::is_some) {
+        let same_view = mounted().is_some_and(|m| {
+            m.scope == ReviewScope::live(SERIAL.get()) && m.same_nodes()
+        });
         close(true);
-        outer_status("The workspace changed. Review again. No draft was opened.");
+        if same_view {
+            outer_status("The workspace changed. Review again. No draft was opened.");
+        }
     }
 }
 
 fn open() -> Option<()> {
-    if !allowed() || REVIEW.with_borrow(Option::is_some) {
+    if !allowed() || REVIEW.with_borrow(Option::is_some) || element(DIALOG).is_some() {
         return None;
     }
     let new = SESSION.with_borrow(|s| chat::fork_draft::anchor(&s.chat, workspace(s)?));
@@ -264,7 +392,7 @@ fn open() -> Option<()> {
         );
         return None;
     };
-    let token = SERIAL.get().checked_add(1)?;
+    let scope = ReviewScope::live(SERIAL.get().checked_add(1)?);
     let content = html! {
         dialog #fork-draft-dialog aria-labelledby="fork-draft-title" aria-describedby="fork-draft-description" {
             h2 #fork-draft-title { "Draft from this message" }
@@ -281,32 +409,34 @@ fn open() -> Option<()> {
         .insert_adjacent_html("beforeend", &content.into_string())
         .ok()?;
     let dialog = element(DIALOG)?.dyn_into::<HtmlDialogElement>().ok()?;
+    let Some(stage) = unique("#fork-draft-stage").filter(|stage| {
+        stage.parent_element().is_some_and(|node| node.is_same_node(Some(&dialog)))
+    }) else {
+        dialog.remove();
+        return None;
+    };
     if dialog.show_modal().is_err() {
         dialog.remove();
         return None;
     }
-    SERIAL.set(token);
-    let pairing = PAIRING.get();
+    SERIAL.set(scope.token);
+    let mount = Mount { scope, dialog, stage };
     REVIEW.set(Some(Review {
-        token,
-        pairing,
-        listed: Vec::new(),
+        mount: mount.clone(),
+        listing: None,
         receipt: None,
         current,
         pending: true,
     }));
+    if !mount.current(true) { return None; }
     outer_status("");
     spawn_local(async move {
+        if !mount.current(true) { return; }
         let result = exchange::<Listing>(Query::Choices {
             anchor: anchor.clone(),
         })
         .await;
-        if PAIRING.get() != pairing
-            || active_dialog().is_none()
-            || !REVIEW.with_borrow(|r| r.as_ref().is_some_and(|v| v.token == token && v.pending))
-        {
-            return;
-        }
+        if !mount.current(true) { return; }
         REVIEW.with_borrow_mut(|r| {
             if let Some(review) = r.as_mut() {
                 review.pending = false;
@@ -318,35 +448,16 @@ fn open() -> Option<()> {
                     && allowed()
                     && listing_current(&listing) =>
             {
-                let Some(stage) = element(STAGE) else {
-                    return;
-                };
-                stage.set_inner_html(
-                    &html! {
-                        label for="fork-draft-message" { "Choose a recent user message" }
-                        select #fork-draft-message {
-                            option value="" { "Choose a message" }
-                            @for choice in &listing.choices {
-                                option value=(choice.message_index) { (choice.label) }
-                            }
-                        }
-                        button #fork-draft-preview type="button" data-action="fork-draft.preview" {
-                            "Review earlier dialogue"
-                        }
-                    }
-                    .into_string(),
-                );
+                mount.stage.set_inner_html(&picker_markup(&listing, None).into_string());
                 REVIEW.with_borrow_mut(|r| {
                     if let Some(review) = r.as_mut() {
-                        review.listed = listing
-                            .choices
-                            .iter()
-                            .map(|row| row.message_index as usize)
-                            .collect();
+                        review.listing = Some(listing);
                     }
                 });
                 status("");
-                focus(SELECT);
+                if document().active_element().is_some_and(|el| mount.dialog.contains(Some(&el))) {
+                    focus(SELECT);
+                }
             }
             Ok(_) => status("The workspace or chat changed. No draft was opened."),
             Err(message) => status(message),
@@ -356,7 +467,7 @@ fn open() -> Option<()> {
 }
 
 fn busy(value: bool) {
-    for id in [SELECT, INCLUDE, PREVIEW, CONFIRM, CURRENT] {
+    for id in [SELECT, INCLUDE, PREVIEW, CONFIRM, CURRENT, OLDER, NEWER] {
         if let Some(element) = element(id) {
             let _ = element.toggle_attribute_with_force("disabled", value);
         }
@@ -369,6 +480,14 @@ fn show_receipt(receipt: &Receipt) -> Option<()> {
     let new = current_source(index).as_ref() == Some(&material.source);
     let current = same_source(index).as_ref() == Some(&material.source);
     if !new && !current { return None; }
+    let (older, newer) = REVIEW.with_borrow(|r| {
+        r.as_ref().and_then(|review| review.listing.as_ref()).map(|listing| {
+            (
+                adjacent(listing, &material.source, BrowseStep::Older).is_some(),
+                adjacent(listing, &material.source, BrowseStep::Newer).is_some(),
+            )
+        })
+    }).unwrap_or((false, false));
     let stage = element(STAGE)?;
     let dialog = active_dialog();
     let fallback = |dialog: &HtmlDialogElement, active: &Element| {
@@ -422,6 +541,19 @@ fn show_receipt(receipt: &Receipt) -> Option<()> {
                 "Reuse message in this chat"
             }
         }
+        @if older || newer {
+            p { "Choose another message to review. Nothing is inserted or sent." }
+            @if older {
+                button #fork-draft-older type="button" data-action="fork-draft.older" {
+                    "Choose older message"
+                }
+            }
+            @if newer {
+                button #fork-draft-newer type="button" data-action="fork-draft.newer" {
+                    "Choose newer message"
+                }
+            }
+        }
     }.into_string());
     // Focus is optional: never let a missing target reject the receipt.
     // Recheck the same dialog and do not take a new, unrelated focus.
@@ -449,6 +581,54 @@ fn show_receipt(receipt: &Receipt) -> Option<()> {
                 }
             }
         }
+    }
+    Some(())
+}
+
+// From an accepted preview, return to the existing picker with one other
+// exact listed ordinal selected. No preview/confirm exchange or draft edit.
+fn browse(step: BrowseStep, button: &Element) -> Option<()> {
+    let mount = mounted()?;
+    if !mount.current(false) { return None; }
+    let stage = &mount.stage;
+    if unique(step.selector()).as_ref() != Some(button)
+        || button.parent_element().as_ref() != Some(stage)
+        || unique("#fork-draft-review-heading").as_ref().and_then(|node| node.parent_element()).as_ref() != Some(stage)
+    {
+        return None;
+    }
+    let (listing, receipt) = REVIEW.with_borrow(|r| {
+        let review = r.as_ref()?;
+        Some((review.listing.clone()?, review.receipt.clone()?))
+    })?;
+    let index = receipt.material.source.message_index as usize;
+    if !allowed()
+        || !listing_current(&listing)
+        || source_for(index, None).as_ref() != Some(&receipt.material.source)
+        || !receipt.material.valid()
+        || !digest_text(&receipt.preview_digest)
+    {
+        close(true);
+        outer_status("The workspace or chat changed. Review again. No draft was opened.");
+        return None;
+    }
+    let selected = adjacent(&listing, &receipt.material.source, step)?;
+    // The same live review is still owned. Retire the old receipt before
+    // replacing its preview and optional quoted-context checkbox.
+    REVIEW.with_borrow_mut(|r| {
+        let review = r.as_mut().filter(|review| {
+            !review.pending
+                && review.mount.scope == mount.scope
+                && review.listing.as_ref() == Some(&listing)
+                && review.receipt.as_ref() == Some(&receipt)
+        })?;
+        review.receipt = None;
+        Some(())
+    })?;
+    stage.set_inner_html(&picker_markup(&listing, Some(selected)).into_string());
+    status("");
+    if unique("#fork-draft-message").as_ref().and_then(|node| node.parent_element()).as_ref() == Some(stage) {
+        focus(SELECT);
     }
     Some(())
 }
@@ -543,36 +723,33 @@ async fn exchange<T: DeserializeOwned>(query: Query) -> Result<T, &'static str> 
 
 fn request(destination: Option<Destination>) -> Option<()> {
     let confirmation = destination.is_some();
-    if !allowed() || active_dialog().is_none() {
-        return None;
-    }
-    let current = REVIEW.with_borrow(|r| {
-        let review = r
-            .as_ref()
-            .filter(|r| !r.pending && r.pairing == PAIRING.get())?;
-        Some((
-            review.token,
-            review.pairing,
-            review.listed.clone(),
-            review.receipt.clone(),
-        ))
+    let mount = mounted()?;
+    if !mount.current(false) || !allowed() { return None; }
+    let (listing, preview) = REVIEW.with_borrow(|r| {
+        let review = r.as_ref()?;
+        Some((review.listing.clone(), review.receipt.clone()))
     })?;
-    let (ticket, pairing, listed, preview) = current;
     let index = if confirmation {
         preview.as_ref()?.material.source.message_index as usize
     } else {
         if preview.is_some() {
             return None;
         }
+        let Some(listing) = listing.as_ref().filter(|listing| listing_current(listing)) else {
+            status("The workspace or chat changed. Cancel and review again.");
+            return None;
+        };
         let chosen = element(SELECT)?
             .dyn_into::<HtmlSelectElement>()
             .ok()?
             .value();
-        let Some(index) = chosen.parse::<usize>().ok().filter(|i| listed.contains(i)) else {
+        let Some(index) = chosen.parse::<u32>().ok().filter(|i| {
+            listing.choices.iter().any(|choice| choice.message_index == *i)
+        }) else {
             status("Choose a user message first.");
             return None;
         };
-        index
+        index as usize
     };
     let Some(source) = source_for(index, destination) else {
         status("The selected chat or destination draft changed. Cancel and review again.");
@@ -609,6 +786,7 @@ fn request(destination: Option<Destination>) -> Option<()> {
         "Checking earlier dialogue…"
     });
     spawn_local(async move {
+        if !mount.current(true) { return; }
         let result = exchange::<Receipt>(query).await.and_then(|receipt| {
             if receipt.material.source == source
                 && receipt.material.valid()
@@ -619,12 +797,7 @@ fn request(destination: Option<Destination>) -> Option<()> {
                 Err("No exact draft preview was confirmed. Nothing was opened.")
             }
         });
-        if PAIRING.get() != pairing
-            || active_dialog().is_none()
-            || !REVIEW.with_borrow(|r| r.as_ref().is_some_and(|v| v.token == ticket && v.pending))
-        {
-            return;
-        }
+        if !mount.current(true) { return; }
         REVIEW.with_borrow_mut(|r| {
             if let Some(review) = r.as_mut() {
                 review.pending = false;
@@ -666,7 +839,7 @@ fn request(destination: Option<Destination>) -> Option<()> {
                 }
             }
             Ok(receipt) => {
-                if show_receipt(&receipt).is_some() {
+                if show_receipt(&receipt).is_some() && mount.current(false) {
                     REVIEW.with_borrow_mut(|r| {
                         if let Some(review) = r.as_mut() {
                             review.receipt = Some(receipt);
@@ -695,21 +868,138 @@ pub(in crate::browser) fn click(kind: &str, button: &Element) {
     if !dialog.contains(Some(button)) {
         return;
     }
+    let stage_button = |id: &str| {
+        unique(&format!("#{id}")).as_ref() == Some(button)
+            && button.parent_element().as_ref() == unique("#fork-draft-stage").as_ref()
+    };
     match (kind, button.id().as_str()) {
-        ("fork-draft.preview", PREVIEW) => {
+        ("fork-draft.preview", PREVIEW) if stage_button(PREVIEW) => {
             let _ = request(None);
         }
-        ("fork-draft.confirm", CONFIRM) => {
+        ("fork-draft.older", OLDER) => {
+            let _ = browse(BrowseStep::Older, button);
+        }
+        ("fork-draft.newer", NEWER) => {
+            let _ = browse(BrowseStep::Newer, button);
+        }
+        ("fork-draft.confirm", CONFIRM) if stage_button(CONFIRM) => {
             let _ = request(Some(Destination::New));
         }
         ("fork-draft.confirm-current", CURRENT) => {
-            if unique("#fork-draft-confirm-current").as_ref() == Some(button)
-                && button.parent_element().as_ref() == element(STAGE).as_ref()
-            {
+            if stage_button(CURRENT) {
                 let _ = request(Some(Destination::Current));
             }
         }
-        ("fork-draft.cancel", "fork-draft-cancel") => close(true),
+        ("fork-draft.cancel", "fork-draft-cancel") if mounted().is_some_and(|m| {
+            m.dialog == dialog && m.same_nodes()
+                && unique("#fork-draft-cancel").as_ref() == Some(button)
+        }) => close(true),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod review_navigation_tests {
+    use super::*;
+    use dreaming_ui_contract::fork_draft::Choice;
+
+    fn fixture() -> (Listing, Source) {
+        let anchor = Anchor {
+            project_id: "project".into(),
+            read_epoch: format!("sha256:{}", "a".repeat(64)),
+            thread_id: "chat".into(),
+            turn_id: "turn".into(),
+            archive_revision: 3,
+        };
+        let prompt = "same 🦀 <owner>";
+        let listing = Listing {
+            anchor: anchor.clone(),
+            choices: [9, 4, 1].into_iter().map(|message_index| Choice {
+                message_index,
+                label: dreaming_ui_contract::fork_draft::choice_label(message_index, prompt),
+            }).collect(),
+        };
+        let source = Source {
+            project_id: anchor.project_id,
+            read_epoch: anchor.read_epoch,
+            thread_id: anchor.thread_id,
+            turn_id: anchor.turn_id,
+            archive_revision: anchor.archive_revision,
+            message_index: 4,
+            text: prompt.into(),
+        };
+        (listing, source)
+    }
+
+    #[test]
+    fn review_navigation_only_moves_to_adjacent_offered_ordinal_without_wrap() {
+        let (mut listing, mut source) = fixture();
+        assert_eq!(adjacent(&listing, &source, BrowseStep::Older), Some(1));
+        assert_eq!(adjacent(&listing, &source, BrowseStep::Newer), Some(9));
+        source.message_index = 9;
+        assert_eq!(adjacent(&listing, &source, BrowseStep::Newer), None);
+        assert_eq!(adjacent(&listing, &source, BrowseStep::Older), Some(4));
+        source.message_index = 1;
+        assert_eq!(adjacent(&listing, &source, BrowseStep::Older), None);
+        assert_eq!(adjacent(&listing, &source, BrowseStep::Newer), Some(4));
+        // Same raw text is not an identity witness for unoffered rows.
+        source.message_index = 8;
+        assert_eq!(adjacent(&listing, &source, BrowseStep::Older), None);
+        source.message_index = 4;
+        source.archive_revision += 1;
+        assert_eq!(adjacent(&listing, &source, BrowseStep::Older), None);
+        source.archive_revision -= 1;
+        source.read_epoch = format!("sha256:{}", "b".repeat(64));
+        assert_eq!(adjacent(&listing, &source, BrowseStep::Newer), None);
+        source.read_epoch = listing.anchor.read_epoch.clone();
+        listing.choices[0].message_index = 4;
+        assert_eq!(adjacent(&listing, &source, BrowseStep::Older), None);
+    }
+
+    #[test]
+    fn review_navigation_returns_to_explicit_review_with_exact_selection_only() {
+        let (listing, source) = fixture();
+        let selected = adjacent(&listing, &source, BrowseStep::Older);
+        let original = picker_markup(&listing, None).into_string();
+        let returned = picker_markup(&listing, selected).into_string();
+        assert_eq!(returned.replace("value=\"1\" selected", "value=\"1\""), original);
+        assert!(returned.contains("value=\"1\" selected"));
+        assert_eq!(returned.matches(" selected").count(), 1);
+        assert!(returned.contains("Choose a recent user message"));
+        assert!(returned.contains("data-action=\"fork-draft.preview\""));
+        assert!(returned.contains("Review earlier dialogue"));
+        assert!(!returned.contains("fork-draft.confirm"));
+        assert!(!returned.contains("fork-draft-context"));
+        assert!(!returned.contains("<owner>"));
+    }
+
+    #[test]
+    fn review_navigation_same_chat_reentry_retires_owned_idle_and_held_replies() {
+        let at_open = ReviewScope { token: 7, pairing: 11, navigation: 23 };
+        let same_chat_again = ReviewScope { navigation: 24, ..at_open };
+        for pending in [false, true] {
+            let recorded = Some((at_open, pending));
+            assert_eq!(ownership(at_open, recorded, at_open, pending, true), Ownership::Current);
+            assert_eq!(ownership(at_open, recorded, same_chat_again, pending, true),
+                Ownership::RetiredNavigation);
+        }
+    }
+
+    #[test]
+    fn review_navigation_stale_callback_cannot_retire_a_foreign_mount_or_pending_phase() {
+        let opened = ReviewScope { token: 7, pairing: 11, navigation: 23 };
+        let later = ReviewScope { navigation: 24, ..opened };
+        let reissued = ReviewScope { token: 8, ..later };
+        let repaired = ReviewScope { pairing: 12, ..later };
+        for (recorded, live, dom) in [
+            (None, later, true),
+            (Some((reissued, true)), reissued, true),
+            (Some((opened, true)), reissued, true),
+            (Some((opened, true)), repaired, true),
+            (Some((opened, false)), later, true),
+            (Some((opened, true)), later, false),
+        ] {
+            assert_eq!(ownership(opened, recorded, live, true, dom), Ownership::Foreign);
+        }
     }
 }

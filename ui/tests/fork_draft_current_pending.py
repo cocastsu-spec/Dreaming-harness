@@ -41,7 +41,7 @@ OTHER_DRAFT = "Unrelated New chat draft β 🦀"
 MARK = "dreaming:chat-readback"
 PINNED_SOURCES = {
     "crates/dreaming-web/src/browser/chatting/archive.rs": "0ee30266a88a3b210804f0b5f3f1fd42af670c99f3df2203988105525436e1ac",
-    "crates/dreaming-web/src/browser/chatting/fork_draft.rs": "3d74d1dfd8629fb9465f488cb251fa6c91d94e8a482091e7c30b3a16839d1fb8",
+    "crates/dreaming-web/src/browser/chatting/fork_draft.rs": "bb1c4170375306c9c0dc1dfa21ae51c50c5139a30422ca292dec4bc887263dc5",
     "crates/dreaming-web/src/browser/chatting/pin.rs": "e5b56d54785e81a77d2b0940f97d84834228c9b1a98070ecda8790d907b2a684",
     "crates/dreaming-web/src/browser/chatting/title.rs": "a0f98ee2a6807f534c40f44810a472919dfdd3b009c9563135240a6ae07a3bea",
     "crates/dreaming-web/src/chat/fork_draft.rs": "98826c49b96edbe6a25ff6ea73c935f2c0b9843407a1fd1b09c02822517fae93",

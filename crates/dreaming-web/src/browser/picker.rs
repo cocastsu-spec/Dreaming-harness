@@ -313,18 +313,52 @@ pub(super) fn discover_local() {
         if matches!(reply, Err(409)) || scope() != Some((project.clone(), revision)) {
             return invalidate();
         }
-        OPEN.with_borrow_mut(|state| {
+        // The loading button was replaced at the explicit discovery click.
+        // Only recover focus which is still on BODY before and after this
+        // exact owned repaint. A user may have moved to the prompt or another
+        // control while waiting, including one inside the model container.
+        let body_focus = container.is_connected()
+            && element("model-options").as_ref() == Some(&container)
+            && container.contains(Some(&button))
+            && document().active_element().is_some_and(|el| el.tag_name() == "BODY");
+        let painted = OPEN.with_borrow_mut(|state| {
             if let Some(c) = state {
+                let current = c.local_pending && c.native();
                 c.finish_discovery(&reply.unwrap_or(Value::Null), &project, revision);
                 container.set_inner_html(&editor_view::model_fields(c).into_string());
+                current
+            } else {
+                false
             }
         });
         enable_save(can_save());
-        if document()
-            .active_element()
-            .is_some_and(|el| el.tag_name() == "BODY")
+        if body_focus && painted
+            && container.is_connected()
+            && element("model-options").as_ref() == Some(&container)
+            && document().active_element().is_some_and(|el| el.tag_name() == "BODY")
         {
-            focus("model");
+            // A verified singleton can lock both native selects. Focus the
+            // next usable control in the same mounted options, without
+            // opening Browse, choosing a model, or submitting anything.
+            for selector in [
+                "input#model, select#model",
+                "select#reasoning",
+                "details#profile-catalog > summary#profile-catalog-toggle:first-child",
+            ] {
+                let Ok(Some(el)) = container.query_selector(selector) else { continue; };
+                if !el.is_connected() || el.has_attribute("disabled")
+                    || el.matches(":disabled").ok() != Some(false)
+                    || !matches!(el.closest("[hidden], [inert], [aria-hidden=true]"), Ok(None))
+                {
+                    continue;
+                }
+                if let Some(el) = el.dyn_ref::<HtmlElement>()
+                    .filter(|el| el.offset_width() > 0 && el.offset_height() > 0)
+                {
+                    let _ = el.focus();
+                    break;
+                }
+            }
         }
     });
 }
