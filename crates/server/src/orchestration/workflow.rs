@@ -397,27 +397,45 @@ impl Host<'_> {
     }
 
     async fn lead(&self, m: &mut Mission, plan: &mut Plan) -> Result<Answer> {
+        const MAX_PLAN_TASKS: usize = 32;
+        const MAX_PLAN_TASK_ID_BYTES: usize = 128;
         let manifest = plan.team.get("lead").ok_or(DENIED)?.clone();
         let planning = m.status() == Status::Planning;
-        let frontier = assign_frontier(m);
-        let ready: Vec<_> = frontier
-            .iter()
-            .filter(|(_, blocked)| blocked.is_empty())
-            .map(|(&id, _)| id)
-            .collect();
-        let current: Vec<_> = m.tasks().iter().map(|(id, t)| {
-            let mut row = json!({"id":id,"status":t.status,"dependencies":t.spec.dependencies,
-                "commit":t.artifact.as_ref().map(|x|&x.commit),"lastReview":t.review_history().last()});
-            if let Some(blocked) = frontier.get(id.as_str()) {
-                row["blockedBy"] = json!(blocked);
-            }
-            row
-        }).collect();
         let request = if planning {
             let read = files(&self.repo, &plan.base, &manifest)?;
             json!({"operation":"plan","objective":m.objective(),"files":read,
                 "instructions":"Read the supplied repository files. Design your own DAG and acceptance criteria. Return {\"type\":\"plan\",\"tasks\":[{\"id\":\"unique\",\"objective\":\"...\",\"dependencies\":[],\"criteria\":[{\"id\":\"unique\",\"oracle\":\"tracked:relative-path\",\"expected\":\"literal text that must be present after the change\"}]}],\"integration\":[same criterion schema],\"assign\":[one or two ready task IDs]}. Use only paths in files. The broker runs git grep -F and git diff --check for every criterion. Do not supply commands. Assign two independent tasks when available."})
         } else {
+            // Restored Missions must satisfy the same per-plan limits before
+            // their task objectives enter a Lead request. Never truncate them.
+            if m.tasks().len() > MAX_PLAN_TASKS
+                || m.tasks().iter().any(|(id, t)| {
+                    let objective = &t.spec.objective;
+                    id != &t.spec.id
+                        || id.len() > MAX_PLAN_TASK_ID_BYTES
+                        || id.trim().is_empty()
+                        || id.contains('\0')
+                        || objective.len() > 4096
+                        || objective.trim().is_empty()
+                        || objective.contains('\0')
+                })
+            {
+                return Err(INVALID);
+            }
+            let frontier = assign_frontier(m);
+            let ready: Vec<_> = frontier
+                .iter()
+                .filter(|(_, blocked)| blocked.is_empty())
+                .map(|(&id, _)| id)
+                .collect();
+            let current: Vec<_> = m.tasks().iter().map(|(id, t)| {
+                let mut row = json!({"id":id,"objective":t.spec.objective,"status":t.status,"dependencies":t.spec.dependencies,
+                    "commit":t.artifact.as_ref().map(|x|&x.commit),"lastReview":t.review_history().last()});
+                if let Some(blocked) = frontier.get(id.as_str()) {
+                    row["blockedBy"] = json!(blocked);
+                }
+                row
+            }).collect();
             json!({"operation":"decide","objective":m.objective(),"tasks":current,"readyToAssign":ready,"stage":m.staged_artifact(),"integrationReview":m.integration_history().last(),
                 "instructions":"Return one next decision. For an assignment, choose one or two distinct task IDs from readyToAssign and return {\"type\":\"assign\",\"tasks\":[IDs]}. Handback: {\"type\":\"request_review\",\"task\":\"id\"}. Revision required: {\"type\":\"revise\",\"task\":\"id\"}. Reviewed pass: {\"type\":\"accept\",\"task\":\"id\",\"commit\":\"exact hash\"}. When all accepted: {\"type\":\"stage\"}. Staged: {\"type\":\"request_integration_review\"}. Integration pass: {\"type\":\"complete\",\"commit\":\"exact hash\"}. Keep independent work moving if a task is blocked."})
         };
@@ -433,10 +451,10 @@ impl Host<'_> {
                 let job = plan.jobs.pop().ok_or(STALE)?;
                 if job.actor != m.lead()
                     || !task_for(m, &job)?.is_empty()
-                    || tasks.len() > 32
+                    || tasks.len() > MAX_PLAN_TASKS
                     || tasks
                         .iter()
-                        .any(|t| t.id.len() > 128 || t.criteria.len() > 12)
+                        .any(|t| t.id.len() > MAX_PLAN_TASK_ID_BYTES || t.criteria.len() > 12)
                     || integration.len() > 12
                 {
                     return Err(INVALID);
@@ -998,29 +1016,51 @@ mod assignment_tests {
     fn fixture_batch(request: &str, second: &str) -> String {
         let request: Value = serde_json::from_str(request).unwrap();
         assert_eq!(request["operation"], "decide");
-        if second == "spare" {
-            assert_eq!(request["readyToAssign"], json!(["ready-road", "spare"]));
-            let rows = request["tasks"].as_array().unwrap();
-            let row = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap();
+        let rows = request["tasks"].as_array().unwrap();
+        let row = |id: &str| rows.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(request["objective"], "fixture");
+        for (id, objective) in [
+            ("done", "Prepare the seed"),
+            ("id-17c", " Đọc hồ sơ \"trái\" "),
+            ("id-90e", "Check the right 🧭"),
+            ("blocked", "Wait for the left result"),
+        ] {
+            assert_eq!(row(id)["objective"], objective);
+            for field in ["spec", "criteria", "evidence", "files"] {
+                assert!(row(id).get(field).is_none());
+            }
+        }
+        if second == "id-90e" {
+            assert_eq!(request["readyToAssign"], json!(["id-17c", "id-90e"]));
             assert_eq!(row("blocked")["status"], "pending");
-            assert_eq!(row("blocked")["blockedBy"], json!(["ready-road"]));
-            assert_eq!(row("ready-road")["blockedBy"], json!([]));
+            assert_eq!(row("blocked")["blockedBy"], json!(["id-17c"]));
+            assert_eq!(row("id-17c")["blockedBy"], json!([]));
             assert!(row("done").get("blockedBy").is_none());
         }
-        json!({"type":"assign","tasks":["ready-road",second]}).to_string()
+        json!({"type":"assign","tasks":["id-17c",second]}).to_string()
     }
 
     async fn exercised_batch(valid: bool) {
         let repo = Repo::new();
         let profiles = profiles();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut observe = Observe::silent();
+        let seen = Arc::clone(&starts);
+        observe.event = Arc::new(move |mission, actor, kind, _, _| {
+            if kind == "active" {
+                assert_eq!((mission, actor), ("m", "lead"));
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        });
         let host = Host {
             profiles: &profiles,
             repo: repo.repo(),
             cancel: Arc::new(AtomicBool::new(false)),
             runtime: NativeRuntime::from_env(),
-            observe: Observe::silent(),
+            observe,
             fixture: Some(if valid {
-                |q| fixture_batch(q, "spare")
+                |q| fixture_batch(q, "id-90e")
             } else {
                 |q| fixture_batch(q, "blocked")
             }),
@@ -1037,9 +1077,9 @@ mod assignment_tests {
             oracle: "tracked:one.txt".into(),
             expected: "updated".into(),
         };
-        let task = |id: &str, deps: &[&str]| TaskSpec {
+        let task = |id: &str, objective: &str, deps: &[&str]| TaskSpec {
             id: id.into(),
-            objective: id.into(),
+            objective: objective.into(),
             dependencies: deps.iter().map(|id| (*id).into()).collect(),
             criteria: vec![criterion.clone()],
         };
@@ -1052,10 +1092,10 @@ mod assignment_tests {
             "lead",
             Action::Plan {
                 tasks: vec![
-                    task("done", &[]),
-                    task("ready-road", &["done"]),
-                    task("spare", &[]),
-                    task("blocked", &["ready-road"]),
+                    task("done", "Prepare the seed", &[]),
+                    task("id-17c", " Đọc hồ sơ \"trái\" ", &["done"]),
+                    task("id-90e", "Check the right 🧭", &[]),
+                    task("blocked", "Wait for the left result", &["id-17c"]),
                 ],
                 integration: vec![criterion.clone()],
             },
@@ -1152,13 +1192,52 @@ mod assignment_tests {
         );
 
         if valid {
+            // An invalid restored input is rejected before even a fixture
+            // turn. These are modeled local snapshots, not live Store writes.
+            let snapshot = serde_json::to_value(&mission).unwrap();
+            let mut malformed = Vec::new();
+            for text in ["é".repeat(2048) + "!", "  ".into(), "x\0y".into()] {
+                let mut bad = snapshot.clone();
+                bad["tasks"]["id-17c"]["spec"]["objective"] = json!(text);
+                malformed.push(bad);
+            }
+            let mut mismatch = snapshot.clone();
+            mismatch["tasks"]["id-17c"]["spec"]["id"] = json!("id-90e");
+            malformed.push(mismatch);
+            // A corrupt persisted map can have matching key/spec IDs, yet
+            // still violate native Plan ID bounds. Do not send its objective.
+            for id in [String::new(), " \t".into(), "x\0y".into(), "é".repeat(64) + "x"] {
+                let mut bad = snapshot.clone();
+                let tasks = bad["tasks"].as_object_mut().unwrap();
+                let mut task = tasks.remove("id-90e").unwrap();
+                task["spec"]["id"] = json!(&id);
+                assert!(tasks.insert(id, task).is_none());
+                malformed.push(bad);
+            }
+            let mut too_many = snapshot.clone();
+            let template = &snapshot["tasks"]["id-90e"];
+            for i in 0..29 {
+                let id = format!("extra-{i}");
+                let mut task = template.clone();
+                task["spec"]["id"] = json!(&id);
+                too_many["tasks"].as_object_mut().unwrap().insert(id, task);
+            }
+            malformed.push(too_many);
+            for bad in malformed {
+                let m: Mission = serde_json::from_value(bad).unwrap();
+                assert!(matches!(host.advance(m, plan.clone()).await, Err(e) if e == INVALID));
+            }
+            assert_eq!(starts.load(Ordering::Relaxed), 0);
+        }
+
+        if valid {
             let outcome = host.advance(mission, plan).await.unwrap();
             assert_eq!(
-                outcome.mission.task("ready-road").unwrap().status,
+                outcome.mission.task("id-17c").unwrap().status,
                 TaskStatus::Running
             );
             assert_eq!(
-                outcome.mission.task("spare").unwrap().status,
+                outcome.mission.task("id-90e").unwrap().status,
                 TaskStatus::Running
             );
             assert_eq!(
@@ -1176,6 +1255,7 @@ mod assignment_tests {
                 Ok(_) => panic!("invalid second assignment reached the dispatch path"),
             }
         }
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
