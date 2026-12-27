@@ -361,7 +361,7 @@ mod tests{
         assert!(!c.matches_context(&changed));m.retire();assert!(m.shown().is_none()&&m.listing().is_none());
         let root=include_str!("../../../browser.rs");let sync=&root[root.find("fn mission_approval_sync()").unwrap()..];
         assert!(sync.find("workspace::memory_scope_sync();").unwrap()<sync.find("MissionApprovalNavNodes::current()").unwrap());
-        let chat=include_str!("../../../browser/chatting.rs");assert!(chat.contains("mission_approval_sync();\n        mark(\"dreaming:chat-readback\");"));
+        let chat=include_str!("../../../browser/chatting.rs");assert!(chat.contains("mission_approval_sync();\n        patch::retire_detached_result_browse();\n        mark(\"dreaming:chat-readback\");"));
         let parent=include_str!("../../../browser/workspace/agent_enrollment.rs");
         let accepted=&parent[parent.find("fn accepted_context()").unwrap()..parent.find("fn context()").unwrap()];
         assert!(!accepted.contains("role_transport_busy()")&&!accepted.contains("BUSY.get()")&&accepted.contains("visible_selection(s)")&&accepted.contains("PAIRING.get()"));
@@ -556,7 +556,7 @@ mod tests{
         let root=include_str!("../../../browser.rs");
         let hook=&root[root.find("fn mission_approval_sync()").unwrap()..];assert!(hook.contains("workspace::memory_scope_sync();"));
         let chat=include_str!("../../../browser/chatting.rs");
-        assert!(chat.contains("relay_dom::sync_role_controls();\n    mission_approval_sync();")&&chat.contains("mission_approval_sync();\n        mark(\"dreaming:chat-readback\");"));
+        assert!(chat.contains("relay_dom::sync_role_controls();\n    mission_approval_sync();")&&chat.contains("mission_approval_sync();\n        patch::retire_detached_result_browse();\n        mark(\"dreaming:chat-readback\");"));
     }
 
 }

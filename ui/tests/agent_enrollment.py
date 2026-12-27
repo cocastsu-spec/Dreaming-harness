@@ -63,7 +63,7 @@ FIRST, OTHER = "Enrollment fixture first", "Enrollment fixture other"
 PRODUCT_PINS = {
     "assets/dreaming-slp/icon-192x192.png": "364e514d7acb72aa8cc95883f2042679de3191a9c8e1df40fee0800b1363983e",
     "crates/dreaming-web/src/browser.rs": "7174104794b73b34dcf928740a2c85f2c4f2c21bfd2c7c34e38e5ac2c20a0dee",
-    "crates/dreaming-web/src/browser/chatting.rs": "c76f06bcf624c35da2ac2c08df6dc3becdb9fe0ed18eb18adf10216f221692b6",
+    "crates/dreaming-web/src/browser/chatting.rs": "ef7078b55a889d20907d318ce3356d5c5404e561da70fa70c79722700b1d9152",
     "crates/dreaming-web/src/browser/chatting/archive.rs": "0ee30266a88a3b210804f0b5f3f1fd42af670c99f3df2203988105525436e1ac",
     "crates/dreaming-web/src/browser/chatting/pin.rs": "e5b56d54785e81a77d2b0940f97d84834228c9b1a98070ecda8790d907b2a684",
     "crates/dreaming-web/src/browser/palette.rs": "f2d8e31d537fbb5e41dd339b68c3051d3b14e07583874cf1badc7ab1af3dea0c",
@@ -79,7 +79,7 @@ PRODUCT_PINS = {
     "crates/dreaming-web/src/view/runtime_activity.rs": "6b842c1cd7af53f1a8eb52894e767ee74c3034f9a4ce0a7dc68dbc4d5c9e1630",
     "crates/dreaming-web/src/view/workspace.rs": "0dca575e56fac905ef59053dc59872b0e1082466ddf1f310a54b495460c55412",
     "crates/dreaming-web/src/view/workspace/agent_enrollment.rs": "7814dbf9e378860dd2e439aad4fa825eae437ca5d08b928fec7b86287357fbbc",
-    "crates/dreaming-web/src/view/workspace/agent_enrollment/memory.rs": "fd02f56c496069e094554da815fa74f97a490ba4f6a73a3d7e6cfdc38f10c31d",
+    "crates/dreaming-web/src/view/workspace/agent_enrollment/memory.rs": "2df4af7670d4339129dc9b36ae752f89822bf6b504f8b4621a0740bff56b9cea",
     "crates/dreaming-web/src/view/workspace/project_notes.rs": "32169e80833e7189bfd8eed4d19f35abb263f4ae9c8f4cd6efa9255044ea9ff3",
     "crates/providers/src/process/codex/tip.rs": "9e1148662f33c2cc5a549a874178682006beced245d02939d03aa9adb3177351",
     "crates/server/src/embedded.rs": "5f7a3f5b7f9b9fe82343ad9be6a7dd5348a9fc07c45f36207981f634f65d36d3",
@@ -111,7 +111,7 @@ PRODUCT_PINS = {
 QA_REFS = {
     "ui/tests/browser.py": "7295a7bf7c7c6520dc2c81a9a231ae801119aaf9ba8beda4be4201cfb9279ada",
     "tools/qualification/browser_kit_preflight.py": "d11dbd12f12f1615c4f7ff158299363c9f1f575412007f45f5027bfe149626d6",
-    "ui/tests/project_notes.py": "76a375d68d6029cefeb97192f2930a584bd6e12d42d204496abed512b85aa6cd",
+    "ui/tests/project_notes.py": "5268cba5b30560acac0481208c19a7d430ec0bb3febfa1aca9d08ed9ce99a945",
     "crates/server/examples/project_notes_preview.rs": "d3049cba4b19ed4f4f1cddd1999691314dc909b4219b327edc174340ff756b7f",
     "ui/tests/project_knowledge.py": "1970c20886aabdd84b37136b48723d7857e97707eee4163baf5219f9a7c6fbf1",
     "crates/server/examples/project_knowledge_preview.rs": "e9f1e31e8e4e850bb18869b95b937b14a9afc039e7f506fc5ef14604577587b7",

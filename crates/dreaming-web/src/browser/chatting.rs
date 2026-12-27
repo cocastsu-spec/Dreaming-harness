@@ -22,6 +22,7 @@ thread_local! {
 }
 
 pub(super) fn sync() {
+    patch::retire_detached_result_browse();
     pin::sync();
     archive::sync();
     session_info::sync();
@@ -169,6 +170,8 @@ fn perform_chat_action(name: &str, id: Option<String>) {
         "chat.next-failure" => patch::step(id.as_deref(), false),
         "chat.failure" => patch::toggle(patch::Destination::Failure, id.as_deref()),
         "chat.command-result" => patch::toggle(patch::Destination::CommandResult, id.as_deref()),
+        "chat.previous-result" => patch::step_result(id.as_deref(), true),
+        "chat.next-result" => patch::step_result(id.as_deref(), false),
         "chat.confirm-settings" => {
             if SESSION.with_borrow_mut(|s| {
                 !s.start_stale
@@ -231,6 +234,7 @@ fn perform_chat_action(name: &str, id: Option<String>) {
         }
         "chat.new" | "chat.open" => {
             reading_place_dom::before_leave();
+            patch::retire_result_browse();
             record_navigation();
             insert::clear();
             let reuse = name == "chat.open" && SESSION.with_borrow(switch::retain_chat_shell);
@@ -1356,6 +1360,7 @@ fn request_inner(action: &str, explicit_refresh: bool, trailing: bool, direct_ro
         let mut decisions = !refresh;
         let mut accepted = false;
         let mut fork_opener_update = None;
+        let mut result_opener_update = false;
         let mut reading_plan = reading_place_dom::ReadPlan::default();
         let reading_unobscured = SESSION.with_borrow(reading_place_dom::unobscured);
         SESSION.with_borrow_mut(|s| {
@@ -1545,6 +1550,18 @@ fn request_inner(action: &str, explicit_refresh: bool, trailing: bool, direct_ro
                     }
                 }
             }
+            if accepted && refresh && read_view == stop_view()
+                && !replace && !controls && c.open && c.selected == selection && changed
+            {
+                if let (Some(previous), Some(current)) = (prev, now) {
+                    // No extra scan on unchanged reads or metadata-only
+                    // changes. Keep the report's latest marker in step
+                    // with an accepted changed suffix in this exact turn.
+                    result_opener_update = (retained < previous.messages.len()
+                        || retained < current.messages.len())
+                        && current.latest_result_changed(previous);
+                }
+            }
             if accepted
                 && !replace
                 && !controls
@@ -1673,6 +1690,9 @@ fn request_inner(action: &str, explicit_refresh: bool, trailing: bool, direct_ro
             if controls {
                 render_controls();
             } else {
+                if result_opener_update {
+                    patch::reconcile_latest_result();
+                }
                 if let Some(visible) = fork_opener_update {
                     let _ = refresh_fork_opener(visible);
                 }
@@ -1756,6 +1776,7 @@ fn request_inner(action: &str, explicit_refresh: bool, trailing: bool, direct_ro
         runtime_activity::sync();
         relay_dom::sync_role_controls();
         mission_approval_sync();
+        patch::retire_detached_result_browse();
         mark("dreaming:chat-readback");
     });
 }
