@@ -393,6 +393,170 @@ fn answer_fixture(prompt: &str) {
     );
 }
 
+// Mission uses the legacy non-Direct text path, not Answers. The JSON is a
+// synthetic reviewer response (workflow Reply::RequestChanges); the fixture
+// tests exact delivery, not the admission of a real Mission decision.
+const MISSION_ANSWER: &str =
+    r#"{"type":"request_changes","commit":"0123456789abcdef0123456789abcdef01234567","finding":"Kiểm tra 👋"}"#;
+const MISSION_ANSWER_CASES: [&str; 8] = [
+    "mission-answer-empty-completed",
+    "mission-answer-split",
+    "mission-answer-completed-only",
+    "mission-answer-all-empty",
+    "mission-answer-foreign",
+    "mission-answer-null",
+    "mission-answer-object",
+    "mission-answer-bad-id",
+];
+
+fn mission_answer_fixture(case: &str) {
+    let delta = |value: Value| {
+        json!({"method":"item/agentMessage/delta","params":{
+            "threadId":THREAD,"turnId":TURN,"itemId":"a","delta":value}})
+    };
+    let complete = |text: &str| {
+        json!({"method":"item/completed","params":{
+            "threadId":THREAD,"turnId":TURN,"item":{
+                "type":"agentMessage","id":"a","text":text}}})
+    };
+    let malformed = match case {
+        "mission-answer-null" => Some(delta(Value::Null)),
+        "mission-answer-object" => Some(delta(json!({}))),
+        "mission-answer-bad-id" => {
+            let mut bad = delta(json!(""));
+            bad["params"]["itemId"] = json!("");
+            Some(bad)
+        }
+        _ => None,
+    };
+    if let Some(frame) = malformed {
+        send(frame);
+        // Stay on the real pipe: EOF from the child is not the error oracle.
+    } else {
+        match case {
+            "mission-answer-empty-completed" => {
+                send(delta(json!("")));
+                send(delta(json!("")));
+                send(complete(MISSION_ANSWER));
+            }
+            "mission-answer-split" => {
+                let at = MISSION_ANSWER.find('👋').unwrap();
+                let (first, last) = MISSION_ANSWER.split_at(at);
+                send(delta(json!("")));
+                send(delta(json!(" ")));
+                send(delta(json!(first)));
+                send(delta(json!("")));
+                send(delta(json!(last)));
+                send(complete(&format!(" {MISSION_ANSWER}")));
+            }
+            "mission-answer-completed-only" => send(complete(MISSION_ANSWER)),
+            "mission-answer-all-empty" => {
+                send(delta(json!("")));
+                send(delta(json!("")));
+                send(complete(""));
+            }
+            "mission-answer-foreign" => {
+                for (field, foreign) in [("threadId", "foreign"), ("turnId", "older")] {
+                    let mut stray = delta(json!("PRIVATE-WRONG"));
+                    stray["params"][field] = json!(foreign);
+                    send(stray);
+                    let mut stray = complete("PRIVATE-WRONG");
+                    stray["params"][field] = json!(foreign);
+                    send(stray);
+                }
+                send(delta(json!("")));
+                send(complete(MISSION_ANSWER));
+            }
+            _ => panic!("unknown Mission answer fixture"),
+        }
+        send(json!({"method":"turn/completed","params":{
+            "threadId":THREAD,"turn":{"id":TURN,"status":"completed","items":[]}}}));
+    }
+    // Best effort after the terminal/fault; the real runtime owns reap.
+    // Exact parent event vectors below are the one-Send/outcome oracle.
+    let mut unexpected = String::new();
+    assert_eq!(
+        io::stdin().read_line(&mut unexpected).unwrap(),
+        0,
+        "unexpected further host request"
+    );
+}
+
+async fn run_mission_answer_cases(runtime: &NativeRuntime, cwd: &std::path::Path) {
+    for case in MISSION_ANSWER_CASES {
+        let (_tx, rx) = mpsc::channel(4);
+        let turn = NativeTurn {
+            provider: Provider::Codex,
+            prompt: case.into(),
+            cwd: cwd.to_owned(),
+            model: Some("fixture".into()),
+            effort: None,
+            resume: None,
+            writable: false,
+            no_tools: true,
+        };
+        let mut events = Vec::new();
+        let mut claims = 0;
+        let result = {
+            let mut claim = |session: &str| {
+                assert_eq!(session, THREAD);
+                claims += 1;
+                None
+            };
+            tokio::time::timeout(
+                Duration::from_secs(12),
+                runtime.run_mission(turn, rx, |event| {
+                    events.push(event);
+                    Ok(())
+                }, &mut claim),
+            )
+            .await
+            .expect("Mission answer transport timed out")
+        };
+        assert_eq!(claims, 1, "{case}");
+        let mut expected = vec![
+            NativeEvent::Session(THREAD.into()),
+            NativeEvent::Sending,
+            NativeEvent::Sent,
+            NativeEvent::Started(TURN.into()),
+        ];
+        if matches!(
+            case,
+            "mission-answer-null" | "mission-answer-object" | "mission-answer-bad-id"
+        ) {
+            assert_eq!(
+                result.unwrap_err(),
+                "Invalid or uncorrelated native provider response.",
+                "{case}"
+            );
+            assert_eq!(events, expected, "{case}: invalid, not EOF or completion");
+            continue;
+        }
+        result.unwrap();
+        let parts = match case {
+            "mission-answer-split" => {
+                let (first, last) = MISSION_ANSWER.split_at(MISSION_ANSWER.find('👋').unwrap());
+                vec![" ", first, last]
+            }
+            // Preserve the legacy empty *completed* item event; its zero
+            // bytes alone are not a successful Mission JSON result.
+            "mission-answer-all-empty" => vec![""],
+            _ => vec![MISSION_ANSWER],
+        };
+        let text = parts.concat();
+        if case == "mission-answer-all-empty" {
+            assert!(text.is_empty());
+        } else {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value, serde_json::from_str::<Value>(MISSION_ANSWER).unwrap());
+        }
+        expected.extend(parts.iter().map(|part| NativeEvent::Text((*part).into())));
+        expected.push(NativeEvent::Completed);
+        assert_eq!(events, expected, "{case}");
+    }
+    println!("{} isolated Mission answer scenarios passed", MISSION_ANSWER_CASES.len());
+}
+
 fn usage_frame(thread: &str, turn: &str, total: i64) -> Value {
     let usage = json!({"last":{"inputTokens":100,"cachedInputTokens":70,
         "outputTokens":27,"reasoningOutputTokens":9,"totalTokens":total},
@@ -570,6 +734,12 @@ fn codex() {
     }
     if let Some(name) = prompt.as_str().filter(|p| p.starts_with("meter-")) {
         return usage_fixture(name);
+    }
+    if let Some(name) = prompt.as_str().filter(|p| MISSION_ANSWER_CASES.contains(p)) {
+        assert!(isolated);
+        assert_eq!(req["method"], "thread/start");
+        assert_eq!(start["params"]["input"].as_array().unwrap().len(), 1);
+        return mission_answer_fixture(name);
     }
     if let Some(name) = prompt.as_str().filter(|p| p.starts_with("answer-")) {
         return answer_fixture(name);
@@ -1022,6 +1192,7 @@ async fn main() {
         env::set_var(name, env::current_exe().unwrap());
     }
     let runtime = NativeRuntime::from_env();
+    run_mission_answer_cases(&runtime, &cwd).await;
     let cases = [
         (Provider::Codex, "tip-unknown", Some(THREAD)),
         (Provider::Codex, "tip-changed", Some(THREAD)),

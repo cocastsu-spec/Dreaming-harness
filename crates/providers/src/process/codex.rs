@@ -809,10 +809,14 @@ pub(super) async fn run(
                 diff = (!patch.is_empty()).then(|| workspace::receipt("Diff", patch));
             }
             "item/agentMessage/delta" => {
-                streamed.insert(identity(&p["itemId"])?);
-                emit(NativeEvent::Text(
-                    p["delta"].as_str().ok_or(INVALID)?.into(),
-                ))?;
+                let item_id = identity(&p["itemId"])?;
+                let delta = p["delta"].as_str().ok_or(INVALID)?;
+                // An empty notification has delivered no bytes. Keep the
+                // same item's completed text eligible for legacy purposes.
+                if !delta.is_empty() {
+                    streamed.insert(item_id);
+                    emit(NativeEvent::Text(delta.into()))?;
+                }
             }
             "item/fileChange/patchUpdated" if !t.writable && !t.no_tools => {
                 let item = identity(&p["itemId"])?;
