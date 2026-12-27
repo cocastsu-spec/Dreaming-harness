@@ -46,7 +46,7 @@ CLOCK_LIMIT = 2.0
 PRODUCT_PINS = {
     "crates/providers/src/process.rs": "b2c7b6ca5acedc1309189e393b1ed6126d90fa150201c5dd4828f233b6c28b02",
     "crates/providers/src/process/codex.rs": "a0bb9abeded481460096ca300ca129a4a705e0c02e427058cee79502f4f8c306",
-    "crates/server/src/lib.rs": "4e33a686a88c0fc52201307fa6a3ee6c027d9911feed87e5ea047d725fb850c0",
+    "crates/server/src/lib.rs": "f70941e64e95e4dece6070618ab69f9c874489fc2f02eaad0df692d3021527f6",
     "crates/dreaming-web/src/chat/local.rs": "446ea52443837c29d3e40318c447a59ab7c30fe1752b9bb5d68c571227d88149",
     "crates/dreaming-web/src/chat/prefix.rs": "4799b229a8aaa1ec795665e5ba801510fc7385837a18a0ef9abef1cfa7ec2a9e",
     "crates/dreaming-web/src/browser/events.rs": "55aaed1e478fb8a3f09ac7bcca7285b42b31dabdc7e9a103e19f3faac70cd849",
@@ -55,7 +55,7 @@ PRODUCT_PINS = {
     "crates/server/src/native.rs": "d94460dd440da1970cd19ae68471efcb9bcdcff26a4fe4e8f958fdc2be50393d",
     "crates/server/src/events.rs": "8db559abeaae02be842dfbdf3810a36694ea8222a31980f23da7d55dd160081a",
     "crates/server/src/native/prefix.rs": "2d6b446d51b9232cb45b52f0b76283b0a0980107ce18fb75eb0d72b67ae037e4",
-    "crates/dreaming-web/src/browser.rs": "7174104794b73b34dcf928740a2c85f2c4f2c21bfd2c7c34e38e5ac2c20a0dee",
+    "crates/dreaming-web/src/browser.rs": "46fdd4889bfe88371424a8bdd09159dc95de28402d0315d27e58306698018cdf",
     "crates/dreaming-web/src/browser/workspace.rs": "24db1baebb67021f7d2bc725d535f6fa75756801d35c243bb8041f5be6ac8202",
     "crates/dreaming-web/src/browser/workspace/agent_enrollment.rs": "37564796d372edad0e98a17a2e3d3f8fdc335c0d1a92f29b0094a7827e28d568",
     "crates/dreaming-web/src/browser/workspace/agent_enrollment/memory.rs": "8ba2305b964d93334b91d84bec661d79036824d5720c031d363148f5a8aa5bf9",
@@ -63,10 +63,10 @@ PRODUCT_PINS = {
     "crates/dreaming-web/src/browser/palette.rs": "f2d8e31d537fbb5e41dd339b68c3051d3b14e07583874cf1badc7ab1af3dea0c",
     "crates/dreaming-web/src/chat.rs": "c9972e09d64647b5263957bcfa1b4eac176581b15b42c43fa6eefbdaf39e76fb",
     "desktop/src/shell.rs": "afdaa5b2114c92560f69492f0254669263f23872b79c9ef42500cb835fb00a52",
-    "crates/server/src/service.rs": "5bb244db223f4dc44052769591fd4bc01b97bf4d18e9a26f7dc68445f14454b7",
-    "crates/ui-contract/src/lib.rs": "fb350fa7e0b93f67984a0198fcf62026359c1c67456d80b69a4dfb9d73875748",
+    "crates/server/src/service.rs": "c093c4807f2f8717d22194eb2a714d6dbab079ab2ffc6ab12cfa6333550ffd34",
+    "crates/ui-contract/src/lib.rs": "133dac16d045a7fe27a2d5ac6c16c78d2a46e965cb94512f5e39b0f49eadb09c",
     "crates/dreaming-web/src/lib.rs": "5f0984a830c18c67e6dc8866e8e1fe102cc752390b579fefcb27f978deb525d7",
-    "crates/dreaming-web/src/view.rs": "5e5ab9613ada9c2dc395acf4c805606b07fcc7ab01560992139ff10a23dc252b",
+    "crates/dreaming-web/src/view.rs": "3cabe5a34739e80c9b05e9334d8be129bc3ecb76a26477ccf48422ffceedf617",
 }
 QA_REFS = {
     "ui/tests/core_p20.py": "fb07ac983160aa61e6d68c0b26796babc5baf92f541a3ec9fd184fc8bbafd763",

@@ -149,6 +149,21 @@ impl Advisor {
         move |mission| self.panel_view(owner, project, profiles, mission, &available)
     }
 
+    /// Validate the same latest owner panel for an omitted Mission without
+    /// copying its transcript or serializing a panel. No authorization or
+    /// mutation is conferred by this presentation preflight.
+    pub(crate) fn validate_mission_read(
+        &self,
+        owner: &str,
+        project: &str,
+        profiles: &ProfileService,
+        mission: &Mission,
+    ) -> Result<(), Error> {
+        let thread_id = thread(Some(mission));
+        let ctx = self.context(owner, project, profiles, &thread_id, Some(mission));
+        self.registry.validate_latest_workspace(authorized(&ctx, &thread_id)).map_err(reject)
+    }
+
     fn panel_view(
         &self,
         owner: &str,

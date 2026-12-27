@@ -215,6 +215,10 @@ async fn run(host: Host, command: Option<Command>, _private_transport: bool) -> 
         && host.knowledge_root.is_some() && host.native.agent_enrollment_supported();
     #[cfg(feature = "desktop")]
     let agent_memory = agent_enrollment && host.native.agent_memory_supported();
+    // Presentation for the already registered confined read-only route.
+    // Neither this marker nor a client-supplied value authorizes paging.
+    #[cfg(feature = "desktop")]
+    let mission_page = _private_transport && host.origin == embedded::ORIGIN;
     respond(host, move |service| {
         let view=match command {
             Some(cmd) => service.command(cmd),
@@ -226,6 +230,7 @@ async fn run(host: Host, command: Option<Command>, _private_transport: bool) -> 
             view.project_notes_v1=project_notes;
             view.agent_enrollment_v1=agent_enrollment;
             view.agent_memory_v1=agent_memory;
+            view.mission_page_v1=mission_page;
             view
         };
         Ok(view)
@@ -343,6 +348,7 @@ fn router(host: Host, browser: bool) -> Router {
     #[cfg(feature = "desktop")]
     if !browser {
         app = app
+            .route(service::page::ROUTE, post(service::page::read))
             .route("/api/v1/chat/changes", post(native::project_changes::read))
             .route(native::fork_draft::ROUTE, post(native::fork_draft::prepare))
             .route(

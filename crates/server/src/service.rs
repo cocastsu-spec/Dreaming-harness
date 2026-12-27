@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 pub(crate) mod options;
+// Revision-anchored owner readback; exposed only by the private Desktop route.
+#[allow(dead_code)]
+pub(crate) mod page;
 mod preflight;
 #[cfg(feature = "desktop")]
 mod project_knowledge;
@@ -122,6 +125,10 @@ fn review_row(line: ReviewLine<'_>, budget: &mut ReviewCriterionBudget) -> Resul
     })
 }
 
+fn review_round_count(task: &dreaming_slp::Task) -> Result<u8, Error> {
+    task.review_rounds().try_into().map_err(|_| Error::Invalid)
+}
+
 // Read-only owner projection, using the same unfiltered mission task map for
 // both the visible rows and predecessor lookup. The new field includes
 // no hidden/missing ID or raw worker wait reason. It explains known unmet
@@ -154,7 +161,7 @@ fn task_rows(mission: &Mission, budget: &mut ReviewCriterionBudget) -> Result<Ve
                 status: label(t.status)?,
                 owner: t.engineer().map(Into::into),
                 worktree: t.worktree().map(Into::into),
-                review_rounds: Some(t.review_rounds().try_into().map_err(|_| Error::Invalid)?),
+                review_rounds: Some(review_round_count(t)?),
                 reviews: t
                     .review_history()
                     .into_iter()
@@ -352,6 +359,16 @@ impl Service {
     }
 
     fn project_view(&self, snapshot: Snapshot<Project>) -> Result<Workspace, Error> {
+        let end = snapshot.state.missions.len();
+        self.project_view_range(snapshot, 0..end, ReviewCriterionBudget::default())
+    }
+
+    fn project_view_range(
+        &self,
+        snapshot: Snapshot<Project>,
+        mission_range: std::ops::Range<usize>,
+        mut criterion_budget: ReviewCriterionBudget,
+    ) -> Result<Workspace, Error> {
         let profiles: Vec<ProfileRow> = snapshot
             .state
             .profiles
@@ -402,51 +419,70 @@ impl Service {
                 .advisor
                 .projection(OWNER, &self.id, &snapshot.state.profiles);
         let mut lead_projection = snapshot.state.profiles.lead_projection();
-        let mut criterion_budget = ReviewCriterionBudget::default();
-        let mut missions: Vec<MissionRow> = snapshot
-            .state
-            .missions
-            .iter()
-            .rev()
-            .map(|mission| {
-                let tasks = task_rows(mission, &mut criterion_budget)?;
-                Ok(MissionRow {
-                    execution: self.execution_row(&snapshot.state, mission, snapshot.revision)?,
-                    supervisor: Some(supervisor(Some(mission))?),
-                    id: mission.id().to_owned(),
-                    objective: mission.objective().to_owned(),
-                    lead: mission.lead().to_owned(),
-                    // Resolve the actual stored pin, even when an owner archived
-                    // that profile. Missing metadata must not suppress Stop.
-                    lead_profile: lead_projection(mission).map(|pin| {
-                        let requested_reasoning = pin.requested_reasoning().map(|effort| match effort {
-                            Some(effort) => RequestedReasoning::Selected(effort.to_owned()),
-                            None => RequestedReasoning::Unset,
-                        });
-                        RunProfileView {
-                            profile_id: pin.profile_id,
-                            profile_version: pin.profile_version,
-                            manifest_digest: pin.manifest_digest,
-                            runtime: pin.runtime,
-                            provider: pin.provider,
-                            model: pin.model,
-                            requested_reasoning,
-                            permission_mode: pin.permission_mode,
-                            current: pin.current,
-                        }
-                    }),
-                    status: label(mission.status())?,
-                    generation: mission.generation(),
-                    revision: mission.revision(),
-                    reviews: mission
-                        .integration_history()
-                        .into_iter()
-                        .map(|line| review_row(line, &mut criterion_budget))
-                        .collect::<Result<_, _>>()?,
-                    tasks,
-                })
+        let all_missions = &snapshot.state.missions;
+        let selected = all_missions.get(mission_range.clone()).ok_or(Error::Invalid)?;
+        let mut project_mission = |mission: &Mission| -> Result<MissionRow, Error> {
+            let tasks = task_rows(mission, &mut criterion_budget)?;
+            Ok(MissionRow {
+                execution: self.execution_row(&snapshot.state, mission, snapshot.revision)?,
+                supervisor: Some(supervisor(Some(mission))?),
+                id: mission.id().to_owned(),
+                objective: mission.objective().to_owned(),
+                lead: mission.lead().to_owned(),
+                // Resolve the actual stored pin, even when an owner archived
+                // that profile. Missing metadata must not suppress Stop.
+                lead_profile: lead_projection(mission).map(|pin| {
+                    let requested_reasoning = pin.requested_reasoning().map(|effort| match effort {
+                        Some(effort) => RequestedReasoning::Selected(effort.to_owned()),
+                        None => RequestedReasoning::Unset,
+                    });
+                    RunProfileView {
+                        profile_id: pin.profile_id,
+                        profile_version: pin.profile_version,
+                        manifest_digest: pin.manifest_digest,
+                        runtime: pin.runtime,
+                        provider: pin.provider,
+                        model: pin.model,
+                        requested_reasoning,
+                        permission_mode: pin.permission_mode,
+                        current: pin.current,
+                    }
+                }),
+                status: label(mission.status())?,
+                generation: mission.generation(),
+                revision: mission.revision(),
+                reviews: mission
+                    .integration_history()
+                    .into_iter()
+                    .map(|line| review_row(line, &mut criterion_budget))
+                    .collect::<Result<_, _>>()?,
+                tasks,
             })
-            .collect::<Result<_, Error>>()?;
+        };
+        let mut missions: Vec<MissionRow> = if selected.len() == all_missions.len() {
+            // The legacy full view uses the original newest-first projection.
+            selected.iter().rev().map(&mut project_mission).collect::<Result<_, _>>()?
+        } else {
+            let mut rows = Vec::with_capacity(selected.len());
+            for (index, mission) in all_missions.iter().enumerate().rev() {
+                if mission_range.contains(&index) {
+                    rows.push(project_mission(mission)?);
+                } else {
+                    // Omitting presentation must not omit a legacy read failure.
+                    // Same per-Mission order: tasks, execution, Supervisor.
+                    for task in mission.tasks().values() {
+                        review_round_count(task)?;
+                    }
+                    // A native execution can require a current SQLite claim
+                    // read even though its row will not be returned.
+                    self.execution_row(&snapshot.state, mission, snapshot.revision)?;
+                    snapshot.state.advisor.validate_mission_read(
+                        OWNER, &self.id, &snapshot.state.profiles, mission,
+                    )?;
+                }
+            }
+            rows
+        };
         // No partial Workspace association on an overflow. The legacy
         // rows, digest order and acceptance fields are not affected.
         if criterion_budget.exceeded() {
@@ -470,6 +506,8 @@ impl Service {
             // This is the existing Start budget option, not an additional
             // action or grant. Reuse the actual projected eligibility.
             mission_budget_v1: native_budget_supported(&profiles),
+            // The private authenticated transport alone advertises paging.
+            mission_page_v1: false,
             profiles,
             missions,
             capabilities: [

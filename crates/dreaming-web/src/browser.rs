@@ -13,6 +13,7 @@ mod insert;
 mod late_start;
 mod mission_draft;
 mod mission_handoff;
+mod mission_page;
 mod palette;
 mod patch;
 mod picker;
@@ -51,6 +52,7 @@ thread_local! {
 }
 
 fn record_navigation() {
+    mission_page::retire(false);
     palette::retire_loaded_read();
     task_review_setup_retire();
     mission_handoff::retire();
@@ -697,6 +699,7 @@ fn task_review_setup_sync() {
 }
 
 fn mission_approval_sync() {
+    mission_page::sync();
     workspace::memory_scope_sync();
     task_review_setup_sync();
     let Some(nodes) = MissionApprovalNavNodes::current() else {
@@ -1314,6 +1317,14 @@ fn composer_warning() -> bool {
 }
 
 fn submit(action: String, body: Option<String>) {
+    submit_with_page_refresh(action, body, None);
+}
+
+fn submit_with_page_refresh(
+    action: String,
+    body: Option<String>,
+    page_refresh: Option<mission_page::RefreshWitness>,
+) {
     // A Stop can supersede pending readback. Late responses must not resurrect state.
     if rebind::preparing() || (BUSY.get() && action != "stop") {
         return;
@@ -1407,6 +1418,7 @@ fn submit(action: String, body: Option<String>) {
         let mut reading_lost = SESSION.with_borrow(|s| {
             reading_place::workspace_before(s, if uncertain { None } else { reply.as_ref().ok() })
         });
+        let page_refresh_selection = (!uncertain).then(||page_refresh.as_ref().and_then(|witness| mission_page::refresh_selection(witness, sequence, &action))).flatten();
         SESSION.with_borrow_mut(|s| {
             let binding = s.private_binding();
             s.ready = true;
@@ -1444,6 +1456,9 @@ fn submit(action: String, body: Option<String>) {
                         })
                     } else { None };
                     if s.receive(snapshot) {
+                        if let Some(previous) = page_refresh_selection.as_ref() {
+                            view::mission_page::preserve_refresh_selection(s, previous);
+                        }
                         role_workspace_accepted = !uncertain;
                         handoff_fresh = !uncertain;
                         retain_refresh_chat =
@@ -1545,6 +1560,9 @@ fn submit(action: String, body: Option<String>) {
         if refreshed {
             events::sync(true);
             chatting::request("chat.refresh");
+        }
+        if let Some(witness) = page_refresh.as_ref() {
+            mission_page::workspace_result(witness, sequence, &action, refreshed && role_workspace_accepted && !uncertain);
         }
         relay_dom::sync_role_controls();
         mission_approval_sync();
@@ -1980,6 +1998,7 @@ pub fn mount() -> Result<(), JsValue> {
     SESSION.with_borrow_mut(|s| s.desktop = desktop);
     settings::load(desktop);
     if SESSION.with_borrow(|s| s.desktop) {
+        mission_page::listen_native_preflight()?;
         rebind::listen()?;
         // A native menu grant is outside the renderer. Becoming active
         // re-reads it; we never carry or mint the grant here.
@@ -2040,6 +2059,7 @@ pub fn mount() -> Result<(), JsValue> {
     )?;
     disclose.forget();
     let close_dialog = Closure::wrap(Box::new(|ev: Event| {
+        mission_page::closed(&ev);
         workspace::closed(&ev);
         settings::closed(&ev);
         worktrees::closed(&ev);
@@ -2081,6 +2101,7 @@ pub fn mount() -> Result<(), JsValue> {
         let Some(target) = ev.target().and_then(|e| e.dyn_into::<Element>().ok()) else {
             return;
         };
+        if mission_page::click(&ev, &target) { return; }
         if palette::loaded_click(&ev, &target) { return; }
         if mission_approval_click(&ev, &target) { return; }
         if mission_handoff::click(&ev, &target) { return; }
@@ -2284,6 +2305,9 @@ pub fn mount() -> Result<(), JsValue> {
             if !reader_key {
                 reading_place::cancel_input();
             }
+        }
+        if mission_page::modal_key(key) {
+            return;
         }
         if chatting::title_key(key) {
             return;

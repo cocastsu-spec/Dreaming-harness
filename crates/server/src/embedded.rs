@@ -124,6 +124,7 @@ fn permits(label: &str, req: &Request<Vec<u8>>) -> bool {
                     | "/api/v1/worktrees"
                     | "/api/v1/worktree-inventory"
                     | "/api/v1/chat/changes"
+                    | crate::service::page::ROUTE
                     | native::fork_draft::ROUTE
                     | "/api/v1/chat/send"
                     | "/api/v1/chat/title"
@@ -2186,5 +2187,418 @@ mod agent_memory_admission {
         let actual=call(&restored,ROUTE,&list(project,&id,&Value::Null),200).await;
         let note=call(&restored,ROUTE,&note(project,&id,&actual["ticket"],&saved["noteId"],"read"),200).await;
         assert_eq!(note["body"],"private original physical");
+    }
+}
+
+
+#[cfg(test)]
+mod mission_page_admission {
+    use super::*;
+    use crate::service::page::ROUTE;
+    use dreaming_ui_contract::{Command, Workspace};
+    use serde_json::{json, Value};
+
+    fn start(service: &mut Service, index: usize, revision: u64) -> Workspace {
+        service.command(Command {
+            request_id: format!("private-page-{index}"), action: "start".into(),
+            project_id: service.id.clone(), mission_id: None, generation: None,
+            expected_revision: Some(revision),
+            payload: json!({"objective":format!("Mission tiếng Việt {index}"),"profileId":"local-planning","profileVersion":1}),
+        }).unwrap()
+    }
+
+    fn fixture(n: usize) -> (tempfile::TempDir, Embedded, Workspace) {
+        for key in ["DREAMING_CODEX_BIN", "DREAMING_CLAUDE_BIN", "DREAMING_COCKPIT_GRANT",
+            "DREAMING_PEER_BIN", "DREAMING_TERMINAL_BIN"] {
+            assert!(std::env::var_os(key).is_none(), "controlled local fixture only");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let mut service = Service::open(&dir.path().join("data"), &project).unwrap();
+        let mut full = service.view().unwrap();
+        for i in 0..n {
+            full = start(&mut service, i, full.revision);
+        }
+        // Genuine local planning changes are complete before the adapter.
+        // Page requests do not invoke workspace run() or attach a scheduler.
+        let app = Embedded::new(service, [b"private-page-fixture"; 5]).unwrap();
+        (dir, app, full)
+    }
+
+    fn body(full: &Workspace, limit: usize, cursor: Value) -> Value {
+        json!({"projectId":full.project_id,"expectedRevision":full.revision.to_string(),
+               "limit":limit,"cursor":cursor})
+    }
+
+    fn raw(method: Method, uri: &str, bytes: Vec<u8>) -> Request<Vec<u8>> {
+        Request::builder().method(method).uri(uri)
+            .header(header::ORIGIN, ORIGIN).header(header::CONTENT_TYPE, "application/json")
+            .header(MARKER, "workspace").body(bytes).unwrap()
+    }
+
+    fn post(input: &Value) -> Request<Vec<u8>> {
+        raw(Method::POST, &format!("dreaming://localhost{ROUTE}"), serde_json::to_vec(input).unwrap())
+    }
+
+    fn inner(input: &Value, cookie: Option<HeaderValue>, mime: &'static str) -> Request<Body> {
+        let mut req = Request::post(ROUTE).header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN).header(MARKER, "workspace")
+            .header(header::CONTENT_TYPE, mime);
+        if let Some(cookie) = cookie {
+            req = req.header(header::COOKIE, cookie);
+        }
+        req.body(Body::from(serde_json::to_vec(input).unwrap())).unwrap()
+    }
+
+    async fn call(app: &Embedded, input: &Value, expected: u16) -> Value {
+        let reply = app.handle(WINDOW, post(input)).await;
+        assert_eq!(reply.status().as_u16(), expected);
+        assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(!reply.headers().contains_key(header::SET_COOKIE));
+        assert!(!reply.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        if expected == 200 {
+            serde_json::from_slice(reply.body()).unwrap()
+        } else {
+            assert!(!reply.body().windows(b"beforeMissionId".len()).any(|w|w==b"beforeMissionId"));
+            Value::Null
+        }
+    }
+
+    fn unchanged(app: &Embedded) -> (Workspace, Vec<u8>) {
+        let service = app.service.lock().unwrap();
+        (service.view().unwrap(), fs::read(service.data.join("dreaming.sqlite3")).unwrap())
+    }
+
+    #[tokio::test]
+    async fn private_page_is_a_fresh_bounded_owner_read_and_not_a_workspace_replacement() {
+        let (_dir, app, full) = fixture(70);
+        let before = unchanged(&app);
+        let first = call(&app, &body(&full,64,Value::Null),200).await;
+        let mut keys: Vec<_> = first.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["next","projectId","revision","rows","totalMissions"]);
+        assert_eq!(first["projectId"],full.project_id);
+        assert_eq!(first["revision"],full.revision.to_string());
+        assert_eq!(first["totalMissions"],70);
+        assert_eq!(first["rows"],serde_json::to_value(&full.missions[..64]).unwrap());
+        assert_eq!(first["next"]["beforeMissionId"],full.missions[63].id);
+        assert_eq!(first["next"]["revision"],full.revision.to_string());
+        assert_eq!(first["next"]["projectId"],full.project_id);
+        let second = call(&app,&body(&full,64,first["next"].clone()),200).await;
+        assert_eq!(second["rows"],serde_json::to_value(&full.missions[64..]).unwrap());
+        assert_eq!(second["next"],Value::Null);
+        let cursor = json!({"projectId":full.project_id,"revision":full.revision.to_string(),
+                            "beforeMissionId":full.missions[69].id});
+        let final_page = call(&app,&body(&full,64,cursor),200).await;
+        assert_eq!(final_page["rows"],json!([]));
+        assert_eq!(final_page["totalMissions"],70);
+        assert_eq!(final_page["next"],Value::Null);
+        let again = call(&app,&body(&full,64,Value::Null),200).await;
+        assert_eq!(again,first);
+        // Exact durable bytes/revision and full owner projection unchanged.
+        assert!(unchanged(&app)==before);
+    }
+
+    #[tokio::test]
+    async fn private_page_rejects_untrusted_transport_and_rotates_only_a_real_admitted_session() {
+        let (_dir, app, full) = fixture(2);
+        let input = body(&full,1,Value::Null);
+        let before = unchanged(&app);
+        let uri = format!("dreaming://localhost{ROUTE}");
+        assert_eq!(app.handle("other-window",post(&input)).await.status(),403);
+        for method in [Method::GET,Method::DELETE,Method::OPTIONS] {
+            assert_eq!(app.handle(WINDOW,raw(method,&uri,vec![])).await.status(),403);
+        }
+        for bad in [
+            format!("https://dreaming.localhost{ROUTE}"),
+            format!("dreaming://localhost:80{ROUTE}"),
+            format!("dreaming://other.invalid{ROUTE}"),
+            format!("{uri}?project=other"),
+        ] {
+            assert_eq!(app.handle(WINDOW,raw(Method::POST,&bad,serde_json::to_vec(&input).unwrap())).await.status(),403);
+        }
+        let mut no_marker = post(&input);
+        no_marker.headers_mut().remove(MARKER);
+        assert_eq!(app.handle(WINDOW,no_marker).await.status(),403);
+        let mut no_origin = post(&input);
+        no_origin.headers_mut().remove(header::ORIGIN);
+        assert_eq!(app.handle(WINDOW,no_origin).await.status(),403);
+        for (k,v) in [
+            ("cookie","untrusted=1"),("authorization","Basic"),("proxy-authorization","Basic"),
+            ("origin","null"),("host","other"),("sec-fetch-site","cross-site"),
+            ("content-type","text/plain"),(MARKER,"workspace"),
+        ] {
+            let mut req=post(&input);
+            req.headers_mut().append(k,HeaderValue::from_static(v));
+            assert_eq!(app.handle(WINDOW,req).await.status(),403);
+        }
+        let mut wrong_mime=post(&input);
+        wrong_mime.headers_mut().insert(header::CONTENT_TYPE,HeaderValue::from_static("text/plain"));
+        assert_eq!(app.handle(WINDOW,wrong_mime).await.status(),403);
+        assert_eq!(app.handle(WINDOW,raw(Method::POST,&uri,vec![b' ';128*1024+1])).await.status(),413);
+        assert!(app.grant.lock().unwrap().session.is_none());
+        // Direct private router: renderer headers alone are not credentials.
+        assert_eq!(app.app.clone().oneshot(inner(&input,None,"application/json")).await.unwrap().status(),401);
+        let first=call(&app,&input,200).await;
+        let previous={
+            let mut grant=app.grant.lock().unwrap();
+            let previous=grant.session.clone().unwrap();
+            grant.issued-=SESSION_TTL;
+            previous
+        };
+        let fresh=call(&app,&input,200).await;
+        assert_eq!(fresh,first);
+        let current=app.grant.lock().unwrap().session.clone().unwrap();
+        assert!(current!=previous);
+        let response_bytes=serde_json::to_vec(&fresh).unwrap();
+        for secret in [&previous,&current] {
+            assert!(!response_bytes.windows(secret.len()).any(|w|w==secret.as_bytes()));
+        }
+        let old_cookie=HeaderValue::from_str(&format!("dreaming_session={previous}")).unwrap();
+        let new_cookie=HeaderValue::from_str(&format!("dreaming_session={current}")).unwrap();
+        assert_eq!(app.app.clone().oneshot(inner(&input,Some(old_cookie),"application/json")).await.unwrap().status(),401);
+        assert_eq!(app.app.clone().oneshot(inner(&input,Some(new_cookie.clone()),"text/plain")).await.unwrap().status(),415);
+        // Even valid native-cookie authority cannot make this path exist in
+        // the browser-mode router. No external browser/provider is invoked.
+        let browser=router(app.native_host.clone(),true);
+        assert_eq!(browser.oneshot(inner(&input,Some(new_cookie),"application/json")).await.unwrap().status(),405);
+        assert!(unchanged(&app)==before);
+    }
+
+    #[tokio::test]
+    async fn private_page_requires_canonical_exact_revision_and_rejects_malformed_or_foreign_cursor() {
+        let (_dir, app, full) = fixture(2);
+        let before=unchanged(&app);
+        let first=call(&app,&body(&full,1,Value::Null),200).await;
+        let valid=body(&full,1,first["next"].clone());
+        let uri=format!("dreaming://localhost{ROUTE}");
+        for bytes in [b"{}".to_vec(),b"[]".to_vec(),b"not JSON".to_vec(),
+            format!(r#"{{"projectId":"{}","expectedRevision":"{}","expectedRevision":"{}","limit":1}}"#,full.project_id,full.revision,full.revision).into_bytes()] {
+            assert_eq!(app.handle(WINDOW,raw(Method::POST,&uri,bytes)).await.status(),400);
+        }
+        // Well-formed positional arrays must not stand in for either
+        // strict named object. Keep duplicate cursor keys visible to serde.
+        let positional_root=json!([full.project_id,full.revision.to_string(),1,valid["cursor"]]);
+        call(&app,&positional_root,400).await;
+        let mut positional_cursor=valid.clone();
+        positional_cursor["cursor"]=json!([full.project_id,full.revision.to_string(),valid["cursor"]["beforeMissionId"]]);
+        call(&app,&positional_cursor,400).await;
+        let duplicate_cursor=format!(r#"{{"projectId":"{}","expectedRevision":"{}","limit":1,"cursor":{{"projectId":"{}","revision":"{}","revision":"{}","beforeMissionId":"{}"}}}}"#,
+            full.project_id,full.revision,full.project_id,full.revision,full.revision,
+            valid["cursor"]["beforeMissionId"].as_str().unwrap());
+        assert_eq!(app.handle(WINDOW,raw(Method::POST,&uri,duplicate_cursor.into_bytes())).await.status(),400);
+        let duplicate_null_cursor=format!(r#"{{"projectId":"{}","expectedRevision":"{}","limit":1,"cursor":null,"cursor":null}}"#,full.project_id,full.revision);
+        assert_eq!(app.handle(WINDOW,raw(Method::POST,&uri,duplicate_null_cursor.into_bytes())).await.status(),400);
+        for revision in [json!(full.revision),json!(null),json!(""),json!("00"),json!("+1"),json!(" 1"),json!("18446744073709551616")] {
+            let mut wrong=valid.clone();wrong["expectedRevision"]=revision;
+            call(&app,&wrong,400).await;
+        }
+        for limit in [json!(0),json!(65),json!(-1),json!("1")] {
+            let mut wrong=valid.clone();wrong["limit"]=limit;call(&app,&wrong,400).await;
+        }
+        let mut unknown=valid.clone();unknown["actor"]=json!("untrusted");call(&app,&unknown,400).await;
+        let mut unknown=valid.clone();unknown["cursor"]["grant"]=json!("untrusted");call(&app,&unknown,400).await;
+        let mut wrong=valid.clone();wrong["cursor"]["revision"]=json!(full.revision);call(&app,&wrong,400).await;
+        let mut wrong=valid.clone();wrong["cursor"]["beforeMissionId"]=json!("bad\0");call(&app,&wrong,400).await;
+        let mut wrong=valid.clone();wrong["expectedRevision"]=json!("9007199254740993");call(&app,&wrong,409).await;
+        let mut wrong=valid.clone();wrong["cursor"]["beforeMissionId"]=json!("missing");call(&app,&wrong,409).await;
+        let mut wrong=valid.clone();wrong["projectId"]=json!("foreign-project");call(&app,&wrong,422).await;
+        let mut wrong=valid.clone();wrong["cursor"]["projectId"]=json!("foreign-project");call(&app,&wrong,422).await;
+        assert!(unchanged(&app)==before);
+    }
+
+    #[tokio::test]
+    async fn private_page_refuses_held_old_selection_revision_then_reads_exact_older_id() {
+        let (_dir,app,full)=fixture(70);
+        let selected=full.missions.last().unwrap().id.clone();
+        let first=call(&app,&body(&full,64,Value::Null),200).await;
+        assert!(first["rows"].as_array().unwrap().iter().all(|r|r["id"]!=selected));
+        let held=body(&full,64,first["next"].clone());
+        let newer={
+            let mut service=app.service.lock().unwrap();
+            start(&mut service,70,full.revision)
+        };
+        let before=unchanged(&app);
+        assert_eq!(newer.revision,full.revision+1);
+        call(&app,&held,409).await;
+        let mut forged=held.clone();forged["expectedRevision"]=json!(newer.revision.to_string());
+        call(&app,&forged,409).await;
+        // A first-page request must also carry the accepted current revision.
+        call(&app,&body(&full,64,Value::Null),409).await;
+        let refreshed=call(&app,&body(&newer,64,Value::Null),200).await;
+        let next=call(&app,&body(&newer,64,refreshed["next"].clone()),200).await;
+        assert_eq!(next["rows"],serde_json::to_value(&newer.missions[64..]).unwrap());
+        assert_eq!(next["rows"].as_array().unwrap().iter().filter(|r|r["id"]==selected).count(),1);
+        assert!(unchanged(&app)==before);
+    }
+
+
+    #[tokio::test]
+    async fn private_page_marker_only_on_authorized_full_workspace_readback() {
+        let (_dir,app,direct)=fixture(1);
+        assert!(!direct.mission_page_v1);
+        assert!(serde_json::to_value(&direct).unwrap().get("missionPageV1").is_none());
+        let fetched=app.handle(WINDOW,Request::get("dreaming://localhost/api/v1/workspace")
+            .header(MARKER,"workspace").body(vec![]).unwrap()).await;
+        assert_eq!(fetched.status(),200);
+        let fetched_wire:Value=serde_json::from_slice(fetched.body()).unwrap();
+        assert_eq!(fetched_wire["missionPageV1"],true);
+        let full:Workspace=serde_json::from_value(fetched_wire).unwrap();
+        assert!(full.mission_page_v1);
+        assert_eq!(full.project_id,direct.project_id);
+        assert_eq!(full.revision,direct.revision);
+
+        // A genuine ordinary local-planning owner command returns another
+        // complete private readback, not a paging grant or new command.
+        let cmd=json!({"requestId":"marker-local-start","action":"start","projectId":full.project_id,
+            "expectedRevision":full.revision,"payload":{"objective":"Marker fixture",
+            "profileId":"local-planning","profileVersion":1}});
+        let after=app.handle(WINDOW,raw(Method::POST,"dreaming://localhost/api/v1/commands",
+            serde_json::to_vec(&cmd).unwrap())).await;
+        assert_eq!(after.status(),200);
+        let after_wire:Value=serde_json::from_slice(after.body()).unwrap();
+        assert_eq!(after_wire["missionPageV1"],true);
+        let after:Workspace=serde_json::from_value(after_wire).unwrap();
+        assert_eq!(after.revision,full.revision+1);
+        assert_eq!(after.missions.len(),full.missions.len()+1);
+        assert!(after.mission_page_v1);
+        let before=unchanged(&app);
+        assert!(!before.0.mission_page_v1);
+        assert!(serde_json::to_value(&before.0).unwrap().get("missionPageV1").is_none());
+        assert_eq!(before.0.missions,after.missions);
+        let request=body(&after,1,Value::Null);
+        let page=call(&app,&request,200).await;
+        assert!(page.get("missionPageV1").is_none());
+        assert_eq!(page["rows"],serde_json::to_value(&after.missions[..1]).unwrap());
+        // Supplying the presentation marker is neither valid typed input
+        // nor a way to manufacture authority for this route.
+        let mut spoof=request.clone();spoof["missionPageV1"]=json!(true);
+        call(&app,&spoof,400).await;
+        assert!(unchanged(&app)==before);
+    }
+
+    #[tokio::test]
+    async fn ordinary_browser_pairing_cannot_use_the_private_page_route() {
+        // Exercise application(), not only a browser-mode view of the
+        // embedded host. A real generated loopback pairing code is consumed
+        // by the ordinary browser pair route; no listener/socket is started.
+        let dir=tempfile::tempdir().unwrap();
+        let project=dir.path().join("browser-project");
+        let data=dir.path().join("browser-data");
+        fs::create_dir(&project).unwrap();
+        for name in ["index.html","app.css","boot.js","dreaming_web.js","dreaming_web_bg.wasm"] {
+            fs::write(dir.path().join(name),b"browser-fixture").unwrap();
+        }
+        let service=Service::open(&data,&project).unwrap();
+        let (browser,code)=crate::application(service,dir.path(),39123).unwrap();
+        const WEB_HOST:&str="127.0.0.1:39123";
+        const WEB_ORIGIN:&str="http://127.0.0.1:39123";
+        let paired=browser.clone().oneshot(Request::post("/api/v1/pair")
+            .header(header::HOST,WEB_HOST).header(header::ORIGIN,WEB_ORIGIN)
+            .header(header::CONTENT_TYPE,"application/json")
+            .body(Body::from(serde_json::to_vec(&json!({"token":code})).unwrap())).unwrap())
+            .await.unwrap();
+        assert_eq!(paired.status(),200);
+        let set_cookie=paired.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap();
+        assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"));
+        let mut cookie=HeaderValue::from_str(set_cookie.split(';').next().unwrap()).unwrap();
+        cookie.set_sensitive(true);
+        drop(paired);
+        let accepted=browser.clone().oneshot(Request::get("/api/v1/workspace")
+            .header(header::HOST,WEB_HOST).header(header::COOKIE,cookie.clone())
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(accepted.status(),200);
+        let fetched=to_bytes(accepted.into_body(),128*1024).await.unwrap();
+        let fetched_wire:Value=serde_json::from_slice(&fetched).unwrap();
+        assert!(fetched_wire.get("missionPageV1").is_none());
+        let full:Workspace=serde_json::from_value(fetched_wire).unwrap();
+        assert!(!full.mission_page_v1);
+        // Ordinary authenticated browser command receipts stay full and
+        // omit the private presentation flag too.
+        let cmd=json!({"requestId":"browser-marker-start","action":"start","projectId":full.project_id,
+            "expectedRevision":full.revision,"payload":{"objective":"Browser marker fixture",
+            "profileId":"local-planning","profileVersion":1}});
+        let written=browser.clone().oneshot(Request::post("/api/v1/commands")
+            .header(header::HOST,WEB_HOST).header(header::ORIGIN,WEB_ORIGIN)
+            .header(header::COOKIE,cookie.clone()).header(header::CONTENT_TYPE,"application/json")
+            .body(Body::from(serde_json::to_vec(&cmd).unwrap())).unwrap()).await.unwrap();
+        assert_eq!(written.status(),200);
+        let written_wire:Value=serde_json::from_slice(&to_bytes(written.into_body(),128*1024).await.unwrap()).unwrap();
+        assert!(written_wire.get("missionPageV1").is_none());
+        let written:Workspace=serde_json::from_value(written_wire).unwrap();
+        assert!(!written.mission_page_v1);
+        assert_eq!(written.revision,full.revision+1);
+        assert_eq!(written.missions.len(),full.missions.len()+1);
+        let before=fs::read(data.join("dreaming.sqlite3")).unwrap();
+        let input=body(&written,1,Value::Null);
+        // Same-origin marker is not a grant. Even actual valid browser auth
+        // cannot make this private-only path exist on application().
+        for (auth,expected) in [(None,401),(Some(cookie),405)] {
+            let mut req=Request::post(ROUTE)
+                .header(header::HOST,WEB_HOST).header(header::ORIGIN,WEB_ORIGIN)
+                .header(header::CONTENT_TYPE,"application/json").header(MARKER,"workspace");
+            if let Some(c)=auth {req=req.header(header::COOKIE,c);}
+            let denied=browser.clone().oneshot(req.body(Body::from(serde_json::to_vec(&input).unwrap())).unwrap())
+                .await.unwrap();
+            assert_eq!(denied.status().as_u16(),expected);
+            assert_eq!(denied.headers()[header::CACHE_CONTROL],"no-store");
+            assert!(!denied.headers().contains_key(header::SET_COOKIE));
+            let bytes=to_bytes(denied.into_body(),4096).await.unwrap();
+            let error:Value=serde_json::from_slice(&bytes).unwrap();
+            assert!(error.get("rows").is_none());
+            assert!(error.get("next").is_none());
+        }
+        assert_eq!(fs::read(data.join("dreaming.sqlite3")).unwrap(),before);
+    }
+
+    #[tokio::test]
+    async fn admitted_private_page_body_held_past_expiry_or_revocation_returns_no_rows() {
+        for revoke in [false,true] {
+            let (_dir,app,full)=fixture(2);
+            let input=body(&full,1,Value::Null);
+            let first=call(&app,&input,200).await;
+            let before=unchanged(&app);
+            let (lease,cookie)=app.credential().await.unwrap();
+            let payload=Bytes::from(serde_json::to_vec(&input).unwrap());
+            let (entered_tx,entered_rx)=tokio::sync::oneshot::channel();
+            let (release_tx,release_rx)=tokio::sync::oneshot::channel();
+            // A real inner-router request with a gated request stream. The
+            // Bytes extractor cannot poll the stream until guard() admitted
+            // the valid cookie and route. No production hook is necessary.
+            let gated=Body::from_stream(futures_util::stream::once(async move {
+                entered_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                Ok::<Bytes,std::io::Error>(payload)
+            }));
+            let req=Request::post(ROUTE).header(header::HOST,HOST)
+                .header(header::ORIGIN,ORIGIN).header(header::CONTENT_TYPE,"application/json")
+                .header(header::COOKIE,cookie).body(gated).unwrap();
+            let held=tokio::spawn(app.app.clone().oneshot(req));
+            tokio::time::timeout(Duration::from_secs(5),entered_rx).await.unwrap().unwrap();
+            assert!(!held.is_finished());
+            // Deterministically change the existing authority only after
+            // admission, while the request cannot yet complete. Expiry uses
+            // the actual session clock; revocation emulates the existing
+            // session becoming absent. Keep the native lease held.
+            {
+                let mut grant=app.grant.lock().unwrap();
+                if revoke {grant.session=None;}
+                else {grant.issued-=SESSION_TTL;}
+            }
+            release_tx.send(()).unwrap();
+            let denied=tokio::time::timeout(Duration::from_secs(5),held).await.unwrap().unwrap().unwrap();
+            assert_eq!(denied.status(),401);
+            assert_eq!(denied.headers()[header::CACHE_CONTROL],"no-store");
+            assert!(!denied.headers().contains_key(header::SET_COOKIE));
+            let bytes=to_bytes(denied.into_body(),4096).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(),json!({"error":"Unauthorized"}));
+            assert!(unchanged(&app)==before);
+            drop(lease);
+            // Only the next explicit valid Embedded request rotates and
+            // obtains the same exact owner read. No automatic replay/mutation.
+            assert_eq!(call(&app,&input,200).await,first);
+            assert!(unchanged(&app)==before);
+        }
     }
 }

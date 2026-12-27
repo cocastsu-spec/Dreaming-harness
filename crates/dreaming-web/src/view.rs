@@ -1,4 +1,5 @@
 mod mission_handoff;
+pub(crate) mod mission_page;
 mod palette_names;
 mod palette_provenance;
 mod task_prerequisites;
@@ -2185,6 +2186,7 @@ pub fn page(s: &Session) -> Html {
                         h3.rail-heading #nav-chats-heading { "Chats" }
                         div #chat-list role="group" aria-labelledby="nav-chats-heading" { (chat::rail(&s.chat)) }
                         h3.rail-heading #nav-missions-heading { "Missions" }
+                        (mission_page::opener(s))
                         (mission_approval_nav(s, w))
                         @if w.missions.is_empty() {
                             p.meta { "No missions yet" }

@@ -141,17 +141,9 @@ impl Registry {
         Ok(true)
     }
 
-    /// Latest or preceding page in chronological display order. Recheck authority
-    /// for every page; a cursor is a position, never a capability.
-    pub fn read(
-        &self,
-        scope: Scope<'_>,
-        before: Option<&PageCursor>,
-        limit: usize,
-    ) -> Result<Page, Error> {
-        if !(1..=100).contains(&limit) {
-            return Err(Error::Invalid);
-        }
+    // The exact read authorization, independent of projection/attachment
+    // history. Preserve first matching key and original failure ordering.
+    fn read_attachment(&self, scope: Scope<'_>) -> Result<&Chat, Error> {
         let key = scope.key()?;
         let ctx = scope.context;
         let c = self
@@ -164,6 +156,30 @@ impl Registry {
             return Err(Error::ProfileMismatch);
         }
         check_grants(&c.grants, &ctx.grant_ceiling)?;
+        Ok(c)
+    }
+
+    /// Validate a latest WorkspacePanel without cloning its rows. This is
+    /// not a grant, cursor, attachment or assurance of a future read.
+    pub fn validate_latest_workspace(&self, scope: Scope<'_>) -> Result<(), Error> {
+        match self.read_attachment(scope) {
+            Ok(_) | Err(Error::NotAttached) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Latest or preceding page in chronological display order. Recheck authority
+    /// for every page; a cursor is a position, never a capability.
+    pub fn read(
+        &self,
+        scope: Scope<'_>,
+        before: Option<&PageCursor>,
+        limit: usize,
+    ) -> Result<Page, Error> {
+        if !(1..=100).contains(&limit) {
+            return Err(Error::Invalid);
+        }
+        let c = self.read_attachment(scope)?;
         if before
             .is_some_and(|p| p.conversation_id != c.conversation_id || p.generation != c.generation)
         {
@@ -230,5 +246,64 @@ impl Chat {
         self.watches.retain(|w| visible(&w.last.target));
         self.recent.retain(|e| visible(&e.target));
         self.grants = grants;
+    }
+}
+
+#[cfg(test)]
+mod latest_validation_tests {
+    use super::*;
+    use crate::{ProfilePin, Target};
+    use serde_json::{json, to_vec, to_value, from_value};
+
+    #[test]
+    fn latest_validation_matches_workspace_read_and_never_changes_registry() {
+        let mut registry = Registry::default();
+        let mut ctx = Context {
+            owner_id: "owner".into(), project_id: "project".into(),
+            request_id: "attach".into(), generation: 0, at_ms: 0,
+            approved_profile: Some(ProfilePin {
+                profile_id: "watch".into(), profile_version: 1,
+                manifest_digest: "a".repeat(64),
+            }),
+            grant_ceiling: vec![Grant {
+                target: Target { thread_id: "scope%3Aβ".into(), agent_id: "agent".into(), mission_id: None },
+                observe: true, send: false,
+            }],
+        };
+        let check = |r: &Registry, c: &Context, thread: &str, expected: Result<(), Error>| {
+            let before = to_vec(r).unwrap();
+            let scope = Scope { context: c, thread_id: thread };
+            assert_eq!(r.workspace(scope, None, 25).map(|_| ()), expected);
+            assert_eq!(r.validate_latest_workspace(scope), expected);
+            assert_eq!(to_vec(r).unwrap(), before);
+        };
+        check(&registry, &ctx, "scope%3Aβ", Ok(()));
+        registry.execute(Scope { context: &ctx, thread_id: "scope%3Aβ" },
+            Command::Attach { thread_id: "scope%3Aβ".into(), profile_id: "watch".into() }).unwrap();
+        ctx.generation = 1;
+        check(&registry, &ctx, "scope%3Aβ", Ok(()));
+        check(&registry, &ctx, "other-thread", Ok(()));
+        check(&registry, &ctx, "bad\0", Err(Error::Invalid));
+        let profile = ctx.approved_profile.take();
+        check(&registry, &ctx, "scope%3Aβ", Err(Error::ProfileMismatch));
+        ctx.approved_profile = profile;
+        let ceiling = std::mem::take(&mut ctx.grant_ceiling);
+        check(&registry, &ctx, "scope%3Aβ", Err(Error::Denied));
+        ctx.grant_ceiling = ceiling;
+        let mut foreign = to_value(&registry).unwrap();
+        foreign["chats"][0]["key"]["ownerId"] = json!("other-owner");
+        let foreign: Registry = from_value(foreign).unwrap();
+        check(&foreign, &ctx, "scope%3Aβ", Ok(()));
+        let mut malformed = to_value(&registry).unwrap();
+        let grant = malformed["chats"][0]["grants"][0].clone();
+        malformed["chats"][0]["grants"] = json!([grant.clone(), grant]);
+        let malformed: Registry = from_value(malformed).unwrap();
+        check(&malformed, &ctx, "scope%3Aβ", Err(Error::Invalid));
+        let mut disabled = to_value(&registry).unwrap();
+        disabled["chats"][0]["enabled"] = json!(false);
+        disabled["chats"][0]["grants"] = json!([]);
+        let disabled: Registry = from_value(disabled).unwrap();
+        ctx.approved_profile = None;
+        check(&disabled, &ctx, "scope%3Aβ", Ok(()));
     }
 }

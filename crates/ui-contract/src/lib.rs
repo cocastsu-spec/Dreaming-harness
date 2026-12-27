@@ -29,6 +29,10 @@ pub struct Workspace {
     /// Absent on older hosts or when no existing native Lead is eligible.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mission_budget_v1: bool,
+    /// The existing private Desktop-only Mission page readback is available
+    /// for presentation. This marker is never an authorization or command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mission_page_v1: bool,
     pub profiles: Vec<ProfileRow>,
     pub missions: Vec<MissionRow>,
     /// Actions available for presentation. The server rechecks every request.
@@ -668,6 +672,39 @@ mod tests {
         assert_eq!(to_value(supported).unwrap(), old);
         old["missionBudgetV1"] = json!("true");
         assert!(from_value::<Workspace>(old).is_err());
+    }
+
+    #[test]
+    fn mission_page_marker_is_optional_presentation_and_not_legacy_payload_data() {
+        let old=to_value(Workspace {
+            project_id:"p%3Aβ".into(), revision:9007199254740993,
+            missions:vec![MissionRow {id:"older".into(),..Default::default()}],
+            ..Default::default()
+        }).unwrap();
+        assert!(old.get("missionPageV1").is_none());
+        assert!(!from_value::<Workspace>(old.clone()).unwrap().mission_page_v1);
+        let mut wire=old.clone();
+        wire["missionPageV1"]=json!(false);
+        assert_eq!(to_value(from_value::<Workspace>(wire.clone()).unwrap()).unwrap(),old);
+        wire["missionPageV1"]=json!(true);
+        let current=from_value::<Workspace>(wire.clone()).unwrap();
+        assert!(current.mission_page_v1);
+        assert_eq!(to_value(&current).unwrap(),wire);
+        for malformed in [json!("true"),json!(0),json!(null),json!({}),json!([])] {
+            let mut bad=wire.clone();bad["missionPageV1"]=malformed;
+            assert!(from_value::<Workspace>(bad).is_err());
+        }
+        let mut duplicate=serde_json::to_string(&old).unwrap();
+        assert_eq!(duplicate.pop(),Some('}'));
+        duplicate.push_str(r#","missionPageV1":false,"missionPageV1":true}"#);
+        assert!(serde_json::from_str::<Workspace>(&duplicate).is_err());
+        #[derive(Deserialize)]
+        #[serde(rename_all="camelCase")]
+        struct OldReader {project_id:String,revision:u64,missions:Vec<MissionRow>}
+        let historical:OldReader=from_value(wire).unwrap();
+        assert_eq!(historical.project_id,current.project_id);
+        assert_eq!(historical.revision,current.revision);
+        assert_eq!(historical.missions,current.missions);
     }
 
     #[test]
