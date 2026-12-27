@@ -392,6 +392,7 @@ impl Service {
                 .state
                 .advisor
                 .projection(OWNER, &self.id, &snapshot.state.profiles);
+        let mut lead_projection = snapshot.state.profiles.lead_projection();
         let missions = snapshot
             .state
             .missions
@@ -407,7 +408,7 @@ impl Service {
                     lead: mission.lead().to_owned(),
                     // Resolve the actual stored pin, even when an owner archived
                     // that profile. Missing metadata must not suppress Stop.
-                    lead_profile: snapshot.state.profiles.lead_view(mission).map(|pin| {
+                    lead_profile: lead_projection(mission).map(|pin| {
                         let requested_reasoning = pin.requested_reasoning().map(|effort| match effort {
                             Some(effort) => RequestedReasoning::Selected(effort.to_owned()),
                             None => RequestedReasoning::Unset,

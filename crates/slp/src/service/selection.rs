@@ -136,4 +136,30 @@ impl ProfileService {
             current: self.detail(id, version).is_ok(),
         })
     }
+
+    /// Read-only planning Lead projection memo for one immutable ProfileService
+    /// snapshot. A cache hit must still match the entire verified ManifestPin.
+    /// Unverified, missing and native views never populate this memo; creation
+    /// of a new projection starts empty, and it cannot authorize a launch.
+    pub fn lead_projection(&self) -> impl FnMut(&Mission) -> Option<RunProfileView> + '_ {
+        let mut planning: BTreeMap<String, BTreeMap<u64, (ManifestPin, RunProfileView)>> =
+            BTreeMap::new();
+        move |mission| {
+            let pin = mission.lead_pin()?;
+            if let Some((verified, view)) = planning
+                .get(&pin.profile_id)
+                .and_then(|versions| versions.get(&pin.profile_version))
+            {
+                return (verified == pin).then(|| view.clone());
+            }
+            let view = self.lead_view(mission)?;
+            if view.runtime == "planning" {
+                planning
+                    .entry(pin.profile_id.clone())
+                    .or_default()
+                    .insert(pin.profile_version, (pin.clone(), view.clone()));
+            }
+            Some(view)
+        }
+    }
 }

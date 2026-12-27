@@ -92,7 +92,7 @@ PRODUCT_PINS = {
     "crates/server/src/native/fork_draft.rs": "994db0cc5ef87c496138dc3afcad6c698d7c1f0691e3499d695f416dda4168cb",
     "crates/server/src/native/project_knowledge.rs": "708bd1abe58d0385b1ee0d20fd305dedbb513601bf3b7c4be47aead30da3fd35",
     "crates/server/src/native/project_notes.rs": "1517df1892841ee89ed947fa195963dc24f7161bea2b9989add5c530099f600b",
-    "crates/server/src/service.rs": "eeb595aecde8ff2cdec10c753ad7648cb2bf15a40a933c67d5c9e3f5e280e1e3",
+    "crates/server/src/service.rs": "276543a380f297d820e5913ed00d9b22d5c5041e53b7d489a0f1b61d4114e2a6",
     "crates/server/src/service/worker.rs": "4529834070a67755a7a7ead8a359c60b0afd54b6fdce921c381588a7c56de796",
     "crates/store/src/agent_enrollment.rs": "6c08b7bcc662bbe70dd9094eef36890f77b97291116b6ee9970a4d3021d40ed3",
     "crates/store/src/agent_enrollment/memory.rs": "184f3106b7db02439b4d293fcc6583d96a994af9d2dd37f25ad01b244f37f5fc",
@@ -112,10 +112,10 @@ PRODUCT_PINS = {
     "ui/conversations.css": "4d93c7e00c6bc99f320019c84e285fc81499e0be0e9ca5115075c01f76a7d4bc",
 }
 QA_REFS = {
-    "ui/tests/agent_enrollment.py": "9fe19e9d966f2cef9707cd8b5ca7b924b5e8f7e2abc178b11aaaa13f9150687e",
+    "ui/tests/agent_enrollment.py": "c931fdaa7da9f817a3fbacaaca6c40bbb5c8b051b85ea033c7ecd4976972d22f",
     "ui/tests/browser.py": "7295a7bf7c7c6520dc2c81a9a231ae801119aaf9ba8beda4be4201cfb9279ada",
     "tools/qualification/browser_kit_preflight.py": "d11dbd12f12f1615c4f7ff158299363c9f1f575412007f45f5027bfe149626d6",
-    "ui/tests/project_notes.py": "8f74d19135e37404cf7c34561ff16b3030daf3de019779f7d9966280db39c9bb",
+    "ui/tests/project_notes.py": "920a1e65e763b8788bccdaad54332c4ea1531525f54a5ed49fcdc4cdf811ba28",
     "crates/server/examples/project_notes_preview.rs": "d3049cba4b19ed4f4f1cddd1999691314dc909b4219b327edc174340ff756b7f",
     "ui/tests/project_knowledge.py": "1970c20886aabdd84b37136b48723d7857e97707eee4163baf5219f9a7c6fbf1",
     "crates/server/examples/project_knowledge_preview.rs": "e9f1e31e8e4e850bb18869b95b937b14a9afc039e7f506fc5ef14604577587b7",

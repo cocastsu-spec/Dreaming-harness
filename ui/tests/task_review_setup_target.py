@@ -60,7 +60,7 @@ PRODUCT_PINS = {
     "crates/slp/src/checkout/mission.rs": "7f5b8eb7b508d5c7d12c3cfba09b2aa13bd3cc0d42b60eb0d5fd607cfc16f9e3",
     "crates/slp/src/mission.rs": "fc384baa0d09cfa8e23b8861c869dcb0f1e44413055cc1ff826e015f2f01fed8",
     "crates/server/src/service/worker.rs": "4529834070a67755a7a7ead8a359c60b0afd54b6fdce921c381588a7c56de796",
-    "crates/server/src/service.rs": "eeb595aecde8ff2cdec10c753ad7648cb2bf15a40a933c67d5c9e3f5e280e1e3",
+    "crates/server/src/service.rs": "276543a380f297d820e5913ed00d9b22d5c5041e53b7d489a0f1b61d4114e2a6",
     "crates/store/src/lib.rs": "411ad835abda073463d51d2daa1bcff19137947a8c36c31a7923cb89540847a5",
     "crates/ui-contract/src/lib.rs": "b33416e49db8bd9f18fe7462f60ee97e63519dc2acf96c269d51e1f90475e127",
     "crates/server/src/lib.rs": "4e33a686a88c0fc52201307fa6a3ee6c027d9911feed87e5ea047d725fb850c0",

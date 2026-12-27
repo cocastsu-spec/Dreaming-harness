@@ -54,7 +54,7 @@ PRODUCT_PINS = {
     "crates/server/src/lib.rs": "4e33a686a88c0fc52201307fa6a3ee6c027d9911feed87e5ea047d725fb850c0",
     "crates/server/src/native.rs": "16a716cad706184d24450fca14c75cf32c6c67c5f0b8804d14e8dc90e6bd5d2c",
     "crates/server/src/native/project_notes.rs": "1517df1892841ee89ed947fa195963dc24f7161bea2b9989add5c530099f600b",
-    "crates/server/src/service.rs": "eeb595aecde8ff2cdec10c753ad7648cb2bf15a40a933c67d5c9e3f5e280e1e3",
+    "crates/server/src/service.rs": "276543a380f297d820e5913ed00d9b22d5c5041e53b7d489a0f1b61d4114e2a6",
     "crates/server/src/service/project_notes.rs": "ba34bfd5e7f0fafa66eb6b7a1561400b82903bed37a364660d1c3855c129bad5",
     "crates/store/src/project_notes.rs": "0e744f3ca28f82654b54c66460b8cc90ee668d8e1449cec62a7f168845903ae9",
     "crates/store/src/lib.rs": "411ad835abda073463d51d2daa1bcff19137947a8c36c31a7923cb89540847a5",

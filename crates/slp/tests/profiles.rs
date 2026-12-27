@@ -1291,3 +1291,112 @@ fn explicit_native_binding_keeps_literal_opaque_labels_through_delivery() {
         launch.check_continuation(&receipt).unwrap();
     }
 }
+
+
+#[test]
+fn snapshot_lead_projection_matches_exact_old_planning_views_in_any_order() {
+    let mut svc = ProfileService::default();
+    let first_pin = svc.pin(LOCAL_PLANNING, 1).unwrap();
+    let first = planning_mission(first_pin.clone());
+    let mut forged_pin = first_pin.clone();
+    forged_pin.manifest_digest = sha256(b"unverified planning digest");
+    let forged = planning_mission(forged_pin);
+    let mut foreign_pin = first_pin.clone();
+    foreign_pin.profile_id = "missing-profile".into();
+    let foreign = planning_mission(foreign_pin);
+    let draft = Mission::new("draft".into(), "objective".into(), "lead".into(), 1).unwrap();
+    let supervisor = planning_mission(svc.pin_supervisor(LOCAL_SUPERVISOR, 1).unwrap());
+    let mut stopped = planning_mission(first_pin.clone());
+    stopped
+        .apply_as(Principal::Operator, stopped.revision(), Action::Stop)
+        .unwrap();
+
+    {
+        let mut project = svc.lead_projection();
+        for mission in [&forged, &draft, &foreign, &supervisor, &first, &forged, &stopped, &first] {
+            assert_eq!(
+                serde_json::to_vec(&project(mission)).unwrap(),
+                serde_json::to_vec(&svc.lead_view(mission)).unwrap()
+            );
+        }
+        assert!(project(&forged).is_none());
+        assert!(project(&first).unwrap().current);
+    }
+
+    // A profile edit creates a new immutable snapshot: the old exact pin
+    // remains historical, a new exact version is independently validated.
+    let mut revised = svc.detail(LOCAL_PLANNING, 1).unwrap().clone();
+    revised.system_prompt = "Revised local planning objective".into();
+    svc.apply(
+        "profile.edit",
+        json!({"id":LOCAL_PLANNING,"name":"Local planning v2",
+            "profileVersion":1,"profile":revised}),
+    )
+    .unwrap();
+    let second_pin = svc.pin(LOCAL_PLANNING, 2).unwrap();
+    let second = planning_mission(second_pin.clone());
+    let mut mismatched_version = second_pin;
+    mismatched_version.profile_version = 1;
+    let mismatched = planning_mission(mismatched_version);
+    {
+        let mut project = svc.lead_projection();
+        for mission in [&mismatched, &second, &first, &mismatched, &forged, &second, &first] {
+            assert_eq!(
+                serde_json::to_vec(&project(mission)).unwrap(),
+                serde_json::to_vec(&svc.lead_view(mission)).unwrap()
+            );
+        }
+        assert!(!project(&first).unwrap().current);
+        assert!(project(&second).unwrap().current);
+        assert!(project(&mismatched).is_none());
+    }
+
+    svc.apply(
+        "profile.archive",
+        json!({"id":LOCAL_PLANNING,"profileVersion":2}),
+    )
+    .unwrap();
+    let serialized = serde_json::to_vec(&svc).unwrap();
+    let reopened: ProfileService = serde_json::from_slice(&serialized).unwrap();
+    let mut project = reopened.lead_projection();
+    for mission in [&second, &first, &forged, &mismatched, &second] {
+        assert_eq!(
+            serde_json::to_vec(&project(mission)).unwrap(),
+            serde_json::to_vec(&reopened.lead_view(mission)).unwrap()
+        );
+    }
+    assert!(!project(&first).unwrap().current);
+    assert!(!project(&second).unwrap().current);
+    assert_eq!(serde_json::to_vec(&reopened).unwrap(), serialized);
+}
+
+#[test]
+fn snapshot_lead_projection_never_reuses_planning_metadata_for_native_reasoning() {
+    for effort in [Some("high"), None] {
+        let (mut profiles, native) = native_reasoning_mission(effort);
+        let planning = planning_mission(profiles.pin(LOCAL_PLANNING, 1).unwrap());
+        {
+            let mut project = profiles.lead_projection();
+            for mission in [&planning, &native, &planning, &native] {
+                assert_eq!(
+                    serde_json::to_vec(&project(mission)).unwrap(),
+                    serde_json::to_vec(&profiles.lead_view(mission)).unwrap()
+                );
+            }
+            assert_eq!(project(&native).unwrap().requested_reasoning(), Some(effort));
+            assert!(project(&planning).unwrap().requested_reasoning().is_none());
+        }
+        profiles.apply(
+            "profile.archive",
+            json!({"id":"native-reason","profileVersion":1}),
+        ).unwrap();
+        let mut project = profiles.lead_projection();
+        let historical = project(&native).unwrap();
+        assert!(!historical.current);
+        assert_eq!(historical.requested_reasoning(), Some(effort));
+        assert_eq!(
+            serde_json::to_vec(&Some(historical)).unwrap(),
+            serde_json::to_vec(&profiles.lead_view(&native)).unwrap()
+        );
+    }
+}
