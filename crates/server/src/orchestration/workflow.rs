@@ -152,6 +152,63 @@ fn task_for<'a>(m: &'a Mission, job: &Job) -> Result<&'a str> {
         .ok_or(STALE)
 }
 
+// At work() this is called only after the existing task_for/tree/manifest
+// bind has succeeded. The additional checks affect metadata alone; never
+// reject a previously admitted legacy file observation.
+pub(super) fn job_observation_witness(m: &Mission, job: &Job, task: &str) -> Option<ObservationWitness> {
+    if job.intent.id.is_empty()
+        || job.intent.generation != m.generation()
+        || m.pending().get(task) != Some(&job.intent.id)
+        || m.pending().values().filter(|id| **id == job.intent.id).count() != 1
+        || job.intent.payload["mission_id"].as_str() != Some(m.id())
+        || job.intent.payload["generation"].as_u64() != Some(m.generation())
+    {
+        return None;
+    }
+    let payload = &job.intent.payload;
+    let (role, binding) = match job.intent.kind.as_str() {
+        "engineer.start" | "engineer.revise"
+            if !task.is_empty()
+                && payload["task_id"].as_str() == Some(task)
+                && payload["role"] == "engineer" =>
+        {
+            (Role::Engineer, payload)
+        }
+        "review.start" if !task.is_empty() && payload["task_id"].as_str() == Some(task) => {
+            (Role::Reviewer, &payload["reviewer"])
+        }
+        "integration.stage" | "integration.revise" if task.is_empty() => {
+            (Role::Engineer, &payload["writer"])
+        }
+        "integration.review" if task.is_empty() => (Role::Reviewer, &payload["reviewer"]),
+        _ => return None,
+    };
+    if !task.is_empty() {
+        let row = m.task(task)?;
+        if payload["assignment_id"].as_str() != Some(row.assignment_id.as_str())
+            || payload["attempt_id"].as_str() != Some(row.attempt_id.as_str())
+            || (role == Role::Engineer && row.engineer() != Some(job.actor.as_str()))
+        {
+            return None;
+        }
+    }
+    if job.manifest.snapshot().role != role
+        || binding["actor"].as_str() != Some(job.actor.as_str())
+        || binding["worktree"].as_str() != Some(job.manifest.snapshot().worktree.as_str())
+        || binding["manifest"] != serde_json::to_value(job.manifest.pin()).ok()?
+    {
+        return None;
+    }
+    ObservationWitness::new(
+        ObservationOrigin::Job,
+        m.id(),
+        &job.actor,
+        role,
+        m.generation(),
+        m.revision(),
+    )
+}
+
 impl Host<'_> {
     fn observe(
         &self,
@@ -464,7 +521,7 @@ impl Host<'_> {
         Ok(())
     }
 
-    async fn work(&self, m: &Mission, plan: &Plan, job: &Job) -> Result<Work> {
+    async fn work(&self, m: &Mission, plan: &Plan, job: &Job, unique_job: bool) -> Result<Work> {
         self.live()?;
         let task = task_for(m, job)?;
         let staging = task.is_empty();
@@ -528,8 +585,9 @@ impl Host<'_> {
             expected.to_owned()
         };
         let bodies = files(&self.repo, &head, manifest)?;
+        let observation_scope = unique_job.then(|| job_observation_witness(m, job, task)).flatten();
         for path in bodies.keys() {
-            (self.observe)(m.id(), &job.actor, "fileRead", path);
+            (self.observe)(m.id(), &job.actor, "fileRead", path, observation_scope.as_ref());
         }
         let criteria = if staging {
             m.integration_criteria()
@@ -607,7 +665,9 @@ impl Host<'_> {
             } else {
                 let q = json!({"operation":if staging{"stage"}else{"engineer"},"task":task,"objective":scope,"files":writable,
                 "commit":head,"criteria":criteria,"priorReview":job.intent.payload["prior_review"],"inputs":deps,
-                "instructions":if staging{
+                "instructions":if staging && revision{
+                    "Revise the previously staged integration to address priorReview. Return {\"type\":\"staged\",\"edits\":{\"relative-path\":\"complete replacement text\"}} with at least one real, necessary change to an authorized writable file. Each files value is [text, writable]. Do not invent an unrelated change or return unchanged content just to satisfy this requirement. If no justified authorized change is possible, return {\"type\":\"staged\",\"edits\":{}}; the host rejects an empty integration revision, so this fails the revision rather than returning a successful stage."
+                }else if staging{
                     "Inspect the broker's integration of the accepted commits. Return {\"type\":\"staged\",\"edits\":{}} if correct, or supply complete replacement file contents in edits to repair the integrated result. Each files value is [text, writable]."
                 }else{
                     "Implement the objective and address any prior finding. Return {\"type\":\"submit\",\"edits\":{\"relative-path\":\"complete replacement text\"}}. Each files value is [text, writable]. Edit only authorized files. The host commits the result on your task branch."
@@ -634,13 +694,16 @@ impl Host<'_> {
                     Some(saved) if saved.patch == patch && saved.head == head => {}
                     Some(_) => return Err(STALE),
                     None => {
-                        return Ok(Work::Proposed(Box::new(Proposal {
-                            head,
-                            edits,
-                            patch,
-                            delivery: a.delivery,
-                            turn: a.turn,
-                        })))
+                        return Ok(Work::Proposed(
+                            Box::new(Proposal {
+                                head,
+                                edits,
+                                patch,
+                                delivery: a.delivery,
+                                turn: a.turn,
+                            }),
+                            observation_scope,
+                        ))
                     }
                 }
             }
@@ -653,7 +716,10 @@ impl Host<'_> {
                     .map_err(|_| GIT)?
             };
             for path in edits.keys() {
-                (self.observe)(m.id(), &job.actor, "fileWrite", path);
+                (self.observe)(
+                    m.id(), &job.actor, "fileWrite", path,
+                    observation_scope.as_ref().filter(|_| manifest.snapshot().role == Role::Engineer),
+                );
             }
             let read = Checkout {
                 executable: self.repo.executable,
@@ -713,11 +779,15 @@ impl Host<'_> {
             plan.require_approval(&m)?;
             let jobs = std::mem::take(&mut plan.jobs);
             let results = match jobs.as_slice() {
-                [one] => vec![self.work(&m, &plan, one).await?],
+                [one] => vec![self.work(&m, &plan, one, true).await?],
                 [one, two] => {
                     // Always join both children, including failure and cancellation.
-                    let (left, right) =
-                        tokio::join!(self.work(&m, &plan, one), self.work(&m, &plan, two));
+                    // A duplicate job only suppresses additional observation metadata.
+                    let unique_jobs = one.intent.id != two.intent.id;
+                    let (left, right) = tokio::join!(
+                        self.work(&m, &plan, one, unique_jobs),
+                        self.work(&m, &plan, two, unique_jobs)
+                    );
                     if matches!(left, Err(UNCERTAIN)) || matches!(right, Err(UNCERTAIN)) {
                         return Err(UNCERTAIN);
                     }
@@ -728,7 +798,8 @@ impl Host<'_> {
             plan.approvals.proposals.clear();
             for (job, result) in jobs.iter().zip(results) {
                 let result = match result {
-                    Work::Proposed(p) => {
+                    Work::Proposed(p, job_scope) => {
+                        let scope = job_scope.and_then(|bound| bound.from_proposal(&p.delivery, &job.manifest));
                         plan.approvals.proposals.insert(job.intent.id.clone(), *p);
                         plan.jobs.push(job.clone());
                         (self.observe)(
@@ -736,6 +807,7 @@ impl Host<'_> {
                             &job.actor,
                             "approval",
                             "Waiting for owner approval of an exact file patch.",
+                            scope.as_ref(),
                         );
                         continue;
                     }
@@ -815,7 +887,7 @@ impl Host<'_> {
 
 enum Work {
     Finished(Box<Finished>),
-    Proposed(Box<Proposal>),
+    Proposed(Box<Proposal>, Option<ObservationWitness>),
 }
 
 struct Finished {
@@ -1115,4 +1187,129 @@ mod assignment_tests {
     async fn lead_dispatches_two_eligible_choices_from_the_actual_frontier() {
         exercised_batch(true).await;
     }
+
+    fn integration_fixture(request: &str, correction: bool) -> String {
+        let q:Value=serde_json::from_str(request).unwrap();
+        match q["operation"].as_str().unwrap() {
+            "plan"=>json!({"type":"plan","tasks":[{"id":"one","objective":"Update the file","dependencies":[],
+                "criteria":[{"id":"task-check","oracle":"tracked:one.txt","expected":"updated"}]}],
+                "integration":[{"id":"integration-check","oracle":"tracked:one.txt","expected":"updated"}],
+                "assign":["one"]}),
+            "decide"=>{
+                if !q["stage"].is_null() {
+                    json!({"type":"request_integration_review"})
+                } else {
+                    let t=&q["tasks"][0];
+                    match t["status"].as_str().unwrap() {
+                        "handback"=>json!({"type":"request_review","task":"one"}),
+                        "reviewed"=>json!({"type":"accept","task":"one","commit":t["commit"]}),
+                        "accepted"=>json!({"type":"stage"}),
+                        other=>panic!("unexpected fixture decision: {other}"),
+                    }
+                }
+            }
+            "engineer"=>{
+                assert_eq!(q["instructions"].as_str().unwrap(),
+                    r#"Implement the objective and address any prior finding. Return {"type":"submit","edits":{"relative-path":"complete replacement text"}}. Each files value is [text, writable]. Edit only authorized files. The host commits the result on your task branch."#);
+                assert_eq!(q["files"]["one.txt"][1],true);
+                json!({"type":"submit","edits":{"one.txt":"updated\n"}})
+            }
+            "review"=>{
+                assert_eq!(q["allChecksPassed"],true);
+                if q["task"]=="" {
+                    // A legitimate semantic correction beyond the literal
+                    // criterion, as the existing reviewer contract allows.
+                    json!({"type":"request_changes","commit":q["commit"],"finding":"Clarify the updated text."})
+                } else {
+                    json!({"type":"pass","commit":q["commit"]})
+                }
+            }
+            "stage"=>{
+                let text=q["instructions"].as_str().unwrap();
+                assert_eq!(q["files"]["one.txt"][1],true);
+                if q["priorReview"].is_null() {
+                    assert_eq!(text,r#"Inspect the broker's integration of the accepted commits. Return {"type":"staged","edits":{}} if correct, or supply complete replacement file contents in edits to repair the integrated result. Each files value is [text, writable]."#);
+                    json!({"type":"staged","edits":{}})
+                } else {
+                    assert_eq!(q["priorReview"]["decision"]["finding"],"Clarify the updated text.");
+                    assert!(text.contains("at least one real, necessary change to an authorized writable file"));
+                    assert!(text.contains("Do not invent an unrelated change or return unchanged content"));
+                    assert!(text.contains("If no justified authorized change is possible"));
+                    assert!(text.contains(r#"{"type":"staged","edits":{"relative-path":"complete replacement text"}}"#));
+                    assert!(text.contains(r#"{"type":"staged","edits":{}}; the host rejects an empty integration revision"#));
+                    assert!(text.contains("rather than returning a successful stage"));
+                    assert!(!text.contains("if correct"));
+                    if correction {
+                        json!({"type":"staged","edits":{"one.txt":"updated and clarified\n"}})
+                    } else {
+                        // This is explicitly the existing rejected outcome,
+                        // not a permitted no-change answer to a revision.
+                        json!({"type":"staged","edits":{}})
+                    }
+                }
+            }
+            other=>panic!("unexpected fixture operation: {other}"),
+        }.to_string()
+    }
+
+    async fn exercise_integration_revision(correction: bool) {
+        // The actual Host::advance and Work path, with only provider replies
+        // substituted; repo, pinned grants, reducer and candidate checks are
+        // the existing disposable fixture implementation.
+        let repo=Repo::new();
+        let profiles=profiles();
+        let host=Host {
+            profiles:&profiles, repo:repo.repo(),
+            cancel:Arc::new(AtomicBool::new(false)),
+            runtime:NativeRuntime::from_env(), observe:Observe::silent(),
+            fixture:Some(if correction {
+                |q|integration_fixture(q,true)
+            } else {
+                |q|integration_fixture(q,false)
+            }),
+        };
+        let mut m=Mission::new("m".into(),"fixture".into(),"lead".into(),2).unwrap();
+        let mut plan=super::super::start(&mut m,&profiles,"lead",1,&repo.root,&repo.data).unwrap();
+        let mut initially_staged=None;
+        for _ in 0..12 {
+            let outcome=host.advance(m,plan).await.unwrap();
+            m=outcome.mission;
+            plan=outcome.plan;
+            assert!(plan.jobs.len()<=2);
+            if let Some(stage)=m.staged_artifact() {
+                initially_staged=Some(stage.clone());
+            }
+            if plan.jobs.first().is_some_and(|j|j.intent.kind=="integration.revise") {
+                assert_eq!(plan.jobs.len(),1);
+                assert!(m.staged_artifact().is_none());
+                let old=initially_staged.expect("initial integration did not accept empty edits");
+                assert_eq!(plan.stage.as_ref(),Some(&old));
+                host.verify(&m,&plan,"",&old).unwrap();
+                if correction {
+                    let corrected=host.advance(m,plan).await.unwrap();
+                    let staged=corrected.mission.staged_artifact().unwrap();
+                    assert_ne!(*staged,old);
+                    assert_eq!(corrected.plan.stage.as_ref(),Some(staged));
+                    assert!(corrected.plan.jobs.len()<=2);
+                } else {
+                    let previous_m=m.clone();
+                    let previous_plan=plan.clone();
+                    assert!(matches!(host.advance(m,plan).await,Err(INVALID)));
+                    // The unchanged parser refused the empty revision before
+                    // any edit, leaving the prior exact writer checkout.
+                    host.verify(&previous_m,&previous_plan,"",&old).unwrap();
+                }
+                return;
+            }
+            assert!(!outcome.done);
+        }
+        panic!("fixture did not reach integration.revise");
+    }
+
+    #[tokio::test]
+    async fn integration_revision_prompt_matches_real_empty_and_nonempty_edit_gate() {
+        exercise_integration_revision(false).await;
+        exercise_integration_revision(true).await;
+    }
+
 }

@@ -3,6 +3,8 @@
 //! Only offer destinations actually backed by this workspace. Opening a folder,
 //! selecting an executable and changing grants remain native menu operations.
 use super::*;
+pub(crate) mod project_notes;
+pub(crate) mod agent_enrollment;
 
 const CHOICES: [(&str, &str, &str, &str); 7] = [
     (
@@ -77,10 +79,14 @@ pub(crate) fn dialog(s: &Session) -> Option<Html> {
                     }
                 }
             }
+            @if agent_enrollment::available(s) {
+                (agent_enrollment::entry())
+                (agent_enrollment::panel())
+            }
             @if s.desktop {
                 section.workspace-help aria-labelledby="project-knowledge-title" {
                     h3 #project-knowledge-title { "Project knowledge" }
-                    p { "Read saved Mission and Task objectives. No files or chat history are searched." }
+                    p { "List shows a preview of the first displayable line of each saved Mission or Task objective. Search shows matching excerpts. No files or chat history are searched." }
                     p { button type="button" #project-knowledge-list { "List records" } }
                     form #project-knowledge-search {
                         label for="project-knowledge-query" { "Literal search" }
@@ -100,6 +106,9 @@ pub(crate) fn dialog(s: &Session) -> Option<Html> {
                     div #project-knowledge-results {}
                 }
             }
+            @if project_notes::available(s) {
+                (project_notes::section())
+            }
             div.workspace-help {
                 @if s.desktop {
                     p { "To switch folders, choose " strong { "Project → Open project folder…" } " or " strong { "Recent projects" } " in the window menu. Copy unsent drafts first." }
@@ -110,6 +119,25 @@ pub(crate) fn dialog(s: &Session) -> Option<Html> {
             }
         }
     })
+}
+
+// Actual per-modal Knowledge state. Enrollment must check the same Rc
+// retained by the Knowledge listeners, never infer pending from DOM alone.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(crate) struct KnowledgeState {
+    pub(crate) pending: bool,
+    pub(crate) retired: bool,
+    pub(crate) last_page: Option<InventoryPage>,
+    pub(crate) visible_page: Option<InventoryPage>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn knowledge_blocks_enrollment(state: Option<&std::cell::RefCell<KnowledgeState>>, busy_marker: bool) -> bool {
+    // Missing/mismatched/partially installed or reentrantly borrowed
+    // bindings fail closed; a removed aria-busy marker cannot release an
+    // actual in-flight request. A positive marker is extra UI defense.
+    busy_marker || state.and_then(|s| s.try_borrow().ok()).is_none_or(|s| s.pending)
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -227,14 +255,15 @@ pub(crate) fn knowledge_report(
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         let source = row["sourceId"].as_str()?;
-        let (kind, prefix) = match (row["kind"].as_str()?, row.get("taskId")?) {
-            ("missionObjective", Value::Null) => ("Mission objective", "mission:sha256:"),
+        let (kind, prefix, is_task) = match (row["kind"].as_str()?, row.get("taskId")?) {
+            ("missionObjective", Value::Null) => ("Mission objective", "mission:sha256:", false),
             ("taskObjective", Value::String(task)) if task == source => {
-                ("Task objective", "task:sha256:")
+                ("Task objective", "task:sha256:", true)
             }
             _ => return None,
         };
-        if !digest(source, prefix) || !digest(row["missionId"].as_str()?, "sha256:") {
+        let mission = row["missionId"].as_str()?;
+        if !digest(source, prefix) || !digest(mission, "sha256:") {
             return None;
         }
         let (line, text, clipped) = if let Some(query) = query {
@@ -254,7 +283,7 @@ pub(crate) fn knowledge_report(
         if text.is_some_and(|text| text.len() > 384) || clipped && text.is_none() {
             return None;
         }
-        entries.push((kind, source, line, text, clipped));
+        entries.push((kind, source, is_task.then_some(mission), line, text, clipped));
     }
     let status = match (search, rows.is_empty()) {
         (true, true) => "No visible records contain that exact text.",
@@ -269,19 +298,25 @@ pub(crate) fn knowledge_report(
             p { strong { "Project revision " (revision) } }
             @if let Some(query) = query {
                 p { "Exact text: " bdi { (query) } }
+                @if entries.is_empty() {
+                    button #project-knowledge-edit-query type="button" { "Edit search" }
+                }
             }
             @if let Some(coverage) = coverage {
                 p { (coverage) }
             }
             @if !entries.is_empty() {
                 ul {
-                    @for (kind, source, line, text, clipped) in entries {
+                    @for (kind, source, parent_mission, line, text, clipped) in entries {
                         li {
                             strong { (kind) }
                             @if let Some(line) = line {
                                 " · Line " (line)
                             }
                             p { "Source " bdi { code { (source) } } }
+                            @if let Some(parent) = parent_mission {
+                                p { "Parent Mission ID " bdi { code { (parent) } } }
+                            }
                             @if let Some(text) = text {
                                 p { bdi { (text) } }
                             } @else {
@@ -339,6 +374,22 @@ fn navigation_is_local_scoped_and_never_offers_native_authority() {
 }
 
 #[test]
+fn project_knowledge_help_describes_preview_and_matching_excerpts() {
+    let mut session = Session::default();
+    session.receive(Workspace {
+        project_path: "Fixture project".into(),
+        ..Default::default()
+    });
+    session.desktop = true;
+    let markup = dialog(&session).unwrap().into_string();
+    assert!(markup.contains(concat!(
+        "<p>List shows a preview of the first displayable line of each saved Mission or Task objective. ",
+        "Search shows matching excerpts. ",
+        "No files or chat history are searched.</p>",
+    )));
+}
+
+#[test]
 fn knowledge_report_escapes_text_and_refuses_foreign_or_mismatched_receipts() {
     use KnowledgeRead::{Inventory, Search};
     let mut reply = json!({
@@ -369,6 +420,37 @@ fn knowledge_report_escapes_text_and_refuses_foreign_or_mismatched_receipts() {
     );
     reply["result"]["offset"] = json!(0);
     assert!(knowledge_report(&reply, "project-a", 7, Search("other")).is_none());
+}
+
+#[test]
+fn edit_search_is_offered_only_for_an_empty_literal_search() {
+    use KnowledgeRead::{Inventory, Search};
+
+    let query = "cà phê & trà";
+    let empty = json!({"projectId":"p","revision":7,"mode":"search",
+                       "result":{"hasMore":false,"matches":[]}});
+    let miss = knowledge_report(&empty, "p", 7, Search(query)).unwrap();
+    let html = miss.markup.into_string();
+    let control = "id=\"project-knowledge-edit-query\"";
+    assert_eq!(miss.status, "No visible records contain that exact text.");
+    assert!(html.contains(control));
+    assert!(html.contains("type=\"button\"") && html.contains("Edit search"));
+    assert!(html.contains("cà phê &amp; trà"));
+
+    let mut hit = empty;
+    hit["result"]["matches"] = json!([{
+        "kind":"missionObjective","taskId":null,"missionId":format!("sha256:{}", "a".repeat(64)),
+        "sourceId":format!("mission:sha256:{}", "b".repeat(64)),
+        "line":1,"excerpt":query,"excerptTruncated":false
+    }]);
+    let found = knowledge_report(&hit, "p", 7, Search(query)).unwrap();
+    assert!(!found.markup.into_string().contains(control));
+
+    let inventory = json!({"projectId":"p","revision":7,"mode":"inventory",
+                           "result":{"offset":0,"total":0,"items":[]}});
+    let list = knowledge_report(&inventory, "p", 7, Inventory(0)).unwrap();
+    assert_eq!(list.status, "No Mission or Task records are available.");
+    assert!(!list.markup.into_string().contains(control));
 }
 
 #[test]
@@ -428,4 +510,144 @@ fn inventory_receipts_bind_offset_count_and_directions() {
     assert_eq!(empty.status, "No Mission or Task records are available.");
     let empty_page = empty.inventory.unwrap();
     assert_eq!((empty_page.previous(), empty_page.next()), (None, None));
+}
+
+#[test]
+fn task_objective_parent_provenance_remains_bound_to_validated_rows() {
+    const TEXT: &str = "Same objective [x]";
+    const QUERY: &str = "[x]";
+
+    fn read(search: bool) -> KnowledgeRead<'static> {
+        if search {
+            KnowledgeRead::Search(QUERY)
+        } else {
+            KnowledgeRead::Inventory(0)
+        }
+    }
+
+    fn fields(mut row: Value, search: bool, clipped: bool) -> Value {
+        if search {
+            row["line"] = json!(2);
+            row["excerpt"] = json!(TEXT);
+            row["excerptTruncated"] = json!(clipped);
+        } else {
+            row["displayLine"] = json!(TEXT);
+            row["displayTruncated"] = json!(clipped);
+        }
+        row
+    }
+
+    fn assert_labeled_digest(row: &str, label: &str, digest: &str) {
+        let exact = format!("<p>{label} <bdi><code>{digest}</code></bdi></p>");
+        assert_eq!(row.matches(exact.as_str()).count(), 1, "wrong {label} pairing");
+        assert_eq!(row.matches(label).count(), 1, "duplicate {label}");
+    }
+
+    for search in [false, true] {
+        let task_row = |id: char, parent: char, clipped| {
+            let task = format!("task:sha256:{}", id.to_string().repeat(64));
+            fields(
+                json!({
+                    "kind":"taskObjective",
+                    "missionId":format!("sha256:{}", parent.to_string().repeat(64)),
+                    "sourceId":task.clone(),"taskId":task
+                }),
+                search,
+                clipped,
+            )
+        };
+        let rows = [
+            task_row('a', 'c', true),
+            task_row('b', 'd', false),
+            fields(
+                json!({"kind":"missionObjective","taskId":null,
+                    "missionId":format!("sha256:{}", "e".repeat(64)),
+                    "sourceId":format!("mission:sha256:{}", "e".repeat(64))}),
+                search,
+                false,
+            ),
+        ];
+        let reply = if search {
+            json!({"projectId":"p","revision":7,"mode":"search",
+                "result":{"hasMore":false,"matches":rows}})
+        } else {
+            json!({"projectId":"p","revision":7,"mode":"inventory",
+                "result":{"offset":0,"total":3,"items":rows}})
+        };
+        let result = knowledge_report(&reply, "p", 7, read(search)).unwrap();
+        let markup = result.markup.into_string();
+        let rows: Vec<_> = markup
+            .split("<li>")
+            .skip(1)
+            .map(|r| r.split_once("</li>").expect("record row").0)
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            assert!(row.contains(TEXT));
+            if search {
+                assert_eq!(row.matches(" · Line ").count(), 1);
+                assert!(row.contains("</strong> · Line 2<p>Source "));
+            } else {
+                assert!(!row.contains(" · Line "));
+            }
+        }
+
+        for (index, (task_id, parent_id, other_parent)) in
+            [('a', 'c', 'd'), ('b', 'd', 'c')].into_iter().enumerate()
+        {
+            let row = rows[index];
+            let source = format!("task:sha256:{}", task_id.to_string().repeat(64));
+            let parent = format!("sha256:{}", parent_id.to_string().repeat(64));
+            let other = format!("sha256:{}", other_parent.to_string().repeat(64));
+            assert!(row.contains("<strong>Task objective</strong>"));
+            assert_labeled_digest(row, "Source", &source);
+            assert_labeled_digest(row, "Parent Mission ID", &parent);
+            assert!(!row.contains(other.as_str()));
+            let unrelated = format!("sha256:{}", "e".repeat(64));
+            assert!(!row.contains(unrelated.as_str()));
+            assert_eq!(row.contains("Excerpt clipped."), index == 0);
+        }
+
+        let mission = rows[2];
+        assert!(mission.contains("<strong>Mission objective</strong>"));
+        assert_labeled_digest(mission, "Source", &format!("mission:sha256:{}", "e".repeat(64)));
+        assert!(!mission.contains("Parent Mission ID"));
+        assert!(!mission.contains("Excerpt clipped."));
+        for parent in ['c', 'd'] {
+            let unrelated = format!("sha256:{}", parent.to_string().repeat(64));
+            assert!(!mission.contains(unrelated.as_str()));
+        }
+
+        assert!(markup.contains("Project revision 7"));
+        if search {
+            assert!(markup.contains("Exact text: ") && markup.contains(QUERY));
+            assert!(!markup.contains("project-knowledge-edit-query"));
+        } else {
+            assert!(markup.contains("Showing records 1–3 of 3."));
+        }
+        for control in ["<button", "<a ", "<input", "<select", "<form", "data-action="] {
+            assert!(!markup.contains(control), "unexpected control {control}");
+        }
+
+        let key = if search { "matches" } else { "items" };
+        for invalid in [
+            Some(Value::Null),
+            Some(json!("sha256:short")),
+            Some(json!(format!("sha256:{}", "A".repeat(64)))),
+            Some(json!("raw-provider-or-mission-id")),
+            None,
+        ] {
+            let mut bad = reply.clone();
+            let row = bad["result"][key][1].as_object_mut().unwrap();
+            match invalid {
+                Some(v) => {
+                    row.insert("missionId".into(), v);
+                }
+                None => {
+                    row.remove("missionId");
+                }
+            }
+            assert!(knowledge_report(&bad, "p", 7, read(search)).is_none());
+        }
+    }
 }

@@ -105,14 +105,17 @@ impl Breakdown {
 }
 
 impl TokenUsage {
+    /// A complete displayable sample, not billing or a statement of context fit.
+    /// Also check restored reports before projecting them; leave storage intact.
+    pub fn is_valid(&self) -> bool {
+        self.last.valid()
+            && self.total.valid()
+            && self.model_context_window.is_none_or(|n| (1..=SAFE).contains(&n))
+    }
+
     pub(super) fn read(value: &Value) -> Option<Self> {
         let sample = Self::deserialize(value).ok()?;
-        (sample.last.valid()
-            && sample.total.valid()
-            && sample
-                .model_context_window
-                .is_none_or(|n| (1..=SAFE).contains(&n)))
-        .then_some(sample)
+        sample.is_valid().then_some(sample)
     }
 }
 
@@ -169,5 +172,126 @@ mod tests {
                 assert!(TokenUsage::read(&other).is_none());
             }
         }
+    }
+
+    fn check_typed_and_live(source: &Value, valid: bool) {
+        // A structurally valid stored sample must still deserialize, including
+        // the semantic negatives. No validation/mutation in private serde.
+        let typed: TokenUsage = serde_json::from_value(source.clone()).unwrap();
+        assert_eq!(typed.is_valid(), valid);
+        assert_eq!(TokenUsage::read(source).as_ref(), valid.then_some(&typed));
+
+        // Only existing optional serde normalization is expected on roundtrip.
+        let mut expected = source.clone();
+        if expected.get("modelContextWindow").is_none() {
+            expected["modelContextWindow"] = Value::Null;
+        }
+        for row in ["last", "total"] {
+            if expected[row].get("cacheWriteInputTokens") == Some(&Value::Null) {
+                expected[row].as_object_mut().unwrap().remove("cacheWriteInputTokens");
+            }
+        }
+        assert_eq!(serde_json::to_value(&typed).unwrap(), expected);
+    }
+
+    #[test]
+    fn semantic_usage_bounds_match_typed_history_and_live_read_for_both_rows() {
+        let counts = json!({"inputTokens":100,"cachedInputTokens":80,"outputTokens":27,
+            "reasoningOutputTokens":2,"totalTokens":127});
+        let source = json!({"last":counts,"total":counts});
+        check_typed_and_live(&source, true);
+        for row in ["last", "total"] {
+            for key in ["inputTokens", "outputTokens", "totalTokens", "cacheWriteInputTokens"] {
+                for (n, valid) in [(0, true), (SAFE, true), (SAFE + 1, false), (u64::MAX, false)] {
+                    let mut other = source.clone();
+                    other[row][key] = json!(n);
+                    // Zero inputs/outputs are valid only with their subset at zero.
+                    if n == 0 && key == "inputTokens" {
+                        other[row]["cachedInputTokens"] = json!(0);
+                    }
+                    if n == 0 && key == "outputTokens" {
+                        other[row]["reasoningOutputTokens"] = json!(0);
+                    }
+                    check_typed_and_live(&other, valid);
+                }
+            }
+            for (key, bound, equal) in [
+                ("cachedInputTokens", "inputTokens", 100_u64),
+                ("reasoningOutputTokens", "outputTokens", 27_u64),
+            ] {
+                for (n, valid) in [(0, true), (equal - 1, true), (equal, true), (equal + 1, false)] {
+                    let mut other = source.clone();
+                    other[row][key] = json!(n);
+                    check_typed_and_live(&other, valid);
+                }
+                for (n, valid) in [(SAFE, true), (SAFE + 1, false), (u64::MAX, false)] {
+                    let mut other = source.clone();
+                    other[row][bound] = json!(SAFE);
+                    other[row][key] = json!(n);
+                    check_typed_and_live(&other, valid);
+                }
+            }
+            let mut optional = source.clone();
+            optional[row]["cacheWriteInputTokens"] = Value::Null;
+            check_typed_and_live(&optional, true);
+        }
+        for (window, valid) in [
+            (Value::Null, true), (json!(1), true), (json!(SAFE), true),
+            (json!(0), false), (json!(SAFE + 1), false), (json!(u64::MAX), false),
+        ] {
+            let mut other = source.clone();
+            other["modelContextWindow"] = window;
+            check_typed_and_live(&other, valid);
+        }
+        // Existing structural rejection remains distinct from the predicate.
+        for row in ["last", "total"] {
+            for key in ["inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens", "totalTokens"] {
+                let mut missing = source.clone();
+                missing[row].as_object_mut().unwrap().remove(key);
+                assert!(serde_json::from_value::<TokenUsage>(missing.clone()).is_err());
+                assert!(TokenUsage::read(&missing).is_none());
+                for value in [Value::Null, json!(-1), json!("3"), json!(1.25)] {
+                    let mut malformed = source.clone();
+                    malformed[row][key] = value;
+                    assert!(serde_json::from_value::<TokenUsage>(malformed.clone()).is_err());
+                    assert!(TokenUsage::read(&malformed).is_none());
+                }
+            }
+            for value in [json!(-1), json!("3"), json!(1.25)] {
+                let mut malformed = source.clone();
+                malformed[row]["cacheWriteInputTokens"] = value;
+                assert!(serde_json::from_value::<TokenUsage>(malformed.clone()).is_err());
+                assert!(TokenUsage::read(&malformed).is_none());
+            }
+        }
+        for value in [json!(-1), json!("3"), json!(1.25)] {
+            let mut malformed = source.clone();
+            malformed["modelContextWindow"] = value;
+            assert!(serde_json::from_value::<TokenUsage>(malformed.clone()).is_err());
+            assert!(TokenUsage::read(&malformed).is_none());
+        }
+    }
+
+    #[test]
+    fn valid_usage_preserves_independent_counts_and_optional_zero_or_safe_values() {
+        let zero = json!({"inputTokens":0,"cachedInputTokens":0,"outputTokens":0,
+            "reasoningOutputTokens":0,"totalTokens":0});
+        check_typed_and_live(&json!({"last":zero,"total":zero}), true);
+        let mut zero_with_optional = zero.clone();
+        zero_with_optional["cacheWriteInputTokens"] = json!(0);
+        check_typed_and_live(&json!({"last":zero_with_optional,"total":zero,"modelContextWindow":null}), true);
+        let safe = json!({"inputTokens":SAFE,"cachedInputTokens":SAFE,"outputTokens":SAFE,
+            "reasoningOutputTokens":SAFE,"totalTokens":SAFE,"cacheWriteInputTokens":SAFE});
+        check_typed_and_live(&json!({"last":safe,"total":safe,"modelContextWindow":SAFE}), true);
+        // No inferred sums, last-versus-total relationship, cache-write/input
+        // constraint or context-window-fit check may be added to this contract.
+        let unrelated = json!({
+            "last":{"inputTokens":3,"cachedInputTokens":3,"outputTokens":4,
+                "reasoningOutputTokens":4,"totalTokens":1,"cacheWriteInputTokens":8},
+            "total":{"inputTokens":1,"cachedInputTokens":1,"outputTokens":1,
+                "reasoningOutputTokens":1,"totalTokens":0,"cacheWriteInputTokens":9},
+            "modelContextWindow":1
+        });
+        check_typed_and_live(&unrelated, true);
     }
 }

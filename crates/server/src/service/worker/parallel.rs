@@ -115,6 +115,14 @@ impl Budget {
                 .is_some_and(|elapsed| elapsed >= u64::from(self.limits.max_elapsed_ms))
     }
 
+    // Only a positive, known elapsed allowance can schedule a future wake.
+    // No allowance, malformed limits, future start, and clock failure are
+    // not an expiry witness. A timer firing is never proof of retirement.
+    fn queued_wake_delay(&self, now: Option<u64>) -> Option<Duration> {
+        self.limits.check().ok()?;
+        self.remaining(now?).ok()
+    }
+
     fn remaining(&self, now: u64) -> Result<Duration, &'static str> {
         let elapsed = now.checked_sub(self.started_ms).ok_or(TIME)?;
         let remaining = u64::from(self.limits.max_elapsed_ms)
@@ -152,6 +160,11 @@ impl Execution {
         self.budget
             .as_ref()
             .is_some_and(|b| b.elapsed_exhausted_at(now_ms().ok()))
+    }
+
+    pub(super) fn queued_expiry_wake_at(&self) -> Option<Instant> {
+        let left = self.budget.as_ref()?.queued_wake_delay(now_ms().ok())?;
+        Instant::now().checked_add(left)
     }
 
     pub(super) fn deadline(&self, m: &Mission) -> Result<Option<Instant>, &'static str> {
@@ -270,6 +283,22 @@ mod tests {
         b.limits.version = 1;
         b.limits.max_elapsed_ms = 0;
         assert!(!b.elapsed_exhausted_at(Some(142)));
+    }
+
+    #[test]
+    fn queued_wake_requires_valid_positive_remaining_wall_time() {
+        let mut b = budget();
+        assert_eq!(b.queued_wake_delay(None), None);
+        assert_eq!(b.queued_wake_delay(Some(41)), None);
+        assert_eq!(b.queued_wake_delay(Some(42)), Some(Duration::from_millis(100)));
+        assert_eq!(b.queued_wake_delay(Some(141)), Some(Duration::from_millis(1)));
+        assert_eq!(b.queued_wake_delay(Some(142)), None);
+        assert_eq!(b.queued_wake_delay(Some(u64::MAX)), None);
+        b.limits.version = 0;
+        assert_eq!(b.queued_wake_delay(Some(42)), None);
+        b.limits.version = 1;
+        b.limits.max_elapsed_ms = 0;
+        assert_eq!(b.queued_wake_delay(Some(42)), None);
     }
 
     #[test]

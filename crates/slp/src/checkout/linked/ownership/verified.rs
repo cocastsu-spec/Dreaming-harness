@@ -65,6 +65,14 @@ mod linux {
         from_meta(&m, dir)
     }
 
+    pub(super) fn directory_matches(handle: &fs::File, expected: &Identity) -> bool {
+        handle
+            .metadata()
+            .map_err(|_| ReadError::Scope)
+            .and_then(|metadata| from_meta(&metadata, true))
+            .is_ok_and(|actual| actual == *expected)
+    }
+
     pub(super) fn bounded_metadata(
         path: &Path,
         limit: usize,
@@ -140,6 +148,12 @@ mod linux {
 #[cfg(target_os = "linux")]
 pub(super) fn directory_handle(path: &Path) -> Result<fs::File> {
     linux::path_handle(path, true)
+}
+
+// Compare the descriptor itself, not a fresh independent pathname capture.
+#[cfg(target_os = "linux")]
+pub(super) fn directory_matches(handle: &fs::File, expected: &Identity) -> bool {
+    linux::directory_matches(handle, expected)
 }
 
 pub(super) fn identity(path: &Path, directory: bool) -> Result<Identity> {

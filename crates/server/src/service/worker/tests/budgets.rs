@@ -27,12 +27,16 @@ pub(super) fn configure(service: &mut Service, body: Value) -> Result<(), Error>
 }
 
 fn add(service: &mut Service, id: &str, parallel: bool) {
+    add_with_lead(service, id, parallel, "lead");
+}
+
+fn add_with_lead(service: &mut Service, id: &str, parallel: bool, lead: &str) {
     let mut m = Mission::new(id.into(), "Another goal".into(), format!("lead:{id}"), 2).unwrap();
     let state = service.store.read::<Project>().unwrap().state;
     let plan = orchestration::start(
         &mut m,
         &state.profiles,
-        "lead",
+        lead,
         1,
         Path::new(&service.path),
         &service.data,
@@ -678,4 +682,450 @@ async fn stopping_queued_barrier_wakes_next_only_after_commit() {
     finish(&mut s, next).await;
     finish(&mut s, first).await;
     assert!(s.scheduler.active.is_empty());
+}
+
+
+#[tokio::test]
+async fn real_pump_timer_rechecks_future_exclusive_head_without_an_external_wake() {
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    const HEAD: &str = "future-exclusive";
+    const NEXT: &str = "parallel-successor";
+    let (_root, mut s, first_id) = fixture();
+    configure(&mut s, limits()).unwrap();
+    let (entered, mut events) = mpsc::unbounded_channel();
+    let (blocked, mut blocked_events) = mpsc::unbounded_channel();
+    let release = ReleaseOnDrop(Arc::new(AtomicBool::new(false)));
+    let gate = release.0.clone();
+    s.scheduler.before_step = Some(Arc::new(move || {
+        let _ = entered.send(());
+        while !gate.load(Ordering::Acquire) {
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+    }));
+    s.scheduler.blocked_head = Some(Arc::new(move |stream, at| {
+        let _ = blocked.send((stream.to_owned(), at));
+    }));
+    // Independently claim A on the real path before attach, leaving no queue
+    // for a startup wake. No fake worker/claim and no provider in this empty
+    // fixture checkout. C must enter through the attached pump.
+    let mut first = claim(&mut s).unwrap();
+    assert_eq!(first.id, first_id);
+    assert_eq!(first.stream, FIRST);
+    assert!(s.store.next_queued(KIND).unwrap().is_none());
+    let service = Arc::new(Mutex::new(s));
+    attach(&service, orchestration::Observe::silent()).unwrap();
+    let timeout = Duration::from_secs(10);
+    tokio::time::timeout(timeout, events.recv()).await.unwrap().unwrap();
+
+    let (head_id, next_id, before) = {
+        let mut s = service.lock().unwrap();
+        add(&mut s, HEAD, false);
+        add(&mut s, NEXT, true);
+        // The existing fixture helper gives this exclusive Mission a 60s
+        // budget. Set its actual persisted start so it has 4s remaining.
+        // Do not alter its clock or expiry after the first blocked read.
+        let now: u64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap()
+            .as_millis().try_into().unwrap();
+        put_budget_start(&mut s, "future-head-clock", HEAD,
+            now.checked_sub(56_000).unwrap(), false);
+        let before = s.store.read::<Project>().unwrap();
+        assert!(!before.state.executions[HEAD].elapsed_budget_exhausted());
+        let head_id = key(before.state.missions.iter().find(|m|m.id()==HEAD).unwrap());
+        let next_id = key(before.state.missions.iter().find(|m|m.id()==NEXT).unwrap());
+        assert_eq!(s.store.next_queued(KIND).unwrap(),Some((head_id.clone(),HEAD.into())));
+        assert!(s.scheduler.is_active(FIRST));
+        // Sole external wake between adding B/C and observing C enter.
+        s.scheduler.wake();
+        (head_id, next_id, before)
+    };
+
+    let (head, wake_at) = tokio::time::timeout(timeout, blocked_events.recv())
+        .await.expect("missing blocked future-head read").unwrap();
+    assert_eq!(head, HEAD);
+    {
+        let s = service.lock().unwrap();
+        let state=s.store.read::<Project>().unwrap();
+        // Non-vacuous barrier: the actual pump has looked at a future
+        // head, not simply received its first wake after B had expired.
+        assert!(Instant::now() < wake_at);
+        assert!(!state.state.executions[HEAD].elapsed_budget_exhausted());
+        assert_eq!(s.store.next_queued(KIND).unwrap(),Some((head_id.clone(),HEAD.into())));
+        assert_eq!(s.scheduler.active.len(), 1);
+        assert!(s.scheduler.is_active(FIRST) && !first.task.is_finished());
+        assert!(s.store.outstanding(HEAD).unwrap().is_empty());
+        assert!(s.store.outstanding(NEXT).unwrap().is_empty());
+        assert_eq!(state.revision,before.revision);
+        assert!(matches!(events.try_recv(),Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    // No manual claim, clock update, Stop, child release, or wake here.
+    // The optional timer must cause a fresh real claim pass and the existing
+    // retirement CAS must independently establish elapsed expiry.
+    tokio::time::timeout(timeout, events.recv())
+        .await.expect("successor did not enter after the future head elapsed").unwrap();
+    {
+        let mut s=service.lock().unwrap();
+        assert!(!first.task.is_finished());
+        assert_eq!(s.scheduler.active.len(),2);
+        for (stream,id) in [(FIRST,&first_id),(NEXT,&next_id)] {
+            assert!(s.scheduler.is_active(stream));
+            assert!(!s.scheduler.active[stream].cancel.load(Ordering::Acquire));
+            assert_eq!(s.store.outstanding(stream).unwrap().as_slice(),std::slice::from_ref(id));
+        }
+        assert!(s.store.next_queued(KIND).unwrap().is_none());
+        assert_queued_expiry(&mut s,HEAD,&head_id);
+        let after=s.store.read::<Project>().unwrap();
+        assert_eq!(after.revision,before.revision+1);
+        for stream in [FIRST,NEXT] {
+            assert_eq!(pinned_work(&after.state,stream),pinned_work(&before.state,stream));
+        }
+        let (head_mission,mut head_execution)=pinned_work(&after.state,HEAD);
+        head_execution["error"]=Value::Null;
+        assert_eq!((head_mission,head_execution),pinned_work(&before.state,HEAD));
+    }
+
+    drop(release);
+    let outcome=tokio::time::timeout(timeout,first.outcome()).await.unwrap();
+    service.lock().unwrap().finish_step(&first.id,&first.stream,first.generation,first.revision,outcome).unwrap();
+    tokio::time::timeout(timeout,async {
+        loop {
+            if service.lock().unwrap().scheduler.idle() {break;}
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let mut s=service.lock().unwrap();
+    assert!(s.store.next_queued(KIND).unwrap().is_none());
+    assert_queued_expiry(&mut s,HEAD,&head_id);
+    assert!(matches!(events.try_recv(),Err(mpsc::error::TryRecvError::Empty)));
+}
+
+#[test]
+fn permanent_archive_witness_requires_exact_immutable_complete_team_pin() {
+    fn rehash(value: &mut Value) {
+        let manifest: dreaming_slp::Manifest = serde_json::from_value(value.clone()).unwrap();
+        let pin = manifest.pin();
+        value["pin"]["manifest_digest"] = json!(sha256(
+            &serde_json::to_vec(&(&pin.profile_id, pin.profile_version, manifest.snapshot())).unwrap()
+        ));
+    }
+
+    let (_root, s, _) = fixture();
+    let project = s.store.read::<Project>().unwrap().state;
+    let mut profiles = project.profiles;
+    let mission = project.missions.iter().find(|m| m.id() == FIRST).unwrap();
+    let plan = &project.executions[FIRST].plan;
+    assert!(plan.archived_lead_pin(mission, &profiles).is_none());
+    for id in ["engineer", "reviewer"] {
+        let mut worker_archived = profiles.clone();
+        worker_archived
+            .apply("profile.archive", json!({"id":id,"profileVersion":1}))
+            .unwrap();
+        assert!(plan.archived_lead_pin(mission, &worker_archived).is_none());
+    }
+
+    // The unrelated Lead is a real exact resolved pin with the same
+    // host-generated tree, but never the actual saved Mission's Lead pin.
+    profiles
+        .apply(
+            "profile.duplicate",
+            json!({"id":"lead","name":"Other Lead","profileVersion":1,"destination":"unrelated"}),
+        )
+        .unwrap();
+    let mut other = Mission::new(
+        mission.id().into(),
+        mission.objective().into(),
+        mission.lead().into(),
+        2,
+    )
+    .unwrap();
+    let other_plan = orchestration::start(
+        &mut other, &profiles, "unrelated", 1, Path::new(&s.path), &s.data,
+    )
+    .unwrap();
+    profiles
+        .apply("profile.archive", json!({"id":"unrelated","profileVersion":1}))
+        .unwrap();
+    assert!(other_plan.archived_lead_pin(&other, &profiles).is_some());
+    let raw = serde_json::to_value(plan).unwrap();
+    let mut swapped = raw.clone();
+    swapped["team"]["lead"] = serde_json::to_value(&other_plan).unwrap()["team"]["lead"].clone();
+    rehash(&mut swapped["team"]["lead"]);
+    let candidate: Plan = serde_json::from_value(swapped).unwrap();
+    assert!(candidate.archived_lead_pin(mission, &profiles).is_none());
+    assert!(plan.archived_lead_pin(mission, &profiles).is_none());
+
+    let mut edited = profiles.detail("lead", 1).unwrap().clone();
+    edited.system_prompt = "Updated, not revoked".into();
+    profiles
+        .apply(
+            "profile.edit",
+            json!({"id":"lead","name":"Edited","profileVersion":1,"profile":edited}),
+        )
+        .unwrap();
+    assert!(plan.current(&profiles));
+    assert!(plan.archived_lead_pin(mission, &profiles).is_none());
+
+    profiles
+        .apply("profile.archive", json!({"id":"lead","profileVersion":2}))
+        .unwrap();
+    let (pin, archived_version) = plan.archived_lead_pin(mission, &profiles).unwrap();
+    assert_eq!(pin.profile_id, "lead");
+    assert_eq!((pin.profile_version, archived_version), (1, 2));
+    assert_eq!(raw["team"]["lead"]["pin"], serde_json::to_value(pin).unwrap());
+    assert!(candidate.archived_lead_pin(mission, &profiles).is_none());
+
+    // A positive archive alone is insufficient for an incomplete team or
+    // internally rehashed altered Plan snapshot/identity.
+    let mut broken = raw.clone();
+    broken["team"].as_object_mut().unwrap().remove("lead");
+    let candidate: Plan = serde_json::from_value(broken).unwrap();
+    assert!(candidate.archived_lead_pin(mission, &profiles).is_none());
+
+    let mut changed_snapshot = raw.clone();
+    changed_snapshot["team"]["lead"]["snapshot"]["prompt_digest"] = json!(sha256(b"other"));
+    rehash(&mut changed_snapshot["team"]["lead"]);
+    let candidate: Plan = serde_json::from_value(changed_snapshot).unwrap();
+    assert!(candidate.archived_lead_pin(mission, &profiles).is_none());
+
+    let mut wrong_version = raw.clone();
+    wrong_version["team"]["lead"]["pin"]["profile_version"] = json!(3);
+    rehash(&mut wrong_version["team"]["lead"]);
+    let candidate: Plan = serde_json::from_value(wrong_version).unwrap();
+    assert!(candidate.archived_lead_pin(mission, &profiles).is_none());
+
+    let mut wrong_digest = raw.clone();
+    wrong_digest["team"]["lead"]["pin"]["manifest_digest"] = json!(sha256(b"incorrect"));
+    let candidate: Plan = serde_json::from_value(wrong_digest).unwrap();
+    assert!(candidate.archived_lead_pin(mission, &profiles).is_none());
+
+    let mut unknown = raw.clone();
+    unknown["team"]["reviewer"]["pin"]["profile_id"] = json!("missing");
+    rehash(&mut unknown["team"]["reviewer"]);
+    let candidate: Plan = serde_json::from_value(unknown).unwrap();
+    assert!(candidate.archived_lead_pin(mission, &profiles).is_none());
+
+    let mut wrong_worker = raw;
+    wrong_worker["team"]["engineer"]["snapshot"]["prompt_digest"] = json!(sha256(b"wrong-worker"));
+    rehash(&mut wrong_worker["team"]["engineer"]);
+    let candidate: Plan = serde_json::from_value(wrong_worker).unwrap();
+    assert!(candidate.archived_lead_pin(mission, &profiles).is_none());
+
+    for id in ["engineer", "reviewer"] {
+        let mut also_archived = profiles.clone();
+        also_archived
+            .apply("profile.archive", json!({"id":id,"profileVersion":1}))
+            .unwrap();
+        assert!(plan.archived_lead_pin(mission, &also_archived).is_none());
+    }
+
+    // Adversarial persisted fixtures only, not an ordinary user mutation:
+    // a historical non-Lead and inconsistent native Lead pin both refuse.
+    let mut wrong_role = serde_json::to_value(&profiles).unwrap();
+    wrong_role["profiles"]["versions"]["lead"][0]["role"] = json!("engineer");
+    let wrong_role: ProfileService = serde_json::from_value(wrong_role).unwrap();
+    assert!(plan.archived_lead_pin(mission, &wrong_role).is_none());
+    let mut wrong_historical = serde_json::to_value(&profiles).unwrap();
+    wrong_historical["profiles"]["versions"]["lead"][0]["model"] = json!("other-valid-model");
+    let wrong_historical: ProfileService = serde_json::from_value(wrong_historical).unwrap();
+    assert!(plan.archived_lead_pin(mission, &wrong_historical).is_none());
+    let mut wrong_native = serde_json::to_value(mission).unwrap();
+    wrong_native["native_lead"]["pin"]["manifest_digest"] = json!(sha256(b"wrong-native-pin"));
+    let wrong_native: Mission = serde_json::from_value(wrong_native).unwrap();
+    assert!(plan.archived_lead_pin(&wrong_native, &profiles).is_none());
+    // These are pure witnesses: no queue mutation or simulated settlement.
+    assert_eq!(s.store.next_queued(KIND).unwrap().unwrap().1, FIRST);
+    assert!(s.store.outstanding(FIRST).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn committed_archive_retires_only_never_claimed_exclusive_head_while_first_runs() {
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    const HEAD: &str = "archived-exclusive";
+    const NEXT: &str = "still-admitted";
+    const ALT: &str = "alternate-lead";
+    // A real blocking worker owns its slot; no Git repo, CLI or credentials.
+    let (_root, mut service, first_id) = fixture();
+    configure(&mut service, limits()).unwrap();
+    let release = ReleaseOnDrop(Arc::new(AtomicBool::new(false)));
+    let gate = release.0.clone();
+    let (entered, mut events) = mpsc::unbounded_channel();
+    service.scheduler.before_step = Some(Arc::new(move || {
+        let _ = entered.send(());
+        while !gate.load(Ordering::Acquire) {
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+    }));
+    let mut first = claim(&mut service).unwrap();
+    assert_eq!(first.stream, FIRST);
+    assert_eq!(first.id, first_id);
+    assert!(service.store.next_queued(KIND).unwrap().is_none());
+    let service = Arc::new(Mutex::new(service));
+    // No startup wake: the queue is empty, A is already claimed.
+    attach(&service, orchestration::Observe::silent()).unwrap();
+    let timeout = Duration::from_secs(5);
+    tokio::time::timeout(timeout, events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (head_id, next_id, first_before, head_before, next_before, archive_revision, archive) = {
+        let mut s = service.lock().unwrap();
+        let revision = s.view().unwrap().revision;
+        let project_id = s.id.clone();
+        s.command(Command {
+            action: "profile.duplicate".into(),
+            request_id: "distinct-lead".into(),
+            project_id: project_id.clone(),
+            mission_id: None,
+            generation: None,
+            expected_revision: Some(revision),
+            payload: json!({"id":"lead","name":"Separate Lead","profileVersion":1,"destination":ALT}),
+        })
+        .unwrap();
+        add_with_lead(&mut s, HEAD, false, ALT);
+        add(&mut s, NEXT, true);
+        let before = s.store.read::<Project>().unwrap();
+        let ids: Vec<_> = [HEAD, NEXT]
+            .into_iter()
+            .map(|stream| key(before.state.missions.iter().find(|m| m.id() == stream).unwrap()))
+            .collect();
+        // A valid exclusive head still blocks a parallel successor, even
+        // though this explicit local claim attempt sees both rows.
+        assert!(claim(&mut s).is_none());
+        assert_eq!(
+            s.store.next_queued(KIND).unwrap(),
+            Some((ids[0].clone(), HEAD.into()))
+        );
+        assert!(s.store.outstanding(HEAD).unwrap().is_empty());
+        assert!(s.store.outstanding(NEXT).unwrap().is_empty());
+        let mut archive = Command {
+            action: "profile.archive".into(),
+            request_id: "archive-only-head".into(),
+            project_id,
+            mission_id: None,
+            generation: None,
+            expected_revision: Some(before.revision - 1),
+            payload: json!({"id":ALT,"profileVersion":1}),
+        };
+        assert!(matches!(s.command(archive.clone()), Err(Error::Conflict)));
+        assert_eq!(s.view().unwrap().revision, before.revision);
+        assert!(!first.cancel.load(Ordering::Acquire));
+        archive.expected_revision = Some(before.revision);
+        // The successful archive is the only external wake before C enters.
+        // No hand-written scheduler wake or disposition of B's queued row.
+        let archived = s.command(archive.clone()).unwrap();
+        assert_eq!(archived.revision, before.revision + 1);
+        (
+            ids[0].clone(),
+            ids[1].clone(),
+            pinned_work(&before.state, FIRST),
+            pinned_work(&before.state, HEAD),
+            pinned_work(&before.state, NEXT),
+            archived.revision,
+            archive,
+        )
+    };
+
+    let successor = tokio::time::timeout(timeout, events.recv()).await;
+    {
+        let mut s = service.lock().unwrap();
+        assert!(matches!(successor, Ok(Some(()))));
+        assert!(!first.task.is_finished());
+        assert_eq!(s.scheduler.active.len(), 2);
+        for (stream, id) in [(FIRST, &first_id), (NEXT, &next_id)] {
+            assert!(s.scheduler.is_active(stream));
+            assert!(!s.scheduler.active[stream].cancel.load(Ordering::Acquire));
+            assert_eq!(
+                s.store.outstanding(stream).unwrap().as_slice(),
+                std::slice::from_ref(id)
+            );
+        }
+        assert!(!s.scheduler.is_active(HEAD));
+        assert!(s.store.outstanding(HEAD).unwrap().is_empty());
+        assert!(s.store.next_queued(KIND).unwrap().is_none());
+        assert!(s.store.dispatch(&head_id, |_| panic!("revoked head reached handoff")).is_err());
+        let after = s.store.read::<Project>().unwrap();
+        assert_eq!(after.revision, archive_revision + 1);
+        assert!(!s.store.fresh_request("slp-queue-revocation-v1", &head_id, after.revision).unwrap());
+        assert!(s.store.fresh_request("slp-worker", &head_id, after.revision).unwrap());
+        assert_eq!(
+            (pinned_work(&after.state, FIRST), pinned_work(&after.state, NEXT)),
+            (first_before, next_before)
+        );
+        let (head_mission, mut head_execution) = pinned_work(&after.state, HEAD);
+        assert_eq!(head_execution["error"], REVOKED);
+        head_execution["error"] = Value::Null;
+        assert_eq!((head_mission, head_execution), head_before);
+        let view = s.view().unwrap();
+        let row = view.missions.iter().find(|m| m.id == HEAD).unwrap();
+        assert_eq!((row.generation, row.revision, row.status.as_str()), (1, 1, "planning"));
+        let execution = row.execution.as_ref().unwrap();
+        assert_eq!(execution.phase, "blocked");
+        assert_eq!(execution.error.as_deref(), Some(REVOKED));
+        assert!(execution.receipt.is_none() && execution.approval.is_none());
+        assert_eq!(s.command(archive).unwrap().revision, after.revision);
+    }
+
+    drop(release);
+    let outcome = tokio::time::timeout(timeout, first.outcome()).await.unwrap();
+    service
+        .lock()
+        .unwrap()
+        .finish_step(&first.id, &first.stream, first.generation, first.revision, outcome)
+        .unwrap();
+    tokio::time::timeout(timeout, async {
+        loop {
+            if service.lock().unwrap().scheduler.active.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut s = service.lock().unwrap();
+    assert!(s.store.next_queued(KIND).unwrap().is_none());
+    assert!(s.store.outstanding(HEAD).unwrap().is_empty());
+    assert!(s.store.dispatch(&head_id, |_| panic!("retired head replayed")).is_err());
+    assert!(matches!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+}
+
+#[test]
+fn archived_uncertain_step_never_uses_unclaimed_queue_retirement() {
+    let (root, mut s, id) = fixture();
+    // An inert claim is durable before this simulated restart. No provider.
+    s.store.dispatch(&id, |_| ()).unwrap();
+    drop(s);
+    let mut s = Service::open(&root.path().join("data"), &root.path().join("project")).unwrap();
+    let revision = s.view().unwrap().revision;
+    s.command(Command {
+        action: "profile.archive".into(),
+        request_id: "archive-abandoned".into(),
+        project_id: s.id.clone(),
+        mission_id: None,
+        generation: None,
+        expected_revision: Some(revision),
+        payload: json!({"id":"lead","profileVersion":1}),
+    })
+    .unwrap();
+    assert!(claim(&mut s).is_none());
+    assert_eq!(s.store.outstanding(FIRST).unwrap(), [id.clone()]);
+    let current = s.view().unwrap();
+    assert_eq!(current.revision, revision + 1);
+    assert_eq!(current.missions[0].status, "planning");
+    assert_eq!(current.missions[0].execution.as_ref().unwrap().phase, "recovery");
+    assert!(s.store.fresh_request("slp-queue-revocation-v1", &id, current.revision).unwrap());
 }

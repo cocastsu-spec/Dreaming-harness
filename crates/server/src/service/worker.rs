@@ -3,7 +3,7 @@
 use super::*;
 use crate::orchestration::{self, Outcome, Plan, UNCERTAIN};
 use dreaming_store::{Mutation, Replay};
-use dreaming_ui_contract::ExecutionRow;
+use dreaming_ui_contract::{ExecutionRow, TaskReviewSetupTarget};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -52,6 +52,21 @@ fn enqueue(tx: &Mutation<'_>, m: &Mission) -> Result<(), Error> {
     tx.enqueue(m.id(), m.generation(), &key(m), KIND, &m.revision())
 }
 
+fn revoked_queued(
+    m: &Mission,
+    exec: &Execution,
+    profiles: &ProfileService,
+) -> Option<(dreaming_slp::ManifestPin, u64)> {
+    if !matches!(
+        m.status(),
+        Status::Planning | Status::Running | Status::Integrating
+    ) || exec.error.is_some()
+    {
+        return None;
+    }
+    exec.plan.archived_lead_pin(m, profiles)
+}
+
 fn expired_queued(m: &Mission, exec: &Execution, profiles: &ProfileService) -> bool {
     matches!(
         m.status(),
@@ -74,6 +89,9 @@ pub(super) struct Scheduler {
     active: std::collections::BTreeMap<String, Active>,
     #[cfg(test)]
     before_step: Option<Arc<dyn Fn() + Send + Sync>>,
+    // Witness only a real blocked positive-budget head, never a fake claim.
+    #[cfg(test)]
+    blocked_head: Option<Arc<dyn Fn(&str, Instant) + Send + Sync>>,
 }
 impl Scheduler {
     pub(super) fn idle(&self) -> bool {
@@ -179,6 +197,7 @@ impl Service {
         &self,
         project: &Project,
         m: &Mission,
+        workspace_revision: u64,
     ) -> Result<Option<ExecutionRow>, Error> {
         let Some(exec) = project.executions.get(m.id()) else {
             return Ok(None);
@@ -201,13 +220,35 @@ impl Service {
             }
             _ => exec.plan.phase(),
         };
+        let approval = if phase == "awaiting_approval" {
+            exec.plan.approval(m)
+        } else {
+            None
+        };
+        // A pending internal review.setup job is not a queued, claimed
+        // or uncertain broker effect. Only the existing quiet gate in
+        // this exact accepted Workspace may expose its optional subject.
+        // An unavailable readback witness must not hide the old approval,
+        // change the phase or become a new authority check on decisions.
+        let task_review_setup_target = if approval.is_some() && !active && !abandoned
+            && project.missions.iter().filter(|row| row.id() == m.id()).take(2).count() == 1
+        {
+            exec.plan.task_review_setup_proof(m, &project.profiles)
+                .filter(|_| matches!(
+                    self.store.quiet_at_revision(m.id(), m.generation(), workspace_revision),
+                    Ok(true)
+                ))
+                .map(|proof| TaskReviewSetupTarget {
+                    base_commit: proof.base_commit.into(),
+                    candidate_commit: proof.candidate_commit.into(),
+                    candidate_digest: proof.candidate_digest.into(),
+                })
+        } else {
+            None
+        };
         Ok(Some(ExecutionRow {
             phase: phase.into(),
-            approval: if phase == "awaiting_approval" {
-                exec.plan.approval(m)
-            } else {
-                None
-            },
+            approval,
             error: if abandoned {
                 Some(UNCERTAIN.into())
             } else if phase == "blocked" && !exec.plan.current(&project.profiles) {
@@ -221,6 +262,7 @@ impl Service {
                 })
             },
             receipt: exec.receipt.clone(),
+            task_review_setup_target,
         }))
     }
 
@@ -261,7 +303,64 @@ impl Service {
         Ok(())
     }
 
+    fn retire_revoked_head(
+        &mut self,
+        id: &str,
+        expected: &Mission,
+        witness: &(dreaming_slp::ManifestPin, u64),
+    ) -> Result<(), Error> {
+        let stream = expected.id();
+        let generation = expected.generation();
+        let revision = expected.revision();
+        if self.scheduler.is_active(stream) {
+            return Err(Error::Conflict);
+        }
+        let committed = self.store.mutate(
+            "slp-queue-revocation-v1",
+            id,
+            &(stream, KIND, generation, revision, witness),
+            |snap: &mut Snapshot<Project>, tx| {
+                let project = &mut snap.state;
+                let m = project
+                    .missions
+                    .iter()
+                    .find(|m| m.id() == stream)
+                    .ok_or(Error::Conflict)?;
+                let exec = project.executions.get_mut(stream).ok_or(Error::Conflict)?;
+                if m.generation() != generation
+                    || m.revision() != revision
+                    || key(m) != id
+                    || revoked_queued(m, exec, &project.profiles).as_ref() != Some(witness)
+                {
+                    return Err(Error::Conflict);
+                }
+                tx.retire_revoked_queued_head(stream, generation, id, KIND, &revision)?;
+                // Preserve the pinned Mission and its prior receipts. This
+                // queued step did not reach a worker or become a Stop receipt.
+                exec.error = Some(REVOKED.into());
+                Ok(())
+            },
+        )?;
+        if let Replay::New(revision) = committed {
+            self.revisions.send_replace(revision);
+            // Re-read the exact next FIFO head; never skip or claim a
+            // revoked row to make progress past an exclusive barrier.
+            self.scheduler.wake();
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn claim_step(&mut self, observe: orchestration::Observe) -> Result<Option<Running>, Error> {
+        self.claim_step_with_wake(observe, &mut None)
+    }
+
+    fn claim_step_with_wake(
+        &mut self,
+        observe: orchestration::Observe,
+        wake_at: &mut Option<Instant>,
+    ) -> Result<Option<Running>, Error> {
+        *wake_at = None;
         let Some((id, stream)) = self.store.next_queued(KIND)? else {
             return Ok(None);
         };
@@ -275,6 +374,13 @@ impl Service {
         if key(&mission) != id || exec.error.is_some() || self.scheduler.is_active(&stream) {
             return Err(Error::Invalid);
         }
+        // An exactly archived immutable Mission Lead cannot be re-enabled.
+        // Retire only this unclaimed head before checking exclusivity.
+        // Unknown or inconsistent profile state remains on the old path.
+        if let Some(witness) = revoked_queued(&mission, &exec, &state.profiles) {
+            self.retire_revoked_head(&id, &mission, &witness)?;
+            return Ok(None);
+        }
         // A proven expired head is never handed off or charged a worker
         // slot, even when its legacy exclusivity would block admission.
         if expired_queued(&mission, &exec, &state.profiles) {
@@ -285,6 +391,26 @@ impl Service {
         // therefore still runs exclusively even beside opted-in Missions.
         let parallel = exec.parallel();
         if !self.scheduler.admits(parallel) {
+            // There is room for one opted-in successor, but the exact
+            // unclaimed exclusive FIFO head blocks it. A positive, known
+            // elapsed allowance may wake the pump; it cannot retire a row.
+            if !parallel
+                && !self.scheduler.idle()
+                && self.scheduler.admits(true)
+                && matches!(mission.status(), Status::Planning | Status::Running | Status::Integrating)
+                && exec.plan.current(&state.profiles)
+            {
+                *wake_at = exec.queued_expiry_wake_at();
+                #[cfg(test)]
+                if let (Some(at), Some(witness)) = (*wake_at, &self.scheduler.blocked_head) {
+                    witness(&stream, at);
+                }
+                if wake_at.is_none() && expired_queued(&mission, &exec, &state.profiles) {
+                    // Expiry can occur between the first check and deriving
+                    // the wake. Re-prove it and use the same transactional CAS.
+                    self.retire_expired_head(&id, &mission)?;
+                }
+            }
             return Ok(None);
         }
         let admission = exec.deadline(&mission);
@@ -460,6 +586,7 @@ pub(crate) fn attach(
     let weak = Arc::downgrade(service);
     tokio::spawn(async move {
         let mut jobs = JoinSet::new();
+        let mut wake_at = None;
         loop {
             tokio::select! {
                 event = wake.recv() => if event.is_none() { return; },
@@ -468,22 +595,37 @@ pub(crate) fn attach(
                         eprintln!("SLP settlement failed. The handoff requires recovery.");
                     }
                 },
+                // Exactly one optional monotonic wake. No retained owner or
+                // per-row timer task. On any event re-read the real FIFO head.
+                _ = async {
+                    if let Some(at) = wake_at {
+                        tokio::time::sleep_until(at).await;
+                    }
+                }, if wake_at.is_some() => {},
             }
+            wake_at = None;
             while jobs.len() < SLOTS {
                 let Some(owner) = weak.upgrade() else { return };
                 let read = owner.clone();
                 let observe = observe.clone();
                 let attempt = tokio::task::spawn_blocking(move || {
-                    read.lock().map_err(|_| Error::Invalid)?.claim_step(observe)
+                    let mut next_wake = None;
+                    let job = read.lock().map_err(|_| Error::Invalid)?
+                        .claim_step_with_wake(observe, &mut next_wake)?;
+                    Ok::<_, Error>((job, next_wake))
                 })
                 .await;
-                let Ok(Ok(Some(job))) = attempt else {
-                    if !matches!(attempt, Ok(Ok(None))) {
-                        eprintln!("SLP dispatch unavailable. Inspect project storage.");
+                match attempt {
+                    Ok(Ok((Some(job), _))) => { jobs.spawn(job.settle(owner)); }
+                    Ok(Ok((None, next_wake))) => {
+                        wake_at = next_wake;
+                        break;
                     }
-                    break;
-                };
-                jobs.spawn(job.settle(owner));
+                    _ => {
+                        eprintln!("SLP dispatch unavailable. Inspect project storage.");
+                        break;
+                    }
+                }
             }
         }
     });

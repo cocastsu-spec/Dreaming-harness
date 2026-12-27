@@ -214,8 +214,8 @@ impl OwnerTerminals {
             .selection
             .current_directory(&self.git, &self.project)
         {
-            let _ = self.close_index(i);
-            return Err(scope_error(error));
+            let disposition = self.close_index(i);
+            return Err(registration_close_error(error, disposition));
         }
         Ok(())
     }
@@ -269,4 +269,64 @@ fn scope_error(error: ReadError) -> io::Error {
     } else {
         ErrorKind::PermissionDenied
     })
+}
+
+
+// Only registration failure has implicitly retired a session. Preserve the
+// scope error kind but do not discard the direct child's exit disposition.
+fn registration_close_error(
+    scope: ReadError,
+    disposition: io::Result<Option<PtyExit>>,
+) -> io::Error {
+    let kind = scope_error(scope).kind();
+    let text = match disposition {
+        Ok(Some(_)) => "local terminal owner scope: registration check failed; session handle retired; direct child exit confirmed",
+        Ok(None) => "local terminal owner scope: registration check failed; session handle retired; direct child exit not confirmed",
+        Err(_) => "local terminal owner scope: registration check failed; session handle retired; cleanup could not be confirmed",
+    };
+    io::Error::new(kind, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_close_diagnostic_preserves_scope_kind_and_safe_disposition() {
+        // Pure result classification. No OwnerTerminals/session/PTY/process.
+        for unsupported in [false, true] {
+            let scope = || {
+                if unsupported { ReadError::Unsupported } else { ReadError::Scope }
+            };
+            let expected_kind = if unsupported {
+                ErrorKind::Unsupported
+            } else {
+                ErrorKind::PermissionDenied
+            };
+            let ordinary = scope_error(scope());
+            assert_eq!(ordinary.kind(), expected_kind);
+            assert_eq!(ordinary.to_string(), "local terminal owner scope");
+            for (disposition, expected) in [
+                (
+                    Ok(Some(PtyExit { code: Some(919), signal: None })),
+                    "local terminal owner scope: registration check failed; session handle retired; direct child exit confirmed",
+                ),
+                (
+                    Ok(None),
+                    "local terminal owner scope: registration check failed; session handle retired; direct child exit not confirmed",
+                ),
+                (
+                    Err(io::Error::new(ErrorKind::Other, "private-fixture-error:/private/path/ID")),
+                    "local terminal owner scope: registration check failed; session handle retired; cleanup could not be confirmed",
+                ),
+            ] {
+                let err = registration_close_error(scope(), disposition);
+                assert_eq!(err.kind(), expected_kind);
+                assert_eq!(err.to_string(), expected);
+                assert!(!err.to_string().contains("private-fixture-error"));
+                assert!(!err.to_string().contains("/private/path/ID"));
+                assert!(!err.to_string().contains("919"));
+            }
+        }
+    }
 }

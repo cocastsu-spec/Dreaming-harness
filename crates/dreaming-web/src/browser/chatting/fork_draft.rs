@@ -1,7 +1,7 @@
 //! A two-read desktop-only review that opens a local, unsent text draft.
 //! A late reply never selects a chat or changes a draft after cancellation.
 use super::*;
-use dreaming_ui_contract::fork_draft::{digest_text, Listing, Query, Receipt, Role, Source, ROUTE};
+use dreaming_ui_contract::fork_draft::{digest_text, Anchor, Listing, Query, Receipt, Role, Source, ROUTE};
 use maud::html;
 use serde::de::DeserializeOwned;
 use web_sys::HtmlDialogElement;
@@ -14,18 +14,79 @@ const SELECT: &str = "fork-draft-message";
 const INCLUDE: &str = "fork-draft-context";
 const PREVIEW: &str = "fork-draft-preview";
 const CONFIRM: &str = "fork-draft-confirm";
+const CURRENT: &str = "fork-draft-confirm-current";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    New,
+    Current,
+}
+
+// The witness is local-only, never serialized; a remount, changed view or
+// changed workspace cannot adopt into a different or newly edited field.
+#[derive(Clone)]
+struct CurrentTarget {
+    binding: chat::fork_draft::CurrentIdentity,
+    navigation: u32,
+    pairing: u32,
+    field: HtmlTextAreaElement,
+    form: Element,
+}
 
 struct Review {
     token: u32,
     pairing: u32,
     listed: Vec<usize>,
     receipt: Option<Receipt>,
+    current: Option<CurrentTarget>,
     pending: bool,
 }
 
 thread_local! {
     static SERIAL: Cell<u32> = const { Cell::new(0) };
     static REVIEW: RefCell<Option<Review>> = const { RefCell::new(None) };
+    // Deliberately not reset on pairing or review changes. An admitted
+    // metadata request may outlive the browser wait for its response.
+    static METADATA: RefCell<chat::fork_draft::MetadataPending> =
+        const { RefCell::new(chat::fork_draft::MetadataPending::new()) };
+}
+
+// An exact owner ticket created synchronously BEFORE the existing metadata
+// POST, not a new request or a blocker of the existing mutation UI.
+pub(super) struct MetadataMutation {
+    scope: Option<chat::fork_draft::MetadataScope>,
+    expected: u32,
+    nonmutation: bool,
+}
+
+pub(super) fn track_metadata(
+    project: &str, thread: &str, kind: chat::fork_draft::MetadataKind, expected: u32,
+) -> MetadataMutation {
+    let scope = SESSION.with_borrow(|s| s.desktop).then(|| {
+        METADATA.with_borrow_mut(|pending| pending.begin(project, thread, kind))
+    });
+    MetadataMutation { scope, expected, nonmutation: false }
+}
+
+impl MetadataMutation {
+    // The trusted native metadata routes return 409/422 only as a terminal
+    // nonmutation rejection (CAS/validation, or rollback before returning).
+    // native::run awaits its blocking apply before either status is emitted.
+    // A 200 still needs a later positive revision; no transport failure,
+    // denial, malformed reply, timeout or canceled renderer wait qualifies.
+    pub(super) fn actual_status(&mut self, status: u16) {
+        self.nonmutation = matches!(status, 409 | 422);
+    }
+}
+
+impl Drop for MetadataMutation {
+    fn drop(&mut self) {
+        if let Some(scope) = self.scope.as_ref() {
+            METADATA.with_borrow_mut(|pending| {
+                pending.finish(scope, self.expected, self.nonmutation);
+            });
+        }
+    }
 }
 
 fn workspace(s: &Session) -> Option<&Workspace> {
@@ -37,6 +98,111 @@ fn workspace(s: &Session) -> Option<&Workspace> {
 
 fn allowed() -> bool {
     !rebind::preparing() && !patch::reviewing()
+}
+
+fn current_binding() -> Option<chat::fork_draft::CurrentIdentity> {
+    if !allowed() || BUSY.get() || super::LOADING.get() || super::DIRTY.get()
+        || drawer::covering() || insert::pending()
+    {
+        return None;
+    }
+    SESSION.with_borrow(|s| {
+        if !s.ready || s.nav || s.menu || s.notice.is_some() {
+            return None;
+        }
+        let w = workspace(s)?;
+        let binding = chat::fork_draft::current_identity(&s.chat, w)?;
+        let pairing = PAIRING.get();
+        let project = &binding.anchor.project_id;
+        let thread = &binding.anchor.thread_id;
+        // Existing Archive and Pin owner readback reservations still apply.
+        // The independent metadata fence also survives their UI readback
+        // reconciliation when a browser timeout left the native POST unknown.
+        if METADATA.with_borrow_mut(|pending| pending.blocks(&binding))
+            || super::archive::pending_for(pairing, project, thread)
+            || super::pin::pending_for(pairing, project, thread)
+        {
+            return None;
+        }
+        Some(binding)
+    })
+}
+
+fn unique(selector: &str) -> Option<Element> {
+    let nodes = document().query_selector_all(selector).ok()?;
+    if nodes.length() != 1 {
+        return None;
+    }
+    nodes.item(0)?.dyn_into::<Element>().ok().filter(|el| el.is_connected())
+}
+
+// A visible same-chat ordinary send form must be positively bound to the
+// selected rail row. The native modal can inert the background; it must not
+// make a hidden/unsent-only/foreign field eligible.
+fn live_current_composer(anchor: &Anchor) -> Option<(HtmlTextAreaElement, Element)> {
+    let dialogs = document().query_selector_all("dialog[open], [aria-modal=true]").ok()?;
+    if dialogs.length() > 1 {
+        return None;
+    }
+    if dialogs.length() == 1 {
+        let dialog = dialogs.item(0)?.dyn_into::<Element>().ok()?;
+        if unique("#fork-draft-dialog").as_ref() != Some(&dialog) {
+            return None;
+        }
+    }
+    let row = unique("#chat-list button[data-action='chat.open'][aria-current=true]")?;
+    if row.get_attribute("data-id").as_deref() != Some(anchor.thread_id.as_str())
+        || row.has_attribute("data-archived")
+    {
+        return None;
+    }
+    let form = unique("#conversation #chat-controls > form.composer.chat-composer[data-action='chat.send']")?;
+    let field = unique("#message")?.dyn_into::<HtmlTextAreaElement>().ok()?;
+    if field.parent_element().as_ref() != Some(&form)
+        || field.has_attribute("form")
+        || field.disabled() || field.read_only()
+        || !field.value().is_empty()
+        || field.offset_width() == 0 || field.offset_height() == 0
+        || !matches!(field.closest("[hidden], [inert], [aria-hidden=true]"), Ok(None))
+    {
+        return None;
+    }
+    Some((field, form))
+}
+
+impl CurrentTarget {
+    fn capture() -> Option<Self> {
+        let binding = current_binding()?;
+        let (field, form) = live_current_composer(&binding.anchor)?;
+        Some(Self {
+            binding, field, form,
+            navigation: NAVIGATION.get(), pairing: PAIRING.get(),
+        })
+    }
+
+    fn valid(&self) -> bool {
+        if NAVIGATION.get() != self.navigation || PAIRING.get() != self.pairing
+            || current_binding().as_ref() != Some(&self.binding)
+        {
+            return false;
+        }
+        live_current_composer(&self.binding.anchor)
+            .is_some_and(|(field, form)| field == self.field && form == self.form)
+    }
+}
+
+fn current_target() -> Option<CurrentTarget> {
+    REVIEW.with_borrow(|r| r.as_ref()?.current.clone())
+}
+
+fn listing_current(listing: &Listing) -> bool {
+    let same_ready = current_target().is_some_and(|target| target.valid());
+    SESSION.with_borrow(|s| {
+        workspace(s).is_some_and(|w| {
+            chat::fork_draft::accepts_listing(&s.chat, w, listing)
+                || same_ready && chat::fork_draft::accepts_current_listing(&s.chat, w, listing)
+        })
+    })
 }
 
 fn active_dialog() -> Option<HtmlDialogElement> {
@@ -90,8 +256,9 @@ fn open() -> Option<()> {
     if !allowed() || REVIEW.with_borrow(Option::is_some) {
         return None;
     }
-    let current = SESSION.with_borrow(|s| chat::fork_draft::anchor(&s.chat, workspace(s)?));
-    let Some(anchor) = current else {
+    let new = SESSION.with_borrow(|s| chat::fork_draft::anchor(&s.chat, workspace(s)?));
+    let current = CurrentTarget::capture();
+    let Some(anchor) = new.or_else(|| current.as_ref().map(|target| target.binding.anchor.clone())) else {
         outer_status(
             "Wait for this chat to settle, and save or clear any existing New chat draft.",
         );
@@ -102,7 +269,7 @@ fn open() -> Option<()> {
         dialog #fork-draft-dialog aria-labelledby="fork-draft-title" aria-describedby="fork-draft-description" {
             h2 #fork-draft-title { "Draft from this message" }
             p #fork-draft-description {
-                "Open this request in an unsent New chat draft. The original conversation is unchanged."
+                "Review a recent user message. Open an unsent New chat draft or reuse only this message in the empty current chat when available. Nothing is sent."
             }
             section #fork-draft-stage {}
             p #fork-draft-status role="status" { "Verifying recent user messages…" }
@@ -125,6 +292,7 @@ fn open() -> Option<()> {
         pairing,
         listed: Vec::new(),
         receipt: None,
+        current,
         pending: true,
     }));
     outer_status("");
@@ -148,11 +316,7 @@ fn open() -> Option<()> {
             Ok(listing)
                 if listing.anchor == anchor
                     && allowed()
-                    && SESSION.with_borrow(|s| {
-                        workspace(s).is_some_and(|w| {
-                            chat::fork_draft::accepts_listing(&s.chat, w, &listing)
-                        })
-                    }) =>
+                    && listing_current(&listing) =>
             {
                 let Some(stage) = element(STAGE) else {
                     return;
@@ -192,7 +356,7 @@ fn open() -> Option<()> {
 }
 
 fn busy(value: bool) {
-    for id in [SELECT, INCLUDE, PREVIEW, CONFIRM] {
+    for id in [SELECT, INCLUDE, PREVIEW, CONFIRM, CURRENT] {
         if let Some(element) = element(id) {
             let _ = element.toggle_attribute_with_force("disabled", value);
         }
@@ -201,9 +365,28 @@ fn busy(value: bool) {
 
 fn show_receipt(receipt: &Receipt) -> Option<()> {
     let material = &receipt.material;
+    let index = material.source.message_index as usize;
+    let new = current_source(index).as_ref() == Some(&material.source);
+    let current = same_source(index).as_ref() == Some(&material.source);
+    if !new && !current { return None; }
     let stage = element(STAGE)?;
+    let dialog = active_dialog();
+    let fallback = |dialog: &HtmlDialogElement, active: &Element| {
+        active.is_same_node(Some(dialog))
+            || document().body().is_some_and(|body| active.is_same_node(Some(&body)))
+    };
+    // Cancel is outside the stage and remains the same live control. Move
+    // focus only if the replaced content owned it (or it already fell back).
+    let move_focus = dialog.as_ref().is_some_and(|dialog| {
+        dialog.is_connected()
+            && stage.is_connected()
+            && dialog.contains(Some(&stage))
+            && document().active_element().is_some_and(|active| {
+                stage.contains(Some(&active)) || fallback(dialog, &active)
+            })
+    });
     stage.set_inner_html(&html! {
-        h3 { "Message to edit" }
+        h3 #fork-draft-review-heading tabindex="-1" { "Message to edit" }
         pre dir="auto" tabindex="0" { (material.source.text) }
         @if !material.earlier.is_empty() {
             details open {
@@ -213,9 +396,11 @@ fn show_receipt(receipt: &Receipt) -> Option<()> {
                     pre dir="auto" tabindex="0" { (quote.text) }
                 }
             }
-            label {
-                input #fork-draft-context type="checkbox";
-                " Include this quoted dialogue in the editable draft"
+            @if new {
+                label {
+                    input #fork-draft-context type="checkbox";
+                    " Include this quoted dialogue in the New chat draft"
+                }
             }
         }
         @if let Some(omitted) = material.omitted.count().filter(|n| *n > 0) {
@@ -223,12 +408,48 @@ fn show_receipt(receipt: &Receipt) -> Option<()> {
                 (omitted) " earlier items not included. Older, larger or internal messages are left out."
             }
         }
-        p {
-            "Nothing is sent now. Choose a provider separately. This does not resume the old session or carry its access."
+        @if new {
+            p {
+                "Nothing is sent now. Choose a provider separately. This does not resume the old session or carry its access."
+            }
+            button #fork-draft-confirm type="button" data-action="fork-draft.confirm" { "Open unsent draft" }
         }
-        button #fork-draft-confirm type="button" data-action="fork-draft.confirm" { "Open unsent draft" }
+        @if current {
+            p {
+                "Reuse only the selected message in this empty chat composer. No earlier dialogue is added and nothing is sent."
+            }
+            button #fork-draft-confirm-current type="button" data-action="fork-draft.confirm-current" {
+                "Reuse message in this chat"
+            }
+        }
     }.into_string());
-    focus(CONFIRM);
+    // Focus is optional: never let a missing target reject the receipt.
+    // Recheck the same dialog and do not take a new, unrelated focus.
+    if move_focus
+        && dialog.as_ref().is_some_and(|dialog| {
+            dialog.is_connected()
+                && dialog.open()
+                && stage.is_connected()
+                && dialog.contains(Some(&stage))
+                && active_dialog().is_some_and(|current| current.is_same_node(Some(dialog)))
+                && document().active_element().is_some_and(|active| {
+                    active.is_same_node(Some(&stage)) || fallback(dialog, &active)
+                })
+        })
+    {
+        if let Ok(targets) = document().query_selector_all("#fork-draft-review-heading") {
+            if targets.length() == 1 {
+                if let Some(heading) = targets
+                    .item(0)
+                    .and_then(|node| node.dyn_into::<HtmlElement>().ok())
+                {
+                    if heading.is_connected() && stage.contains(Some(&heading)) {
+                        let _ = heading.focus();
+                    }
+                }
+            }
+        }
+    }
     Some(())
 }
 
@@ -237,6 +458,56 @@ fn current_source(index: usize) -> Option<Source> {
         return None;
     }
     SESSION.with_borrow(|s| chat::fork_draft::source(&s.chat, workspace(s)?, index))
+}
+
+fn same_source(index: usize) -> Option<Source> {
+    if !current_target()?.valid() {
+        return None;
+    }
+    SESSION.with_borrow(|s| chat::fork_draft::current_source(&s.chat, workspace(s)?, index))
+}
+
+fn source_for(index: usize, destination: Option<Destination>) -> Option<Source> {
+    match destination {
+        Some(Destination::New) => current_source(index),
+        Some(Destination::Current) => same_source(index),
+        None => current_source(index).or_else(|| same_source(index)),
+    }
+}
+
+// The identical existing Confirm receipt is required before this is called.
+// No synthetic DOM event, send, navigation, composer remount or destination
+// reset: use the ordinary local input path on the exact retained empty field.
+fn accept_current(receipt: &Receipt) -> bool {
+    let Some(target) = current_target().filter(CurrentTarget::valid) else {
+        return false;
+    };
+    let Some(text) = SESSION.with_borrow(|s| {
+        chat::fork_draft::confirmed_current_text(&s.chat, workspace(s)?, receipt)
+    }) else {
+        return false;
+    };
+    if !target.valid() {
+        return false;
+    }
+    // No await or callback between this fence and the local input update.
+    // Admitted raw text has no CR/NUL, so browser textarea normalization must
+    // not change it. Keep the previously empty field if it unexpectedly does.
+    let field = target.field;
+    field.set_value(&text);
+    if field.value() != text {
+        field.set_value("");
+        return false;
+    }
+    super::input(&field);
+    close(false);
+    if field.is_connected() && element("message").is_some_and(|node| node.is_same_node(Some(&field))) {
+        let _ = field.focus();
+        let end = text.encode_utf16().count() as u32;
+        let _ = field.set_selection_range_with_direction(end, end, "none");
+        super::remember_selection();
+    }
+    true
 }
 
 async fn exchange<T: DeserializeOwned>(query: Query) -> Result<T, &'static str> {
@@ -270,7 +541,8 @@ async fn exchange<T: DeserializeOwned>(query: Query) -> Result<T, &'static str> 
     serde_json::from_str(&text).map_err(|_| unconfirmed)
 }
 
-fn request(confirmation: bool) -> Option<()> {
+fn request(destination: Option<Destination>) -> Option<()> {
+    let confirmation = destination.is_some();
     if !allowed() || active_dialog().is_none() {
         return None;
     }
@@ -302,11 +574,11 @@ fn request(confirmation: bool) -> Option<()> {
         };
         index
     };
-    let Some(source) = current_source(index) else {
-        status("The current chat changed or New chat has a draft. Cancel and review again.");
+    let Some(source) = source_for(index, destination) else {
+        status("The selected chat or destination draft changed. Cancel and review again.");
         return None;
     };
-    let include_earlier = confirmation
+    let include_earlier = destination == Some(Destination::New)
         && element(INCLUDE)
             .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
             .is_some_and(|e| e.checked());
@@ -359,7 +631,7 @@ fn request(confirmation: bool) -> Option<()> {
             }
         });
         busy(false);
-        if current_source(index).as_ref() != Some(&source) {
+        if source_for(index, destination).as_ref() != Some(&source) {
             status("The message, workspace or destination draft changed. Nothing was opened.");
             return;
         }
@@ -367,6 +639,12 @@ fn request(confirmation: bool) -> Option<()> {
             Ok(receipt) if confirmation => {
                 if preview.as_ref() != Some(&receipt) {
                     status("The earlier dialogue changed. Cancel and review again.");
+                    return;
+                }
+                if destination == Some(Destination::Current) {
+                    if !accept_current(&receipt) {
+                        status("The current empty composer changed. No message was inserted.");
+                    }
                     return;
                 }
                 let accepted = SESSION.with_borrow_mut(|s| {
@@ -419,10 +697,17 @@ pub(in crate::browser) fn click(kind: &str, button: &Element) {
     }
     match (kind, button.id().as_str()) {
         ("fork-draft.preview", PREVIEW) => {
-            let _ = request(false);
+            let _ = request(None);
         }
         ("fork-draft.confirm", CONFIRM) => {
-            let _ = request(true);
+            let _ = request(Some(Destination::New));
+        }
+        ("fork-draft.confirm-current", CURRENT) => {
+            if unique("#fork-draft-confirm-current").as_ref() == Some(button)
+                && button.parent_element().as_ref() == element(STAGE).as_ref()
+            {
+                let _ = request(Some(Destination::Current));
+            }
         }
         ("fork-draft.cancel", "fork-draft-cancel") => close(true),
         _ => {}

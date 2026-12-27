@@ -342,6 +342,72 @@ fn merge_target<'a>(repo: &'a Repo, data: &'a Path) -> (mission::Repository<'a>,
 }
 
 #[test]
+fn mission_worktree_rechecks_late_prohibited_config_before_creation() {
+    let repo = Repo::new();
+    let data = repo.root.join("data");
+    fs::create_dir(&data).unwrap();
+    let broker = mission::Repository {
+        root: &repo.main,
+        executable: &repo.git,
+        data: &data,
+    };
+    let admitted_head = broker.head().unwrap();
+    assert_eq!(admitted_head, repo.base);
+
+    // This is only a benign Boolean key. No filter command is configured,
+    // and the fixture never launches a configured filter or touches live Git.
+    repo.run(
+        &repo.main,
+        &["config", "--local", "filter.fixture.required", "false"],
+    );
+    let id = format!("slp-{}", "d".repeat(64));
+    let branch = format!("dreaming/slp-{}", "d".repeat(32));
+    let target = repo.root.join(format!("dreaming-slp-{}", "d".repeat(32)));
+    assert_eq!(
+        target.symlink_metadata().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let snapshot = || {
+        (
+            repo.raw(
+                &repo.main,
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+            ),
+            repo.raw(&repo.main, &["worktree", "list", "--porcelain", "-z"]),
+            repo.raw(&repo.main, &["rev-parse", "--verify", "HEAD"]),
+            repo.raw(&repo.main, &["rev-parse", "HEAD^{tree}"]),
+            fs::read(repo.main.join(".git/HEAD")).unwrap(),
+            fs::read(repo.main.join(".git/index")).unwrap(),
+            fs::read(repo.main.join("seed")).unwrap(),
+            fs::read(repo.main.join(".git/config")).unwrap(),
+        )
+    };
+    let before = snapshot();
+    assert_eq!(
+        broker.tree(&id, &admitted_head, true).err(),
+        Some(ReadError::Unsupported)
+    );
+    assert_eq!(snapshot(), before);
+    assert_eq!(
+        target.symlink_metadata().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+
+    // With the prohibited fixture key removed, the original admitted
+    // commit can create this exact tree, without a new admission or reset.
+    repo.run(
+        &repo.main,
+        &["config", "--local", "--unset", "filter.fixture.required"],
+    );
+    let tree = broker.tree(&id, &admitted_head, true).unwrap();
+    assert_eq!(tree.path, target);
+    assert_eq!(tree.branch, branch);
+    assert_eq!(repo.run(&tree.path, &["rev-parse", "HEAD"]), admitted_head);
+    assert_eq!(fs::read(tree.path.join("seed")).unwrap(), b"base\n");
+    assert_eq!(repo.run(&repo.main, &["rev-parse", "HEAD"]), repo.base);
+}
+
+#[test]
 fn later_conflict_or_invalid_input_never_installs_the_first_merge() {
     let repo = Repo::new();
     let left = repo.commit(&repo.tree("left"), "seed", b"left\n");

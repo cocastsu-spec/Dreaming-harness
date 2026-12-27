@@ -70,5 +70,6 @@ pub(super) fn jump() {
     focus("feed");
     if let Some(feed) = element("feed") {
         feed.set_scroll_top(feed.scroll_height());
+        chatting::reading_place_dom::explicit_position();
     }
 }

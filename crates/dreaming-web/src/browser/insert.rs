@@ -90,7 +90,7 @@ fn status(text: &str, undo: bool) {
             (rect.bottom() - viewport.bottom() + 6.0).max(0.0).ceil()
         };
         if delta != 0.0 {
-            panel.set_scroll_top(panel.scroll_top() + delta as i32);
+            panel.set_scroll_top(panel.scroll_top() + scroll_units(&panel, delta));
         }
     }
 }

@@ -137,17 +137,23 @@ fn save() -> Option<()> {
         payload["archiveRevision"] = json!(archive);
     }
     let deadline = ReadbackDeadline::arm().ok()?;
+    let mut reuse_fence = super::fork_draft::track_metadata(
+        &project, &thread, chat::fork_draft::MetadataKind::Title, revision,
+    );
     let _ = d.set_attribute("aria-busy", "true");
     status("Saving name…");
     interactive(true, false);
     let pairing = PAIRING.get();
     spawn_local(async move {
-        let (success, message, uncertain) = match send(
+        let reply = send(
             "/api/v1/chat/title",
             Some(payload.to_string()),
             Some(&deadline),
-        )
-        .await
+        ).await;
+        if let Ok(response) = &reply {
+            reuse_fence.actual_status(response.status());
+        }
+        let (success, message, uncertain) = match reply
         {
             Ok(r) if matches!(r.status(), 401 | 403) => {
                 return editor_dom::denied(pairing, r.status());

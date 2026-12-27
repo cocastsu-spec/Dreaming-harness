@@ -1,5 +1,9 @@
 //! Authenticated, project-local chat. Persist a single-use intent before
 //! launching a process. Only translate operator decisions against live turns.
+#[cfg(feature = "desktop")]
+pub(crate) mod agent_enrollment;
+#[cfg(feature = "desktop")]
+pub(crate) mod agent_memory;
 mod archive;
 #[cfg(feature = "desktop")]
 pub(crate) mod fork_draft;
@@ -13,6 +17,8 @@ pub(crate) mod profile;
 pub(crate) mod project_changes;
 #[cfg(feature = "desktop")]
 pub(crate) mod project_knowledge;
+#[cfg(feature = "desktop")]
+pub(crate) mod project_notes;
 mod relay;
 mod start_note;
 mod title;
@@ -63,6 +69,12 @@ pub(crate) struct Chat {
     read_generation: Arc<AtomicU64>,
     #[cfg(feature = "desktop")]
     previous_status: Arc<Mutex<Option<project_changes::Previous>>>,
+    #[cfg(feature = "desktop")]
+    project_notes: Arc<project_notes::Access>,
+    #[cfg(feature = "desktop")]
+    agent_enrollment: Arc<agent_enrollment::Access>,
+    #[cfg(feature = "desktop")]
+    agent_memory: Arc<agent_memory::Access>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -203,6 +215,12 @@ impl Chat {
             read_generation: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "desktop")]
             previous_status: Arc::default(),
+            #[cfg(feature = "desktop")]
+            project_notes: Arc::default(),
+            #[cfg(feature = "desktop")]
+            agent_enrollment: Arc::default(),
+            #[cfg(feature = "desktop")]
+            agent_memory: Arc::default(),
         })
     }
 
@@ -256,6 +274,11 @@ impl Chat {
         if let Ok(mut previous) = self.previous_status.lock() {
             *previous = None;
         }
+        // Clear metadata only; never acquire history/service/pairing from
+        // the notes ticket lock. This also runs under credential rotation.
+        self.retire_project_notes();
+        self.retire_agent_enrollment();
+        self.retire_agent_memory();
     }
 
     pub(crate) fn idle(&self) -> bool {
@@ -316,7 +339,7 @@ impl Chat {
                 let mut row = json!({"id":t.id,"provider":t.provider,"title":t.title,"titleRevision":t.title_revision,"pinned":t.pinned,"pinRevision":t.pin_revision,
             "archived":t.archived,"archiveRevision":t.archive_revision,
             "mode":t.mode,"profile":t.profile,"turnId":t.turn_id,"status":t.status,"messages":&t.messages[start..],"approval":t.approval,
-            "usage":t.usage.as_ref().filter(|_| direct_report),
+            "usage":t.usage.as_ref().filter(|report| direct_report && report.is_valid()),
             "startModel":t.start_model.as_ref().filter(|_| direct_report),
             "model":t.model,"effort":t.effort,"cockpitPin":t.cockpit_pin,"stopping":t.stopping,"supervisorFor":t.supervisor_for});
                 if archive_dependencies.contains(t.id.as_str()) {
@@ -778,6 +801,19 @@ fn start_bound(
         writable,
         &request.prompt,
     )?;
+    // The direct Codex adapter already refuses a continuation without
+    // its private previous-turn proof before launching a CLI. A missing
+    // saved tip is known here, before replacing the completed chat or
+    // admitting another user message. A present tip still needs live proof.
+    if t.provider == Provider::Codex
+        && route.is_none()
+        && t.session.is_some()
+        && t.direct_tip.is_none()
+    {
+        return Err(Error::Rejected(
+            "This follow-up was not sent. The previous Codex turn is not verified for continuation. Your chat is unchanged. Keep the draft or copy it into a separate new Codex chat.",
+        ));
+    }
     let mut turn = NativeTurn {
         provider: t.provider,
         cwd: chat.cwd.clone(),
@@ -849,6 +885,7 @@ fn launch(
         // Do not warn about an unconfirmed remote stop if the request
         // was cancelled locally before its provider write.
         let mut sent = false;
+        let mut terminal_reports = TerminalReports::default();
         let emit = |event| {
             sent |= event == NativeEvent::Sent;
             if matches!(reports, Reports::Relay)
@@ -863,7 +900,7 @@ fn launch(
             {
                 return Ok(());
             }
-            observe(&worker, &turn_id, event, &reports)
+            observe(&worker, &turn_id, event, &reports, &mut terminal_reports)
         };
         let runtime = &worker.native.runtime;
         let result = match (system.as_deref(), route.as_ref()) {
@@ -943,11 +980,41 @@ fn control(
     Ok(host.native.snapshot(data))
 }
 
+// The adapter emits these terminal observations before it reaps the owned
+// child. Keep them private to that worker until the host accepts its terminal
+// result. A concurrent Stop or failed reap must not persist a partial sample.
+#[derive(Default)]
+struct TerminalReports {
+    compacted: bool,
+    start_model: Option<String>,
+    usage: Option<TokenUsage>,
+}
+
+impl TerminalReports {
+    fn publish(&mut self, t: &mut Thread) {
+        if std::mem::take(&mut self.compacted) {
+            // Inert owner history, not an assistant reply, a tool, or a
+            // prompt. The report does not say what context was retained.
+            t.message(
+                "context",
+                "Codex reported that it compacted the conversation context.".into(),
+            );
+        }
+        if let Some(model) = self.start_model.take() {
+            t.start_model = Some(model);
+        }
+        if let Some(report) = self.usage.take() {
+            t.usage = Some(report);
+        }
+    }
+}
+
 fn observe(
     host: &Host,
     turn_id: &str,
     event: NativeEvent,
     reports: &Reports,
+    terminal_reports: &mut TerminalReports,
 ) -> Result<(), String> {
     let mut data = host
         .native
@@ -1040,28 +1107,24 @@ fn observe(
             }
             return Ok(());
         }
-        // The terminal receipt handles persistence and projection. These
-        // observations never change the requested model or wake a tool feed.
+        // Stage only observations of this live direct turn. Like the old
+        // per-event gate, these still pass the relay/stale-turn checks above.
+        // No mutable History or Store receipt exists until host completion.
         NativeEvent::ContextCompacted => {
-            if direct_report {
-                // Inert owner history, not an assistant reply, a tool, or a
-                // prompt. The report does not say what context was retained.
-                t.message(
-                    "context",
-                    "Codex reported that it compacted the conversation context.".into(),
-                );
+            if direct_report && reports.is_direct() {
+                terminal_reports.compacted = true;
             }
             return Ok(());
         }
         NativeEvent::StartModel(model) => {
-            if direct_report {
-                t.start_model = Some(model);
+            if direct_report && reports.is_direct() {
+                terminal_reports.start_model = Some(model);
             }
             return Ok(());
         }
         NativeEvent::Usage(report) => {
-            if direct_report {
-                t.usage = Some(report);
+            if direct_report && reports.is_direct() {
+                terminal_reports.usage = Some(report);
             }
             return Ok(());
         }
@@ -1090,10 +1153,17 @@ fn observe(
             }
             t.reported_plan = None;
             t.retry_reported = false;
-            if success && direct_report {
+            if success && direct_report && reports.is_direct() {
+                // A Stop arriving during any terminal observation or reap
+                // wins at this single host boundary. Keep report publication
+                // and the existing model-change note in the same lock.
+                // No model/window/count is inferred when a sample is missing.
+                terminal_reports.publish(t);
                 if let Some(note) = reports.change(t) {
                     t.message("context", note);
                 }
+            } else {
+                *terminal_reports = TerminalReports::default();
             }
             t.status = if event == NativeEvent::Completed {
                 if let Some(note) = reports.stop_note(t, None) {
@@ -1115,4 +1185,535 @@ fn observe(
         return Ok(());
     }
     persist(host, &data).map_err(|_| "Chat persistence failed. Delivery is uncertain.".to_owned())
+}
+
+#[cfg(test)]
+mod usage_projection_tests {
+    use super::*;
+
+    const SAFE: u64 = (1_u64 << 53) - 1;
+
+    fn thread(id: &str, usage: Value) -> Value {
+        json!({"id":id,"provider":"codex","title":"Synthetic usage fixture",
+            "turnId":format!("turn-{id}"),"status":"completed","stopping":false,
+            "model":"fixture-requested","startModel":"fixture-startup","effort":"medium",
+            "session":format!("synthetic-resume-{id}"),"usage":usage,
+            "messages":[{"role":"user","text":"Synthetic question","at_ms":1},
+                        {"role":"assistant","text":"Synthetic answer","at_ms":2}]})
+    }
+
+    struct Case {
+        seed: Value,
+        public_usage: Value,
+        stored_valid: Option<bool>,
+        direct: bool,
+    }
+
+    #[test]
+    fn restored_usage_snapshot_and_reused_prefix_validate_whole_sample_without_mutation() {
+        // Deliberately independent counts; preserve the provider's reported
+        // values rather than imposing sums, monotonicity or context fit.
+        let valid = json!({
+            "last":{"inputTokens":3,"cachedInputTokens":3,"outputTokens":4,
+                "reasoningOutputTokens":4,"totalTokens":1,"cacheWriteInputTokens":8},
+            "total":{"inputTokens":1,"cachedInputTokens":1,"outputTokens":1,
+                "reasoningOutputTokens":1,"totalTokens":0,"cacheWriteInputTokens":9},
+            "modelContextWindow":1
+        });
+        let zero = json!({"inputTokens":0,"cachedInputTokens":0,"outputTokens":0,
+            "reasoningOutputTokens":0,"totalTokens":0});
+        let zero_missing = json!({"last":zero,"total":zero});
+        let zero_public = json!({"last":zero,"total":zero,"modelContextWindow":null});
+        let mut zero_null = zero_public.clone();
+        zero_null["last"]["cacheWriteInputTokens"] = Value::Null;
+        zero_null["total"]["cacheWriteInputTokens"] = Value::Null;
+        let safe = json!({"inputTokens":SAFE,"cachedInputTokens":SAFE,"outputTokens":SAFE,
+            "reasoningOutputTokens":SAFE,"totalTokens":SAFE,"cacheWriteInputTokens":SAFE});
+        let safe = json!({"last":safe,"total":safe,"modelContextWindow":SAFE});
+        let mut cases = vec![
+            Case { seed:thread("valid",valid.clone()), public_usage:valid.clone(), stored_valid:Some(true), direct:true },
+            Case { seed:thread("zero-missing",zero_missing), public_usage:zero_public.clone(), stored_valid:Some(true), direct:true },
+            Case { seed:thread("zero-null",zero_null), public_usage:zero_public, stored_valid:Some(true), direct:true },
+            Case { seed:thread("safe",safe.clone()), public_usage:safe, stored_valid:Some(true), direct:true },
+            Case { seed:thread("null",Value::Null), public_usage:Value::Null, stored_valid:None, direct:true },
+        ];
+        // All negatives below are well-typed restored values; only their
+        // display predicate fails. No missing/wrong scalar can mask the bug.
+        for row in ["last", "total"] {
+            for (key, value) in [
+                ("inputTokens", SAFE + 1), ("outputTokens", SAFE + 1),
+                ("totalTokens", SAFE + 1), ("cacheWriteInputTokens", SAFE + 1),
+                ("cachedInputTokens", valid[row]["inputTokens"].as_u64().unwrap() + 1),
+                ("reasoningOutputTokens", valid[row]["outputTokens"].as_u64().unwrap() + 1),
+            ] {
+                let mut invalid = valid.clone();
+                invalid[row][key] = json!(value);
+                cases.push(Case { seed:thread(&format!("{row}-{key}"), invalid),
+                    public_usage:Value::Null, stored_valid:Some(false), direct:true });
+            }
+        }
+        for window in [0, SAFE + 1] {
+            let mut invalid = valid.clone();
+            invalid["modelContextWindow"] = json!(window);
+            cases.push(Case { seed:thread(&format!("window-{window}"), invalid),
+                public_usage:Value::Null, stored_valid:Some(false), direct:true });
+        }
+        // Use valid counters for all existing scope exclusions. Noncompleted
+        // rows are settled failed/interrupted: no recovery of running turns.
+        for (id, field, value) in [
+            ("claude", "provider", json!("claude")),
+            ("failed", "status", json!("failed")),
+            ("interrupted", "status", json!("interrupted")),
+            ("supervisor", "supervisorFor", json!("synthetic-supervision")),
+            ("cockpit", "cockpitPin", json!({"instanceId":"synthetic-instance",
+                "execution":"native_codex","requested":"fixture-requested","effective":"fixture-effective",
+                "reasoning":null,"observedAt":1})),
+        ] {
+            let mut seed = thread(id, valid.clone());
+            seed[field] = value;
+            cases.push(Case { seed, public_usage:Value::Null, stored_valid:Some(true), direct:false });
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut service = Service::open(&tmp.path().join("data"), &project).unwrap();
+        // Private fixture store only. No provider dispatch, environment writes,
+        // authentication, or listener. Do not depend on ambient availability.
+        let seed = json!({"receipts":{},"threads":cases.iter().map(|c| c.seed.clone()).collect::<Vec<_>>()});
+        service.store.chat_write(&seed).unwrap();
+        let stored_before: Value = service.store.chat_read().unwrap();
+        assert_eq!(stored_before, seed);
+        let typed_before: History = service.store.chat_read().unwrap();
+        let typed_before = serde_json::to_value(&typed_before).unwrap();
+        let chat = Chat::new(&service).unwrap();
+        let history = chat.state.lock().unwrap();
+        let memory_before = serde_json::to_value(&*history).unwrap();
+        assert_eq!(memory_before, typed_before);
+        assert_eq!(history.threads.len(), cases.len());
+        for (t, case) in history.threads.iter().zip(&cases) {
+            let retained = serde_json::from_value::<Option<TokenUsage>>(case.seed["usage"].clone()).unwrap();
+            assert_eq!(t.usage.as_ref(), retained.as_ref());
+            assert_eq!(t.usage.as_ref().map(TokenUsage::is_valid), case.stored_valid);
+            assert_eq!(t.session.as_deref(), case.seed["session"].as_str());
+        }
+
+        let full = chat.snapshot(&history);
+        assert_eq!(full["projectId"].as_str(), Some(service.id.as_str()));
+        let full_rows = full["threads"].as_array().unwrap();
+        assert_eq!(full_rows.len(), cases.len());
+        for ((row, private), case) in full_rows.iter().zip(&history.threads).zip(&cases) {
+            // Null is explicit: a missing key would hide a wire regression.
+            assert_eq!(row.get("usage"), Some(&case.public_usage));
+            for key in ["id","provider","title","turnId","status","stopping","model","effort"] {
+                assert_eq!(row.get(key), case.seed.get(key));
+            }
+            assert_eq!(row["messages"], serde_json::to_value(&private.messages).unwrap());
+            let expected_start = if case.direct { case.seed["startModel"].clone() } else { Value::Null };
+            assert_eq!(row.get("startModel"), Some(&expected_start));
+            assert!(row.get("session").is_none());
+        }
+
+        // The real opt-in prefix bootstrap and same-revision reuse share the
+        // projection. An omitted transcript prefix is not omitted usage.
+        let boot = chat.snapshot_with_prefix(&history, Some(("v1", 0)));
+        assert_eq!(boot["messagePrefix"]["reused"], false);
+        let key = boot["messagePrefix"]["id"].as_str().unwrap();
+        assert_eq!(boot["threads"], full["threads"]);
+        let compact = chat.snapshot_with_prefix(&history, Some((key, 0)));
+        assert_eq!(compact["messagePrefix"]["id"], key);
+        assert_eq!(compact["messagePrefix"]["reused"], true);
+        assert_eq!(compact["messagePrefix"]["counts"], json!(vec![2; cases.len()]));
+        let mut reconstructed = compact["threads"].clone();
+        let compact_rows = reconstructed.as_array_mut().unwrap();
+        assert_eq!(compact_rows.len(), full_rows.len());
+        for (row, original) in compact_rows.iter_mut().zip(full_rows) {
+            assert_eq!(row["messages"], json!([]));
+            assert_eq!(row.get("usage"), original.get("usage"));
+            row["messages"] = original["messages"].clone();
+        }
+        assert_eq!(reconstructed, full["threads"]);
+
+        // Neither projection changed private usage, identity, status, model,
+        // messages, session, or any other serialized History field.
+        assert_eq!(serde_json::to_value(&*history).unwrap(), memory_before);
+        let stored_after: Value = service.store.chat_read().unwrap();
+        assert_eq!(stored_after, stored_before);
+        let typed_after: History = service.store.chat_read().unwrap();
+        assert_eq!(serde_json::to_value(&typed_after).unwrap(), typed_before);
+    }
+}
+
+
+// Exercise the actual host callback, control and persistence boundaries in
+// a disposable store, with synthetic typed native events and no CLI process.
+#[cfg(test)]
+mod terminal_report_tests {
+    use super::*;
+
+    const THREAD: &str = "fixture-thread";
+    const TURN: &str = "fixture-turn";
+    const NOTE: &str = "Codex reported that it compacted the conversation context.";
+    const STOP_COMPLETED: &str =
+        "Stop was requested, but Codex reported this turn completed. Cancellation was not confirmed.";
+
+    fn fixture() -> (tempfile::TempDir, Host, mpsc::Receiver<NativeControl>, Reports) {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let service = Service::open(&temp.path().join("data"), &project).unwrap();
+        // Construct the real local host without invoking configure_cockpit or
+        // creating any listener. The fixture never dispatches a provider.
+        let chat = Chat::new(&service).unwrap();
+        let host = Host {
+            native: chat,
+            #[cfg(feature = "desktop")]
+            knowledge_root: None,
+            worktree_writer: Arc::new(Mutex::new(())),
+            option_readers: Arc::new(tokio::sync::Semaphore::new(4)),
+            revisions: service.subscribe(),
+            subscribers: Arc::new(tokio::sync::Semaphore::new(crate::events::MAX_STREAMS)),
+            service: Arc::new(Mutex::new(service)),
+            authority: "dreaming.test".into(),
+            origin: "http://dreaming.test".into(),
+            assets: Arc::new(HashMap::new()),
+            pairing: Arc::new(Mutex::new(crate::Pairing {
+                code: None, session: None, issued: std::time::Instant::now(),
+            })),
+        };
+        let mut thread: Thread = serde_json::from_value(json!({
+            "id": THREAD, "provider":"codex", "title":"Synthetic direct terminal",
+            "turnId":"previous-turn", "status":"completed", "stopping":false,
+            "session":"fixture-session", "startModel":"fixture-previous",
+            "messages":[{"role":"context","text":NOTE,"at_ms":1},
+                        {"role":"user","text":"Prior question","at_ms":2},
+                        {"role":"assistant","text":"Prior answer","at_ms":3}]
+        })).unwrap();
+        let reports = Reports::direct(&thread);
+        // The normal host admission clears prior usage/start model before
+        // the running turn; retain only its genuine previous context note.
+        thread.turn_id = TURN.into();
+        thread.status = "running".into();
+        thread.start_model = None;
+        thread.usage = None;
+        thread.message("user", "Current question".into());
+        thread.message("assistant", "Current answer".into());
+        let (sender, receiver) = mpsc::channel(4);
+        {
+            let mut data = host.native.state.lock().unwrap();
+            data.threads.push(thread);
+            data.active.insert(TURN.into(), sender);
+            persist(&host, &data).unwrap();
+        }
+        (temp, host, receiver, reports)
+    }
+
+    fn sample_value() -> Value {
+        json!({
+            "last":{"inputTokens":30,"cachedInputTokens":2,"outputTokens":5,
+                    "reasoningOutputTokens":1,"totalTokens":35},
+            "total":{"inputTokens":100,"cachedInputTokens":12,"outputTokens":50,
+                     "reasoningOutputTokens":3,"totalTokens":150},
+            "modelContextWindow":4096
+        })
+    }
+
+    fn sample() -> TokenUsage {
+        serde_json::from_value(sample_value()).unwrap()
+    }
+
+    fn observations() -> [NativeEvent; 3] {
+        [
+            NativeEvent::ContextCompacted,
+            NativeEvent::StartModel("fixture-current".into()),
+            NativeEvent::Usage(sample()),
+        ]
+    }
+
+    fn send_report(host: &Host, reports: &Reports, staged: &mut TerminalReports, event: NativeEvent) {
+        observe(host, TURN, event, reports, staged).unwrap();
+    }
+
+    fn memory(host: &Host) -> Value {
+        serde_json::to_value(&*host.native.state.lock().unwrap()).unwrap()
+    }
+
+    fn stored(host: &Host) -> Value {
+        host.service.lock().unwrap().store.chat_read().unwrap()
+    }
+
+    fn public(host: &Host) -> Value {
+        host.native.snapshot(&host.native.state.lock().unwrap())["threads"][0].clone()
+    }
+
+    fn context_count(thread: &Value, text: &str) -> usize {
+        thread["messages"].as_array().unwrap().iter()
+            .filter(|m| m["role"] == "context" && m["text"] == text)
+            .count()
+    }
+
+    fn assert_no_reports(host: &Host) {
+        let recorded = stored(host);
+        let row = &recorded["threads"][0];
+        assert!(row["usage"].is_null() && row["startModel"].is_null());
+        assert_eq!(context_count(row, NOTE), 1, "previous note retained; no provisional note");
+        let visible = public(host);
+        assert!(visible["usage"].is_null() && visible["startModel"].is_null());
+        assert_eq!(context_count(&visible, NOTE), 1);
+    }
+
+    #[test]
+    fn direct_terminal_reports_commit_together_after_accepted_host_completion() {
+        let (_temp, host, _receiver, reports) = fixture();
+        let pre = memory(&host);
+        let disk = stored(&host);
+        let mut staged = TerminalReports::default();
+        for event in observations() {
+            send_report(&host, &reports, &mut staged, event);
+            assert_eq!(memory(&host), pre);
+            assert_eq!(stored(&host), disk);
+            assert_no_reports(&host);
+        }
+        send_report(&host, &reports, &mut staged, NativeEvent::Completed);
+        let row = public(&host);
+        assert_eq!(row["status"], "completed");
+        assert_eq!(row["usage"], sample_value());
+        assert_eq!(row["startModel"], "fixture-current");
+        assert_eq!(context_count(&row, NOTE), 2);
+        let messages = row["messages"].as_array().unwrap();
+        assert_eq!(messages[messages.len() - 2]["text"], NOTE);
+        assert_eq!(messages.last().unwrap()["role"], "context");
+        assert!(messages.last().unwrap()["text"].as_str().unwrap()
+            .contains("fixture-previous at the previous turn start and fixture-current at this one"));
+        let private = stored(&host);
+        assert_eq!(private["threads"][0]["usage"], sample_value());
+        assert_eq!(private["threads"][0]["startModel"], "fixture-current");
+        assert_eq!(private["threads"][0]["messages"], row["messages"]);
+        assert!(host.native.state.lock().unwrap().active.is_empty());
+        assert!(!staged.compacted && staged.start_model.is_none() && staged.usage.is_none());
+    }
+
+    #[test]
+    fn direct_terminal_reports_cannot_escape_stop_between_any_observation_and_completion() {
+        for prefix in 0..=3 {
+            let (_temp, host, mut receiver, reports) = fixture();
+            let mut staged = TerminalReports::default();
+            let mut events = observations().into_iter();
+            for event in events.by_ref().take(prefix) {
+                send_report(&host, &reports, &mut staged, event);
+            }
+            {
+                let mut history = host.native.state.lock().unwrap();
+                control(
+                    &host, &mut history,
+                    Interrupt {
+                        project_id: host.native.project.clone(),
+                        thread_id: THREAD.into(), turn_id: TURN.into(),
+                    },
+                    None,
+                ).unwrap();
+            }
+            assert!(matches!(receiver.try_recv(), Ok(NativeControl::Interrupt)));
+            // Stop's real persistence must not capture the pre-Stop subset.
+            assert_no_reports(&host);
+            for event in events {
+                send_report(&host, &reports, &mut staged, event);
+            }
+            send_report(&host, &reports, &mut staged, NativeEvent::Completed);
+            let row = public(&host);
+            assert_eq!(row["status"], "completed", "not a fabricated interruption");
+            assert_eq!(context_count(&row, STOP_COMPLETED), 1);
+            assert_no_reports(&host);
+            assert_eq!(context_count(&stored(&host)["threads"][0], STOP_COMPLETED), 1);
+            assert!(host.native.state.lock().unwrap().active.is_empty());
+            assert!(!staged.compacted && staged.start_model.is_none() && staged.usage.is_none());
+        }
+    }
+
+    #[test]
+    fn direct_terminal_usage_only_does_not_infer_startup_or_compaction() {
+        let (_temp, host, _receiver, reports) = fixture();
+        let mut staged = TerminalReports::default();
+        send_report(&host, &reports, &mut staged, NativeEvent::Usage(sample()));
+        assert_no_reports(&host);
+        send_report(&host, &reports, &mut staged, NativeEvent::Completed);
+        let row = public(&host);
+        assert_eq!(row["usage"], sample_value());
+        assert!(row["startModel"].is_null());
+        assert_eq!(context_count(&row, NOTE), 1);
+        assert_eq!(stored(&host)["threads"][0]["usage"], sample_value());
+        assert_eq!(row["messages"].as_array().unwrap().last().unwrap()["role"], "assistant");
+    }
+
+    #[test]
+    fn terminal_reports_reject_stale_and_non_direct_events_and_failed_outcomes() {
+        for scope in ["relay", "cockpit", "supervisor", "claude", "interrupted", "failed"] {
+            let (_temp, host, _receiver, original) = fixture();
+            let reports = if scope == "relay" { Reports::Relay } else { original };
+            {
+                let mut data = host.native.state.lock().unwrap();
+                let t = &mut data.threads[0];
+                match scope {
+                    "cockpit" => {
+                        t.cockpit_pin = Some(serde_json::from_value(json!({
+                            "instanceId":"fixture-instance","execution":"native_codex",
+                            "requested":"fixture-model","effective":"fixture-model",
+                            "reasoning":null,"observedAt":1
+                        })).unwrap());
+                    }
+                    "supervisor" => t.supervisor_for = Some("fixture-target".into()),
+                    "claude" => t.provider = Provider::Claude,
+                    _ => {}
+                }
+                persist(&host, &data).unwrap();
+            }
+            let pre = memory(&host);
+            let disk = stored(&host);
+            let mut staged = TerminalReports::default();
+            assert_eq!(
+                observe(&host, "stale-turn", NativeEvent::Usage(sample()), &reports, &mut staged),
+                Err("Stale native turn.".into())
+            );
+            assert!(staged.usage.is_none());
+            for event in observations() {
+                send_report(&host, &reports, &mut staged, event);
+                assert_eq!(memory(&host), pre);
+                assert_eq!(stored(&host), disk);
+            }
+            if scope == "failed" {
+                // Same host failure path used when owned cleanup or the
+                // provider exchange returns an error, after staged events.
+                let mut data = host.native.state.lock().unwrap();
+                data.threads[0].fail("Synthetic cleanup failure".into());
+                data.active.remove(TURN);
+                relay::finish(&host, &mut data, TURN, false);
+            } else {
+                let result = if scope == "interrupted" { NativeEvent::Interrupted } else { NativeEvent::Completed };
+                send_report(&host, &reports, &mut staged, result);
+            }
+            assert_no_reports(&host);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod direct_resume_admission_tests {
+    use super::*;
+    use dreaming_providers::process::LocalImage;
+    use std::{cell::Cell, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn missing_direct_tip_rejects_before_mutating_the_completed_chat() {
+        // Real local Host/SQLite admission, not a live provider. Use an
+        // inert comment-only image and make every attempted commit fail,
+        // so the launch boundary cannot be reached by this fixture.
+        assert!(["DREAMING_COCKPIT_GRANT", "DREAMING_CODEX_BIN",
+                 "DREAMING_CLAUDE_BIN", "DREAMING_PEER_BIN"]
+            .iter().all(|name| std::env::var_os(name).is_none()));
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let executable = tmp.path().canonicalize().unwrap().join("inert-fixture-codex");
+        std::fs::write(&executable, b"# Inert fixture; no executable commands.\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let image = LocalImage::inspect(&executable).unwrap();
+        let runtime = NativeRuntime::from_env().with_image(Provider::Codex, Some(image));
+        assert!(runtime.available(Provider::Codex));
+        let service = Service::open_with_runtime(&tmp.path().join("data"), &project, runtime).unwrap();
+        let chat = Chat::new(&service).unwrap();
+        let host = Host {
+            native: chat,
+            #[cfg(feature = "desktop")]
+            knowledge_root: None,
+            worktree_writer: Arc::new(Mutex::new(())),
+            option_readers: Arc::new(tokio::sync::Semaphore::new(4)),
+            revisions: service.subscribe(),
+            subscribers: Arc::new(tokio::sync::Semaphore::new(crate::events::MAX_STREAMS)),
+            service: Arc::new(Mutex::new(service)),
+            authority: "dreaming.test".into(),
+            origin: "http://dreaming.test".into(),
+            assets: Arc::new(HashMap::new()),
+            pairing: Arc::new(Mutex::new(crate::Pairing {
+                code: None, session: None, issued: std::time::Instant::now(),
+            })),
+        };
+        let request = |id: &str| serde_json::from_value::<SendRequest>(json!({
+            "requestId":id,"projectId":host.native.project,"threadId":"fixture-thread",
+            "provider":"codex","prompt":"Unsent follow-up β"
+        })).unwrap();
+        let digest = |r: &SendRequest| dreaming_slp::sha256(&serde_json::to_vec(r).unwrap());
+        let replay = request("known-replay");
+        let replay_digest = digest(&replay);
+        let thread: Thread = serde_json::from_value(json!({
+            "id":"fixture-thread","provider":"codex","title":"Retained completed chat",
+            "turnId":"previous-turn","status":"completed","stopping":false,
+            "session":"fixture-native-session","model":"fixture",
+            "messages":[{"role":"user","text":"Previous question","at_ms":1},
+                        {"role":"assistant","text":"Previous answer","at_ms":2}]
+        })).unwrap();
+        assert!(thread.session.is_some() && thread.direct_tip.is_none());
+        let mut data = host.native.state.lock().unwrap();
+        data.threads.push(thread);
+        data.receipts.insert("known-replay".into(), replay_digest.clone());
+        data.selections.insert("known-replay".into(), "fixture-thread".into());
+        persist(&host, &data).unwrap();
+        let before = serde_json::to_vec(&*data).unwrap();
+        let stored_before: Value = host.service.lock().unwrap().store.chat_read().unwrap();
+
+        let commit_calls = Cell::new(0);
+        let refuse_commit = |_: &History| -> Result<Option<String>, Error> {
+            commit_calls.set(commit_calls.get()+1);
+            Err(Error::Rejected("Fixture committer refused before launch."))
+        };
+        let next = request("missing-tip");
+        let next_digest = digest(&next);
+        let result = start_bound(&host, &mut data, next, next_digest, None, &refuse_commit);
+        assert!(matches!(result, Err(Error::Rejected(
+            "This follow-up was not sent. The previous Codex turn is not verified for continuation. Your chat is unchanged. Keep the draft or copy it into a separate new Codex chat."
+        ))));
+        assert_eq!(commit_calls.get(),0);
+        assert!(data.active.is_empty());
+        assert_eq!(serde_json::to_vec(&*data).unwrap(), before);
+        let stored_after: Value = host.service.lock().unwrap().store.chat_read().unwrap();
+        assert_eq!(stored_after, stored_before);
+
+        // A matching previous request still returns its existing selection
+        // without re-admission; a conflicting replay remains a conflict.
+        assert_eq!(start_bound(&host, &mut data, replay, replay_digest, None, &refuse_commit).unwrap(),
+                   Some("fixture-thread".into()));
+        let conflicting = request("known-replay");
+        assert!(matches!(start_bound(&host, &mut data, conflicting,
+            "different-fixture-digest".into(), None, &refuse_commit), Err(Error::Conflict)));
+        assert_eq!(commit_calls.get(),0);
+        assert_eq!(serde_json::to_vec(&*data).unwrap(), before);
+        assert!(data.active.is_empty());
+
+        // Presence of a tip does not prove live equality. It only preserves
+        // the old admission path, which reaches our fail-only committer and
+        // rolls back. A new separate chat has no preceding tip requirement.
+        let mut with_tip = data.clone();
+        with_tip.threads[0].direct_tip = DirectTip::observed(
+            "fixture-native-session", "previous-native-turn",
+        );
+        assert!(with_tip.threads[0].direct_tip.is_some());
+        let with_tip_before = serde_json::to_value(&with_tip).unwrap();
+        let follow = request("with-tip");
+        let follow_digest = digest(&follow);
+        assert!(matches!(start_bound(&host, &mut with_tip, follow, follow_digest, None,
+            &refuse_commit), Err(Error::Rejected("Fixture committer refused before launch."))));
+        assert_eq!(commit_calls.get(),1);
+        assert!(with_tip.active.is_empty());
+        assert_eq!(serde_json::to_value(&with_tip).unwrap(), with_tip_before);
+
+        let mut separate = request("new-chat");
+        separate.thread_id = None;
+        let separate_digest = digest(&separate);
+        assert!(matches!(start_bound(&host, &mut data, separate, separate_digest, None,
+            &refuse_commit), Err(Error::Rejected("Fixture committer refused before launch."))));
+        assert_eq!(commit_calls.get(),2);
+        assert!(data.active.is_empty());
+        assert_eq!(serde_json::to_vec(&*data).unwrap(), before);
+        let stored_final: Value = host.service.lock().unwrap().store.chat_read().unwrap();
+        assert_eq!(stored_final, stored_before);
+    }
 }

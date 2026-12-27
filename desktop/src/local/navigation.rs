@@ -8,6 +8,9 @@ pub mod recent;
 pub struct Origin {
     root: PathBuf,
     selected: Option<PathBuf>,
+    // Retain the selection allocation's weak identity even without a host.
+    // Never keep a directory handle, service or Store lease alive for a dialog.
+    approved: Option<Weak<Handle>>,
     instance: Option<Weak<Embedded>>,
 }
 
@@ -27,6 +30,7 @@ impl Desktop {
         Some(Origin {
             root: self.root.clone(),
             selected: current.as_ref().map(|p| p.path.clone()),
+            approved: current.as_ref().map(|p| Arc::downgrade(&p.approved)),
             instance: host.map(Arc::downgrade),
         })
     }
@@ -60,8 +64,14 @@ impl Origin {
         self.instance.is_none()
     }
     pub fn same(&self, now: &Origin) -> bool {
+        let same_selection = match (&self.approved, &now.approved) {
+            (Some(a), Some(b)) => a.ptr_eq(b),
+            (None, None) => true,
+            _ => false,
+        };
         self.root == now.root
             && self.selected == now.selected
+            && same_selection
             && match (&self.instance, &now.instance) {
                 (Some(a), Some(b)) => a.ptr_eq(b),
                 (None, None) => true,
@@ -84,8 +94,22 @@ impl Origin {
         if !provider::displayable(&path) {
             return Err(invalid());
         }
-        if self.instance.is_some() && Some(&path) == self.selected.as_ref() {
-            return Ok(None);
+        if Some(&path) == self.selected.as_ref() {
+            if let Some(instance) = &self.instance {
+                let approved = self
+                    .approved
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .ok_or_else(invalid)?;
+                verify_project(&path, &approved)?;
+                if !instance
+                    .upgrade()
+                    .is_some_and(|host| host.matches_project(&approved))
+                {
+                    return Err(invalid());
+                }
+                return Ok(None);
+            }
         }
         let directory = if home && missing(&path) {
             None

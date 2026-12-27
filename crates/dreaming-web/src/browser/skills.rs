@@ -60,7 +60,73 @@ fn current(choices: &Element) -> bool {
     pin.is_some() && pin == scope()
 }
 
+// These controls belong only to the originating, still-open, current
+// editor's accepted list. They carry metadata, not an additional pin.
+fn preview_fields(target: &Element) -> Option<(Element, Element)> {
+    let dialog = element("profile-editor")?;
+    let choices = element("skill-choices")?;
+    let digest = element("installed-skill-digest")?;
+    let note = element("installed-skill-selection-status")?;
+    if !dialog.is_connected() || !dialog.has_attribute("open")
+        || !target.is_connected() || element("installed-skill").as_ref() != Some(target)
+        || !dialog.contains(Some(&choices)) || !choices.contains(Some(target))
+        || !choices.contains(Some(&digest)) || !choices.contains(Some(&note))
+        || !current(&choices) || !current(target)
+        || !digest.is_connected() || !note.is_connected()
+        || digest.tag_name() != "CODE" || digest.has_attribute("contenteditable")
+        || digest.has_attribute("form")
+        || choices.query_selector_all("#installed-skill-digest").ok()?.length() != 1
+        || choices.query_selector_all("#installed-skill-selection-status").ok()?.length() != 1
+        || choices.query_selector_all("#installed-skill").ok()?.length() != 1
+    {
+        return None;
+    }
+    Some((digest, note))
+}
+
+// Reuse the exact accepted option nodes; no second persistent catalog.
+// Recheck their bounded canonical metadata and unique selected identity.
+fn read_selection(target: &Element) -> Option<installed::VerifiedFile> {
+    let select = target.dyn_ref::<HtmlSelectElement>()?;
+    let options = target.query_selector_all("option").ok()?;
+    if !(2..=257).contains(&options.length()) { return None; }
+    let mut rows = Vec::new();
+    for i in 0..options.length() {
+        let option = options.item(i)?.dyn_into::<Element>().ok()?;
+        if option.parent_element().as_ref() != Some(target) { return None; }
+        let digest = option.get_attribute("value")?;
+        if i == 0 {
+            if !digest.is_empty() || option.has_attribute("data-bytes") { return None; }
+            continue;
+        }
+        let raw_bytes = option.get_attribute("data-bytes")?;
+        let bytes: u32 = raw_bytes.parse().ok()?;
+        if bytes.to_string() != raw_bytes || option.get_attribute("title").as_ref() != Some(&digest) {
+            return None;
+        }
+        rows.push(installed::VerifiedFile { digest, bytes });
+    }
+    installed::selected_metadata(&rows, &select.value(), current(target)).cloned()
+}
+
+fn refresh_selection(target: &Element) {
+    let Some((shown, note)) = preview_fields(target) else { return; };
+    shown.set_text_content(None);
+    note.set_text_content(Some(installed::SELECTION_HINT));
+    if let Some(row) = read_selection(target) {
+        shown.set_text_content(Some(&row.digest));
+        note.set_text_content(Some(&installed::size_note(&row)));
+    }
+}
+
 pub(super) fn input(target: &Element) {
+    if target.id() == "installed-skill" {
+        if element("installed-skill").as_ref() == Some(target) {
+            if !current(target) { invalidate(); }
+            else { refresh_selection(target); }
+        }
+        return;
+    }
     if !matches!(
         target.get_attribute("data-field").as_deref(),
         Some("digest" | "required")
@@ -76,6 +142,12 @@ pub(super) fn input(target: &Element) {
 }
 
 fn clear(choices: &Element) {
+    if let Ok(Some(shown)) = choices.query_selector("#installed-skill-digest") {
+        shown.set_text_content(None);
+    }
+    if let Ok(Some(note)) = choices.query_selector("#installed-skill-selection-status") {
+        note.set_text_content(None);
+    }
     choices.set_inner_html("");
     let _ = choices.remove_attribute("data-project");
     let _ = choices.remove_attribute("data-revision");
@@ -180,10 +252,26 @@ pub(super) fn add() {
         invalidate();
         return;
     }
+    let target: &Element = select.unchecked_ref();
+    let Some((shown, review_note)) = preview_fields(target) else { return; };
+    let Some(row) = read_selection(target) else {
+        refresh_selection(target);
+        note.set_text_content(Some("Choose a verified digest first."));
+        return;
+    };
+    // Never add a different selection from the exact metadata presented
+    // before this click. If an input event was missed, review first.
+    if shown.text_content().as_deref() != Some(row.digest.as_str()) || review_note.text_content().as_deref()
+        != Some(installed::size_note(&row).as_str())
+    {
+        refresh_selection(target);
+        note.set_text_content(Some("Review the selected exact digest, then choose Add to profile again."));
+        return;
+    }
     let Some(rows) = editor_dom::entries(&root, false) else {
         return;
     };
-    match installed::proposal(&select.value(), &rows) {
+    match installed::proposal(&row.digest, &rows) {
         Ok(markup) => {
             note.set_text_content(Some(
                 "Added to this draft. Review the skill ID and version before saving.",

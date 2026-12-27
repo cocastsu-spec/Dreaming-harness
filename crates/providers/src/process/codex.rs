@@ -281,18 +281,17 @@ async fn send_interrupt(
     pipe: &mut Pipe,
     thread: &str,
     turn: &str,
-    direct_deadline: Option<Instant>,
+    deadline: Instant,
 ) -> Result<()> {
-    let write = pipe.write(json!({"id":"interrupt","method":"turn/interrupt",
-        "params":{"threadId":thread,"turnId":turn}}));
-    if let Some(deadline) = direct_deadline {
-        within_stop_deadline(deadline, write).await
-    } else {
-        write.await
-    }
+    within_stop_deadline(
+        deadline,
+        pipe.write(json!({"id":"interrupt","method":"turn/interrupt",
+            "params":{"threadId":thread,"turnId":turn}})),
+    )
+    .await
 }
 
-fn direct_stop_terminal(frame: &Value, thread: &str, turn: Option<&str>) -> bool {
+fn stop_terminal(frame: &Value, thread: &str, turn: Option<&str>) -> bool {
     let p = &frame["params"];
     turn.is_some_and(|id| {
         frame["method"] == "turn/completed"
@@ -304,7 +303,11 @@ fn direct_stop_terminal(frame: &Value, thread: &str, turn: Option<&str>) -> bool
             && p.get("turnId").is_none_or(|v| v == id)
             && p["turn"]["id"] == id
             && p["turn"].get("threadId").is_none_or(|v| v == thread)
-            && (p["turn"]["status"] != "interrupted" || p["turn"]["error"].is_null())
+            && matches!(
+                p["turn"]["status"].as_str(),
+                Some("completed" | "interrupted" | "failed")
+            )
+            && (p["turn"]["status"] == "failed" || p["turn"]["error"].is_null())
     })
 }
 
@@ -313,6 +316,44 @@ struct Approval {
     request: Value,
     file: Option<String>,
     queued_allow: bool,
+}
+
+const MAX_SERVER_REQUESTS: usize = 256;
+
+fn request_key(request: &Value) -> Result<String> {
+    if !(request.is_i64() || request.as_str().is_some_and(valid)) {
+        return Err(INVALID.into());
+    }
+    Ok(request.to_string())
+}
+
+fn record_server_request(used: &mut HashSet<String>, request: &Value) -> Result<()> {
+    let key = request_key(request)?;
+    if used.len() >= MAX_SERVER_REQUESTS || !used.insert(key) {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
+// A resolution for an already observed request consumes no further room.
+// An early resolution still reserves its exact typed ID; never evict a
+// tombstone or let a malformed/over-cap resolution clear an approval.
+fn resolve_server_request(
+    used: &mut HashSet<String>,
+    approval: &mut Option<Approval>,
+    request: &Value,
+) -> Result<Option<String>> {
+    let key = request_key(request)?;
+    if !used.contains(&key) {
+        if used.len() >= MAX_SERVER_REQUESTS {
+            return Err(INVALID.into());
+        }
+        used.insert(key);
+    }
+    if approval.as_ref().is_some_and(|a| &a.request == request) {
+        return Ok(Some(approval.take().ok_or(INVALID)?.id));
+    }
+    Ok(None)
 }
 
 pub(super) async fn run(
@@ -401,7 +442,7 @@ pub(super) async fn run(
                         stopping=true;
                         deadline=Instant::now()+STOP_LIMIT;
                         if let Some(turn)=&turn {
-                            send_interrupt(pipe,&thread,turn,direct.then_some(deadline)).await?;
+                            send_interrupt(pipe,&thread,turn,deadline).await?;
                         }
                     }
                 }
@@ -424,12 +465,23 @@ pub(super) async fn run(
         };
         let method = frame["method"].as_str().unwrap_or("");
         let p = &frame["params"];
-        if (!direct || !stopping || turn.is_none())
+        if (!stopping || turn.is_none())
             && (method.is_empty() && frame["id"] == "turn"
                 || method == "turn/started" && p["threadId"] == thread)
         {
             let id = if method.is_empty() {
                 if !frame["error"].is_null() {
+                    // While waiting for the interrupted turn's ID, a hybrid
+                    // or malformed frame cannot settle the start request.
+                    if stopping
+                        && (frame.get("method").is_some()
+                            || frame.get("result").is_some()
+                            || frame.get("params").is_some()
+                            || !frame["error"]["code"].is_i64()
+                            || !frame["error"]["message"].is_string())
+                    {
+                        continue;
+                    }
                     return Err(
                         "Codex rejected the turn. Check the model, quota and native sandbox."
                             .into(),
@@ -451,6 +503,12 @@ pub(super) async fn run(
                     && frame["result"]
                         .get("threadId")
                         .is_none_or(|id| id == &thread);
+                let candidate = identity(&response["id"]);
+                if stopping
+                    && (!matches || frame.get("params").is_some() || candidate.is_err())
+                {
+                    continue;
+                }
                 if live_report_scope {
                     // A duplicate or contradictory reply retires the live display.
                     emit(NativeEvent::ReportedPlan(None))?;
@@ -461,13 +519,21 @@ pub(super) async fn run(
                 live_report_scope =
                     matches && !t.no_tools && route.is_none() && response["status"] == "inProgress";
                 acknowledged = Some(matches);
-                identity(&frame["result"]["turn"]["id"])?
+                candidate?
             } else {
-                let id = identity(&p["turn"]["id"])?;
-                if direct {
-                    start_notice = Some(
-                        start_notice.unwrap_or(true) && usage::started(&frame, &thread, &id),
-                    );
+                let candidate = identity(&p["turn"]["id"]);
+                if stopping && candidate.is_err() {
+                    continue;
+                }
+                let id = candidate?;
+                if direct || stopping {
+                    let accepted = usage::started(&frame, &thread, &id);
+                    if stopping && !accepted {
+                        continue;
+                    }
+                    if direct {
+                        start_notice = Some(start_notice.unwrap_or(true) && accepted);
+                    }
                 }
                 id
             };
@@ -478,7 +544,7 @@ pub(super) async fn run(
             } else {
                 emit(NativeEvent::Started(id.clone()))?;
                 if stopping {
-                    send_interrupt(pipe, &thread, &id, direct.then_some(deadline)).await?;
+                    send_interrupt(pipe, &thread, &id, deadline).await?;
                 } else {
                     deadline = Instant::now() + Duration::from_secs(3600);
                 }
@@ -486,10 +552,11 @@ pub(super) async fn run(
             }
             continue;
         }
-        // Once Direct has requested Stop, consume only its terminal
-        // notification. In particular an RPC acknowledgment or late approval
-        // must not cause a new write, consume the Stop budget, or finish it.
-        if direct && stopping && !direct_stop_terminal(&frame, &thread, turn.as_deref()) {
+        // After Stop, every purpose accepts only the exact terminal
+        // notification (or the single clean start above if its ID is unknown).
+        // A late server request or acknowledgment must not cause a new write
+        // or settle Stop.
+        if stopping && !stop_terminal(&frame, &thread, turn.as_deref()) {
             continue;
         }
         if !method.is_empty() && !frame["id"].is_null() {
@@ -504,12 +571,7 @@ pub(super) async fn run(
                 usage = None;
             }
             let request = frame["id"].clone();
-            if !(request.is_i64() || request.as_str().is_some_and(valid))
-                || used.len() >= 256
-                || !used.insert(request.to_string())
-            {
-                return Err(INVALID.into());
-            }
+            record_server_request(&mut used, &request)?;
             if p["threadId"] != thread || turn.as_ref().is_none_or(|id| p["turnId"] != *id) {
                 return Err(INVALID.into());
             }
@@ -586,18 +648,9 @@ pub(super) async fn run(
             continue;
         }
         if method == "serverRequest/resolved" {
-            if approval
-                .as_ref()
-                .is_some_and(|a| a.request == p["requestId"])
-            {
-                emit(NativeEvent::ApprovalResolved(
-                    approval.take().ok_or(INVALID)?.id,
-                ))?;
+            if let Some(id) = resolve_server_request(&mut used, &mut approval, &p["requestId"])? {
+                emit(NativeEvent::ApprovalResolved(id))?;
             }
-            if used.len() >= 256 {
-                return Err(INVALID.into());
-            }
-            used.insert(p["requestId"].to_string());
             continue;
         }
         let Some(id) = turn.as_ref() else {
@@ -702,6 +755,7 @@ pub(super) async fn run(
             && route.is_none()
             && frame.get("id").is_none()
             && frame.get("error").is_none()
+            && frame.get("result").is_none()
             && p["error"].is_null()
             && p.get("status").is_none_or(|s| s == "completed")
         {
@@ -844,5 +898,136 @@ pub(super) async fn run(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+
+    fn pending(request: Value) -> Option<Approval> {
+        Some(Approval {
+            id: "owner-approval".into(),
+            request,
+            file: Some("fixture-file".into()),
+            queued_allow: true,
+        })
+    }
+
+    fn full() -> HashSet<String> {
+        let mut used = HashSet::new();
+        for n in 0..MAX_SERVER_REQUESTS {
+            record_server_request(&mut used, &json!(n as i64)).unwrap();
+        }
+        assert_eq!(used.len(), MAX_SERVER_REQUESTS);
+        used
+    }
+
+    #[test]
+    fn resolution_of_last_admitted_request_at_capacity_is_idempotent() {
+        let mut used = full();
+        let before = used.clone();
+        let request = json!((MAX_SERVER_REQUESTS - 1) as i64);
+        let mut approval = pending(request.clone());
+        assert_eq!(
+            resolve_server_request(&mut used, &mut approval, &request).unwrap(),
+            Some("owner-approval".into())
+        );
+        assert!(approval.is_none());
+        assert!(resolve_server_request(&mut used, &mut approval, &request)
+            .unwrap()
+            .is_none());
+        assert_eq!(used, before);
+        // A now-resolved request still cannot be accepted as a new request.
+        assert_eq!(
+            record_server_request(&mut used, &request),
+            Err(INVALID.into())
+        );
+        assert_eq!(used, before);
+    }
+
+    #[test]
+    fn distinct_resolution_at_capacity_cannot_clear_a_pending_approval() {
+        let mut used = full();
+        let before = used.clone();
+        let request = json!((MAX_SERVER_REQUESTS - 1) as i64);
+        let mut approval = pending(request.clone());
+        for unrelated in [
+            json!(MAX_SERVER_REQUESTS as i64),
+            json!((MAX_SERVER_REQUESTS - 1).to_string()),
+        ] {
+            assert_eq!(
+                resolve_server_request(&mut used, &mut approval, &unrelated),
+                Err(INVALID.into())
+            );
+            let retained = approval.as_ref().unwrap();
+            assert_eq!(retained.request, request);
+            assert_eq!(retained.id, "owner-approval");
+            assert_eq!(retained.file.as_deref(), Some("fixture-file"));
+            assert!(retained.queued_allow);
+            assert_eq!(used, before);
+        }
+    }
+
+    #[test]
+    fn malformed_resolutions_do_not_mutate_typed_request_fences_or_approval() {
+        let mut used = HashSet::new();
+        let request = json!(7);
+        record_server_request(&mut used, &request).unwrap();
+        let before = used.clone();
+        let mut approval = pending(request.clone());
+        for invalid in [
+            Value::Null,
+            json!(true),
+            json!(1.5),
+            json!(u64::MAX),
+            json!([]),
+            json!({"id":7}),
+            json!(""),
+            json!(" "),
+            json!("bad\nkey"),
+            json!("x".repeat(4097)),
+        ] {
+            assert_eq!(
+                resolve_server_request(&mut used, &mut approval, &invalid),
+                Err(INVALID.into())
+            );
+            assert_eq!(approval.as_ref().unwrap().request, request);
+            assert!(approval.as_ref().unwrap().queued_allow);
+            assert_eq!(used, before);
+        }
+    }
+
+    #[test]
+    fn early_resolution_keeps_numeric_and_string_tombstones_distinct() {
+        let mut used = HashSet::new();
+        let number = json!(7);
+        let text = json!("7");
+        record_server_request(&mut used, &number).unwrap();
+        let mut approval = pending(number.clone());
+        // A resolution before a corresponding request is not a grant to
+        // answer it. The typed tombstone prevents that late request.
+        assert!(resolve_server_request(&mut used, &mut approval, &text)
+            .unwrap()
+            .is_none());
+        assert_eq!(approval.as_ref().unwrap().request, number);
+        assert!(resolve_server_request(&mut used, &mut approval, &text)
+            .unwrap()
+            .is_none());
+        assert_eq!(used.len(), 2);
+        assert_eq!(
+            record_server_request(&mut used, &text),
+            Err(INVALID.into())
+        );
+        assert_eq!(
+            resolve_server_request(&mut used, &mut approval, &number).unwrap(),
+            Some("owner-approval".into())
+        );
+        assert!(approval.is_none());
+        assert_eq!(
+            record_server_request(&mut used, &number),
+            Err(INVALID.into())
+        );
+        assert_eq!(used.len(), 2);
     }
 }

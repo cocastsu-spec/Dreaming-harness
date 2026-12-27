@@ -357,6 +357,44 @@ mod tests {
     }
 
     #[test]
+    fn exact_unicode_literals_keep_distinct_saved_task_sources() {
+        let nfc = "cà phê";
+        let decomposed = "ca\u{0300} phe\u{0302}";
+        assert_ne!(nfc, decomposed);
+        let nfc_text = format!("Mô tả\r\n\r\n{nfc}");
+        let decomposed_text = format!("Mô tả\r\n\r\n{decomposed}");
+        let inventory = Inventory::build(vec![
+            record(11, Kind::TaskObjective, &nfc_text),
+            record(5, Kind::TaskObjective, &decomposed_text),
+            record(2, Kind::TaskObjective, &nfc_text),
+        ])
+        .unwrap();
+
+        let parent = format!("sha256:{:064x}", 7);
+        let check_hit = |hit: &Match, n: u64, exact: &str| {
+            let source = format!("task:sha256:{n:064x}");
+            assert_eq!(hit.kind, Kind::TaskObjective);
+            assert_eq!(hit.mission_id, parent);
+            assert_eq!(hit.source_id, source);
+            assert_eq!(hit.task_id.as_deref(), Some(source.as_str()));
+            assert_eq!(hit.line, 3);
+            assert_eq!(hit.excerpt, exact);
+            assert!(!hit.excerpt_truncated);
+        };
+
+        let nfc_results = inventory.search(nfc, 8).unwrap();
+        assert_eq!(nfc_results.matches.len(), 2);
+        assert!(!nfc_results.has_more);
+        check_hit(&nfc_results.matches[0], 2, nfc);
+        check_hit(&nfc_results.matches[1], 11, nfc);
+
+        let decomposed_results = inventory.search(decomposed, 8).unwrap();
+        assert_eq!(decomposed_results.matches.len(), 1);
+        assert!(!decomposed_results.has_more);
+        check_hit(&decomposed_results.matches[0], 5, decomposed);
+    }
+
+    #[test]
     fn unicode_excerpt_never_splits_bytes_or_loses_long_line_match() {
         let line = format!("{} mục tiêu {}", "đ".repeat(300), "あ".repeat(120));
         let inventory = Inventory::build(vec![record(1, Kind::MissionObjective, &line)]).unwrap();

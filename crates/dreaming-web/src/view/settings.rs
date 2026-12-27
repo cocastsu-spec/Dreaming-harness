@@ -2,6 +2,23 @@
 use super::*;
 use dreaming_ui_contract::appearance::{Appearance, ChatTextSize, Motion, Theme};
 
+// Report only facts available to this UI, not a probe of the host or its tools.
+fn ui_environment(desktop: bool) -> Html {
+    html! {
+        details #settings-ui-environment.identities {
+            summary { "UI environment" }
+            dl {
+                dt { "Interface mode" }
+                dd { @if desktop { "Desktop" } @else { "Browser" } }
+                dt { "Dreaming UI version" }
+                dd { code { (env!("CARGO_PKG_VERSION")) } }
+            }
+            p.meta { "This is the version of the interface, not the host or its installed tools." }
+            p { "For reported chat and mission activity, close Settings and look under Details → Tasks → Runtime activity. This section appears when workspace information is available." }
+        }
+    }
+}
+
 // The guide takes no project/provider inputs and has no report action.
 fn bug_report_guide() -> Html {
     html! {
@@ -85,6 +102,7 @@ pub(crate) fn dialog(current: Appearance, desktop: bool) -> Html {
                         p.meta #settings-chat-size-note { "Changes sent and received messages. Menus and the message editor stay the same." }
                         p #settings-chat-text-sample { "Preview: Your chat messages appear at this size." }
                     }
+                    (ui_environment(desktop))
                 }
                 (super::shortcuts::help(desktop, current.quick_switch_key))
                 @if desktop { (bug_report_guide()) }
@@ -139,5 +157,27 @@ fn support_guide_is_local_and_has_no_report_handler() {
         "contenteditable",
     ] {
         assert!(!guide.contains(forbidden));
+    }
+}
+
+#[test]
+fn settings_show_interface_facts_in_both_modes_without_a_runtime_probe() {
+    for (desktop, expected, other) in [(true, "Desktop", "Browser"), (false, "Browser", "Desktop")]
+    {
+        let modal = dialog(Appearance::default(), desktop).into_string();
+        let (_, panel) = modal.split_once("id=\"settings-ui-environment\"").unwrap();
+        let (panel, _) = panel.split_once("</details>").unwrap();
+        assert!(panel.contains("<summary>UI environment</summary>"));
+        assert!(panel.contains(&format!("<dt>Interface mode</dt><dd>{expected}</dd>")));
+        assert!(!panel.contains(&format!("<dd>{other}</dd>")));
+        assert!(panel.contains(&format!(
+            "<dt>Dreaming UI version</dt><dd><code>{}</code></dd>",
+            env!("CARGO_PKG_VERSION")
+        )));
+        assert!(panel.contains("Details → Tasks → Runtime activity"));
+        assert!(panel.contains("not the host"));
+        for control in ["data-action=", "href=", "<input", "<form", "<button"] {
+            assert!(!panel.contains(control));
+        }
     }
 }

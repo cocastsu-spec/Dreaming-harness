@@ -19,6 +19,15 @@ thread_local! {
     static PENDING: RefCell<BTreeMap<Key, Phase>> = const { RefCell::new(BTreeMap::new()) };
 }
 
+// This reservation is authoritative even before a chat readback is dirty.
+// A same-chat local reuse must not adopt into a destination under mutation.
+pub(super) fn pending_for(pairing: u32, project: &str, thread: &str) -> bool {
+    PENDING.with_borrow(|items| {
+        items.keys().any(|key| key.pairing == pairing
+            && key.project == project && key.thread == thread)
+    })
+}
+
 fn viewed(s: &Session) -> Option<(Key, &chat::Thread)> {
     if !s.paired || s.menu || s.nav || rebind::preparing() {
         return None;
@@ -44,7 +53,37 @@ fn show(text: &str) {
     }
 }
 
+/// Reconcile only the already-rendered count after a pending command or
+/// readback. Count the rows in the mounted disclosure; no new readback,
+/// no replacement of the list and no focus/selection change on errors.
+pub(super) fn sync_count() {
+    let (Some(button), Some(badge), Some(list)) = (
+        element("chat-archive-toggle"),
+        element("chat-archive-count"),
+        element("chat-archived-list"),
+    ) else {
+        return;
+    };
+    let known = SESSION.with_borrow(|s| s.chat.archive_badge_ready());
+    if known == !badge.has_attribute("hidden") {
+        return;
+    }
+    if known {
+        let Ok(rows) = list.query_selector_all("button[data-archived]") else {
+            return;
+        };
+        let count = rows.length();
+        badge.set_text_content(Some(&format!("({count})")));
+        let _ = button.set_attribute("aria-description", &format!("{count} in this list"));
+    } else {
+        badge.set_text_content(None);
+        let _ = button.remove_attribute("aria-description");
+    }
+    let _ = badge.toggle_attribute_with_force("hidden", !known);
+}
+
 pub(super) fn sync() {
+    sync_count();
     PENDING.with_borrow_mut(|items| items.retain(|k, _| k.pairing == PAIRING.get()));
     let Some(button) = element("thread-archive") else {
         return;
@@ -135,6 +174,9 @@ pub(super) fn action(id: Option<&str>) -> Option<()> {
     }) {
         return None;
     }
+    let mut reuse_fence = super::fork_draft::track_metadata(
+        &key.project, &key.thread, chat::fork_draft::MetadataKind::Archive, before,
+    );
     show(if archived {
         "Archiving chat…"
     } else {
@@ -147,8 +189,12 @@ pub(super) fn action(id: Option<&str>) -> Option<()> {
     })
     .to_string();
     spawn_local(async move {
+        let reply = send("/api/v1/chat/archive", Some(payload), Some(&deadline)).await;
+        if let Ok(response) = &reply {
+            reuse_fence.actual_status(response.status());
+        }
         let (confirmed, notice) =
-            match send("/api/v1/chat/archive", Some(payload), Some(&deadline)).await {
+            match reply {
                 Ok(r) if matches!(r.status(), 401 | 403) => {
                     PENDING.with_borrow_mut(|items| items.remove(&key));
                     return editor_dom::denied(key.pairing, r.status());

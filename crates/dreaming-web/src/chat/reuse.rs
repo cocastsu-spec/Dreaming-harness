@@ -148,6 +148,10 @@ pub(super) fn terminal(chat: &Chat) -> Html {
                 } @else {
                     small #reuse-note role="status" {
                         @if thread.mode == "workspace-write" { "Check changed files first. " }
+                        @else if thread.mode == "read-only" && thread.provider == "codex"
+                            && thread.cockpit_pin.is_none() {
+                            "If you individually approved any actions, they may have taken effect. Check prior results and changed files before sending again. "
+                        }
                         "Copy only your last message. No history, edit access or automatic send."
                     }
                 }
@@ -197,6 +201,72 @@ mod tests {
                                 {"role":"system","text":"not a request"}]}]
             })).unwrap()),
             ..Default::default()
+        }
+    }
+
+    const READ_ONLY_ADVISORY: &str = "If you individually approved any actions, they may have taken effect. Check prior results and changed files before sending again.";
+
+    #[test]
+    fn direct_read_only_terminal_recovery_warns_about_possible_prior_effects() {
+        for status in ["failed", "interrupted"] {
+            let mut c = terminal_turn();
+            let t = &mut c.snapshot.as_mut().unwrap().threads[0];
+            t.mode = "read-only".into();
+            t.profile = None;
+            t.status = status.into();
+            let html = terminal(&c).into_string();
+            assert!(html.contains(READ_ONLY_ADVISORY), "{status}");
+            assert!(html.contains("Copy only your last message. No history, edit access or automatic send."));
+            assert!(html.contains("data-action=\"chat.reuse\""));
+            assert!(!html.contains("disabled"));
+            assert!(!html.contains("Check changed files first."));
+        }
+    }
+
+    #[test]
+    fn terminal_effects_advisory_stays_with_eligible_direct_read_only_recovery() {
+        for case in [
+            "workspace-write", "claude", "cockpit", "supervisor", "archived", "running",
+            "approval", "completed", "unknown", "stopping", "closed", "selected draft",
+            "new draft", "pending", "error", "retry", "relay retry", "no user message",
+        ] {
+            let mut c = terminal_turn();
+            let t = &mut c.snapshot.as_mut().unwrap().threads[0];
+            t.mode = "read-only".into();
+            t.profile = None;
+            match case {
+                "workspace-write" => t.mode = "workspace-write".into(),
+                "claude" => t.provider = "claude".into(),
+                "cockpit" => t.cockpit_pin = Some(json!({"instanceId":"pool"})),
+                "supervisor" => t.supervisor_for = Some("mission".into()),
+                "archived" => t.archived = true,
+                "running" | "approval" | "completed" | "unknown" => t.status = case.into(),
+                "stopping" => t.stopping = true,
+                "closed" => c.open = false,
+                "selected draft" => { c.drafts.insert(c.selected.clone(), "unsent".into()); }
+                "new draft" => { c.drafts.insert(None, "unsent".into()); }
+                "pending" => c.pending = true,
+                "error" => c.error = Some("uncertain".into()),
+                "retry" => c.retry = Some(json!({"requestId":"in-doubt"})),
+                "relay retry" => c.relay_retry = Some(json!({})),
+                "no user message" => t.messages.clear(),
+                _ => unreachable!(),
+            }
+            let html = terminal(&c).into_string();
+            assert!(!html.contains(READ_ONLY_ADVISORY), "{case}");
+            match case {
+                "workspace-write" => assert!(html.contains("Check changed files first.")),
+                "claude" | "cockpit" => assert!(html.contains("Copy only your last message.")),
+                "new draft" => {
+                    assert!(html.contains("New chat already has a draft."));
+                    assert!(html.contains("disabled"));
+                }
+                "pending" | "error" | "retry" | "relay retry" => {
+                    assert!(html.contains("Waiting for delivery confirmation."));
+                    assert!(html.contains("disabled"));
+                }
+                _ => assert!(!html.contains("data-action=\"chat.reuse\""), "{case}"),
+            }
         }
     }
 

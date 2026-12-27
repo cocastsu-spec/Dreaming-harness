@@ -303,17 +303,25 @@ fn paths(git: &Git, data: &[u8], index: bool) -> Option<()> {
             continue;
         }
         let path = std::str::from_utf8(raw).ok()?;
-        let mut current = git.project.to_owned();
-        for part in path.split('/') {
-            if part.is_empty()
+        // Validate every component before walking, including a suffix
+        // below an absent path or a directory replaced by a regular file.
+        if path.split('/').any(|part| {
+            part.is_empty()
                 || matches!(part, "." | ".." | ".git" | ".gitmodules")
                 || part.contains(['\\', ':'])
-            {
-                return None;
-            }
+        }) {
+            return None;
+        }
+        let mut current = git.project.to_owned();
+        for part in path.split('/') {
             current.push(part);
-            if plain(&current)?.is_none() {
-                break;
+            // Once a checked component is missing or a regular file, its
+            // descendants cannot exist. Do not probe below it (ENOTDIR).
+            // plain() still rejects links, special files and other errors.
+            match plain(&current)? {
+                None => break,
+                Some(metadata) if metadata.is_file() => break,
+                Some(_) => {}
             }
         }
     }
@@ -361,7 +369,170 @@ impl Drop for Staging {
         }
     }
 }
-pub(super) fn read(project: &Path, program: &Path, scratch: &Path) -> Option<(Head, Vec<u8>)> {
+// These are optional metadata from the already validated HEAD/index streams,
+// not a content reader. Bound retained *capacity*, not merely length.
+const MODE_STREAM_CAP: usize = 256 * 1024;
+
+fn retain_mode_stream(raw: Vec<u8>) -> Option<Vec<u8>> {
+    (raw.capacity() <= MODE_STREAM_CAP).then_some(raw)
+}
+
+#[derive(Clone, Copy)]
+struct ModeRecord<'a> {
+    path: &'a [u8],
+    oid: &'a [u8],
+    executable: bool,
+}
+
+fn mode_record(line: &[u8], index: bool) -> Option<ModeRecord<'_>> {
+    let mut parts = line.splitn(2, |&b| b == b'\t');
+    let mut fields = parts.next()?.split(|&b| b == b' ');
+    let path = parts.next()?;
+    if path.split(|&b| b == b'/').any(|p| {
+        p.is_empty()
+            || matches!(p, b"." | b".." | b".git" | b".gitmodules")
+            || p.contains(&b'\\')
+            || p.contains(&b':')
+    }) {
+        return None;
+    }
+    if index && fields.next()? != b"H" {
+        return None;
+    }
+    let executable = match fields.next()? {
+        b"100644" => false,
+        b"100755" => true,
+        _ => return None,
+    };
+    if !index && fields.next()? != b"blob" {
+        return None;
+    }
+    let oid = fields.next()?;
+    if oid.len() != 40
+        || !oid.iter().all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || oid.iter().all(|&b| b == b'0')
+        || (index && fields.next()? != b"0")
+        || fields.next().is_some()
+    {
+        return None;
+    }
+    Some(ModeRecord {
+        path,
+        oid,
+        executable,
+    })
+}
+
+// Merge the complete sorted stream against at most 64 accepted display
+// paths. Keep references only for those paths, never a map of all repo paths.
+fn matching_records<'a>(
+    raw: &'a [u8],
+    index: bool,
+    candidates: &[(usize, &[u8])],
+    deadline: Instant,
+) -> Option<[Option<ModeRecord<'a>>; 64]> {
+    let mut found = [None; 64];
+    let mut previous: Option<&[u8]> = None;
+    let mut cursor = 0;
+    for line in rows(raw)? {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let record = mode_record(line, index)?;
+        if previous.is_some_and(|p| p >= record.path) {
+            return None;
+        }
+        previous = Some(record.path);
+        while cursor < candidates.len() && candidates[cursor].1 < record.path {
+            cursor += 1;
+        }
+        if cursor < candidates.len() && candidates[cursor].1 == record.path {
+            found[cursor] = Some(record);
+            cursor += 1;
+        }
+    }
+    Some(found)
+}
+
+pub(super) struct StagedModeMetadata {
+    head: Vec<u8>,
+    index: Vec<u8>,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StagedModeOnly {
+    ExecutableBitAdded,
+    ExecutableBitRemoved,
+}
+
+impl StagedModeOnly {
+    pub(super) fn token(self) -> &'static str {
+        match self {
+            Self::ExecutableBitAdded => "executableBitAdded",
+            Self::ExecutableBitRemoved => "executableBitRemoved",
+        }
+    }
+}
+
+impl StagedModeMetadata {
+    pub(super) fn new(head: Vec<u8>, index: Vec<u8>, deadline: Instant) -> Option<Self> {
+        Some(Self {
+            head: retain_mode_stream(head)?,
+            index: retain_mode_stream(index)?,
+            deadline,
+        })
+    }
+
+    pub(super) fn within_deadline(&self) -> bool {
+        Instant::now() < self.deadline
+    }
+
+    pub(super) fn directions(
+        &self,
+        candidates: &mut [(usize, &[u8])],
+    ) -> Option<Vec<(usize, StagedModeOnly)>> {
+        if candidates.len() > 64 || Instant::now() >= self.deadline {
+            return None;
+        }
+        candidates.sort_unstable_by(|a, b| a.1.cmp(b.1));
+        if candidates.windows(2).any(|w| w[0].1 >= w[1].1) {
+            return None;
+        }
+        let head = matching_records(&self.head, false, candidates, self.deadline)?;
+        let index = matching_records(&self.index, true, candidates, self.deadline)?;
+        let mut directions = Vec::new();
+        for (slot, &(row, _)) in candidates.iter().enumerate() {
+            if Instant::now() >= self.deadline {
+                return None;
+            }
+            let (h, i) = (head[slot]?, index[slot]?);
+            if h.oid == i.oid {
+                // Raw X=M cannot describe a changed staged regular file
+                // whose HEAD/index OID and Git mode both stayed identical.
+                if h.executable == i.executable {
+                    return None;
+                }
+                directions.push((
+                    row,
+                    if i.executable {
+                        StagedModeOnly::ExecutableBitAdded
+                    } else {
+                        StagedModeOnly::ExecutableBitRemoved
+                    },
+                ));
+            }
+        }
+        // Publish no partial annotation when optional validation cannot finish.
+        (Instant::now() < self.deadline).then_some(directions)
+    }
+}
+
+pub(super) fn read(
+    project: &Path,
+    program: &Path,
+    scratch: &Path,
+) -> Option<(Head, Vec<u8>, Option<StagedModeMetadata>)> {
     let git = Git {
         project,
         program,
@@ -391,18 +562,19 @@ pub(super) fn read(project: &Path, program: &Path, scratch: &Path) -> Option<(He
         staged.write(scratch.join("info/exclude"), exclude)?;
     }
     staged.write(scratch.join("config"), git.policy()?.as_bytes())?;
-    if before.head.tip().is_some() {
-        paths(
-            &git,
-            &git.read(&["ls-tree", "-rz", "HEAD", "--"], LIMIT)?,
-            false,
-        )?;
-    }
-    paths(
-        &git,
-        &git.read(&["ls-files", "--stage", "-v", "-z", "--"], LIMIT)?,
-        true,
-    )?;
+    let head_tree = if before.head.tip().is_some() {
+        let raw = git.read(&["ls-tree", "-rz", "HEAD", "--"], LIMIT)?;
+        paths(&git, &raw, false)?;
+        retain_mode_stream(raw)
+    } else {
+        None
+    };
+    let index_rows = git.read(&["ls-files", "--stage", "-v", "-z", "--"], LIMIT)?;
+    paths(&git, &index_rows, true)?;
+    // Mandatory scans retain their original LIMIT and failure behavior. Any
+    // over-cap optional stream is dropped before the status command.
+    let mode_metadata = head_tree
+        .and_then(|head| StagedModeMetadata::new(head, index_rows, git.deadline));
     let bytes = git.read(
         &[
             "status",
@@ -422,7 +594,7 @@ pub(super) fn read(project: &Path, program: &Path, scratch: &Path) -> Option<(He
     if before != snapshot(&root)? || Instant::now() >= git.deadline {
         return None;
     }
-    Some((before.head, bytes))
+    Some((before.head, bytes, mode_metadata))
 }
 
 #[test]
@@ -444,4 +616,37 @@ fn cleanup_does_not_follow_replaced_directory() {
         b"untouched"
     );
     assert!(root.is_symlink());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn path_walk_stops_at_plain_file_or_missing_but_validates_the_entire_path() {
+    use std::os::unix::fs::symlink;
+    let project = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::write(root.join("regular"), b"fixture").unwrap();
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(root.join("dir/leaf"), b"fixture").unwrap();
+    symlink(root.join("dir"), root.join("linked")).unwrap();
+    let git = Git {
+        program: Path::new("/usr/bin/git"),
+        scratch: scratch.path(),
+        project: root,
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    // Exercise only the existing index preflight; no Git subprocess.
+    let checked = |path: &str| {
+        let record = format!("H 100644 {} 0\t{path}\0", "a".repeat(40));
+        paths(&git, record.as_bytes(), true)
+    };
+    for path in ["regular", "regular/leaf", "missing/leaf", "dir/leaf"] {
+        assert_eq!(checked(path), Some(()));
+    }
+    for prefix in ["regular", "missing"] {
+        for suffix in ["../leaf", "./leaf", ".git/HEAD", ".gitmodules", "", "a//b", "colon:name", "back\\slash"] {
+            assert_eq!(checked(&format!("{prefix}/{suffix}")), None);
+        }
+    }
+    assert_eq!(checked("linked/leaf"), None);
 }

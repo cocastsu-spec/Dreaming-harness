@@ -646,7 +646,8 @@
   line-height: 1.6;
 }
 :root[data-app-chat-text="large"] :is(
-  #chat-history > .objective, #chat-history > .answer > p, #settings-chat-text-sample
+  #chat-history > .objective, #chat-history > .answer > p, #settings-chat-text-sample,
+  #private-history > :is([data-role=user], [data-role=assistant]) > p
 ) {
   font-size: 18px;
   line-height: 1.6;
@@ -668,6 +669,36 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   tab-size: 4;
+}
+/* A local display choice for readable columns in ordinary command/output
+   rows. Keep the existing wrapping and scrolling unless the user checks No
+   wrap. Unsupported engines do not show an inert checkbox. */
+.tool > .tool-line-layout { display: none; }
+@supports selector(label:has(> input:checked)) {
+  .tool > .tool-line-layout {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 26px;
+    margin-block-start: 4px;
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .tool > .tool-line-layout > input {
+    flex: none;
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    cursor: pointer;
+  }
+  .tool > .tool-line-layout + code { margin-block-start: 4px; }
+  .tool:not([data-kind=diff]) > .tool-line-layout:has(> input:checked) + code {
+    white-space: pre;
+    overflow-wrap: normal;
+    max-inline-size: 100%;
+    min-inline-size: 0;
+  }
 }
 #failure-nav { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px; margin-top: 4px; font-variant-numeric: tabular-nums; }
 #failure-nav button { padding: 3px 5px; min-height: 26px; color: var(--focus); font-size: inherit; }
@@ -718,6 +749,7 @@
   .chat-options button.primary, #thread-jump, #thread-go, .chat-state #thread-find {
     min-height: 44px;
   }
+  details#session-info > summary { min-height: 44px; align-content: center; }
 }
 
 /* Last sent local chat. A single compact row, not another composer. */
@@ -898,4 +930,16 @@
   #conversation:has(:is(#chat-failure, #chat-command-result)[data-reader-top]) #chat-controls {
     min-block-size: 0;
   }
+}
+
+/* Only the locally generated Mission handoff packet can scroll or wrap here. */
+#mission-handoff > #mission-handoff-packet {
+  min-width: 0;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+}
+#mission-handoff > #mission-handoff-packet[hidden] {
+  display: none;
 }

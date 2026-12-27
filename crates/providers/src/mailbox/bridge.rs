@@ -10,7 +10,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{BufRead, Read};
 
 const PROTOCOL: &str = "dreaming-peer/1";
-const MAX_FRAME: u64 = 524288;
+pub(crate) const MAX_FRAME: u64 = 524288;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

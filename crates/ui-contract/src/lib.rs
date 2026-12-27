@@ -3,8 +3,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod agent_enrollment;
+pub mod agent_memory;
 pub mod appearance;
 pub mod fork_draft;
+pub mod project_notes;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -12,6 +15,20 @@ pub struct Workspace {
     pub project_id: String,
     pub project_path: String,
     pub revision: u64,
+    /// Presentation only, issued by the authenticated external native host.
+    /// Old and paired-browser workspaces omit this marker entirely.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub project_notes_v1: bool,
+    /// Independent private external owner enrollment presentation, not grant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_enrollment_v1: bool,
+    /// Explicit private external owner memory management presentation only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_memory_v1: bool,
+    /// Presentation of the existing native Start budget v1 option.
+    /// Absent on older hosts or when no existing native Lead is eligible.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mission_budget_v1: bool,
     pub profiles: Vec<ProfileRow>,
     pub missions: Vec<MissionRow>,
     /// Actions available for presentation. The server rechecks every request.
@@ -67,7 +84,16 @@ pub struct Eligibility {
     pub requested_skills: usize,
 }
 
-/// The exact verified planning revision. Never substitute current profile data.
+/// The optional requested-reasoning wire value has two verified states.
+/// An absent or legacy null field is unrecorded, never an implied default.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", content = "effort", rename_all = "camelCase")]
+pub enum RequestedReasoning {
+    Unset,
+    Selected(String),
+}
+
+/// The exact saved Lead revision. Never substitute current profile data.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RunProfileView {
@@ -77,6 +103,8 @@ pub struct RunProfileView {
     pub runtime: String,
     pub provider: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_reasoning: Option<RequestedReasoning>,
     pub permission_mode: String,
     pub current: bool,
 }
@@ -88,6 +116,17 @@ pub struct MissionApproval {
     pub summary: String,
 }
 
+/// Optional already-declared TASK review setup subject, tied to the same
+/// reported approval. Display only; not checkout evidence or a decision.
+/// The original MissionApproval envelope and identity stay separate.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskReviewSetupTarget {
+    pub base_commit: String,
+    pub candidate_commit: String,
+    pub candidate_digest: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionRow {
@@ -96,6 +135,8 @@ pub struct ExecutionRow {
     pub phase: String,
     pub error: Option<String>,
     pub receipt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_review_setup_target: Option<TaskReviewSetupTarget>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -130,6 +171,10 @@ pub struct TaskRow {
     pub worktree: Option<String>,
     pub review_rounds: Option<u8>,
     pub candidate: Option<String>,
+    /// Known unmet predecessor IDs from this same mission's visible tasks.
+    /// Empty or absent is not evidence of readiness or assignment eligibility.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on_prerequisites: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviews: Vec<ReviewRow>,
 }
@@ -187,6 +232,47 @@ mod tests {
     }
 
     #[test]
+    fn task_review_setup_target_is_additive_and_preserves_legacy_approval_bytes() {
+        let old = r#"{"approval":{"id":"opaque-gate","summary":"old gate"},"phase":"awaiting_approval","error":null,"receipt":null}"#;
+        let mut row: ExecutionRow = serde_json::from_str(old).unwrap();
+        assert!(row.task_review_setup_target.is_none());
+        assert_eq!(serde_json::to_string(&row).unwrap(), old);
+        assert_eq!(serde_json::to_string(&ExecutionRow::default()).unwrap(),
+                   r#"{"phase":"","error":null,"receipt":null}"#);
+        let mut nullable: Value = serde_json::from_str(old).unwrap();
+        nullable["taskReviewSetupTarget"] = Value::Null;
+        let nullable: ExecutionRow = from_value(nullable).unwrap();
+        assert_eq!(nullable, row);
+        assert_eq!(serde_json::to_string(&nullable).unwrap(), old);
+
+        let gate = serde_json::to_vec(&row.approval).unwrap();
+        row.task_review_setup_target = Some(TaskReviewSetupTarget {
+            base_commit: "a".repeat(40), candidate_commit: "b".repeat(40),
+            candidate_digest: format!("sha256:{}", "c".repeat(64)),
+        });
+        let wire = to_value(&row).unwrap();
+        assert_eq!(wire["taskReviewSetupTarget"], json!({
+            "baseCommit":"a".repeat(40),"candidateCommit":"b".repeat(40),
+            "candidateDigest":format!("sha256:{}", "c".repeat(64))
+        }));
+        assert_eq!(serde_json::to_vec(&row.approval).unwrap(), gate);
+        assert_eq!(from_value::<ExecutionRow>(wire.clone()).unwrap(), row);
+
+        // Model the old readback shape: unknown additive field ignored.
+        #[derive(Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacyExecutionRow {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            approval: Option<MissionApproval>,
+            phase: String,
+            error: Option<String>,
+            receipt: Option<String>,
+        }
+        let legacy: LegacyExecutionRow = from_value(wire).unwrap();
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), old);
+    }
+
+    #[test]
     fn unavailable_telemetry_is_neither_zero_nor_a_live_device() {
         let data = to_value(Workspace::default()).unwrap();
         assert!(data["router"].is_null());
@@ -209,6 +295,85 @@ mod tests {
         assert!(projected.get("reviews").is_none());
         assert_eq!(projected["tasks"][0]["reviews"][0], wire);
         assert_eq!(from_value::<MissionRow>(projected).unwrap(), mission);
+    }
+
+    #[test]
+    fn workspace_roundtrip_preserves_distinct_same_title_task_rows() {
+        // Synthetic readback using the ordinary one/two task IDs and
+        // pending/assigned metadata shapes emitted by the server.
+        let project_id = "sha256:4c92ce3babb53d978d3b98d59b1368c1724e365237465ff9cda3b5526d80d05d";
+        let mission_id = "sha256:b815ff2c39b1ea0b69d5f9eae4c5ed49c8aa6d6819aea1fed26e323ef269b1fd";
+        let title = "Check formatting";
+        let wire = json!({
+            "projectId":project_id,"projectPath":"/fixture/project","revision":7,
+            "profiles":[],"capabilities":[],"router":null,"supervisor":null,"notice":null,
+            "missions":[{
+                "id":mission_id,"objective":"Check project formatting",
+                "lead":format!("lead:{mission_id}"),"status":"running","generation":1,"revision":3,
+                "tasks":[
+                    {"id":"one","title":title,"status":"running",
+                     "owner":"eng","worktree":"/fixture/worktrees/one",
+                     "reviewRounds":0,"candidate":null},
+                    {"id":"two","title":title,"status":"pending",
+                     "owner":null,"worktree":null,"reviewRounds":0,"candidate":null}
+                ]
+            }]
+        });
+        // Exercise the text decoder used by browser readback, not only
+        // serialization of a typed fixture.
+        let decoded: Workspace = serde_json::from_str(&wire.to_string()).unwrap();
+        assert_eq!(decoded.project_id, project_id);
+        assert_eq!(decoded.missions.len(), 1);
+        let mission = &decoded.missions[0];
+        assert_eq!(mission.id, mission_id);
+        assert_eq!(
+            mission.tasks,
+            vec![
+                TaskRow {
+                    id: "one".into(),
+                    title: title.into(),
+                    status: "running".into(),
+                    owner: Some("eng".into()),
+                    worktree: Some("/fixture/worktrees/one".into()),
+                    review_rounds: Some(0),
+                    ..Default::default()
+                },
+                TaskRow {
+                    id: "two".into(),
+                    title: title.into(),
+                    status: "pending".into(),
+                    review_rounds: Some(0),
+                    ..Default::default()
+                },
+            ]
+        );
+        assert_eq!(to_value(decoded).unwrap(), wire);
+    }
+
+    #[test]
+    fn task_prerequisite_projection_is_additive_and_omits_empty() {
+        let old = to_value(TaskRow::default()).unwrap();
+        assert!(old.get("waitingOnPrerequisites").is_none());
+        let mut task = from_value::<TaskRow>(old.clone()).unwrap();
+        assert!(task.waiting_on_prerequisites.is_empty());
+        assert_eq!(to_value(&task).unwrap(), old);
+        task.id = "dependent".into();
+        task.status = "pending".into();
+        task.waiting_on_prerequisites = vec!["z/β".into(), "a".into()];
+        let new = to_value(&task).unwrap();
+        assert_eq!(new["waitingOnPrerequisites"], json!(["z/β", "a"]));
+        assert_eq!(from_value::<TaskRow>(new.clone()).unwrap(), task);
+
+        // Like the old TaskRow, an older consumer without the new field
+        // accepts unknown additive fields.
+        #[derive(serde::Deserialize)]
+        struct OlderTask {
+            id: String,
+            status: String,
+        }
+        let older: OlderTask = from_value(new).unwrap();
+        assert_eq!(older.id, "dependent");
+        assert_eq!(older.status, "pending");
     }
 
     #[test]
@@ -239,6 +404,57 @@ mod tests {
             to_value(from_value::<ProfileRow>(p.clone()).unwrap()).unwrap(),
             p
         );
+    }
+
+    #[test]
+    fn requested_reasoning_wire_distinguishes_unrecorded_unset_and_selected() {
+        let legacy = json!({"profileId":"native","profileVersion":4,
+            "manifestDigest":"digest","provider":"codex","runtime":"codex",
+            "model":"fixture","permissionMode":"ask","current":false});
+        let old: RunProfileView = from_value(legacy.clone()).unwrap();
+        assert!(old.requested_reasoning.is_none());
+        assert_eq!(to_value(&old).unwrap(), legacy);
+
+        let mut explicit_null = legacy.clone();
+        explicit_null["requestedReasoning"] = Value::Null;
+        let old: RunProfileView = from_value(explicit_null).unwrap();
+        assert!(old.requested_reasoning.is_none());
+        assert_eq!(to_value(old).unwrap(), legacy);
+
+        for (state, expected) in [
+            (json!({"state":"unset"}), RequestedReasoning::Unset),
+            (json!({"state":"selected","effort":"high"}), RequestedReasoning::Selected("high".into())),
+        ] {
+            let mut full = legacy.clone();
+            full["requestedReasoning"] = state;
+            let pin: RunProfileView = from_value(full.clone()).unwrap();
+            assert_eq!(pin.requested_reasoning.as_ref(), Some(&expected));
+            assert_eq!(to_value(pin).unwrap(), full);
+        }
+
+        // An empty object or missing selected content is not verified unset.
+        for malformed in [json!({}), json!({"state":"selected"})] {
+            let mut wire = legacy.clone();
+            wire["requestedReasoning"] = malformed;
+            assert!(from_value::<RunProfileView>(wire).is_err());
+        }
+    }
+
+    #[test]
+    fn mission_budget_support_is_optional_presentation_not_legacy_payload_data() {
+        let mut old = to_value(Workspace::default()).unwrap();
+        assert!(old.get("missionBudgetV1").is_none());
+        assert!(!from_value::<Workspace>(old.clone()).unwrap().mission_budget_v1);
+        old["missionBudgetV1"] = json!(false);
+        assert!(!from_value::<Workspace>(old.clone()).unwrap().mission_budget_v1);
+        assert!(to_value(from_value::<Workspace>(old.clone()).unwrap())
+            .unwrap().get("missionBudgetV1").is_none());
+        old["missionBudgetV1"] = json!(true);
+        let supported = from_value::<Workspace>(old.clone()).unwrap();
+        assert!(supported.mission_budget_v1);
+        assert_eq!(to_value(supported).unwrap(), old);
+        old["missionBudgetV1"] = json!("true");
+        assert!(from_value::<Workspace>(old).is_err());
     }
 
     #[test]

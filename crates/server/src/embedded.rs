@@ -132,6 +132,9 @@ fn permits(label: &str, req: &Request<Vec<u8>>) -> bool {
                     | "/api/v1/chat/interrupt"
                     | "/api/v1/chat/approval"
                     | native::project_knowledge::ROUTE
+                    | native::project_notes::ROUTE
+                    | native::agent_enrollment::ROUTE
+                    | native::agent_memory::ROUTE
             ) && unique(h, header::CONTENT_TYPE) == Some("application/json")
                 && unique(h, header::ORIGIN) == Some(ORIGIN)
         } else {
@@ -160,6 +163,11 @@ impl Embedded {
         })
     }
 
+    /// Native owner check only. Do not expose the handle or a renderer route.
+    pub fn matches_project(&self, approved: &same_file::Handle) -> bool {
+        self.project.as_ref() == approved
+    }
+
     /// Host-only capability. Never register this as a web or IPC command.
     /// Require the original directory object to still occupy the chosen path.
     pub fn set_project_edits(&self, enabled: bool) -> bool {
@@ -170,6 +178,28 @@ impl Embedded {
     /// its owner. This makes the feature available, not authorized.
     pub fn with_local_status(self) -> Self {
         self.chat.configure_status(true);
+        self
+    }
+
+    /// Presentation for an explicitly selected external project, independently
+    /// of edit/status grants. The private notes route rechecks real authority.
+    /// The native owner constructs this host before publishing it to the view.
+    pub fn with_project_notes(self) -> Self {
+        self.chat.configure_project_notes();
+        self
+    }
+
+    /// Independent presentation for an explicitly selected external project.
+    /// This is not a permission to enroll, send, or recall anything.
+    pub fn with_agent_enrollment(self) -> Self {
+        self.chat.configure_agent_enrollment();
+        self
+    }
+
+    /// Independent presentation for explicit owner-managed private memory.
+    /// No enrollment, provider, recall or grant is conferred by this flag.
+    pub fn with_agent_memory(self) -> Self {
+        self.chat.configure_agent_memory();
         self
     }
 
@@ -1025,5 +1055,1136 @@ mod changes_admission {
         );
         query["previousCheck"] = json!("relative/project.rs");
         assert_eq!(app.handle(WINDOW, request(query)).await.status(), 422);
+    }
+}
+
+#[cfg(test)]
+mod project_notes_admission {
+    use super::*;
+    use dreaming_ui_contract::project_notes::{MAX_REQUEST_BYTES, ROUTE};
+    use serde_json::{json, Value};
+
+    fn fixture(dir:&Path,name:&str) -> Embedded {
+        let project=dir.join(format!("{name}-project"));
+        let data=dir.join(format!("{name}-data"));
+        fs::create_dir_all(&project).unwrap();
+        Embedded::new(Service::open(&data,&project).unwrap(),[b"notes-fixture";5]).unwrap()
+    }
+
+    fn raw(method:Method, path:&str, body:Vec<u8>) -> Request<Vec<u8>> {
+        Request::builder().method(method).uri(format!("dreaming://localhost{path}"))
+            .header(MARKER,"workspace").header(header::ORIGIN,ORIGIN)
+            .header(header::CONTENT_TYPE,"application/json").body(body).unwrap()
+    }
+
+    fn post(value:&Value) -> Request<Vec<u8>> {
+        raw(Method::POST,ROUTE,serde_json::to_vec(value).unwrap())
+    }
+
+    async fn workspace(app:&Embedded) -> Value {
+        let request=Request::get("dreaming://localhost/api/v1/workspace")
+            .header(MARKER,"workspace").body(vec![]).unwrap();
+        let reply=app.handle(WINDOW,request).await;
+        assert_eq!(reply.status(),200);
+        assert!(!reply.headers().contains_key(header::SET_COOKIE));
+        serde_json::from_slice(reply.body()).unwrap()
+    }
+
+    async fn call(app:&Embedded,value:&Value,expected:u16) -> Value {
+        let reply=app.handle(WINDOW,post(value)).await;
+        assert_eq!(reply.status().as_u16(),expected);
+        assert_eq!(reply.headers()[header::CACHE_CONTROL],"no-store");
+        assert!(!reply.headers().contains_key(header::SET_COOKIE));
+        if expected==200 {
+            assert_eq!(reply.headers()[header::CONTENT_TYPE],"application/json");
+            let v:Value=serde_json::from_slice(reply.body()).unwrap();
+            for key in ["stamp","witness","scope","owner","cookie","provider","session"] {
+                assert!(v.get(key).is_none());
+            }
+            v
+        } else {
+            if let Ok(v)=serde_json::from_slice::<Value>(reply.body()) {
+                for key in ["ticket","notes","body","noteId","stamp"] {
+                    assert!(v.get(key).is_none());
+                }
+            }
+            Value::Null
+        }
+    }
+
+    fn list(project:&Value,rev:&str) -> Value {
+        json!({"operation":"list","projectId":project,"expectedRevision":rev})
+    }
+
+    fn save(project:&Value,rev:&str,ticket:&Value,body:&str) -> Value {
+        json!({"operation":"save","projectId":project,"expectedRevision":rev,"ticket":ticket,"body":body})
+    }
+
+    fn note(project:&Value,rev:&str,ticket:&Value,id:&Value,operation:&str) -> Value {
+        json!({"operation":operation,"projectId":project,"expectedRevision":rev,"ticket":ticket,"noteId":id})
+    }
+
+    fn unaffected(app:&Embedded) -> (u64,Value,Value,i64,Option<String>,bool,bool,bool) {
+        let service=app.service.lock().unwrap();
+        let project=service.store.read::<Value>().unwrap();
+        let chat=service.store.chat_read::<Value>().unwrap();
+        let scope=owner_rules::identity(Path::new(&service.path),&app.project).unwrap();
+        let rule=service.store.owner_rule_read(&scope).unwrap();
+        (project.revision,project.state,chat,rule.version,rule.text,rule.enabled,
+            service.store.next_queued(dreaming_store::PLANNING_PENDING).unwrap().is_some(),
+            service.store.next_queued("native.slp.step.v1").unwrap().is_some())
+    }
+
+    #[tokio::test]
+    async fn private_project_notes_require_explicit_native_selection_and_closed_wire() {
+        let dir=tempfile::tempdir().unwrap();
+        let home=fixture(dir.path(),"home");
+        let home_view=workspace(&home).await;
+        assert!(home_view.get("projectNotesV1").is_none());
+        call(&home,&list(&home_view["projectId"],"0"),403).await;
+        let status=fixture(dir.path(),"status").with_local_status();
+        let status_view=workspace(&status).await;
+        assert!(status_view.get("projectNotesV1").is_none());
+        call(&status,&list(&status_view["projectId"],"0"),403).await;
+
+        let app=fixture(dir.path(),"owner").with_project_notes();
+        let view=workspace(&app).await;
+        assert_eq!(view["projectNotesV1"],true);
+        let q=list(&view["projectId"],"0");
+        assert_eq!(app.handle("other",post(&q)).await.status(),403);
+        for header in [header::ORIGIN,HeaderName::from_static(MARKER),header::CONTENT_TYPE] {
+            let mut wrong=post(&q);
+            wrong.headers_mut().remove(header);
+            assert_eq!(app.handle(WINDOW,wrong).await.status(),403);
+        }
+        for (name,value) in [
+            (header::ORIGIN,"https://other.invalid"),
+            (header::COOKIE,"dreaming_session=forged"),
+            (header::AUTHORIZATION,"Bearer not-admitted"),
+            (header::CONTENT_TYPE,"text/plain"),
+        ] {
+            let mut wrong=post(&q);
+            wrong.headers_mut().insert(name,HeaderValue::from_static(value));
+            assert_eq!(app.handle(WINDOW,wrong).await.status(),403);
+        }
+        let mut duplicate=post(&q);
+        duplicate.headers_mut().append(MARKER,HeaderValue::from_static("workspace"));
+        assert_eq!(app.handle(WINDOW,duplicate).await.status(),403);
+        assert_eq!(app.handle(WINDOW,raw(Method::GET,ROUTE,vec![])).await.status(),403);
+        assert_eq!(app.handle(WINDOW,raw(Method::POST,&format!("{ROUTE}?path=x"),serde_json::to_vec(&q).unwrap())).await.status(),403);
+        let project=view["projectId"].as_str().unwrap();
+        let duplicate=format!(r#"{{"operation":"list","projectId":"{project}","expectedRevision":"0","expectedRevision":"0"}}"#);
+        for invalid in [b"[]".to_vec(),duplicate.into_bytes(),
+            br#"{"operation":"unknown"}"#.to_vec()] {
+            assert_eq!(app.handle(WINDOW,raw(Method::POST,ROUTE,invalid)).await.status(),400);
+        }
+        for key in ["path","provider","scope","stamp","actor","ticket"] {
+            let mut wrong=q.clone();
+            wrong[key]=json!("unexpected");
+            call(&app,&wrong,400).await;
+        }
+        let mut wrong=q.clone();wrong["expectedRevision"]=json!(0);
+        call(&app,&wrong,400).await;
+        let mut wrong=q.clone();wrong["expectedRevision"]=json!("00");
+        call(&app,&wrong,422).await;
+        assert_eq!(app.handle(WINDOW,raw(Method::POST,ROUTE,vec![b' ';MAX_REQUEST_BYTES+1])).await.status(),413);
+        let empty=call(&app,&q,200).await;
+        assert_eq!(empty["notes"],json!([]));
+        assert_eq!(empty["noteRevision"],"0");
+
+        // Even an authenticated browser-mode router built around this same
+        // otherwise eligible Host can neither advertise nor route notes.
+        // The native credential is only a fixture input to the inner guard.
+        let (_lease,cookie)=app.credential().await.unwrap();
+        let browser=router(app.native_host.clone(),true);
+        let read=Request::get("/api/v1/workspace").header(header::HOST,HOST)
+            .header(header::COOKIE,cookie.clone()).body(Body::empty()).unwrap();
+        let response=browser.clone().oneshot(read).await.unwrap();
+        assert_eq!(response.status(),200);
+        let bytes=to_bytes(response.into_body(),MAX_REQUEST_BYTES).await.unwrap();
+        let remote_view:Value=serde_json::from_slice(&bytes).unwrap();
+        assert!(remote_view.get("projectNotesV1").is_none());
+        let post=Request::post(ROUTE).header(header::HOST,HOST).header(header::ORIGIN,ORIGIN)
+            .header(header::COOKIE,cookie).header(header::CONTENT_TYPE,"application/json")
+            .body(Body::from(serde_json::to_vec(&q).unwrap())).unwrap();
+        let denied=browser.oneshot(post).await.unwrap();
+        assert!(!denied.status().is_success());
+    }
+
+    #[tokio::test]
+    async fn private_project_notes_real_save_read_withdraw_restart_and_stale_ticket() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner").with_project_notes();
+        let view=workspace(&app).await;
+        let project=&view["projectId"];
+        let rule=app.owner_rule().unwrap();
+        app.save_owner_rule(&rule,"separate owner rule").unwrap();
+        let before=unaffected(&app);
+        let zero=call(&app,&list(project,"0"),200).await;
+        assert_eq!(zero["noteRevision"],"0");
+        assert!(zero["notes"].as_array().unwrap().is_empty());
+        let body="  exact Tiếng Việt 🧪\t\nsecond line  ";
+        let pending=save(project,"0",&zero["ticket"],body);
+        let saved=call(&app,&pending,200).await;
+        assert_eq!(saved["operation"],"save");
+        assert_eq!(saved["revision"],"0");
+        assert_eq!(saved["noteRevision"],"1");
+        assert_eq!(saved["ticket"],zero["ticket"]);
+        assert!(saved.get("body").is_none());
+        call(&app,&pending,409).await; // lost acknowledgment cannot append twice.
+        let one=call(&app,&list(project,"0"),200).await;
+        assert_eq!(one["noteRevision"],"1");
+        assert_eq!(one["notes"].as_array().unwrap().len(),1);
+        assert_eq!(one["notes"][0]["id"],saved["noteId"]);
+        assert_eq!(one["notes"][0]["bodyBytes"],body.len());
+        assert_eq!(one["notes"][0]["previewTruncated"],true);
+        let read=note(project,"0",&one["ticket"],&saved["noteId"],"read");
+        for _ in 0..2 {
+            let exact=call(&app,&read,200).await;
+            assert_eq!(exact["body"],body);
+            assert_eq!(exact["provenance"],"owner-statement");
+            assert_eq!(exact["ticket"],one["ticket"]);
+        }
+        let newer=call(&app,&list(project,"0"),200).await;
+        assert_ne!(newer["ticket"],one["ticket"]);
+        call(&app,&read,409).await;
+        let exact=call(&app,&note(project,"0",&newer["ticket"],&saved["noteId"],"read"),200).await;
+        assert_eq!(exact["body"],body); // old attempt did not retire newer ticket.
+        assert!(unaffected(&app)==before);
+        drop(app);
+
+        // Reopen the exact same physical project and database. The old
+        // presentation is not persistent, but the explicitly saved note is.
+        let reopened=fixture(dir.path(),"owner").with_project_notes();
+        let fresh_view=workspace(&reopened).await;
+        assert_eq!(fresh_view["projectId"],*project);
+        call(&reopened,&note(project,"0",&newer["ticket"],&saved["noteId"],"read"),409).await;
+        let after=call(&reopened,&list(project,"0"),200).await;
+        assert_eq!(after["noteRevision"],"1");
+        assert_eq!(after["notes"][0]["id"],saved["noteId"]);
+        assert_ne!(after["ticket"],newer["ticket"]);
+        let exact=call(&reopened,&note(project,"0",&after["ticket"],&saved["noteId"],"read"),200).await;
+        assert_eq!(exact["body"],body);
+        let withdraw=note(project,"0",&after["ticket"],&saved["noteId"],"withdraw");
+        let removed=call(&reopened,&withdraw,200).await;
+        assert_eq!(removed["operation"],"withdraw");
+        assert_eq!(removed["noteRevision"],"2");
+        assert_eq!(removed["ticket"],after["ticket"]);
+        assert_eq!(removed["noteId"],saved["noteId"]);
+        call(&reopened,&withdraw,409).await;
+        let empty=call(&reopened,&list(project,"0"),200).await;
+        assert_eq!(empty["noteRevision"],"2");
+        assert_eq!(empty["notes"],json!([]));
+        call(&reopened,&note(project,"0",&empty["ticket"],&saved["noteId"],"read"),409).await;
+        assert!(unaffected(&reopened)==before);
+    }
+
+    #[tokio::test]
+    async fn private_project_notes_rotation_workspace_revision_and_foreign_scope_refuse_old_ticket() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner").with_local_status().with_project_notes();
+        let view=workspace(&app).await;
+        let project=&view["projectId"];
+        let first=call(&app,&list(project,"0"),200).await;
+        let command=json!({"action":"start","requestId":"notes-scope-revision-fixture","projectId":project,
+            "expectedRevision":0,"payload":{"objective":"Local planning fixture",
+                "profileId":"local-planning","profileVersion":1}});
+        let reply=app.handle(WINDOW,raw(Method::POST,"/api/v1/commands",serde_json::to_vec(&command).unwrap())).await;
+        assert_eq!(reply.status(),200);
+        let advanced:Value=serde_json::from_slice(reply.body()).unwrap();
+        assert_eq!(advanced["revision"],1);
+        assert_eq!(advanced["projectNotesV1"],true);
+        // The fixture command is local planning only; no native provider start.
+        let before=unaffected(&app);
+        call(&app,&save(project,"0",&first["ticket"],"old workspace"),409).await;
+        let current=call(&app,&list(project,"1"),200).await;
+        assert_eq!(current["notes"],json!([]));
+        assert_eq!(current["noteRevision"],"0");
+        assert!(app.set_status_access(true));
+        call(&app,&save(project,"1",&current["ticket"],"old grant epoch"),409).await;
+        let current=call(&app,&list(project,"1"),200).await;
+        assert!(app.set_status_access(false));
+        call(&app,&save(project,"1",&current["ticket"],"old revoked epoch"),409).await;
+        let current=call(&app,&list(project,"1"),200).await;
+        // Actual Embedded rotation, not a synthetic success reply. The
+        // original ticket must not revive under its newly issued cookie.
+        app.grant.lock().unwrap().issued=Instant::now()-SESSION_TTL;
+        call(&app,&save(project,"1",&current["ticket"],"old pairing"),409).await;
+        let current=call(&app,&list(project,"1"),200).await;
+
+        let foreign=fixture(dir.path(),"other").with_project_notes();
+        let other=workspace(&foreign).await;
+        call(&foreign,&save(&other["projectId"],"0",&current["ticket"],"foreign ticket"),409).await;
+        call(&app,&save(&other["projectId"],"1",&current["ticket"],"foreign project"),409).await;
+        // A foreign attempted use retires only its exact matching ticket, if
+        // any. Re-list explicitly, never convert an unknown operation to Save.
+        let checked=call(&app,&list(project,"1"),200).await;
+        assert_eq!(checked["notes"],json!([]));
+        assert_eq!(checked["noteRevision"],"0");
+        let other_list=call(&foreign,&list(&other["projectId"],"0"),200).await;
+        assert_eq!(other_list["notes"],json!([]));
+        assert!(unaffected(&app)==before);
+
+        // Real busy service admission does not queue a hidden write.
+        let guard=app.service.lock().unwrap();
+        call(&app,&save(project,"1",&checked["ticket"],"blocked"),409).await;
+        drop(guard);
+        let after=call(&app,&list(project,"1"),200).await;
+        assert_eq!(after["noteRevision"],"0");
+        assert_eq!(after["notes"],json!([]));
+        assert!(unaffected(&app)==before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_project_notes_physical_replacement_cannot_use_old_or_fresh_ticket() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner").with_project_notes();
+        let view=workspace(&app).await;
+        let project=&view["projectId"];
+        let zero=call(&app,&list(project,"0"),200).await;
+        let saved=call(&app,&save(project,"0",&zero["ticket"],"old physical statement"),200).await;
+        let old=call(&app,&list(project,"0"),200).await;
+        let path=dir.path().join("owner-project");
+        let original=dir.path().join("original");
+        fs::rename(&path,&original).unwrap();
+        fs::create_dir(&path).unwrap();
+        call(&app,&note(project,"0",&old["ticket"],&saved["noteId"],"read"),409).await;
+        call(&app,&list(project,"0"),409).await;
+        drop(app);
+        // Same path now points to a different object. The database can be
+        // opened by the fixture but the independently pinned notes scope
+        // refuses its inherited live ledger; not even a new List reveals it.
+        let impostor=fixture(dir.path(),"owner").with_project_notes();
+        call(&impostor,&list(project,"0"),409).await;
+        drop(impostor);
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&original,&path).unwrap();
+        let restored=fixture(dir.path(),"owner").with_project_notes();
+        let fresh=call(&restored,&list(project,"0"),200).await;
+        let exact=call(&restored,&note(project,"0",&fresh["ticket"],&saved["noteId"],"read"),200).await;
+        assert_eq!(exact["body"],"old physical statement");
+    }
+
+    #[tokio::test]
+    async fn private_project_notes_committed_expiry_returns_no_receipt_or_duplicate() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner").with_project_notes();
+        let view=workspace(&app).await;
+        let project=&view["projectId"];
+        let before=unaffected(&app);
+        let empty=call(&app,&list(project,"0"),200).await;
+        let pending=save(project,"0",&empty["ticket"],"committed before expiry");
+        let grant=app.grant.clone();
+        app.chat.after_project_notes_commit_for_test(move || {
+            // Deterministic expiry of the real admitted cookie, immediately
+            // after the genuine Store mutation, never a fabricated reply.
+            grant.lock().unwrap().issued=Instant::now()-SESSION_TTL;
+        });
+        call(&app,&pending,401).await;
+        // No automatic resend. The next explicit List rotates the private
+        // credential and reveals the durable outcome exactly once.
+        let current=call(&app,&list(project,"0"),200).await;
+        assert_eq!(current["noteRevision"],"1");
+        assert_eq!(current["notes"].as_array().unwrap().len(),1);
+        call(&app,&pending,409).await;
+        let exact=call(&app,&note(project,"0",&current["ticket"],&current["notes"][0]["id"],"read"),200).await;
+        assert_eq!(exact["body"],"committed before expiry");
+        assert_eq!(exact["noteRevision"],"1");
+        assert!(unaffected(&app)==before);
+    }
+}
+
+#[cfg(test)]
+mod agent_enrollment_admission {
+    use super::*;
+    use dreaming_ui_contract::agent_enrollment::{Reply as EnrollmentReply,MAX_REQUEST_BYTES,ROUTE};
+    use serde_json::{json,Value};
+
+    fn fixture(dir:&Path,name:&str,seed:bool)->Embedded {
+        let project=dir.join(format!("{name}-project"));
+        let data=dir.join(format!("{name}-data"));
+        fs::create_dir_all(&project).unwrap();
+        let mut service=Service::open(&data,&project).unwrap();
+        if seed {service.store.chat_write(&native::agent_enrollment::enrollment_fixture_history()).unwrap();}
+        Embedded::new(service,[b"enrollment-fixture";5]).unwrap()
+    }
+    fn raw(method:Method,path:&str,body:Vec<u8>)->Request<Vec<u8>> {
+        Request::builder().method(method).uri(format!("dreaming://localhost{path}"))
+            .header(MARKER,"workspace").header(header::ORIGIN,ORIGIN)
+            .header(header::CONTENT_TYPE,"application/json").body(body).unwrap()
+    }
+    fn post(value:&Value)->Request<Vec<u8>> {
+        raw(Method::POST,ROUTE,serde_json::to_vec(value).unwrap())
+    }
+    async fn workspace(app:&Embedded)->Value {
+        let request=Request::get("dreaming://localhost/api/v1/workspace")
+            .header(MARKER,"workspace").body(vec![]).unwrap();
+        let reply=app.handle(WINDOW,request).await;
+        assert_eq!(reply.status(),200);
+        assert!(!reply.headers().contains_key(header::SET_COOKIE));
+        serde_json::from_slice(reply.body()).unwrap()
+    }
+    async fn call(app:&Embedded,value:&Value,expected:u16)->Value {
+        let response=app.handle(WINDOW,post(value)).await;
+        assert_eq!(response.status().as_u16(),expected);
+        assert_eq!(response.headers()[header::CACHE_CONTROL],"no-store");
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        let bytes=response.body();
+        if expected==200 {
+            assert_eq!(response.headers()[header::CONTENT_TYPE],"application/json");
+            assert!(bytes.len()<=dreaming_ui_contract::agent_enrollment::MAX_RESPONSE_BYTES);
+            let typed:EnrollmentReply=serde_json::from_slice(bytes).unwrap();
+            assert!(typed.valid());
+            let text=std::str::from_utf8(bytes).unwrap();
+            for absent in ["fixture-private-session","fixture-provider-turn","fixture private owner prompt",
+                "fixture private answer","fixture-only owner chat","originTipDigest","physical","\"stamp\"","\"session\""] {
+                assert!(!text.contains(absent),"private field {absent}");
+            }
+            serde_json::from_slice(bytes).unwrap()
+        } else {
+            if let Ok(v)=serde_json::from_slice::<Value>(bytes) {
+                for absent in ["ticket","enrollment","selection","enrollmentEpoch","inspection","stamp"] {
+                    assert!(v.get(absent).is_none());
+                }
+            }
+            Value::Null
+        }
+    }
+    fn selected(archive:u32)->Value {
+        json!({"threadId":"a".repeat(64),"turnId":"b".repeat(64),"archiveRevision":archive})
+    }
+    fn inspect(project:&Value,revision:&str,selection:&Value)->Value {
+        json!({"operation":"inspect","projectId":project,"expectedRevision":revision,"selection":selection})
+    }
+    fn enroll(project:&Value,revision:&str,selection:&Value,ticket:&Value)->Value {
+        json!({"operation":"enroll","projectId":project,"expectedRevision":revision,"selection":selection,"ticket":ticket})
+    }
+    fn revoke(project:&Value,revision:&str,enrollment:&Value,ticket:&Value)->Value {
+        json!({"operation":"revoke","projectId":project,"expectedRevision":revision,"enrollment":enrollment,"ticket":ticket})
+    }
+    fn unaffected(app:&Embedded)->(u64,Value,Value,dreaming_store::project_notes::Listing,
+        i64,Option<String>,bool,bool,bool)
+    {
+        let service=app.service.lock().unwrap();
+        let project=service.store.read::<Value>().unwrap();
+        let chat=service.store.chat_read::<Value>().unwrap();
+        let scope=owner_rules::identity(Path::new(&service.path),&app.project).unwrap();
+        let notes=service.store.project_notes_list(&scope).unwrap();
+        let rule=service.store.owner_rule_read(&scope).unwrap();
+        (project.revision,project.state,chat,notes,rule.version,rule.text,rule.enabled,
+            service.store.next_queued(dreaming_store::PLANNING_PENDING).unwrap().is_some(),
+            service.store.next_queued("native.slp.step.v1").unwrap().is_some())
+    }
+    async fn archive(app:&Embedded,project:&Value,revision:u32,archived:bool) {
+        let body=json!({"projectId":project,"threadId":"a".repeat(64),"turnId":"b".repeat(64),
+            "titleRevision":0,"pinRevision":0,"archiveRevision":revision,"archived":archived});
+        let reply=app.handle(WINDOW,raw(Method::POST,"/api/v1/chat/archive",serde_json::to_vec(&body).unwrap())).await;
+        assert_eq!(reply.status(),200);
+        let result:Value=serde_json::from_slice(reply.body()).unwrap();
+        assert_eq!(result["archiveRevision"],revision+1);
+        assert_eq!(result["archived"],archived);
+    }
+
+    #[tokio::test]
+    async fn private_enrollment_only_external_embedded_owner_and_closed_typed_route() {
+        let dir=tempfile::tempdir().unwrap();
+        let home=fixture(dir.path(),"home",true);
+        let view=workspace(&home).await;
+        assert!(view.get("agentEnrollmentV1").is_none());
+        call(&home,&inspect(&view["projectId"],"0",&selected(4)),403).await;
+        let status=fixture(dir.path(),"status",true).with_local_status();
+        let view=workspace(&status).await;
+        assert!(view.get("agentEnrollmentV1").is_none());
+        call(&status,&inspect(&view["projectId"],"0",&selected(4)),403).await;
+        let notes=fixture(dir.path(),"notes",true).with_project_notes();
+        let view=workspace(&notes).await;
+        assert_eq!(view["projectNotesV1"],true);
+        assert!(view.get("agentEnrollmentV1").is_none());
+        call(&notes,&inspect(&view["projectId"],"0",&selected(4)),403).await;
+
+        let app=fixture(dir.path(),"owner",true).with_agent_enrollment();
+        let view=workspace(&app).await;
+        assert_eq!(view["agentEnrollmentV1"],true);
+        assert!(view.get("projectNotesV1").is_none());
+        let project=&view["projectId"];
+        let q=inspect(project,"0",&selected(4));
+        let before=unaffected(&app);
+        assert_eq!(app.handle("other",post(&q)).await.status(),403);
+        for name in [header::ORIGIN,HeaderName::from_static(MARKER),header::CONTENT_TYPE] {
+            let mut wrong=post(&q);wrong.headers_mut().remove(name);
+            assert_eq!(app.handle(WINDOW,wrong).await.status(),403);
+        }
+        for (name,value) in [
+            (header::ORIGIN,"https://other.invalid"),(header::COOKIE,"dreaming_session=forged"),
+            (header::AUTHORIZATION,"Bearer not-admitted"),(header::CONTENT_TYPE,"text/plain")
+        ] {
+            let mut wrong=post(&q);wrong.headers_mut().insert(name,HeaderValue::from_static(value));
+            assert_eq!(app.handle(WINDOW,wrong).await.status(),403);
+        }
+        let mut duplicate=post(&q);duplicate.headers_mut().append(MARKER,HeaderValue::from_static("workspace"));
+        assert_eq!(app.handle(WINDOW,duplicate).await.status(),403);
+        assert_eq!(app.handle(WINDOW,raw(Method::GET,ROUTE,vec![])).await.status(),403);
+        let duplicate=format!(r#"{{"operation":"inspect","projectId":"{}","expectedRevision":"0","expectedRevision":"0"}}"#,
+            project.as_str().unwrap());
+        for invalid in [b"[]".to_vec(),duplicate.into_bytes(),br#"{"operation":"capture"}"#.to_vec()] {
+            assert_eq!(app.handle(WINDOW,raw(Method::POST,ROUTE,invalid)).await.status(),400);
+        }
+        for key in ["path","provider","scope","stamp","actor","ticket","body","session"] {
+            let mut wrong=q.clone();wrong[key]=json!("unexpected");
+            call(&app,&wrong,400).await;
+        }
+        let mut wrong=q.clone();wrong["expectedRevision"]=json!(0);
+        call(&app,&wrong,400).await;
+        let mut wrong=q.clone();wrong["expectedRevision"]=json!("00");
+        call(&app,&wrong,422).await;
+        assert_eq!(app.handle(WINDOW,raw(Method::POST,ROUTE,vec![b' ';MAX_REQUEST_BYTES+1])).await.status(),413);
+        let empty=call(&app,&inspect(project,"0",&Value::Null),200).await;
+        assert_eq!(empty["inspection"]["state"],"unavailable");
+        assert_eq!(empty["enrollmentEpoch"],"0");
+        let ready=call(&app,&q,200).await;
+        assert_eq!(ready["inspection"]["state"],"eligible");
+        assert_eq!(ready["selection"],selected(4));
+        assert!(unaffected(&app)==before);
+
+        // Same actual host with its current native cookie, but browser-mode
+        // Router cannot advertise or invoke the private enrollment route.
+        let (_lease,cookie)=app.credential().await.unwrap();
+        let browser=router(app.native_host.clone(),true);
+        let read=Request::get("/api/v1/workspace").header(header::HOST,HOST)
+            .header(header::COOKIE,cookie.clone()).body(Body::empty()).unwrap();
+        let response=browser.clone().oneshot(read).await.unwrap();
+        assert_eq!(response.status(),200);
+        let bytes=to_bytes(response.into_body(),128*1024).await.unwrap();
+        let remote_view:Value=serde_json::from_slice(&bytes).unwrap();
+        assert!(remote_view.get("agentEnrollmentV1").is_none());
+        let post=Request::post(ROUTE).header(header::HOST,HOST).header(header::ORIGIN,ORIGIN)
+            .header(header::COOKIE,cookie).header(header::CONTENT_TYPE,"application/json")
+            .body(Body::from(serde_json::to_vec(&q).unwrap())).unwrap();
+        assert!(!browser.oneshot(post).await.unwrap().status().is_success());
+        assert!(unaffected(&app)==before);
+    }
+
+    #[tokio::test]
+    async fn private_enrollment_real_store_reopen_archive_revoke_and_new_lifetime() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner",true).with_agent_enrollment();
+        let view=workspace(&app).await;
+        let project=&view["projectId"];
+        let before=unaffected(&app);
+        let first=call(&app,&inspect(project,"0",&selected(4)),200).await;
+        let newer=call(&app,&inspect(project,"0",&selected(4)),200).await;
+        assert_ne!(first["inspection"]["ticket"],newer["inspection"]["ticket"]);
+        call(&app,&enroll(project,"0",&selected(4),&first["inspection"]["ticket"]),409).await;
+        let pending=enroll(project,"0",&selected(4),&newer["inspection"]["ticket"]);
+        let enrolled=call(&app,&pending,200).await;
+        assert_eq!(enrolled["enrollmentEpoch"],"1");
+        assert_eq!(enrolled["selection"],selected(4));
+        assert_eq!(enrolled["ticket"],newer["inspection"]["ticket"]);
+        assert_eq!(enrolled["operation"],"enroll");
+        call(&app,&pending,409).await;
+        let current=call(&app,&inspect(project,"0",&selected(4)),200).await;
+        assert_eq!(current["inspection"]["state"],"enrolled");
+        assert_eq!(current["inspection"]["relation"],"selected");
+        assert_eq!(current["inspection"]["enrollment"],enrolled["enrollment"]);
+        let wrong_purpose=enroll(project,"0",&selected(4),&current["inspection"]["ticket"]);
+        call(&app,&wrong_purpose,409).await;
+        assert!(unaffected(&app)==before);
+        let active=call(&app,&inspect(project,"0",&selected(4)),200).await;
+        drop(app);
+        let app=fixture(dir.path(),"owner",false).with_agent_enrollment();
+        assert_eq!(workspace(&app).await["projectId"],*project);
+        call(&app,&revoke(project,"0",&enrolled["enrollment"],&active["inspection"]["ticket"]),409).await;
+        let active=call(&app,&inspect(project,"0",&selected(4)),200).await;
+        assert_eq!(active["enrollmentEpoch"],"1");
+        assert_eq!(active["inspection"]["enrollment"],enrolled["enrollment"]);
+        assert_eq!(active["inspection"]["relation"],"selected");
+        assert!(unaffected(&app)==before);
+
+        archive(&app,project,4,true).await;
+        let retired=call(&app,&inspect(project,"0",&selected(5)),200).await;
+        assert_eq!(retired["inspection"]["relation"],"otherOrUnavailable");
+        archive(&app,project,5,false).await;
+        // Restoration is a new archive epoch; it cannot revive the
+        // historical enrollment's selected relation.
+        let restored=call(&app,&inspect(project,"0",&selected(6)),200).await;
+        assert_eq!(restored["enrollmentEpoch"],"1");
+        assert_eq!(restored["inspection"]["relation"],"otherOrUnavailable");
+        assert_eq!(restored["inspection"]["enrollment"],enrolled["enrollment"]);
+        let active=call(&app,&inspect(project,"0",&Value::Null),200).await;
+        let before_revoke=unaffected(&app);
+        let actual=revoke(project,"0",&enrolled["enrollment"],&active["inspection"]["ticket"]);
+        let revoked=call(&app,&actual,200).await;
+        assert_eq!(revoked["enrollmentEpoch"],"2");
+        assert_eq!(revoked["enrollment"],enrolled["enrollment"]);
+        assert_eq!(revoked["ticket"],active["inspection"]["ticket"]);
+        call(&app,&actual,409).await;
+        let second=call(&app,&inspect(project,"0",&selected(6)),200).await;
+        assert_eq!(second["enrollmentEpoch"],"2");
+        assert_eq!(second["inspection"]["state"],"eligible");
+        let reenrolled=call(&app,&enroll(project,"0",&selected(6),&second["inspection"]["ticket"]),200).await;
+        assert_eq!(reenrolled["enrollmentEpoch"],"3");
+        assert_ne!(reenrolled["enrollment"]["agentId"],enrolled["enrollment"]["agentId"]);
+        assert_ne!(reenrolled["enrollment"]["lifetimeId"],enrolled["enrollment"]["lifetimeId"]);
+        assert!(unaffected(&app)==before_revoke);
+    }
+
+    #[tokio::test]
+    async fn private_enrollment_rejects_other_notes_ticket_stale_workspace_pair_and_durable_chat() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner",true).with_local_status().with_project_notes().with_agent_enrollment();
+        let view=workspace(&app).await;
+        let project=&view["projectId"];
+        let note_list=json!({"operation":"list","projectId":project,"expectedRevision":"0"});
+        let notes=app.handle(WINDOW,raw(Method::POST,dreaming_ui_contract::project_notes::ROUTE,
+            serde_json::to_vec(&note_list).unwrap())).await;
+        assert_eq!(notes.status(),200);
+        let notes:Value=serde_json::from_slice(notes.body()).unwrap();
+        let current=call(&app,&inspect(project,"0",&selected(4)),200).await;
+        call(&app,&enroll(project,"0",&selected(4),&notes["ticket"]),409).await;
+        // Wrong independent ticket cannot retire the genuine current one.
+        let foreign=fixture(dir.path(),"other",true).with_agent_enrollment();
+        let other=workspace(&foreign).await;
+        call(&foreign,&enroll(&other["projectId"],"0",&selected(4),&current["inspection"]["ticket"]),409).await;
+        call(&app,&enroll(&other["projectId"],"0",&selected(4),&current["inspection"]["ticket"]),409).await;
+        let before=call(&app,&inspect(project,"0",&selected(4)),200).await;
+        let command=json!({"action":"start","requestId":"enroll-scope-revision-fixture","projectId":project,
+            "expectedRevision":0,"payload":{"objective":"Local planning fixture","profileId":"local-planning","profileVersion":1}});
+        let response=app.handle(WINDOW,raw(Method::POST,"/api/v1/commands",serde_json::to_vec(&command).unwrap())).await;
+        assert_eq!(response.status(),200);
+        let advanced:Value=serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(advanced["revision"],1);
+        assert_eq!(advanced["agentEnrollmentV1"],true);
+        call(&app,&enroll(project,"0",&selected(4),&before["inspection"]["ticket"]),409).await;
+        let current=call(&app,&inspect(project,"1",&selected(4)),200).await;
+        assert!(app.set_status_access(true));
+        call(&app,&enroll(project,"1",&selected(4),&current["inspection"]["ticket"]),409).await;
+        let current=call(&app,&inspect(project,"1",&selected(4)),200).await;
+        app.grant.lock().unwrap().issued=Instant::now()-SESSION_TTL;
+        call(&app,&enroll(project,"1",&selected(4),&current["inspection"]["ticket"]),409).await;
+        let current=call(&app,&inspect(project,"1",&selected(4)),200).await;
+
+        // Simulate the independently observable durable side of the known
+        // final-persist failure: live native history remains completed but
+        // the same Store holds a different actual previously settled row.
+        // Do not manufacture a provider response or mutate live History.
+        let old=app.service.lock().unwrap().store.chat_read::<Value>().unwrap();
+        let mut previous=old.clone();previous["threads"][0]["turnId"]=json!("c".repeat(64));
+        app.service.lock().unwrap().store.chat_write(&previous).unwrap();
+        call(&app,&enroll(project,"1",&selected(4),&current["inspection"]["ticket"]),409).await;
+        let unavailable=call(&app,&inspect(project,"1",&selected(4)),200).await;
+        assert_eq!(unavailable["inspection"]["state"],"unavailable");
+        assert_eq!(unavailable["enrollmentEpoch"],"0");
+        app.service.lock().unwrap().store.chat_write(&old).unwrap();
+        let restored=call(&app,&inspect(project,"1",&selected(4)),200).await;
+        assert_eq!(restored["inspection"]["state"],"eligible");
+        assert_eq!(restored["enrollmentEpoch"],"0");
+        // No hidden new lifetime. No enroll was accepted in this test.
+        let service=app.service.lock().unwrap();
+        let scope=owner_rules::identity(Path::new(&service.path),&app.project).unwrap();
+        assert!(service.store.agent_enrollment_read(&scope).unwrap().active.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_enrollment_physical_replacement_never_adopts_active_lifetime() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner",true).with_agent_enrollment();
+        let view=workspace(&app).await;
+        let project=&view["projectId"];
+        let first=call(&app,&inspect(project,"0",&selected(4)),200).await;
+        let enrolled=call(&app,&enroll(project,"0",&selected(4),&first["inspection"]["ticket"]),200).await;
+        let current=call(&app,&inspect(project,"0",&Value::Null),200).await;
+        let path=dir.path().join("owner-project");
+        let original=dir.path().join("original");
+        fs::rename(&path,&original).unwrap();
+        fs::create_dir(&path).unwrap();
+        call(&app,&revoke(project,"0",&enrolled["enrollment"],&current["inspection"]["ticket"]),409).await;
+        call(&app,&inspect(project,"0",&Value::Null),409).await;
+        drop(app);
+        let impostor=fixture(dir.path(),"owner",false).with_agent_enrollment();
+        call(&impostor,&inspect(project,"0",&Value::Null),409).await;
+        drop(impostor);
+        fs::remove_dir(&path).unwrap();fs::rename(&original,&path).unwrap();
+        let restored=fixture(dir.path(),"owner",false).with_agent_enrollment();
+        let active=call(&restored,&inspect(project,"0",&Value::Null),200).await;
+        assert_eq!(active["enrollmentEpoch"],"1");
+        assert_eq!(active["inspection"]["enrollment"],enrolled["enrollment"]);
+    }
+
+    #[tokio::test]
+    async fn private_enrollment_committed_original_cookie_expiry_no_receipt_or_replay() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner",true).with_agent_enrollment();
+        let view=workspace(&app).await;
+        let project=&view["projectId"];
+        let before=unaffected(&app);
+        let current=call(&app,&inspect(project,"0",&selected(4)),200).await;
+        let pending=enroll(project,"0",&selected(4),&current["inspection"]["ticket"]);
+        let grant=app.grant.clone();
+        app.chat.after_agent_enrollment_commit_for_test(move || {
+            // The actual durable enrollment already committed. Expire the
+            // original genuine private cookie before its publication guard.
+            grant.lock().unwrap().issued=Instant::now()-SESSION_TTL;
+        });
+        call(&app,&pending,401).await;
+        let active=call(&app,&inspect(project,"0",&selected(4)),200).await;
+        assert_eq!(active["enrollmentEpoch"],"1");
+        assert_eq!(active["inspection"]["state"],"enrolled");
+        call(&app,&pending,409).await;
+        let fresh=call(&app,&inspect(project,"0",&Value::Null),200).await;
+        assert_eq!(fresh["enrollmentEpoch"],"1");
+        assert_eq!(fresh["inspection"]["enrollment"],active["inspection"]["enrollment"]);
+        assert!(unaffected(&app)==before);
+    }
+}
+
+#[cfg(test)]
+mod agent_memory_admission {
+    use super::*;
+    use dreaming_ui_contract::{
+        agent_enrollment::{Reply as EnrollmentReply,ROUTE as ENROLLMENT},
+        agent_memory::{Reply as MemoryReply,MAX_REQUEST_BYTES,ROUTE},
+    };
+    use serde_json::{json,Value};
+
+    fn fixture(dir:&Path,name:&str,seed:bool)->Embedded {
+        let project=dir.join(format!("{name}-project"));
+        let data=dir.join(format!("{name}-data"));
+        fs::create_dir_all(&project).unwrap();
+        let mut service=Service::open(&data,&project).unwrap();
+        if seed {service.store.chat_write(&native::agent_enrollment::enrollment_fixture_history()).unwrap();}
+        Embedded::new(service,[b"memory-fixture";5]).unwrap()
+    }
+    fn raw(method:Method,path:&str,body:Vec<u8>)->Request<Vec<u8>> {
+        Request::builder().method(method).uri(format!("dreaming://localhost{path}"))
+            .header(MARKER,"workspace").header(header::ORIGIN,ORIGIN)
+            .header(header::CONTENT_TYPE,"application/json").body(body).unwrap()
+    }
+    fn post(path:&str,value:&Value)->Request<Vec<u8>> {
+        raw(Method::POST,path,serde_json::to_vec(value).unwrap())
+    }
+    async fn workspace(app:&Embedded)->Value {
+        let request=Request::get("dreaming://localhost/api/v1/workspace")
+            .header(MARKER,"workspace").body(vec![]).unwrap();
+        let reply=app.handle(WINDOW,request).await;
+        assert_eq!(reply.status(),200);
+        serde_json::from_slice(reply.body()).unwrap()
+    }
+    async fn call(app:&Embedded,path:&str,query:&Value,expected:u16)->Value {
+        let response=app.handle(WINDOW,post(path,query)).await;
+        assert_eq!(response.status().as_u16(),expected);
+        assert_eq!(response.headers()[header::CACHE_CONTROL],"no-store");
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        if expected==200 {
+            assert_eq!(response.headers()[header::CONTENT_TYPE],"application/json");
+            assert!(response.body().len()<=dreaming_ui_contract::agent_memory::MAX_RESPONSE_BYTES);
+            if path==ROUTE {
+                assert!(serde_json::from_slice::<MemoryReply>(response.body()).unwrap().valid());
+            } else if path==ENROLLMENT {
+                assert!(serde_json::from_slice::<EnrollmentReply>(response.body()).unwrap().valid());
+            }
+            let text=std::str::from_utf8(response.body()).unwrap();
+            for private in ["fixture-private-session","fixture-provider-turn","fixture private owner prompt",
+                "fixture private answer","fixture-only owner chat","originTipDigest","\"stamp\"","\"physical\"","\"session\""] {
+                assert!(!text.contains(private),"unexpected private transport field {private}");
+            }
+            serde_json::from_slice(response.body()).unwrap()
+        } else {
+            if let Ok(v)=serde_json::from_slice::<Value>(response.body()) {
+                for absent in ["ticket","consumedTicket","notes","body","selection","enrollment","memoryRevision","withdrawnCount"] {
+                    assert!(v.get(absent).is_none());
+                }
+            }
+            Value::Null
+        }
+    }
+    fn selected(turn:char,archive:u32)->Value {
+        json!({"threadId":"a".repeat(64),"turnId":turn.to_string().repeat(64),"archiveRevision":archive})
+    }
+    fn inspect(project:&Value,selection:&Value)->Value {
+        json!({"operation":"inspect","projectId":project,"expectedRevision":"0","selection":selection})
+    }
+    fn enrollment_revoke(project:&Value,identity:&Value,ticket:&Value)->Value {
+        json!({"operation":"revoke","projectId":project,"expectedRevision":"0","enrollment":identity,"ticket":ticket})
+    }
+    async fn enroll(app:&Embedded,project:&Value,selection:&Value)->Value {
+        let old=call(app,ENROLLMENT,&inspect(project,selection),200).await;
+        assert_eq!(old["inspection"]["state"],"eligible");
+        let action=json!({"operation":"enroll","projectId":project,"expectedRevision":"0","selection":selection,
+            "ticket":old["inspection"]["ticket"]});
+        call(app,ENROLLMENT,&action,200).await["enrollment"].clone()
+    }
+    fn list(project:&Value,identity:&Value,selection:&Value)->Value {
+        json!({"operation":"list","projectId":project,"expectedRevision":"0","enrollment":identity,"selection":selection})
+    }
+    fn save(project:&Value,identity:&Value,selection:&Value,ticket:&Value,body:&str)->Value {
+        json!({"operation":"save","projectId":project,"expectedRevision":"0","enrollment":identity,
+            "selection":selection,"ticket":ticket,"body":body})
+    }
+    fn note(project:&Value,identity:&Value,ticket:&Value,note_id:&Value,operation:&str)->Value {
+        json!({"operation":operation,"projectId":project,"expectedRevision":"0","enrollment":identity,
+            "ticket":ticket,"noteId":note_id})
+    }
+    fn prepare(project:&Value,identity:&Value,ticket:&Value)->Value {
+        json!({"operation":"prepareRevoke","projectId":project,"expectedRevision":"0","enrollment":identity,"ticket":ticket})
+    }
+    fn revoke(project:&Value,identity:&Value,ticket:&Value,count:u64)->Value {
+        json!({"operation":"revokeWithMemory","projectId":project,"expectedRevision":"0","enrollment":identity,
+            "ticket":ticket,"confirmedLiveCount":count})
+    }
+    fn unaffected(app:&Embedded)->(u64,Value,Value,dreaming_store::project_notes::Listing,
+        i64,Option<String>,bool,Option<(String,String)>,Option<(String,String)>)
+    {
+        let service=app.service.lock().unwrap();
+        let project=service.store.read::<Value>().unwrap();
+        let chat=service.store.chat_read::<Value>().unwrap();
+        let scope=owner_rules::identity(Path::new(&service.path),&app.project).unwrap();
+        let notes=service.store.project_notes_list(&scope).unwrap();
+        let rule=service.store.owner_rule_read(&scope).unwrap();
+        (project.revision,project.state,chat,notes,rule.version,rule.text,rule.enabled,
+            service.store.next_queued(dreaming_store::PLANNING_PENDING).unwrap(),
+            service.store.next_queued("native.slp.step.v1").unwrap())
+    }
+    fn memory_listing(app:&Embedded)->dreaming_store::agent_enrollment::memory::Listing {
+        let service=app.service.lock().unwrap();
+        let scope=owner_rules::identity(Path::new(&service.path),&app.project).unwrap();
+        let enrollment=service.store.agent_enrollment_read(&scope).unwrap();
+        service.store.agent_memory_list(&scope,&enrollment.stamp).unwrap()
+    }
+    async fn archive(app:&Embedded,project:&Value,turn:char,revision:u32,archived:bool) {
+        let body=json!({"projectId":project,"threadId":"a".repeat(64),"turnId":turn.to_string().repeat(64),
+            "titleRevision":0,"pinRevision":0,"archiveRevision":revision,"archived":archived});
+        let response=app.handle(WINDOW,post("/api/v1/chat/archive",&body)).await;
+        assert_eq!(response.status(),200);
+        let result:Value=serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(result["archiveRevision"],revision+1);
+        assert_eq!(result["archived"],archived);
+    }
+
+    #[tokio::test]
+    async fn private_agent_memory_external_only_closed_wire_and_wrong_ticket_namespace() {
+        let dir=tempfile::tempdir().unwrap();
+        let home=fixture(dir.path(),"home",true);
+        let view=workspace(&home).await;
+        assert!(view.get("agentMemoryV1").is_none());
+        let fake=json!({"agentId":format!("ag-v1-0000000000000001-{}","a".repeat(64)),
+            "lifetimeId":format!("al-v1-0000000000000001-{}","b".repeat(64))});
+        call(&home,ROUTE,&list(&view["projectId"],&fake,&Value::Null),403).await;
+        let only_enrollment=fixture(dir.path(),"enrollment",true).with_agent_enrollment();
+        let view=workspace(&only_enrollment).await;
+        assert_eq!(view["agentEnrollmentV1"],true);
+        assert!(view.get("agentMemoryV1").is_none());
+        call(&only_enrollment,ROUTE,&list(&view["projectId"],&fake,&Value::Null),403).await;
+        let only_memory=fixture(dir.path(),"memory",true).with_agent_memory();
+        let view=workspace(&only_memory).await;
+        assert!(view.get("agentMemoryV1").is_none());
+        call(&only_memory,ROUTE,&list(&view["projectId"],&fake,&Value::Null),403).await;
+        let only_notes=fixture(dir.path(),"notes",true).with_project_notes().with_local_status();
+        let view=workspace(&only_notes).await;
+        assert_eq!(view["projectNotesV1"],true);
+        assert!(view.get("agentMemoryV1").is_none());
+        call(&only_notes,ROUTE,&list(&view["projectId"],&fake,&Value::Null),403).await;
+
+        let app=fixture(dir.path(),"owner",true).with_project_notes().with_agent_enrollment().with_agent_memory();
+        let view=workspace(&app).await;
+        assert_eq!(view["agentMemoryV1"],true);
+        let project=&view["projectId"];let sel=selected('b',4);
+        let id=enroll(&app,project,&sel).await;
+        let q=list(project,&id,&sel);
+        let before=unaffected(&app);
+        assert_eq!(app.handle("other",post(ROUTE,&q)).await.status(),403);
+        for name in [header::ORIGIN,HeaderName::from_static(MARKER),header::CONTENT_TYPE] {
+            let mut wrong=post(ROUTE,&q);wrong.headers_mut().remove(name);
+            assert_eq!(app.handle(WINDOW,wrong).await.status(),403);
+        }
+        for (name,value) in [(header::ORIGIN,"https://other.invalid"),(header::COOKIE,"dreaming_session=forged"),
+            (header::AUTHORIZATION,"Bearer forbidden"),(header::CONTENT_TYPE,"text/plain")]
+        {
+            let mut wrong=post(ROUTE,&q);wrong.headers_mut().insert(name,HeaderValue::from_static(value));
+            assert_eq!(app.handle(WINDOW,wrong).await.status(),403);
+        }
+        let mut duplicate=post(ROUTE,&q);duplicate.headers_mut().append(MARKER,HeaderValue::from_static("workspace"));
+        assert_eq!(app.handle(WINDOW,duplicate).await.status(),403);
+        assert_eq!(app.handle(WINDOW,raw(Method::GET,ROUTE,vec![])).await.status(),403);
+        for key in ["scope","stamp","provider","session","prompt","ticket","body"] {
+            let mut wrong=q.clone();wrong[key]=json!("unexpected");
+            call(&app,ROUTE,&wrong,400).await;
+        }
+        let mut wrong=q.clone();wrong["enrollment"]=json!([id["agentId"],id["lifetimeId"]]);
+        call(&app,ROUTE,&wrong,400).await;
+        let duplicate=format!(r#"{{"operation":"list","projectId":"{}","expectedRevision":"0","expectedRevision":"0","enrollment":{},"selection":null}}"#,
+            project.as_str().unwrap(),serde_json::to_string(&id).unwrap());
+        assert_eq!(app.handle(WINDOW,raw(Method::POST,ROUTE,duplicate.into_bytes())).await.status(),400);
+        assert_eq!(app.handle(WINDOW,raw(Method::POST,ROUTE,vec![b' ';MAX_REQUEST_BYTES+1])).await.status(),413);
+        let ready=call(&app,ROUTE,&q,200).await;
+        assert!(ready["canSave"].as_bool().unwrap());
+        let enrollment=call(&app,ENROLLMENT,&inspect(project,&sel),200).await;
+        call(&app,ROUTE,&save(project,&id,&sel,&enrollment["inspection"]["ticket"],"wrong namespace"),422).await;
+        let notes=app.handle(WINDOW,post(dreaming_ui_contract::project_notes::ROUTE,
+            &json!({"operation":"list","projectId":project,"expectedRevision":"0"}))).await;
+        assert_eq!(notes.status(),200);
+        let notes:Value=serde_json::from_slice(notes.body()).unwrap();
+        call(&app,ROUTE,&save(project,&id,&sel,&notes["ticket"],"wrong namespace"),422).await;
+        call(&app,ROUTE,&save(project,&id,&sel,&ready["ticket"],&"🧪".repeat(1025)),422).await;
+        assert!(memory_listing(&app).notes.is_empty());
+        assert!(unaffected(&app)==before);
+
+        // Even the same actual local Host cookie in a browser-mode Router
+        // cannot advertise or invoke private memory.
+        let (_lease,cookie)=app.credential().await.unwrap();
+        let browser=router(app.native_host.clone(),true);
+        let read=Request::get("/api/v1/workspace").header(header::HOST,HOST)
+            .header(header::COOKIE,cookie.clone()).body(Body::empty()).unwrap();
+        let response=browser.clone().oneshot(read).await.unwrap();
+        assert_eq!(response.status(),200);
+        let bytes=to_bytes(response.into_body(),128*1024).await.unwrap();
+        let remote:Value=serde_json::from_slice(&bytes).unwrap();
+        assert!(remote.get("agentMemoryV1").is_none());
+        let inner=Request::post(ROUTE).header(header::HOST,HOST).header(header::ORIGIN,ORIGIN)
+            .header(header::COOKIE,cookie).header(header::CONTENT_TYPE,"application/json")
+            .body(Body::from(serde_json::to_vec(&q).unwrap())).unwrap();
+        assert!(!browser.oneshot(inner).await.unwrap().status().is_success());
+        assert!(memory_listing(&app).notes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn private_agent_memory_real_owner_save_read_withdraw_prepare_and_dual_revoke() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner",true).with_agent_enrollment().with_agent_memory();
+        let view=workspace(&app).await;let project=&view["projectId"];let sel=selected('b',4);
+        let id=enroll(&app,project,&sel).await;
+        let before=unaffected(&app);
+        let wrong_selection=call(&app,ROUTE,&list(project,&id,&selected('c',4)),200).await;
+        assert_eq!(wrong_selection["canSave"],false);
+        call(&app,ROUTE,&save(project,&id,&selected('c',4),&wrong_selection["ticket"],"wrong"),409).await;
+        let no_selection=call(&app,ROUTE,&list(project,&id,&Value::Null),200).await;
+        assert_eq!(no_selection["canSave"],false);
+        let empty=call(&app,ROUTE,&list(project,&id,&sel),200).await;
+        let body="  Chủ sở hữu 🧪\n\tprivate exact";
+        let pending=save(project,&id,&sel,&empty["ticket"],body);
+        let saved=call(&app,ROUTE,&pending,200).await;
+        assert_eq!(saved["memoryRevision"],"1");assert_eq!(saved["liveCount"],1);
+        assert_eq!(saved["ticket"],empty["ticket"]);
+        call(&app,ROUTE,&pending,409).await;
+        let current=call(&app,ROUTE,&list(project,&id,&sel),200).await;
+        let exact=call(&app,ROUTE,&note(project,&id,&current["ticket"],&saved["noteId"],"read"),200).await;
+        assert_eq!(exact["body"],body);assert_eq!(exact["provenance"],"owner-statement");
+        assert_eq!(exact["ticket"],current["ticket"]);
+        let second=call(&app,ROUTE,&save(project,&id,&sel,&current["ticket"],"second statement"),200).await;
+        let current=call(&app,ROUTE,&list(project,&id,&sel),200).await;
+        let removed=call(&app,ROUTE,&note(project,&id,&current["ticket"],&saved["noteId"],"withdraw"),200).await;
+        assert_eq!(removed["memoryRevision"],"3");assert_eq!(removed["liveCount"],1);
+        let active=call(&app,ENROLLMENT,&inspect(project,&sel),200).await;
+        let managed=call(&app,ROUTE,&list(project,&id,&Value::Null),200).await;
+        assert_eq!(managed["canSave"],false);
+        // Original enrollment action refuses live memory and retires both
+        // related books before attempting actual Store revoke.
+        call(&app,ENROLLMENT,&enrollment_revoke(project,&id,&active["inspection"]["ticket"]),422).await;
+        call(&app,ROUTE,&note(project,&id,&managed["ticket"],&second["noteId"],"read"),409).await;
+        let managed=call(&app,ROUTE,&list(project,&id,&Value::Null),200).await;
+        let snapshot=memory_listing(&app);
+        let prepared=call(&app,ROUTE,&prepare(project,&id,&managed["ticket"]),200).await;
+        assert_eq!(prepared["liveCount"],1);assert_eq!(prepared["memoryRevision"],"3");
+        assert_eq!(prepared["consumedTicket"],managed["ticket"]);
+        assert_ne!(prepared["ticket"],managed["ticket"]);
+        assert!(prepared.get("notes").is_none());assert!(prepared.get("body").is_none());
+        assert!(memory_listing(&app)==snapshot);
+        call(&app,ROUTE,&note(project,&id,&managed["ticket"],&second["noteId"],"read"),409).await;
+        call(&app,ROUTE,&note(project,&id,&prepared["ticket"],&second["noteId"],"read"),422).await;
+        call(&app,ROUTE,&revoke(project,&id,&managed["ticket"],1),422).await;
+        // Wrong positive count consumes a revoke-purpose token, without
+        // changing either ledger. Never silently reuse it or old List.
+        call(&app,ROUTE,&revoke(project,&id,&prepared["ticket"],2),409).await;
+        call(&app,ROUTE,&revoke(project,&id,&prepared["ticket"],1),409).await;
+        assert!(memory_listing(&app)==snapshot);
+        let managed=call(&app,ROUTE,&list(project,&id,&Value::Null),200).await;
+        let prepared=call(&app,ROUTE,&prepare(project,&id,&managed["ticket"]),200).await;
+        let action=revoke(project,&id,&prepared["ticket"],1);
+        let revoked=call(&app,ROUTE,&action,200).await;
+        assert_eq!(revoked["withdrawnCount"],1);assert_eq!(revoked["liveCount"],0);
+        assert_eq!(revoked["enrollmentEpoch"],"2");assert_eq!(revoked["memoryRevision"],"0");
+        assert_eq!(revoked["enrollment"],id);assert_eq!(revoked["ticket"],prepared["ticket"]);
+        call(&app,ROUTE,&action,409).await;
+        call(&app,ROUTE,&list(project,&id,&Value::Null),409).await;
+        let retired=call(&app,ENROLLMENT,&inspect(project,&sel),200).await;
+        assert_eq!(retired["enrollmentEpoch"],"2");
+        assert!(unaffected(&app)==before);
+        let new_id=enroll(&app,project,&sel).await;
+        assert_ne!(new_id,id);
+        let empty=call(&app,ROUTE,&list(project,&new_id,&sel),200).await;
+        assert_eq!(empty["enrollmentEpoch"],"3");
+        assert_eq!(empty["memoryRevision"],"0");assert_eq!(empty["liveCount"],0);
+        assert!(empty["notes"].as_array().unwrap().is_empty());
+        assert!(unaffected(&app)==before);
+    }
+
+    #[tokio::test]
+    async fn private_agent_memory_current_same_thread_continuation_and_unavailable_owner_management() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner",true).with_agent_enrollment().with_agent_memory();
+        let view=workspace(&app).await;let project=&view["projectId"];let orig=selected('b',4);
+        let id=enroll(&app,project,&orig).await;
+        let empty=call(&app,ROUTE,&list(project,&id,&orig),200).await;
+        let first=call(&app,ROUTE,&save(project,&id,&orig,&empty["ticket"],"original private"),200).await;
+        let old=call(&app,ROUTE,&list(project,&id,&orig),200).await;
+        drop(app);
+        // Controlled fixture of a later completed ordinary Direct row in
+        // the same chat. Real reopened durable Store, not a provider run or
+        // a manufactured successful NativeEvent.
+        let root=dir.path().join("owner-project");let data=dir.path().join("owner-data");
+        let mut service=Service::open(&data,&root).unwrap();
+        let mut history=service.store.chat_read::<Value>().unwrap();
+        history["threads"][0]["turnId"]=json!("c".repeat(64));
+        history["threads"][0]["directTip"]=json!(dreaming_providers::process::DirectTip::observed(
+            "fixture-private-session","fixture-provider-turn-next").unwrap());
+        history["threads"][0]["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"user","text":"fixture second owner row","at_ms":3}),
+            json!({"role":"assistant","text":"fixture second answer","at_ms":4})
+        ]);
+        history["selections"]["fixture-owner-send-next"]=json!("a".repeat(64));
+        history["receipts"]["fixture-owner-send-next"]=json!(dreaming_slp::sha256(b"fixture next native send"));
+        service.store.chat_write(&history).unwrap();
+        let app=Embedded::new(service,[b"memory-fixture";5]).unwrap().with_agent_enrollment().with_agent_memory();
+        assert_eq!(workspace(&app).await["projectId"],*project);
+        call(&app,ROUTE,&save(project,&id,&orig,&old["ticket"],"old host"),409).await;
+        let stale=call(&app,ROUTE,&list(project,&id,&orig),200).await;
+        assert_eq!(stale["canSave"],false);
+        assert_eq!(stale["enrollment"],id);
+        let current=selected('c',4);
+        let managed=call(&app,ROUTE,&list(project,&id,&current),200).await;
+        assert_eq!(managed["canSave"],true);
+        let second=call(&app,ROUTE,&save(project,&id,&current,&managed["ticket"],"same lifetime new settled turn"),200).await;
+        assert_eq!(second["enrollmentEpoch"],"1");
+        archive(&app,project,'c',4,true).await;
+        let archived=call(&app,ROUTE,&list(project,&id,&selected('c',5)),200).await;
+        assert_eq!(archived["canSave"],false);
+        archive(&app,project,'c',5,false).await;
+        let restored=call(&app,ROUTE,&list(project,&id,&selected('c',6)),200).await;
+        assert_eq!(restored["canSave"],false); // old enrollment archive epoch cannot revive
+        call(&app,ROUTE,&save(project,&id,&selected('c',6),&restored["ticket"],"not allowed"),409).await;
+        let managed=call(&app,ROUTE,&list(project,&id,&Value::Null),200).await;
+        let body=call(&app,ROUTE,&note(project,&id,&managed["ticket"],&first["noteId"],"read"),200).await;
+        assert_eq!(body["body"],"original private");
+        call(&app,ROUTE,&note(project,&id,&managed["ticket"],&first["noteId"],"withdraw"),200).await;
+        let current=call(&app,ROUTE,&list(project,&id,&Value::Null),200).await;
+        assert_eq!(current["liveCount"],1);
+        let exact=call(&app,ROUTE,&note(project,&id,&current["ticket"],&second["noteId"],"read"),200).await;
+        assert_eq!(exact["body"],"same lifetime new settled turn");
+        let prepared=call(&app,ROUTE,&prepare(project,&id,&current["ticket"]),200).await;
+        call(&app,ROUTE,&revoke(project,&id,&prepared["ticket"],1),200).await;
+    }
+
+    #[tokio::test]
+    async fn private_agent_memory_both_routes_share_actual_final_publication_gate() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner",true).with_agent_enrollment().with_agent_memory();
+        let view=workspace(&app).await;let project=&view["projectId"];let sel=selected('b',4);
+        let id=enroll(&app,project,&sel).await;
+        let list_reply=call(&app,ROUTE,&list(project,&id,&sel),200).await;
+        let pending=save(project,&id,&sel,&list_reply["ticket"],"after publication");
+        let query=inspect(project,&sel);
+        // The actual C1b worker has built its issued token and returned the
+        // blocking result. Pause before its outer publication, permit held.
+        let (arrived,resume)=app.chat.hold_enrollment_publication_for_test();
+        let (old,())=tokio::join!(
+            call(&app,ENROLLMENT,&query,200),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(5),arrived).await.unwrap().unwrap();
+                call(&app,ROUTE,&pending,429).await;
+                assert!(memory_listing(&app).notes.is_empty());
+                resume.send(()).unwrap();
+            }
+        );
+        assert_eq!(old["inspection"]["state"],"enrolled");
+        let saved=call(&app,ROUTE,&pending,200).await;
+        // The previously published C1b ticket was retired by accepted Save,
+        // not left as a stale old revoke attempt (which would give 422).
+        call(&app,ENROLLMENT,&enrollment_revoke(project,&id,&old["inspection"]["ticket"]),409).await;
+        let (arrived,resume)=app.chat.hold_memory_publication_for_test();
+        let q=list(project,&id,&Value::Null);
+        let (managed,())=tokio::join!(
+            call(&app,ROUTE,&q,200),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(5),arrived).await.unwrap().unwrap();
+                call(&app,ENROLLMENT,&query,429).await;
+                resume.send(()).unwrap();
+            }
+        );
+        let active=call(&app,ENROLLMENT,&query,200).await;
+        // Pure inspection did not mutate either ledger. An admitted ordinary
+        // revoke then refuses live rows and retires both actual books.
+        call(&app,ENROLLMENT,&enrollment_revoke(project,&id,&active["inspection"]["ticket"]),422).await;
+        call(&app,ROUTE,&note(project,&id,&managed["ticket"],&saved["noteId"],"read"),409).await;
+        assert_eq!(memory_listing(&app).notes.len(),1);
+    }
+
+    #[tokio::test]
+    async fn private_agent_memory_committed_expiry_retires_both_books_without_replay() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner",true).with_agent_enrollment().with_agent_memory();
+        let view=workspace(&app).await;let project=&view["projectId"];let sel=selected('b',4);
+        let id=enroll(&app,project,&sel).await;
+        let old=call(&app,ENROLLMENT,&inspect(project,&sel),200).await;
+        let managed=call(&app,ROUTE,&list(project,&id,&sel),200).await;
+        let before=unaffected(&app);
+        let action=save(project,&id,&sel,&managed["ticket"],"committed before original expiry");
+        let grant=app.grant.clone();
+        app.chat.after_agent_memory_commit_for_test(move || {
+            grant.lock().unwrap().issued=Instant::now()-SESSION_TTL;
+        });
+        call(&app,ROUTE,&action,401).await;
+        let active=call(&app,ENROLLMENT,&inspect(project,&sel),200).await;
+        assert_eq!(active["inspection"]["enrollment"],id);
+        let actual=call(&app,ROUTE,&list(project,&id,&sel),200).await;
+        assert_eq!(actual["liveCount"],1);assert_eq!(actual["memoryRevision"],"1");
+        call(&app,ROUTE,&action,409).await;
+        call(&app,ENROLLMENT,&enrollment_revoke(project,&id,&old["inspection"]["ticket"]),409).await;
+        let body=call(&app,ROUTE,&note(project,&id,&actual["ticket"],&actual["notes"][0]["id"],"read"),200).await;
+        assert_eq!(body["body"],"committed before original expiry");
+        let prepared=call(&app,ROUTE,&prepare(project,&id,&actual["ticket"]),200).await;
+        let action=revoke(project,&id,&prepared["ticket"],1);
+        let grant=app.grant.clone();
+        app.chat.after_agent_memory_commit_for_test(move || {
+            grant.lock().unwrap().issued=Instant::now()-SESSION_TTL;
+        });
+        call(&app,ROUTE,&action,401).await;
+        let retired=call(&app,ENROLLMENT,&inspect(project,&sel),200).await;
+        assert_eq!(retired["enrollmentEpoch"],"2");
+        call(&app,ROUTE,&action,409).await;
+        assert!(unaffected(&app)==before);
+        let next=enroll(&app,project,&sel).await;
+        let empty=call(&app,ROUTE,&list(project,&next,&sel),200).await;
+        assert_eq!(empty["enrollmentEpoch"],"3");assert_eq!(empty["liveCount"],0);
+        assert!(empty["notes"].as_array().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_agent_memory_foreign_host_and_replaced_root_cannot_read_or_mutate() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner",true).with_agent_enrollment().with_agent_memory();
+        let view=workspace(&app).await;let project=&view["projectId"];let sel=selected('b',4);
+        let id=enroll(&app,project,&sel).await;
+        let empty=call(&app,ROUTE,&list(project,&id,&sel),200).await;
+        let saved=call(&app,ROUTE,&save(project,&id,&sel,&empty["ticket"],"private original physical"),200).await;
+        let current=call(&app,ROUTE,&list(project,&id,&Value::Null),200).await;
+        let foreign=fixture(dir.path(),"other",true).with_agent_enrollment().with_agent_memory();
+        let other_view=workspace(&foreign).await;let other_id=enroll(&foreign,&other_view["projectId"],&sel).await;
+        call(&foreign,ROUTE,&list(&other_view["projectId"],&id,&Value::Null),409).await;
+        call(&foreign,ROUTE,&note(&other_view["projectId"],&other_id,&current["ticket"],&saved["noteId"],"read"),409).await;
+        let path=dir.path().join("owner-project");let original=dir.path().join("original");
+        fs::rename(&path,&original).unwrap();fs::create_dir(&path).unwrap();
+        call(&app,ROUTE,&note(project,&id,&current["ticket"],&saved["noteId"],"read"),409).await;
+        call(&app,ROUTE,&list(project,&id,&Value::Null),409).await;
+        drop(app);
+        let impostor=fixture(dir.path(),"owner",false).with_agent_enrollment().with_agent_memory();
+        call(&impostor,ROUTE,&list(project,&id,&Value::Null),409).await;
+        drop(impostor);
+        fs::remove_dir(&path).unwrap();fs::rename(&original,&path).unwrap();
+        let restored=fixture(dir.path(),"owner",false).with_agent_enrollment().with_agent_memory();
+        let actual=call(&restored,ROUTE,&list(project,&id,&Value::Null),200).await;
+        let note=call(&restored,ROUTE,&note(project,&id,&actual["ticket"],&saved["noteId"],"read"),200).await;
+        assert_eq!(note["body"],"private original physical");
     }
 }

@@ -845,6 +845,136 @@ fn exact_pinned_revision_remains_distinct_from_the_current_profile_even_after_ar
     assert_eq!(serde_json::to_vec(&(svc, mission)).unwrap(), bytes);
 }
 
+fn native_reasoning_mission(effort: Option<&str>) -> (ProfileService, Mission) {
+    let (base, mut host) = fixture(Mode::Ask);
+    let mut profile = base.current("p").unwrap().1.clone();
+    profile.role = Role::Lead;
+    profile.reasoning = effort.map(str::to_owned);
+    host.reasoning = profile.reasoning.clone();
+    let mut profiles = ProfileService::default();
+    profiles.apply("profile.create", json!({"id":"native-reason","name":"Native",
+        "profileVersion":0,"profile":profile})).unwrap();
+    let manifest = profiles.resolve("native-reason", 1, Role::Lead, &host).unwrap();
+    let mut mission = Mission::new(
+        "reasoning-mission".into(), "Private objective".into(), "native-lead".into(), 1,
+    ).unwrap();
+    mission.start_native(manifest).unwrap();
+    (profiles, mission)
+}
+
+#[test]
+fn native_lead_requested_reasoning_is_historical_and_verified_unset_is_distinct() {
+    for effort in [Some("high"), None] {
+        let (mut profiles, mission) = native_reasoning_mission(effort);
+        let pin = profiles.lead_view(&mission).unwrap();
+        assert_eq!(pin.requested_reasoning(), Some(effort));
+        let mut expected = serde_json::to_value(&pin).unwrap();
+        assert_eq!(expected["requestedReasoning"], match effort {
+            Some(effort) => json!({"state":"selected","effort":effort}),
+            None => json!({"state":"unset"}),
+        });
+        assert_eq!(expected["current"], true);
+        let mut latest = profiles.detail("native-reason", 1).unwrap().clone();
+        latest.reasoning = Some("low".into());
+        profiles.apply("profile.edit", json!({"id":"native-reason","name":"Later",
+            "profileVersion":1,"profile":latest})).unwrap();
+        assert_eq!(profiles.detail("native-reason", 2).unwrap().reasoning.as_deref(), Some("low"));
+        expected["current"] = json!(false);
+        assert_eq!(serde_json::to_value(profiles.lead_view(&mission)).unwrap(), expected);
+        profiles.apply("profile.archive", json!({"id":"native-reason","profileVersion":2})).unwrap();
+
+        let bytes = serde_json::to_vec(&(profiles, mission)).unwrap();
+        let (profiles, mission): (ProfileService, Mission) = serde_json::from_slice(&bytes).unwrap();
+        let pin = profiles.lead_view(&mission).unwrap();
+        assert_eq!(pin.requested_reasoning(), Some(effort));
+        assert_eq!(serde_json::to_value(pin).unwrap(), expected);
+        assert_eq!(serde_json::to_vec(&(profiles, mission)).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn native_lead_requested_reasoning_omits_only_new_field_when_evidence_is_inconsistent() {
+    let (profiles, mission) = native_reasoning_mission(Some("high"));
+    let profile_wire = serde_json::to_value(&profiles).unwrap();
+    let mission_wire = serde_json::to_value(&mission).unwrap();
+    let mut expected = serde_json::to_value(profiles.lead_view(&mission)).unwrap();
+    assert_eq!(expected.as_object_mut().unwrap().remove("requestedReasoning"),
+        Some(json!({"state":"selected","effort":"high"})));
+
+    let mut wrong_history = profile_wire.clone();
+    wrong_history["profiles"]["versions"]["native-reason"][0]["reasoning"] = json!("low");
+    let mut wrong_snapshot = mission_wire.clone();
+    wrong_snapshot["native_lead"]["snapshot"]["reasoning"] = json!("low");
+    // Both optional values deserialize to None. The original native digest
+    // still binds high; absent legacy members cannot prove verified unset.
+    let mut missing_history = profile_wire.clone();
+    missing_history["profiles"]["versions"]["native-reason"][0].as_object_mut().unwrap().remove("reasoning");
+    let mut missing_snapshot = mission_wire.clone();
+    missing_snapshot["native_lead"]["snapshot"].as_object_mut().unwrap().remove("reasoning");
+    // Both original pins match the new opaque digest, as accepted under the
+    // existing native Lead projection contract; only new metadata is withheld.
+    let mut unproven_digest = mission_wire.clone();
+    let wrong_digest = sha256(b"older or malformed native snapshot evidence");
+    unproven_digest["lead_manifest"]["manifest_digest"] = json!(wrong_digest);
+    unproven_digest["native_lead"]["pin"]["manifest_digest"] = json!(wrong_digest);
+    let mut changed_expected = expected.clone();
+    changed_expected["manifestDigest"] = json!(wrong_digest);
+
+    // Recompute the exact canonical typed digest for each independently
+    // mismatched native identity. A self-consistent hash and both matching
+    // stored pins must not establish requested-reasoning provenance for a
+    // different role, runtime, provider, model, or permission mode.
+    let original: Resolved = serde_json::from_value(mission_wire["native_lead"]["snapshot"].clone()).unwrap();
+    let canonical = |snapshot: &Resolved| {
+        sha256(&serde_json::to_vec(&("native-reason", 1u64, snapshot)).unwrap())
+    };
+    let original_digest = canonical(&original);
+    assert_eq!(mission_wire["lead_manifest"]["manifest_digest"].as_str(), Some(original_digest.as_str()));
+    assert_eq!(mission_wire["native_lead"]["pin"]["manifest_digest"].as_str(), Some(original_digest.as_str()));
+    for (field, altered) in [
+        ("role", json!("reviewer")),
+        ("runtime", json!("claude")),
+        ("provider_instance", json!("other-provider")),
+        ("requested_model", json!("other-model")),
+        ("effective_model", json!("other-model")),
+        ("mode", json!("full_access")),
+    ] {
+        let mut forged = mission_wire.clone();
+        assert_ne!(forged["native_lead"]["snapshot"][field], altered);
+        forged["native_lead"]["snapshot"][field] = altered;
+        let snapshot: Resolved = serde_json::from_value(forged["native_lead"]["snapshot"].clone()).unwrap();
+        assert_eq!(snapshot.reasoning.as_deref(), Some("high"));
+        let digest = canonical(&snapshot);
+        assert_ne!(digest, original_digest);
+        forged["lead_manifest"]["manifest_digest"] = json!(digest);
+        forged["native_lead"]["pin"]["manifest_digest"] = json!(digest);
+        let mut expected = expected.clone();
+        expected["manifestDigest"] = json!(digest);
+        let ps: ProfileService = serde_json::from_value(profile_wire.clone()).unwrap();
+        let mut mission: Mission = serde_json::from_value(forged).unwrap();
+        let pin = ps.lead_view(&mission).unwrap();
+        assert!(pin.requested_reasoning().is_none(), "mismatched {field}");
+        assert_eq!(serde_json::to_value(pin).unwrap(), expected);
+        mission.apply_as(Principal::Operator, mission.revision(), Action::Stop).unwrap();
+        assert_eq!(mission.status(), Status::Stopping);
+    }
+
+    for (ps, m, response) in [
+        (wrong_history, mission_wire.clone(), expected.clone()),
+        (profile_wire.clone(), wrong_snapshot, expected.clone()),
+        (missing_history, missing_snapshot, expected.clone()),
+        (profile_wire, unproven_digest, changed_expected),
+    ] {
+        let ps: ProfileService = serde_json::from_value(ps).unwrap();
+        let mut mission: Mission = serde_json::from_value(m).unwrap();
+        let pin = ps.lead_view(&mission).unwrap();
+        assert!(pin.requested_reasoning().is_none());
+        assert_eq!(serde_json::to_value(pin).unwrap(), response);
+        mission.apply_as(Principal::Operator, mission.revision(), Action::Stop).unwrap();
+        assert_eq!(mission.status(), Status::Stopping);
+    }
+}
+
 #[test]
 fn an_unverified_pin_has_no_view_and_does_not_prevent_stop() {
     let svc = ProfileService::default();

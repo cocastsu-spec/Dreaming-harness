@@ -86,11 +86,7 @@ pub(super) fn retire_catalog() {
                             editor_view::locked(&c.reasoning),
                         );
                     }
-                    if let Some(note) = element("model-note") {
-                        note.set_text_content(Some(
-                            "Cockpit suggestions expired. Your entry is unchanged.",
-                        ));
-                    }
+                    note("model-note", c.visible_model_note());
                 } else if let Some(container) = element("model-options") {
                     container.set_inner_html(&editor_view::model_fields(c).into_string());
                 }
@@ -180,10 +176,6 @@ fn load(create: bool) {
                 container.set_inner_html(&editor_view::launch_fields(c).into_string());
             }
         });
-        // Don't let a late creation result replace a subsequent selection.
-        if let Some(tree) = element("worktree") {
-            let _ = tree.set_attribute("disabled", "");
-        }
         "/api/v1/worktrees"
     } else {
         "/api/v1/profile-options"
@@ -442,8 +434,11 @@ pub(super) fn choose_model(button: &Element) {
     let _ = catalog.remove_attribute("open");
     if element("reasoning").is_some_and(|e| !e.has_attribute("disabled")) {
         focus("reasoning");
-    } else {
+    } else if element("model").is_some_and(|e| !e.has_attribute("disabled")) {
         focus("model");
+    } else {
+        // A single selected model may have no reasoning choices either.
+        focus("profile-catalog-toggle");
     }
 }
 
@@ -485,7 +480,7 @@ pub(super) fn change(target: &Element) {
                 element("worktree").and_then(|e| e.dyn_into::<HtmlSelectElement>().ok())
             {
                 el.set_inner_html(&editor_view::options(&c.worktree).into_string());
-                el.set_disabled(editor_view::locked(&c.worktree));
+                el.set_disabled(editor_view::picker_disabled(&c.worktree, c.create_pending));
                 note("worktree-note", &c.worktree_note);
             }
             if let Some(node) = element("model-options") {
@@ -515,9 +510,7 @@ pub(super) fn change(target: &Element) {
                     el.set_disabled(editor_view::locked(&c.reasoning));
                 }
             }
-            if !c.native() || c.local.is_some() {
-                note("model-note", &c.model_note);
-            }
+            note("model-note", c.visible_model_note());
         }
     });
     enable_save(can_save());

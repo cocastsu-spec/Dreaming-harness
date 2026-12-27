@@ -165,7 +165,16 @@ pub(crate) async fn list(
         return desktop(host, headers, input, selection).await;
     }
     if !input.discover_local_codex {
-        return options(host, input, None).await;
+        // A read admitted at the HTTP guard can outlive its original
+        // pairing while the real Git/options projection finishes. As for
+        // inventory and the other read-only options, authorize publication
+        // again with that same original cookie, not a later session.
+        let pairing = host.pairing.clone();
+        let reply = options(host, input, None).await;
+        if !pairing.lock().is_ok_and(|p| p.authorized(&headers)) {
+            return crate::problem(StatusCode::UNAUTHORIZED);
+        }
+        return reply;
     }
     // This is a separate, explicitly requested projection. Merely opening a
     // profile or creating a worktree must never spawn the native CLI.
@@ -355,4 +364,162 @@ async fn options(host: Host, input: List, create: Option<Create>) -> Response {
         })
         .await,
     )
+}
+
+// Exercise the real router guard, ordinary options handler and blocking
+// read. The request must be admitted before its original pairing retires.
+#[cfg(test)]
+mod ordinary_options_expiry_tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{header, HeaderValue, Request},
+    };
+    use std::{
+        sync::{mpsc, Arc, Mutex},
+        time::{Duration, Instant},
+    };
+    use tower::ServiceExt;
+
+    const AUTHORITY: &str = "127.0.0.1:39129";
+    const ORIGIN: &str = "http://127.0.0.1:39129";
+
+    fn post(path: &str, body: Value, cookie: Option<&HeaderValue>) -> Request<Body> {
+        let mut request = Request::post(path)
+            .header(header::HOST, AUTHORITY)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie.clone());
+        }
+        request.body(Body::from(body.to_string())).unwrap()
+    }
+
+    fn state(host: &Host) -> (u64, Vec<u8>, Vec<u8>) {
+        let service = host.service.lock().unwrap();
+        let snapshot = service.store.read::<super::super::Project>().unwrap();
+        let chat: Value = service.store.chat_read().unwrap();
+        (snapshot.revision, serde_json::to_vec(&snapshot.state).unwrap(),
+         serde_json::to_vec(&chat).unwrap())
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Boundary {
+        Keep,
+        Expire,
+        Revoke,
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordinary_profile_options_rechecks_the_original_pairing_after_real_read() {
+        // No provider path, peer identity or deployment is consulted for this
+        // disposable router. Fail the fixture precondition instead of
+        // inspecting a configured executable or changing the process env.
+        for name in ["DREAMING_CODEX_BIN", "DREAMING_CLAUDE_BIN", "DREAMING_PEER_BIN"] {
+            assert!(std::env::var_os(name).is_none(), "isolated provider-free test required");
+        }
+        for boundary in [Boundary::Keep, Boundary::Expire, Boundary::Revoke] {
+            let tmp = tempfile::tempdir().unwrap();
+            let project = tmp.path().join("options-project");
+            std::fs::create_dir(&project).unwrap();
+            let service = Service::open(&tmp.path().join("data"), &project).unwrap();
+            let current = service.view().unwrap();
+            let code = crate::key().unwrap();
+            // Reuse the real router with a test-owned isolated Host. Avoid
+            // host() deployment discovery entirely; this fixture has no
+            // assets, externally configured Cockpit reader or provider.
+            let host = Host {
+                native: crate::native::Chat::new(&service).unwrap(),
+                #[cfg(feature = "desktop")]
+                knowledge_root: None,
+                worktree_writer: Arc::new(Mutex::new(())),
+                option_readers: Arc::new(tokio::sync::Semaphore::new(4)),
+                revisions: service.subscribe(),
+                subscribers: Arc::new(tokio::sync::Semaphore::new(crate::events::MAX_STREAMS)),
+                service: Arc::new(Mutex::new(service)),
+                authority: AUTHORITY.into(),
+                origin: ORIGIN.into(),
+                assets: Arc::new(Default::default()),
+                pairing: Arc::new(Mutex::new(crate::Pairing {
+                    code: Some(code.clone()), session: None, issued: Instant::now(),
+                })),
+            };
+            let app = crate::router(host.clone(), true);
+            let paired = app.clone().oneshot(post("/api/v1/pair", json!({"token":code}), None))
+                .await.unwrap();
+            assert_eq!(paired.status(), StatusCode::OK);
+            let raw = paired.headers()[header::SET_COOKIE].to_str().unwrap();
+            let mut cookie = HeaderValue::from_str(raw.split(';').next().unwrap()).unwrap();
+            cookie.set_sensitive(true);
+            drop(paired);
+            let query = json!({"projectId":current.project_id,"expectedRevision":current.revision});
+            let unchanged = state(&host);
+            let baseline = app.clone().oneshot(post("/api/v1/profile-options", query.clone(), Some(&cookie)))
+                .await.unwrap();
+            assert_eq!(baseline.status(),StatusCode::OK);
+            let baseline: Value = serde_json::from_slice(&to_bytes(baseline.into_body(),128 * 1024).await.unwrap()).unwrap();
+            assert_eq!(baseline["projectId"],query["projectId"]);
+            assert_eq!(baseline["revision"],query["expectedRevision"]);
+            assert!(baseline["worktrees"].is_array() && baseline["runtimes"].is_array()
+                && baseline["router"].is_object());
+            assert!(baseline["createdWorktree"].is_null());
+            assert_eq!(host.option_readers.available_permits(),4);
+            assert_eq!(state(&host),unchanged);
+
+            // Hold the actual fixture Service mutex on a bounded dedicated
+            // thread. The real router checks the cookie and the handler
+            // acquires its read permit before the blocked service read.
+            // Thus the permit proves admission; a timer-only delay would
+            // not establish whether the middleware had already run.
+            let service = host.service.clone();
+            let (ready_tx,ready_rx) = mpsc::sync_channel(0);
+            let (release_tx,release_rx) = mpsc::channel();
+            let blocker = std::thread::spawn(move || {
+                let lock = service.lock().unwrap();
+                if ready_tx.send(()).is_ok() {
+                    let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                }
+                drop(lock);
+            });
+            ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let request = post("/api/v1/profile-options",query.clone(),Some(&cookie));
+            assert!(host.pairing.lock().unwrap().authorized(request.headers()));
+            let delayed = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
+            tokio::time::timeout(Duration::from_secs(3),async {
+                while host.option_readers.available_permits() != 3 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }).await.expect("ordinary read did not acquire its real permit");
+            assert!(!delayed.is_finished());
+            {
+                let mut pairing = host.pairing.lock().unwrap();
+                match boundary {
+                    Boundary::Keep => {}
+                    Boundary::Expire => pairing.issued = Instant::now()
+                        .checked_sub(crate::SESSION_TTL).expect("test clock cannot express expiry"),
+                    Boundary::Revoke => pairing.session = None,
+                }
+            }
+            release_tx.send(()).unwrap();
+            blocker.join().unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(10),delayed).await.unwrap().unwrap();
+            assert_eq!(reply.headers()[header::CACHE_CONTROL],"no-store");
+            assert!(!reply.headers().contains_key(header::SET_COOKIE));
+            let status=reply.status();
+            let body:Value=serde_json::from_slice(&to_bytes(reply.into_body(),128 * 1024).await.unwrap()).unwrap();
+            match boundary {
+                Boundary::Keep => {
+                    assert_eq!(status,StatusCode::OK);
+                    assert_eq!(body,baseline);
+                }
+                Boundary::Expire | Boundary::Revoke => {
+                    assert_eq!(status,StatusCode::UNAUTHORIZED);
+                    assert_eq!(body,json!({"error":"Unauthorized"}));
+                }
+            }
+            assert_eq!(host.option_readers.available_permits(),4);
+            assert_eq!(state(&host),unchanged);
+            assert_eq!(std::fs::read_dir(&project).unwrap().count(),0);
+        }
+    }
 }

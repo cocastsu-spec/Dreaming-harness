@@ -17,6 +17,15 @@ thread_local! {
     static PENDING: RefCell<BTreeMap<Key, Phase>> = const { RefCell::new(BTreeMap::new()) };
 }
 
+// This reservation is authoritative even before a chat readback is dirty.
+// A same-chat local reuse must not adopt into a destination under mutation.
+pub(super) fn pending_for(pairing: u32, project: &str, thread: &str) -> bool {
+    PENDING.with_borrow(|items| {
+        items.keys().any(|key| key.pairing == pairing
+            && key.project == project && key.thread == thread)
+    })
+}
+
 fn viewed(s: &Session) -> Option<(Key, &chat::Thread)> {
     if !s.paired || s.nav || s.menu || rebind::preparing() {
         return None;
@@ -161,6 +170,9 @@ pub(super) fn action(id: Option<&str>) -> Option<()> {
     }) {
         return None;
     }
+    let mut reuse_fence = super::fork_draft::track_metadata(
+        &key.project, &key.thread, chat::fork_draft::MetadataKind::Pin, previous,
+    );
     show(if pinned {
         "Pinning chat…"
     } else {
@@ -174,7 +186,11 @@ pub(super) fn action(id: Option<&str>) -> Option<()> {
     }
     let body = body.to_string();
     spawn_local(async move {
-        let (confirmed, notice) = match send("/api/v1/chat/pin", Some(body), Some(&deadline)).await
+        let reply = send("/api/v1/chat/pin", Some(body), Some(&deadline)).await;
+        if let Ok(response) = &reply {
+            reuse_fence.actual_status(response.status());
+        }
+        let (confirmed, notice) = match reply
         {
             Ok(r) if matches!(r.status(), 401 | 403) => {
                 PENDING.with_borrow_mut(|items| items.remove(&key));

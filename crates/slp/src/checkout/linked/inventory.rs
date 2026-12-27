@@ -254,7 +254,9 @@ impl Inventory {
             && !primary.missing
             && !primary.locked
             && !primary.prunable
-            && linked.len() < 64;
+            && linked.len() < 64
+            // The create preflight requires a commit for every registration.
+            && linked.iter().all(|row| row.head.is_some());
         Ok(Self {
             repository: repository
                 .file_name()

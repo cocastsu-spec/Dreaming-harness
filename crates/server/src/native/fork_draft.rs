@@ -52,7 +52,7 @@ pub(crate) async fn prepare(State(host): State<Host>, Json(query): Json<Query>) 
     .await
 }
 
-fn ordinary_settled(history: &History, thread: &Thread) -> bool {
+pub(super) fn ordinary_settled(history: &History, thread: &Thread) -> bool {
     thread.mode == Mode::ReadOnly
         && thread.profile.is_none()
         && !thread.archived
@@ -72,7 +72,7 @@ fn ordinary_settled(history: &History, thread: &Thread) -> bool {
 // synthetic wrapper. Completed Relay remains independently vetoed even if
 // a malformed snapshot claims an agreeing count. Unproven legacy and
 // oversized histories are ineligible rather than reconstructed.
-fn known_owner_history(history: &History, thread: &Thread) -> bool {
+pub(super) fn known_owner_history(history: &History, thread: &Thread) -> bool {
     if history.receipts.len() > MAX_PROVENANCE_RECEIPTS
         || history.selections.len() > MAX_PROVENANCE_RECEIPTS
         || thread.messages.len() > MAX_PROVENANCE_ROWS

@@ -215,6 +215,8 @@ impl Report {
                     button #chat-command-result type="button" data-action="chat.command-result"
                         data-id=(thread.turn_id) data-result-thread=(thread.id)
                         aria-controls="feed" { "Show latest result" }
+                } @else if self.latest_result.is_none() && thread.approval.is_none() {
+                    span { "Latest result could not be confirmed as complete. The latest-result link is unavailable." }
                 }
                 @if !self.failures.is_empty() {
                     button #chat-failure type="button" data-action="chat.failure" data-id=(thread.turn_id) { "Show last failure" }
@@ -411,6 +413,58 @@ mod tests {
         assert!(!r.view(&t).into_string().contains("Show latest result"));
         t.messages.last_mut().unwrap().text = result("#1 · failed · exit 1 · 10 ms").into();
         assert!(t.commands().is_none(), "duplicate number fails closed");
+    }
+
+    #[test]
+    fn latest_result_link_explains_incomplete_receipt_without_falling_back() {
+        let mut t = thread();
+        let complete = result("#1024 · completed · exit 0 · 4 ms");
+        let notice = "Latest result could not be confirmed as complete.";
+        let original = t.commands().unwrap();
+        assert_eq!(original.latest_result, Some(10));
+        let html = original.view(&t).into_string();
+        assert!(html.contains("Show latest result"));
+        assert!(!html.contains(notice));
+
+        for raw in [
+            format!("{complete}\n[truncated]"),
+            format!("{complete}\n{}", "x".repeat(32_769)),
+        ] {
+            // An older complete result is still present in this turn.
+            t.messages.last_mut().unwrap().text = raw.into();
+            let report = t.commands().unwrap();
+            assert!(report.latest_result.is_none());
+            assert_eq!(
+                (report.succeeded, &report.failures, report.unknown),
+                (original.succeeded, &original.failures, original.unknown)
+            );
+            let html = report.view(&t).into_string();
+            assert!(html.contains(notice));
+            assert!(html.contains("The latest-result link is unavailable."));
+            assert!(!html.contains("Show latest result"));
+            assert!(!html.contains("chat.command-result"));
+            assert!(html.contains("Show last failure"));
+
+            t.approval = Some(Approval {
+                id: "pending".into(),
+                description: "fixture".into(),
+            });
+            let gated = report.view(&t).into_string();
+            assert!(!gated.contains(notice));
+            assert!(!gated.contains("chat.command-result"));
+            t.approval = None;
+        }
+
+        t.messages.last_mut().unwrap().text = complete.into();
+        t.approval = Some(Approval {
+            id: "pending".into(),
+            description: "fixture".into(),
+        });
+        let report = t.commands().unwrap();
+        assert_eq!(report.latest_result, Some(10));
+        let gated = report.view(&t).into_string();
+        assert!(!gated.contains(notice));
+        assert!(!gated.contains("chat.command-result"));
     }
 
     #[test]

@@ -70,7 +70,7 @@ const SHORTCUTS: &[Shortcut] = &[
     },
     Shortcut {
         action: "Find in the current chat", keys: "Ctrl / Cmd + F",
-        context: "Focus the transcript, Find button, or search field. Find searches displayed user messages and answers in the current settled direct chat, not tool output or unsent drafts.",
+        context: "Focus the transcript, Find button, or search field. Find searches displayed user messages and answers in the current settled direct chat, not tool output or unsent drafts. With Find closed, choose a numbered Tool in Jump in chat, use the Jump button, then expand the tool’s summary to inspect its recorded details.",
         search: "control command meta transcript search message visible answers settled", desktop: false,
     },
     Shortcut {
@@ -108,13 +108,20 @@ fn entries(shortcut: QuickSwitchShortcut) -> impl Iterator<Item = (usize, Shortc
 
 pub(crate) fn matching(query: &str, desktop: bool, shortcut: QuickSwitchShortcut) -> Vec<usize> {
     let cleaned = query.trim().to_ascii_lowercase();
+    // These are literal keys displayed in the reference, not separators.
+    let up = cleaned.contains('↑');
+    let down = cleaned.contains('↓');
     let terms: Vec<_> = cleaned
         .split(|ch: char| !ch.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect();
     entries(shortcut)
         .filter_map(|(idx, row)| {
-            if (row.desktop && !desktop) || (!cleaned.is_empty() && terms.is_empty()) {
+            if (row.desktop && !desktop)
+                || (!cleaned.is_empty() && terms.is_empty() && !up && !down)
+                || (up && !row.keys.contains('↑'))
+                || (down && !row.keys.contains('↓'))
+            {
                 return None;
             }
             let hay = format!("{} {} {} {}", row.action, row.keys, row.context, row.search)
@@ -224,4 +231,34 @@ fn matches_modified_key_and_scope_without_fuzzy_single_letters() {
         matching("quick switch chats", false, QuickSwitchShortcut::Off),
         vec![0]
     );
+}
+
+#[test]
+fn displayed_arrow_keys_are_searchable_without_widening_other_queries() {
+    for desktop in [false, true] {
+        for preset in [
+            QuickSwitchShortcut::Default,
+            QuickSwitchShortcut::F8,
+            QuickSwitchShortcut::Off,
+        ] {
+            for query in ["↑", "↓", "↑ / ↓", "  ↑ / ↓  "] {
+                assert_eq!(matching(query, desktop, preset), vec![1, 9]);
+            }
+            // Text terms must still match when a displayed key is present.
+            assert_eq!(matching("quick switch ↑", desktop, preset), vec![1]);
+            assert_eq!(matching("↓ diff", desktop, preset), vec![9]);
+            assert!(matching("ctrl ↑", desktop, preset).is_empty());
+            assert!(matching("↓ new", desktop, preset).is_empty());
+            assert!(matching("←", desktop, preset).is_empty());
+            assert!(matching(" / + ", desktop, preset).is_empty());
+            assert_eq!(
+                matching("   ", desktop, preset).len(),
+                if desktop { 13 } else { 12 }
+            );
+            assert_eq!(
+                matching("ctrl+o", desktop, preset).len(),
+                usize::from(desktop)
+            );
+        }
+    }
 }

@@ -9,6 +9,8 @@ mod choices;
 pub mod editor;
 mod editor_view;
 mod observation;
+#[cfg(any(target_arch = "wasm32", test))]
+mod palette_query;
 mod preflight;
 mod relay;
 mod view;
@@ -22,6 +24,240 @@ pub enum Panel {
     Router,
 }
 
+// Local Tasks inspector presentation only. Reported status is never a
+// readiness predicate, command argument, actor selection, or state transition.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) enum TaskStatusChoice {
+    #[default]
+    All,
+    ReportedStatus(String),
+}
+
+const TASK_STATUS_ORDER: [&str; 11] = [
+    "stopped", "pending", "running", "waiting", "handback", "reviewing",
+    "review_paused", "revision_required", "reviewed", "blocked", "accepted",
+];
+
+impl TaskStatusChoice {
+    pub(crate) fn matches(&self, status: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::ReportedStatus(value) => value.as_str() == status,
+        }
+    }
+
+    pub(crate) fn count(&self, mission: &MissionRow) -> usize {
+        mission.tasks.iter().filter(|task| self.matches(&task.status)).count()
+    }
+
+    pub(crate) fn value(&self) -> String {
+        match self {
+            Self::All => "all".into(),
+            Self::ReportedStatus(value) => {
+                // Attribute parsing may normalize CR/LF or replace NUL.
+                // Encode the exact reported bytes for this local control only.
+                let mut key = String::from("reported:");
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                for byte in value.bytes() {
+                    key.push(char::from(HEX[(byte >> 4) as usize]));
+                    key.push(char::from(HEX[(byte & 15) as usize]));
+                }
+                key
+            }
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::All => "All statuses".into(),
+            Self::ReportedStatus(value) if value.is_empty() => "Unspecified".into(),
+            Self::ReportedStatus(value) if TASK_STATUS_ORDER.contains(&value.as_str()) => value.clone(),
+            Self::ReportedStatus(value) => format!("Reported status: {}", value.escape_debug()),
+        }
+    }
+
+    pub(crate) fn options(mission: &MissionRow, selected: &Self) -> Vec<Self> {
+        let mut observed: std::collections::BTreeSet<String> =
+            mission.tasks.iter().map(|task| task.status.clone()).collect();
+        // An accepted readback may remove the selected status. Keep its
+        // option (not any old rows) so a zero-match filter remains explicit.
+        if let Self::ReportedStatus(value) = selected {
+            observed.insert(value.clone());
+        }
+        let mut choices = vec![Self::All];
+        for status in TASK_STATUS_ORDER {
+            if observed.remove(status) {
+                choices.push(Self::ReportedStatus(status.into()));
+            }
+        }
+        choices.extend(observed.into_iter().map(Self::ReportedStatus));
+        choices
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskFilterScope {
+    pub(crate) project: String,
+    pub(crate) mission: String,
+    pub(crate) generation: u64,
+}
+
+#[derive(Default)]
+struct TaskStatusFilter {
+    scope: Option<TaskFilterScope>,
+    choice: TaskStatusChoice,
+    // A local DOM lifetime token, never a project, Mission or command ID.
+    epoch: u64,
+}
+
+// An optional lower scheduling allowance, not a provider grant or a token/
+// billing cap. Finite local choices never let a new form increase parallelism.
+macro_rules! mission_budget_choices {
+    ($name:ident, $repr:ident, $default:ident; $($variant:ident = $number:literal => $label:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr($repr)]
+        enum $name { $($variant = $number),+ }
+        impl Default for $name {
+            fn default() -> Self { Self::$default }
+        }
+        impl $name {
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+            fn number(self) -> $repr { self as $repr }
+            fn value(self) -> String { self.number().to_string() }
+            fn label(self) -> &'static str {
+                match self { $(Self::$variant => $label),+ }
+            }
+            fn parse(raw: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|choice| choice.value() == raw)
+            }
+        }
+    };
+}
+
+mission_budget_choices!(BudgetTime, u32, TenMinutes;
+    OneMinute = 60_000 => "1 minute",
+    FiveMinutes = 300_000 => "5 minutes",
+    TenMinutes = 600_000 => "10 minutes",
+    ThirtyMinutes = 1_800_000 => "30 minutes",
+    OneHour = 3_600_000 => "1 hour",
+    TwoHours = 7_200_000 => "2 hours",
+);
+mission_budget_choices!(BudgetTurns, u32, Twelve;
+    Three = 3 => "3",
+    Six = 6 => "6",
+    Twelve = 12 => "12",
+    TwentyFour = 24 => "24",
+    FortyEight = 48 => "48",
+    NinetySix = 96 => "96",
+    OneNinetyTwo = 192 => "192",
+);
+mission_budget_choices!(BudgetDepth, u8, Three;
+    One = 1 => "1",
+    Two = 2 => "2",
+    Three = 3 => "3",
+    Four = 4 => "4",
+    Eight = 8 => "8",
+    Sixteen = 16 => "16",
+    ThirtyTwo = 32 => "32",
+);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MissionBudgetLimits {
+    time: BudgetTime,
+    turns: BudgetTurns,
+    depth: BudgetDepth,
+}
+impl MissionBudgetLimits {
+    fn payload(self) -> Value {
+        json!({"version":1,"maxElapsedMs":self.time.number(),
+               "maxTurns":self.turns.number(),"maxDepth":self.depth.number()})
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MissionBudgetBinding {
+    project: String,
+    revision: u64,
+    profile: String,
+    profile_version: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum MissionBudgetMode {
+    #[default]
+    Off,
+    Pending,
+    Applied(MissionBudgetBinding),
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct MissionBudgetDraft {
+    mode: MissionBudgetMode,
+    limits: MissionBudgetLimits,
+    invalid: bool,
+    needs_reapply: bool,
+}
+impl MissionBudgetDraft {
+    fn dirty(&self) -> bool { self.mode != MissionBudgetMode::Off }
+    fn applied(&self) -> Option<&MissionBudgetBinding> {
+        match &self.mode {
+            MissionBudgetMode::Applied(binding) => Some(binding),
+            _ => None,
+        }
+    }
+    fn invalidate(&mut self) {
+        if self.applied().is_some() {
+            self.needs_reapply = true;
+        }
+    }
+    fn edit(&mut self, field: &str, raw: &str) -> bool {
+        let valid = match field {
+            "mission-budget-time" => BudgetTime::parse(raw).map(|v| self.limits.time = v),
+            "mission-budget-turns" => BudgetTurns::parse(raw).map(|v| self.limits.turns = v),
+            "mission-budget-depth" => BudgetDepth::parse(raw).map(|v| self.limits.depth = v),
+            _ => return false,
+        }.is_some();
+        self.mode = MissionBudgetMode::Pending;
+        self.invalid = !valid;
+        self.needs_reapply = false;
+        valid
+    }
+    // Automatic stale hints are not new owner edits. The actual accepted
+    // Start may still consume an identical submitted objective and intent.
+    fn same_intent(&self, other: &Self) -> bool {
+        self.mode == other.mode && self.limits == other.limits && self.invalid == other.invalid
+    }
+    // A successful exact v1 Start response is not itself a persisted-budget
+    // projection. Check its existing authoritative workspace transaction and
+    // newly returned native Mission before retiring an offered draft.
+    fn accepted_start(&self, prior: &Workspace, after: &Workspace, objective: &str) -> Option<String> {
+        let binding = self.applied()?;
+        if prior.project_id != binding.project || prior.revision != binding.revision
+            || !prior.mission_budget_v1 || !after.mission_budget_v1
+            || after.project_id != binding.project
+            || after.revision != binding.revision.checked_add(1)?
+            || after.missions.len() != prior.missions.len().checked_add(1)?
+        {
+            return None;
+        }
+        let (mission, remaining) = after.missions.split_first()?;
+        if mission.id.trim().is_empty()
+            || prior.missions.iter().any(|old| old.id == mission.id)
+            || remaining.iter().zip(&prior.missions).any(|(new, old)| new.id != old.id)
+            || mission.objective != objective
+            || mission.execution.is_none()
+            || !mission.lead_profile.as_ref().is_some_and(|pin|
+                pin.profile_id == binding.profile && pin.profile_version == binding.profile_version
+                    && pin.runtime == "codex" && pin.current)
+        {
+            return None;
+        }
+        Some(mission.id.clone())
+    }
+}
+
+const BUDGET_PENDING: &str = "Mission limits are pending. Apply them to the current native Lead or choose Off before Start.";
+const BUDGET_INVALID: &str = "Choose valid Mission limits, then Apply, or choose Off before Start.";
+
 #[derive(Default)]
 pub struct Session {
     pub chat: chat::Chat,
@@ -30,10 +266,14 @@ pub struct Session {
     pub data: Option<Workspace>,
     pub selected: Option<String>,
     pub profile: Option<String>,
+    // Renderer-local unsent Start intent only; never attached to a Mission
+    // after submission or carried across an access/project boundary.
+    mission_budget: MissionBudgetDraft,
     /// None is an explicit primary-chat selection. Never silently substitute a
     /// different Mission when a bound readback no longer matches.
     pub supervisor_mission: Option<String>,
     pub panel: Panel,
+    task_status_filter: TaskStatusFilter,
     pub notice: Option<String>,
     pub paired: bool,
     pub ready: bool,
@@ -114,6 +354,9 @@ impl Session {
             };
         }
         if status == 403 && !self.desktop {
+            // Even a non-Start denial that retains pairing is an observed
+            // access boundary. Keep any armed limits visibly pending.
+            self.mission_budget.invalidate();
             self.notice =
                 Some("Access denied. Check the pairing code or workspace permissions.".into());
         }
@@ -184,7 +427,31 @@ impl Session {
         }
         self.pending_revision = Some(revision);
         self.start_stale = true;
+        self.mission_budget.invalidate();
         true
+    }
+
+    // Local presentation identity only. A new unsent chat is an open view
+    // with a None selection, distinct from not displaying a chat at all.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn chat_readback_view(&self) -> Option<(String, Option<String>)> {
+        if !self.paired || !self.chat.open {
+            return None;
+        }
+        Some((
+            self.data.as_ref()?.project_id.clone(),
+            self.chat.selected.clone(),
+        ))
+    }
+
+    // A completed workspace readback may repaint the same conversation
+    // without discarding its live draft caret. A newer outstanding hint
+    // or a different local view is not that same confirmed readback.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn same_current_chat_readback_view(&self, before: Option<&(String, Option<String>)>) -> bool {
+        !self.start_stale
+            && self.pending_revision.is_none()
+            && before.is_some_and(|view| self.chat_readback_view().as_ref() == Some(view))
     }
 
     // Only compare complete, successfully fetched workspace projections. A
@@ -204,6 +471,7 @@ impl Session {
             old.project_id != snapshot.project_id || old.revision > snapshot.revision
         }) {
             self.start_stale = true;
+            self.mission_budget.invalidate();
             self.notice =
                 Some("Readback no longer matches this workspace. Reload to reconnect.".into());
             return false;
@@ -250,10 +518,79 @@ impl Session {
             });
         self.pending_revision = self.pending_revision.filter(|&rev| rev > snapshot.revision);
         self.start_stale = self.pending_revision.is_some();
+        if !self.paired {
+            self.mission_budget = MissionBudgetDraft::default();
+            self.task_status_filter = TaskStatusFilter {
+                epoch: self.task_status_filter.epoch.wrapping_add(1),
+                ..Default::default()
+            };
+        }
         self.paired = true;
         self.ready = true;
         self.notice = None;
         self.data = Some(snapshot);
+        self.invalidate_budget_if_needed();
+        self.sync_task_status_filter();
+        true
+    }
+
+    pub(crate) fn task_filter_scope(&self) -> Option<TaskFilterScope> {
+        if !self.paired || !self.inspect || self.panel != Panel::Tasks || self.drafting {
+            return None;
+        }
+        let mission = self.mission()?;
+        Some(TaskFilterScope {
+            project: self.data.as_ref()?.project_id.clone(),
+            mission: mission.id.clone(),
+            generation: mission.generation,
+        })
+    }
+
+    pub(crate) fn sync_task_status_filter(&mut self) {
+        let scope = self.task_filter_scope();
+        if self.task_status_filter.scope != scope {
+            self.task_status_filter = TaskStatusFilter {
+                scope,
+                choice: TaskStatusChoice::All,
+                epoch: self.task_status_filter.epoch.wrapping_add(1),
+            };
+        }
+    }
+
+    pub(crate) fn task_filter_token(&self) -> Option<u64> {
+        let scope = self.task_filter_scope()?;
+        (self.task_status_filter.scope.as_ref() == Some(&scope))
+            .then_some(self.task_status_filter.epoch)
+    }
+
+    pub(crate) fn task_status_choice(&self) -> TaskStatusChoice {
+        let scope = self.task_filter_scope();
+        if scope.is_some() && self.task_status_filter.scope == scope {
+            self.task_status_filter.choice.clone()
+        } else {
+            TaskStatusChoice::All
+        }
+    }
+
+    pub(crate) fn select_task_status(
+        &mut self,
+        scope: &TaskFilterScope,
+        value: &str,
+    ) -> bool {
+        if self.task_filter_scope().as_ref() != Some(scope) {
+            return false;
+        }
+        self.sync_task_status_filter();
+        let Some(mission) = self.mission() else {
+            return false;
+        };
+        let Some(choice) = TaskStatusChoice::options(mission, &self.task_status_filter.choice)
+            .into_iter()
+            .find(|choice| choice.value() == value)
+        else {
+            return false;
+        };
+        self.task_status_filter.choice = choice;
         true
     }
 
@@ -297,6 +634,81 @@ impl Session {
             Some("not_lead") => "This profile is not a Lead.",
             _ => "Start eligibility unavailable. Refresh the workspace or choose a different Lead.",
         })
+    }
+
+    fn budget_native_selected(&self) -> bool {
+        self.ready && self.paired
+            && self.data.as_ref().is_some_and(|w| w.mission_budget_v1)
+            && self.current_profile().is_some_and(|p| p.eligibility.as_ref().is_some_and(|e| {
+                e.can_start && e.reason == "native_ready" && e.runtime == "codex"
+            }))
+    }
+
+    fn budget_binding(&self) -> Option<MissionBudgetBinding> {
+        if !self.budget_native_selected() || self.pending_revision.is_some() {
+            return None;
+        }
+        let workspace = self.data.as_ref()?;
+        let profile = self.start_profile().ok()?;
+        if workspace.project_id.trim().is_empty() || profile.id.trim().is_empty()
+            || profile.version == 0
+            || workspace.profiles.iter().filter(|row| row.id == profile.id).count() != 1
+        {
+            return None;
+        }
+        Some(MissionBudgetBinding {
+            project: workspace.project_id.clone(), revision: workspace.revision,
+            profile: profile.id.clone(), profile_version: profile.version,
+        })
+    }
+    fn invalidate_budget_if_needed(&mut self) {
+        if self.mission_budget.applied().is_some()
+            && self.mission_budget.applied() != self.budget_binding().as_ref()
+        {
+            self.mission_budget.invalidate();
+        }
+    }
+    fn budget_visible(&self) -> bool {
+        self.paired && (self.budget_native_selected() || self.mission_budget.dirty())
+    }
+    fn budget_can_apply(&self) -> bool {
+        !self.mission_budget.invalid && self.budget_binding().is_some()
+    }
+    fn apply_budget(&mut self) -> bool {
+        if self.mission_budget.invalid {
+            return false;
+        }
+        let Some(binding) = self.budget_binding() else { return false };
+        self.mission_budget.mode = MissionBudgetMode::Applied(binding);
+        self.mission_budget.needs_reapply = false;
+        true
+    }
+    fn budget_selection(&self) -> Result<Option<MissionBudgetLimits>, &'static str> {
+        match &self.mission_budget.mode {
+            MissionBudgetMode::Off => Ok(None),
+            _ if self.mission_budget.invalid => Err(BUDGET_INVALID),
+            MissionBudgetMode::Applied(binding)
+                if !self.mission_budget.needs_reapply && self.budget_binding().as_ref() == Some(binding) =>
+            { Ok(Some(self.mission_budget.limits)) }
+            _ => Err(BUDGET_PENDING),
+        }
+    }
+    fn start_submit_ready(&self) -> bool {
+        self.start_profile().is_ok() && self.budget_selection().is_ok()
+    }
+    fn budget_summary(&self) -> &'static str {
+        match self.budget_selection() {
+            Ok(None) => "Mission budget · Off",
+            Ok(Some(_)) => "Mission budget · Applied to next Start",
+            Err(_) => "Mission budget · Pending",
+        }
+    }
+    fn budget_message(&self) -> &'static str {
+        match self.budget_selection() {
+            Ok(None) => "Off: Start uses the existing behavior without an optional budget.",
+            Ok(Some(_)) => "The next Start will request these limits for this Lead. This is not an accepted or running Mission receipt.",
+            Err(reason) => reason,
+        }
     }
 
     pub fn supervisor_profiles(&self) -> impl Iterator<Item = &ProfileRow> {
@@ -352,8 +764,19 @@ impl Session {
                 if text.trim().is_empty() {
                     return Err("Describe your objective.");
                 }
+                // Match SLP's text predicate on the original UTF-8 bytes.
+                // A valid objective is sent unchanged, not trimmed or rewritten.
+                if text.len() > 4096 {
+                    return Err("Mission objectives must be at most 4096 UTF-8 bytes. Shorten the objective and try again.");
+                }
+                if text.contains('\0') {
+                    return Err("Mission objectives cannot contain NUL characters.");
+                }
                 command.payload =
                     json!({"objective":text,"profileId":p.id,"profileVersion":p.version});
+                if let Some(limits) = self.budget_selection()? {
+                    command.payload["budget"] = limits.payload();
+                }
             }
             "stop" | "mission.approval" => {
                 let m = self.mission().ok_or("Choose a mission.")?;
@@ -502,6 +925,59 @@ mod tests {
         });
         assert!(s.receive(w));
         s
+    }
+
+    #[test]
+    fn changed_workspace_readback_retains_saved_and_new_chat_draft_view() {
+        for selected in [Some("saved/β".to_owned()), None] {
+            let mut s = state();
+            s.chat.open = true;
+            s.chat.selected = selected.clone();
+            s.selected = None;
+            let text = "unsent β🦀 follow-up";
+            let caret = (1, 8, "backward".to_owned());
+            s.chat.drafts.insert(selected.clone(), text.into());
+            s.chat.draft_positions.insert(selected.clone(), caret.clone());
+            let before = s.chat_readback_view();
+            assert_eq!(before, Some(("p%3A1".into(), selected.clone())));
+
+            // Not an unchanged refresh: the accepted readback will replace
+            // the DOM, but it has not replaced the user's displayed chat.
+            let mut changed = s.data.clone().unwrap();
+            changed.revision += 1;
+            changed.missions[0].objective = "Newly observed mission state".into();
+            assert!(!s.unchanged_refresh(&changed));
+            assert!(s.receive(changed));
+            assert!(s.same_current_chat_readback_view(before.as_ref()));
+            assert_eq!(s.chat.drafts.get(&selected).map(String::as_str), Some(text));
+            assert_eq!(s.chat.draft_positions.get(&selected), Some(&caret));
+        }
+    }
+
+    #[test]
+    fn only_a_current_readback_of_the_same_local_chat_view_is_retained() {
+        let mut s = state();
+        assert_eq!(s.chat_readback_view(), None);
+        s.chat.open = true;
+        s.chat.selected = Some("first".into());
+        let before = s.chat_readback_view();
+
+        // A still-pending revision is not a current readback yet.
+        assert!(s.hint("p%3A1", "13", "13"));
+        let old = s.data.clone().unwrap();
+        assert!(s.receive(old));
+        assert!(!s.same_current_chat_readback_view(before.as_ref()));
+        let mut current = s.data.clone().unwrap();
+        current.revision = 13;
+        assert!(s.receive(current));
+        assert!(s.same_current_chat_readback_view(before.as_ref()));
+
+        s.chat.selected = Some("second".into());
+        assert!(!s.same_current_chat_readback_view(before.as_ref()));
+        s.chat.selected = None;
+        assert!(!s.same_current_chat_readback_view(before.as_ref()));
+        s.chat.open = false;
+        assert!(!s.same_current_chat_readback_view(before.as_ref()));
     }
 
     #[test]
@@ -1093,6 +1569,7 @@ mod tests {
                 runtime: "planning".into(),
                 provider: "local".into(),
                 model: "unavailable".into(),
+                requested_reasoning: None,
                 permission_mode: "supervised".into(),
                 manifest_digest: "&digest".into(),
                 current: false,
@@ -1102,6 +1579,44 @@ mod tests {
         assert!(html.contains("&amp;digest") && !html.contains("lead@1 · v9"));
         assert!(html.contains("No provider, tool grants or prompt delivery"));
         assert!(s.command("r".into(), "stop", "").is_ok());
+    }
+
+    #[test]
+    fn historical_native_lead_shows_only_requested_reasoning_with_three_states() {
+        use dreaming_ui_contract::{RequestedReasoning, RunProfileView};
+        for (reason, expectation) in [
+            (None, "Requested reasoning · Not recorded"),
+            (Some(RequestedReasoning::Unset), "Requested reasoning · Not set"),
+            (Some(RequestedReasoning::Selected("high <β>".into())),
+                "Requested reasoning · <bdi>high &lt;β&gt;</bdi>"),
+        ] {
+            let mut s = state();
+            s.data.as_mut().unwrap().missions[0].lead_profile = Some(RunProfileView {
+                profile_id: "lead@1".into(),
+                profile_version: 2,
+                runtime: "codex".into(),
+                provider: "codex".into(),
+                model: "fixture".into(),
+                requested_reasoning: reason,
+                permission_mode: "ask".into(),
+                manifest_digest: "&digest".into(),
+                current: false,
+            });
+            let html = s.render();
+            assert!(html.contains(expectation), "{expectation}: {html}");
+            assert!(html.contains("lead@1 · v2") && html.contains("No longer selectable"));
+            assert!(html.contains("Effective permissions and model delivery are unconfirmed."));
+            assert!(!html.contains("high <β>") && !html.contains("Effective reasoning"));
+            assert!(s.command("r".into(), "stop", "").is_ok());
+        }
+        // The existing verified planning pin does not display native effort.
+        let mut s = state();
+        s.data.as_mut().unwrap().missions[0].lead_profile = Some(RunProfileView {
+            runtime: "planning".into(),
+            requested_reasoning: None,
+            ..Default::default()
+        });
+        assert!(!s.render().contains("Requested reasoning"));
     }
 
     #[test]
@@ -1181,5 +1696,805 @@ mod tests {
         assert!(s.receive(next));
         assert!(s.advisor_panel().is_none());
         assert!(s.command("d".into(), "supervisor.disable", "").is_err());
+    }
+
+    fn filter_task(id: &str, status: &str) -> TaskRow {
+        TaskRow {
+            id: id.into(),
+            title: "Same objective".into(),
+            status: status.into(),
+            ..Default::default()
+        }
+    }
+
+    fn task_filter_view() -> Session {
+        let mut s = Session::default();
+        s.inspect = true;
+        assert!(s.receive(Workspace {
+            project_id: "filter-fixture".into(),
+            revision: 1,
+            missions: vec![
+                MissionRow {
+                    id: "mission-a".into(),
+                    lead: "lead".into(),
+                    objective: "First".into(),
+                    generation: 1,
+                    tasks: vec![
+                        filter_task("task-one", "pending"),
+                        TaskRow {
+                            owner: Some("engineer".into()),
+                            worktree: Some("worktree-a".into()),
+                            review_rounds: Some(1),
+                            candidate: Some("a".repeat(40)),
+                            reviews: vec![dreaming_ui_contract::ReviewRow {
+                                round: 1,
+                                reviewer: "reviewer-a".into(),
+                                decision: "pass".into(),
+                                accepted: true,
+                                ..Default::default()
+                            }],
+                            ..filter_task("task-two", "accepted")
+                        },
+                        TaskRow {
+                            owner: Some("engineer-b".into()),
+                            worktree: Some("worktree-b".into()),
+                            review_rounds: Some(0),
+                            ..filter_task("task-three", "running")
+                        },
+                    ],
+                    ..Default::default()
+                },
+                MissionRow {
+                    id: "mission-b".into(),
+                    objective: "Second".into(),
+                    generation: 1,
+                    tasks: vec![filter_task("other-task", "waiting")],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }));
+        s
+    }
+
+    fn choose_reported(s: &mut Session, scope: &TaskFilterScope, status: &str) -> bool {
+        s.select_task_status(scope, &TaskStatusChoice::ReportedStatus(status.into()).value())
+    }
+
+    #[test]
+    fn task_filter_choices_keep_all_reported_statuses_exact_and_separate() {
+        let statuses = [
+            "stopped", "pending", "running", "waiting", "handback", "reviewing",
+            "review_paused", "revision_required", "reviewed", "blocked", "accepted",
+            "Future_X", "future_x", "all", "", "<future&>", "future\r\n", "future\n", "future\0",
+        ];
+        let mut s = task_filter_view();
+        let mission = &mut s.data.as_mut().unwrap().missions[0];
+        mission.tasks = statuses.iter().enumerate()
+            .map(|(i, status)| filter_task(&format!("fixture-{i}"), status))
+            .collect();
+        let mission = s.mission().unwrap();
+        assert_eq!(TaskStatusChoice::All.count(mission), statuses.len());
+        let options = TaskStatusChoice::options(mission, &TaskStatusChoice::All);
+        assert_eq!(options.len(), statuses.len() + 1);
+        assert_eq!(options[0], TaskStatusChoice::All);
+        for (i, status) in TASK_STATUS_ORDER.iter().enumerate() {
+            assert_eq!(options[i + 1], TaskStatusChoice::ReportedStatus((*status).into()));
+            assert_eq!(options[i + 1].label(), *status);
+        }
+        for status in statuses {
+            let choice = TaskStatusChoice::ReportedStatus(status.into());
+            assert!(options.contains(&choice));
+            assert_eq!(choice.count(mission), 1);
+        }
+        let keys: std::collections::BTreeSet<_> = options.iter().map(TaskStatusChoice::value).collect();
+        assert_eq!(keys.len(), options.len());
+        assert!(keys.contains("all") && keys.contains("reported:616c6c") && keys.contains("reported:"));
+        assert!(keys.contains("reported:6675747572650d0a"));
+        assert!(keys.contains("reported:6675747572650a"));
+        assert!(keys.contains("reported:66757475726500"));
+        assert_eq!(TaskStatusChoice::ReportedStatus("".into()).label(), "Unspecified");
+        let markup = view::panel_content(&s, s.data.as_ref().unwrap()).into_string();
+        assert!(markup.contains("Reported status: Future_X"));
+        assert!(markup.contains("Reported status: future_x"));
+        assert!(markup.contains("Reported status: &lt;future&amp;&gt;"));
+        assert!(!markup.contains("<future&>"));
+    }
+
+    #[test]
+    fn task_filter_selected_mission_rows_and_empty_states_are_presentation_only() {
+        let mut s = task_filter_view();
+        let scope = s.task_filter_scope().unwrap();
+        let before = s.data.clone();
+        let main_before = view::conversation(&s, s.data.as_ref().unwrap()).into_string();
+        let all_before = view::task_status_filter_results(s.mission().unwrap(), &TaskStatusChoice::All)
+            .into_string();
+        assert_eq!(all_before.matches("<article>").count(), 3);
+        assert!(all_before.find("task-one").unwrap() < all_before.find("task-two").unwrap());
+        assert!(all_before.find("task-two").unwrap() < all_before.find("task-three").unwrap());
+        assert_eq!(view::task_status_filter_count(s.mission().unwrap(), &TaskStatusChoice::All),
+            "Showing 3 of 3 tasks");
+        assert!(choose_reported(&mut s, &scope, "accepted"));
+        let choice = s.task_status_choice();
+        let one = view::task_status_filter_results(s.mission().unwrap(), &choice).into_string();
+        let original = all_before.split("<article>").find(|row| row.contains("task-two")).unwrap();
+        assert_eq!(one, format!("<article>{original}"));
+        let panel = view::panel_content(&s, s.data.as_ref().unwrap()).into_string();
+        assert!(panel.contains(r#"id="mission-task-status-filter""#));
+        assert!(panel.contains(r#"for="mission-task-status-filter""#));
+        assert!(panel.contains("Showing 1 of 3 tasks"));
+        assert!(panel.contains("Lead accepted") && panel.contains("worktree-a"));
+        assert!(!one.contains("task-one") && !one.contains("task-three"));
+        assert!(!one.contains("data-action"));
+        assert_eq!(s.data, before);
+        assert_eq!(view::conversation(&s, s.data.as_ref().unwrap()).into_string(), main_before);
+
+        assert!(s.select_task_status(&scope, "all"));
+        assert_eq!(
+            view::task_status_filter_results(s.mission().unwrap(), &s.task_status_choice())
+                .into_string(),
+            all_before
+        );
+
+        // Synthetic ordinary reported transitions, not a provider run. The
+        // running task hands back, then a different pending task runs later.
+        assert!(choose_reported(&mut s, &scope, "running"));
+        let choice = s.task_status_choice();
+        let mut next = s.data.clone().unwrap();
+        next.revision += 1;
+        next.missions[0].tasks[2].status = "handback".into();
+        next.missions[0].tasks[2].candidate = Some("b".repeat(40));
+        let token = s.task_filter_token();
+        assert!(s.receive(next));
+        assert_eq!(s.task_filter_token(), token);
+        assert_eq!(s.task_status_choice(), choice);
+        assert!(TaskStatusChoice::options(s.mission().unwrap(), &choice).contains(&choice));
+        let markup = view::panel_content(&s, s.data.as_ref().unwrap()).into_string();
+        assert!(markup.contains("Showing 0 of 3 tasks") && markup.contains("No tasks match this status."));
+        assert!(!markup.contains("No tasks assigned."));
+        let mut next = s.data.clone().unwrap();
+        next.revision += 1;
+        next.missions[0].tasks[0].status = "running".into();
+        next.missions[0].tasks[0].owner = Some("engineer-c".into());
+        next.missions[0].tasks[0].worktree = Some("worktree-c".into());
+        next.missions[0].tasks[0].review_rounds = Some(0);
+        assert!(s.receive(next));
+        assert_eq!(s.task_status_choice(), choice);
+        assert_eq!(choice.count(s.mission().unwrap()), 1);
+        let running = view::task_status_filter_results(s.mission().unwrap(), &choice).into_string();
+        assert!(running.contains("task-one") && !running.contains("task-three"));
+        let current_all = view::task_status_filter_results(s.mission().unwrap(), &TaskStatusChoice::All).into_string();
+        assert!(s.select_task_status(&scope, "all"));
+        assert_eq!(
+            view::task_status_filter_results(s.mission().unwrap(), &s.task_status_choice())
+                .into_string(),
+            current_all
+        );
+
+        let mut empty = s.data.clone().unwrap();
+        empty.revision += 1;
+        empty.missions.push(MissionRow {
+            id: "mission-empty".into(),
+            status: "planning".into(),
+            generation: 1,
+            ..Default::default()
+        });
+        assert!(s.receive(empty));
+        s.selected = Some("mission-empty".into());
+        s.sync_task_status_filter();
+        let markup = view::panel_content(&s, s.data.as_ref().unwrap()).into_string();
+        assert!(markup.contains("Showing 0 of 0 tasks") && markup.contains("No tasks assigned."));
+        assert!(!markup.contains("No tasks match this status."));
+        s.selected = None;
+        s.sync_task_status_filter();
+        let no_mission = view::panel_content(&s, s.data.as_ref().unwrap()).into_string();
+        assert!(no_mission.contains("<h2>Tasks</h2>"));
+        assert!(!no_mission.contains("mission-task-status-filter"));
+    }
+
+    #[test]
+    fn task_filter_does_not_mount_without_a_live_scope_after_draft_readback() {
+        let mut s = task_filter_view();
+        let scope = s.task_filter_scope().unwrap();
+        assert!(s.task_filter_token().is_some());
+        let all_before = view::task_status_filter_results(s.mission().unwrap(), &TaskStatusChoice::All)
+            .into_string();
+        let mounted = view::panel_content(&s, s.data.as_ref().unwrap()).into_string();
+        let (_, team) = mounted.split_once(r#"<section class="mission-thread">"#).unwrap();
+        let (heading_and_lead, _) = team.split_once("</article>").unwrap();
+        assert!(heading_and_lead.contains("<h2>Team and worktrees</h2><article><strong>Lead</strong>"));
+        assert!(mounted.contains(r#"id="mission-task-status-filter""#));
+        assert!(mounted.contains("Showing 3 of 3 tasks"));
+        assert!(choose_reported(&mut s, &scope, "accepted"));
+
+        // New draft retains the wide Details panel, but an accepted readback
+        // can fall back to an existing Mission while the draft stays active.
+        s.drafting = true;
+        s.selected = None;
+        s.chat.open = false;
+        s.sync_task_status_filter();
+        let mut next = s.data.clone().unwrap();
+        next.revision += 1;
+        assert!(s.receive(next));
+        assert!(s.inspect && s.drafting);
+        assert_eq!(s.mission().unwrap().id, "mission-a");
+        assert!(s.task_filter_scope().is_none() && s.task_filter_token().is_none());
+        assert_eq!(s.task_status_choice(), TaskStatusChoice::All);
+        let draft = view::panel_content(&s, s.data.as_ref().unwrap()).into_string();
+        assert!(!draft.contains("mission-task-status-filter"));
+        assert!(!draft.contains("mission-task-filter-count"));
+        assert!(!draft.contains("mission-task-filter-results"));
+        assert!(!draft.contains("Showing 3 of 3 tasks"));
+        let original = format!(
+            r#"<section class="mission-thread">{heading_and_lead}</article>{all_before}</section>"#
+        );
+        assert_eq!(draft.matches(original.as_str()).count(), 1);
+        assert_eq!(original.matches("<article>").count(), 4);
+
+        s.selected = None;
+        s.sync_task_status_filter();
+        let fallback = view::panel_content(&s, s.data.as_ref().unwrap()).into_string();
+        assert!(fallback.contains("<h2>Tasks</h2>"));
+        assert!(!fallback.contains("mission-task-status-filter"));
+        assert!(!fallback.contains("mission-task-filter-count"));
+        assert!(!fallback.contains("mission-task-filter-results"));
+    }
+
+    #[test]
+    fn task_filter_keeps_last_confirmed_prerequisites_of_visible_pending_task() {
+        let mut s = Session::default();
+        s.inspect = true;
+        assert!(s.receive(Workspace {
+            project_id: "prerequisite-filter-fixture".into(),
+            revision: 12,
+            missions: vec![MissionRow {
+                id: "mission".into(),
+                lead: "fixture-lead".into(),
+                objective: "Fixture".into(),
+                status: "running".into(),
+                generation: 1,
+                tasks: vec![
+                    TaskRow {
+                        id: "z/<β>&".into(),
+                        title: "Reviewed predecessor".into(),
+                        status: "reviewed".into(),
+                        ..Default::default()
+                    },
+                    // Defensive reported snapshot only: an accepted status with
+                    // no candidate is not proof of a valid lifecycle transition.
+                    TaskRow {
+                        id: "accepted-no-artifact".into(),
+                        title: "Accepted predecessor".into(),
+                        status: "accepted".into(),
+                        ..Default::default()
+                    },
+                    TaskRow {
+                        id: "dependent".into(),
+                        title: "Pending dependent".into(),
+                        status: "pending".into(),
+                        waiting_on_prerequisites: vec![
+                            "z/<β>&".into(),
+                            "UNKNOWN_ID".into(),
+                            "dependent".into(),
+                            "accepted-no-artifact".into(),
+                        ],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let scope = s.task_filter_scope().unwrap();
+        assert!(s.task_filter_token().is_some());
+        let data_before = s.data.clone();
+        let main_before = view::conversation(&s, s.data.as_ref().unwrap()).into_string();
+        let panel_before = view::panel_content(&s, s.data.as_ref().unwrap()).into_string();
+        let all_before = view::task_status_filter_results(s.mission().unwrap(), &TaskStatusChoice::All)
+            .into_string();
+        let expected = concat!(
+            "Last confirmed: waiting on prerequisite tasks: ",
+            r#"<bdi dir="auto">z/&lt;β&gt;&amp;</bdi>, "#,
+            r#"<bdi dir="auto">accepted-no-artifact</bdi></p>"#,
+        );
+        assert_eq!(all_before.matches("<article>").count(), 3);
+        assert_eq!(all_before.matches(expected).count(), 1);
+        assert!(all_before.contains("Task ID: <code><bdi>z/&lt;β&gt;&amp;</bdi></code>"));
+        assert!(all_before.contains("Task ID: <code><bdi>accepted-no-artifact</bdi></code>"));
+        assert_eq!(main_before.matches(expected).count(), 1);
+        assert_eq!(panel_before.matches(expected).count(), 1);
+        assert!(panel_before.contains("Showing 3 of 3 tasks"));
+        let (_, team) = panel_before.split_once(r#"<section class="mission-thread">"#).unwrap();
+        let (heading_and_lead, _) = team.split_once("</article>").unwrap();
+        let original_lead = format!(r#"<section class="mission-thread">{heading_and_lead}</article>"#);
+        assert!(original_lead.contains("<article><strong>Lead</strong><code>fixture-lead</code>"));
+
+        assert!(choose_reported(&mut s, &scope, "pending"));
+        let choice = s.task_status_choice();
+        assert_eq!(choice, TaskStatusChoice::ReportedStatus("pending".into()));
+        let pending = view::task_status_filter_results(s.mission().unwrap(), &choice).into_string();
+        let panel = view::panel_content(&s, s.data.as_ref().unwrap()).into_string();
+        assert_eq!(pending.matches("<article>").count(), 1);
+        // The known predecessor IDs remain in this exact historical label,
+        // not as separate Task articles; neither unknown nor self appears in it.
+        assert_eq!(pending.matches(expected).count(), 1);
+        assert_eq!(pending.matches("Last confirmed: waiting on prerequisite tasks:").count(), 1);
+        assert!(!pending.contains("UNKNOWN_ID"));
+        assert!(!pending.contains(r#"<bdi dir="auto">dependent</bdi>"#));
+        assert!(pending.contains("Task ID: <code><bdi>dependent</bdi></code>"));
+        assert!(!pending.contains("Task ID: <code><bdi>z/&lt;β&gt;&amp;</bdi></code>"));
+        assert!(!pending.contains("Task ID: <code><bdi>accepted-no-artifact</bdi></code>"));
+        assert!(!pending.contains("Reviewed predecessor") && !pending.contains("Accepted predecessor"));
+        assert!(!pending.contains("data-action"));
+        assert_eq!(panel.matches(expected).count(), 1);
+        assert!(panel.contains("Showing 1 of 3 tasks"));
+        assert!(panel.contains(pending.as_str()) && panel.contains(original_lead.as_str()));
+        assert!(!panel.contains("Task ID: <code><bdi>z/&lt;β&gt;&amp;</bdi></code>"));
+        assert!(!panel.contains("Task ID: <code><bdi>accepted-no-artifact</bdi></code>"));
+        assert_eq!(s.data, data_before);
+        assert_eq!(view::conversation(&s, s.data.as_ref().unwrap()).into_string(), main_before);
+
+        assert!(s.select_task_status(&scope, "all"));
+        assert_eq!(
+            view::task_status_filter_results(s.mission().unwrap(), &s.task_status_choice()).into_string(),
+            all_before
+        );
+        assert_eq!(view::panel_content(&s, s.data.as_ref().unwrap()).into_string(), panel_before);
+        assert_eq!(s.data, data_before);
+    }
+
+    #[test]
+    fn task_filter_resets_context_but_not_a_rejected_readback() {
+        let mut s = task_filter_view();
+        let scope = s.task_filter_scope().unwrap();
+        let token = s.task_filter_token();
+        assert!(choose_reported(&mut s, &scope, "accepted"));
+        let selected = s.task_status_choice();
+
+        let mut stale = s.data.clone().unwrap();
+        stale.revision = 0;
+        assert!(!s.receive(stale));
+        assert_eq!(s.task_status_choice(), selected);
+        let mut foreign = s.data.clone().unwrap();
+        foreign.project_id = "other-project".into();
+        assert!(!s.receive(foreign.clone()));
+        assert_eq!(s.task_status_choice(), selected);
+        assert_eq!(s.task_filter_token(), token);
+
+        s.selected = Some("mission-b".into());
+        s.sync_task_status_filter();
+        assert_eq!(s.task_status_choice(), TaskStatusChoice::All);
+        assert!(!choose_reported(&mut s, &scope, "accepted"));
+        s.selected = Some("mission-a".into());
+        s.sync_task_status_filter();
+        assert_eq!(s.task_status_choice(), TaskStatusChoice::All);
+
+        for mode in [Panel::Profiles, Panel::Supervisor, Panel::Router] {
+            assert!(choose_reported(&mut s, &scope, "accepted"));
+            s.panel = mode;
+            s.sync_task_status_filter();
+            assert!(s.task_filter_token().is_none());
+            s.panel = Panel::Tasks;
+            s.sync_task_status_filter();
+            assert_eq!(s.task_status_choice(), TaskStatusChoice::All);
+        }
+        assert!(choose_reported(&mut s, &scope, "accepted"));
+        s.inspect = false;
+        s.sync_task_status_filter();
+        assert!(s.task_filter_token().is_none());
+        s.inspect = true;
+        s.sync_task_status_filter();
+        assert_eq!(s.task_status_choice(), TaskStatusChoice::All);
+
+        assert!(choose_reported(&mut s, &scope, "accepted"));
+        s.chat.open = true;
+        s.sync_task_status_filter();
+        s.chat.open = false;
+        s.sync_task_status_filter();
+        assert_eq!(s.task_status_choice(), TaskStatusChoice::All);
+        assert!(choose_reported(&mut s, &scope, "accepted"));
+        s.drafting = true;
+        s.sync_task_status_filter();
+        s.drafting = false;
+        s.sync_task_status_filter();
+        assert_eq!(s.task_status_choice(), TaskStatusChoice::All);
+
+        assert!(choose_reported(&mut s, &scope, "accepted"));
+        let mut generation = s.data.clone().unwrap();
+        generation.revision += 1;
+        generation.missions[0].generation += 1;
+        assert!(s.receive(generation));
+        assert_eq!(s.task_status_choice(), TaskStatusChoice::All);
+        assert!(!choose_reported(&mut s, &scope, "accepted"));
+        let scope = s.task_filter_scope().unwrap();
+        assert!(choose_reported(&mut s, &scope, "accepted"));
+        let mut fallback = s.data.clone().unwrap();
+        fallback.revision += 1;
+        fallback.missions.remove(0);
+        assert!(s.receive(fallback));
+        assert_eq!(s.mission().unwrap().id, "mission-b");
+        assert_eq!(s.task_status_choice(), TaskStatusChoice::All);
+        let scope = s.task_filter_scope().unwrap();
+        assert!(choose_reported(&mut s, &scope, "waiting"));
+        s.deny_access("refresh", 401);
+        assert!(s.task_filter_token().is_none());
+        s.inspect = true;
+        assert!(s.receive(foreign));
+        assert_eq!(s.task_status_choice(), TaskStatusChoice::All);
+        // Explicit pairing uses a previously unpaired presentation.
+        let scope = s.task_filter_scope().unwrap();
+        assert!(choose_reported(&mut s, &scope, "accepted"));
+        s.paired = false;
+        let paired = s.data.clone().unwrap();
+        assert!(s.receive(paired));
+        assert_eq!(s.task_status_choice(), TaskStatusChoice::All);
+    }
+
+    fn native_budget_state() -> Session {
+        let mut s = state();
+        s.selected = None;
+        s.drafting = true;
+        let w = s.data.as_mut().unwrap();
+        w.mission_budget_v1 = true;
+        w.profiles[0].eligibility = Some(dreaming_ui_contract::Eligibility {
+            can_start: true,
+            reason: "native_ready".into(),
+            runtime: "codex".into(),
+            ..Default::default()
+        });
+        s
+    }
+
+    #[test]
+    fn mission_budget_off_is_exact_legacy_and_apply_is_exact_native_v1_payload() {
+        let mut s = native_budget_state();
+        let objective = "  Đổi tệp β🦀\n";
+        let legacy = json!({"objective":objective,"profileId":"lead@1","profileVersion":9});
+        let off = s.command("r".into(), "start", objective).unwrap();
+        assert_eq!(off.payload, legacy);
+        assert!(s.budget_visible() && s.start_submit_ready());
+        assert_eq!(s.budget_summary(), "Mission budget · Off");
+        assert!(s.mission_budget.edit("mission-budget-time", "60000"));
+        assert!(s.mission_budget.edit("mission-budget-turns", "3"));
+        assert!(s.mission_budget.edit("mission-budget-depth", "1"));
+        assert_eq!(s.command("r".into(), "start", objective).err(), Some(BUDGET_PENDING));
+        assert!(!s.start_submit_ready());
+        assert!(s.apply_budget());
+        let mut expected = legacy.clone();
+        expected["budget"] = json!({"version":1,"maxElapsedMs":60000,"maxTurns":3,"maxDepth":1});
+        let on = s.command("r".into(), "start", objective).unwrap();
+        assert_eq!(on.payload, expected);
+        assert_eq!(on.project_id, "p%3A1");
+        assert_eq!(on.expected_revision, Some(12));
+        assert!(on.mission_id.is_none() && on.generation.is_none());
+        assert!(on.payload["budget"].get("parallelMissions").is_none());
+        assert!(on.payload["budget"].get("cost").is_none());
+        assert!(s.start_submit_ready());
+        s.mission_budget = MissionBudgetDraft::default();
+        assert_eq!(s.command("r".into(), "start", objective).unwrap().payload, legacy);
+    }
+
+    #[test]
+    fn mission_budget_requires_explicit_reapply_after_invalid_changed_or_stale_scope() {
+        let mut s = native_budget_state();
+        assert!(s.apply_budget());
+        for (field, bad) in [
+            ("mission-budget-time", "060000"), ("mission-budget-time", "4294967296"),
+            ("mission-budget-turns", "0"), ("mission-budget-turns", "3.0"),
+            ("mission-budget-depth", "33"), ("mission-budget-depth", " 1"),
+        ] {
+            assert!(!s.mission_budget.edit(field, bad));
+            assert!(!s.apply_budget());
+            assert_eq!(s.command("r".into(), "start", "Goal").err(), Some(BUDGET_INVALID));
+            assert!(s.mission_budget.dirty() && s.budget_visible());
+        }
+        assert!(s.mission_budget.edit("mission-budget-time", "60000"));
+        assert!(s.apply_budget());
+        let original = s.mission_budget.clone();
+        assert!(s.hint("p%3A1", "13", "13"));
+        assert!(!s.start_submit_ready() && !s.budget_can_apply());
+        let mut fresh = s.data.clone().unwrap();
+        fresh.revision = 13;
+        assert!(s.receive(fresh));
+        assert!(s.mission_budget.same_intent(&original));
+        assert_eq!(s.command("r".into(), "start", "Goal").err(), Some(BUDGET_PENDING));
+        assert!(s.budget_can_apply() && s.apply_budget());
+        let mut replacement = s.data.clone().unwrap();
+        replacement.revision += 1;
+        replacement.profiles[0].version += 1;
+        assert!(s.receive(replacement));
+        assert!(!s.start_submit_ready());
+        assert_eq!(s.command("r".into(), "start", "Goal").err(), Some(BUDGET_PENDING));
+        assert!(s.apply_budget());
+
+        // Same displayed profile ID with ambiguous authoritative rows is
+        // not sufficient for the owner to attach a budget.
+        let mut ambiguous = s.data.clone().unwrap();
+        ambiguous.profiles.push(ambiguous.profiles[0].clone());
+        assert!(s.receive(ambiguous));
+        assert!(!s.budget_can_apply() && !s.apply_budget() && !s.start_submit_ready());
+        let mut clean = s.data.clone().unwrap();
+        clean.profiles.pop();
+        assert!(s.receive(clean));
+        assert!(s.budget_can_apply());
+        assert!(!s.start_submit_ready(), "a restored binding cannot silently re-arm");
+        assert!(s.apply_budget());
+
+        let mut unsupported = s.data.clone().unwrap();
+        unsupported.mission_budget_v1 = false;
+        assert!(s.receive(unsupported));
+        assert!(s.budget_visible() && !s.budget_can_apply() && !s.start_submit_ready());
+        assert_eq!(s.command("r".into(), "start", "Goal").err(), Some(BUDGET_PENDING));
+        let mut planning_only = s.data.clone().unwrap();
+        planning_only.profiles[0].eligibility = Some(planning());
+        assert!(s.receive(planning_only));
+        assert!(s.budget_visible() && !s.apply_budget());
+        assert_eq!(s.command("r".into(), "start", "Goal").err(), Some(BUDGET_PENDING));
+        s.mission_budget = MissionBudgetDraft::default();
+        assert!(!s.budget_visible() && s.start_submit_ready());
+        assert!(s.command("r".into(), "start", "Goal").unwrap().payload.get("budget").is_none());
+    }
+
+    #[test]
+    fn mission_budget_access_boundary_retires_intent_but_unknown_same_scope_preserves_it() {
+        let mut s = native_budget_state();
+        assert!(s.apply_budget());
+        let before = s.mission_budget.clone();
+        let fresh = s.data.clone().unwrap();
+        let mut foreign = fresh.clone();
+        foreign.project_id = "new-project".into();
+        assert!(!s.receive(foreign));
+        assert!(s.mission_budget.same_intent(&before));
+        assert!(!s.start_submit_ready());
+        assert!(s.receive(fresh.clone()));
+        assert!(!s.start_submit_ready());
+        assert!(s.apply_budget());
+        s.deny_access("start", 403);
+        assert!(s.paired && s.mission_budget.dirty());
+        assert!(!s.start_submit_ready(), "retained access denial cannot re-arm limits");
+        s.deny_access("refresh", 401);
+        assert!(!s.paired && !s.mission_budget.dirty());
+        assert!(s.receive(fresh));
+        assert!(!s.mission_budget.dirty());
+        assert!(s.command("r".into(), "start", "Goal").unwrap().payload.get("budget").is_none());
+    }
+
+    #[test]
+    fn mission_budget_acceptance_checks_exact_existing_transaction_and_combined_intent() {
+        let mut s = native_budget_state();
+        s.data.as_mut().unwrap().missions.push(MissionRow { id:"older".into(), ..Default::default() });
+        assert!(s.apply_budget());
+        let submitted = s.mission_budget.clone();
+        let prior = s.data.clone().unwrap();
+        let objective = "Exact β\n  ";
+        let new = MissionRow {
+            id: "distinct-new".into(), objective: objective.into(),
+            execution: Some(Default::default()),
+            lead_profile: Some(dreaming_ui_contract::RunProfileView {
+                profile_id: "lead@1".into(), profile_version: 9,
+                runtime: "codex".into(), current: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut after = prior.clone();
+        after.revision += 1;
+        after.missions.insert(0, new);
+        assert_eq!(submitted.accepted_start(&prior, &after, objective).as_deref(), Some("distinct-new"));
+        // Negative shapes: each loses a different exact accepted witness.
+        for i in 0..11 {
+            let mut bad = after.clone();
+            match i {
+                0 => bad.project_id = "foreign".into(),
+                1 => bad.revision += 1,
+                2 => bad.missions[0].id = prior.missions[0].id.clone(),
+                3 => bad.missions.swap(1, 2),
+                4 => { bad.missions.pop(); },
+                5 => bad.missions[0].objective = objective.trim().into(),
+                6 => bad.missions[0].lead_profile.as_mut().unwrap().profile_version += 1,
+                7 => bad.missions[0].lead_profile.as_mut().unwrap().runtime = "planning".into(),
+                8 => bad.missions[0].execution = None,
+                9 => bad.mission_budget_v1 = false,
+                _ => bad.missions[0].lead_profile.as_mut().unwrap().current = false,
+            }
+            assert!(submitted.accepted_start(&prior, &bad, objective).is_none(), "{i}");
+        }
+        assert!(submitted.accepted_start(&prior, &after, "different draft").is_none());
+        // Automatic revision change does not pretend to be an owner edit;
+        // actual edits or explicit Off cannot be consumed by the old reply.
+        assert!(s.receive(after));
+        assert!(s.mission_budget.same_intent(&submitted));
+        assert!(!s.start_submit_ready());
+        assert!(s.mission_budget.edit("mission-budget-depth", "1"));
+        assert!(!s.mission_budget.same_intent(&submitted));
+        s.mission_budget = MissionBudgetDraft::default();
+        assert!(!s.mission_budget.same_intent(&submitted));
+    }
+
+    #[test]
+    fn mission_budget_controls_are_siblings_of_start_and_share_existing_start_dispatch() {
+        let mut s = native_budget_state();
+        let w = s.data.as_ref().unwrap();
+        let markup = view::conversation(&s, w).into_string();
+        let start = markup.find("data-action=\"start\"").unwrap();
+        let end = start + markup[start..].find("</form>").unwrap();
+        let slot = markup.find("id=\"mission-budget-slot\"").unwrap();
+        assert!(end < slot);
+        assert!(!markup[start..end].contains("mission-budget-time"));
+        let panel = view::mission_budget_panel(&s).into_string();
+        assert!(panel.contains("Mission budget · Off") && panel.contains("Role-turn allowance"));
+        for id in ["mission-budget-time","mission-budget-turns","mission-budget-depth",
+                   "mission-budget-apply","mission-budget-off"] {
+            assert!(panel.contains(&format!("id=\"{id}\"")));
+        }
+        assert_eq!(panel.matches("type=\"button\"").count(), 2);
+        assert!(!panel.contains("<form") && !panel.contains("type=\"submit\""));
+        assert!(s.mission_budget.edit("mission-budget-time", "60000"));
+        let pending = view::mission_budget_panel(&s).into_string();
+        assert!(pending.contains("Mission budget · Pending") && !s.start_submit_ready());
+        assert!(s.apply_budget());
+        assert!(view::mission_budget_panel(&s).into_string().contains("Applied to next Start"));
+        s.data.as_mut().unwrap().mission_budget_v1 = false;
+        s.invalidate_budget_if_needed();
+        assert!(view::mission_budget_panel(&s).into_string().contains("Mission budget · Pending"));
+        s.mission_budget = MissionBudgetDraft::default();
+        assert!(view::mission_budget_panel(&s).into_string().is_empty());
+
+        // Static source contract only, not an executed native browser or
+        // physical key/IME oracle. The old objective shortcut and submit
+        // still converge on the ordinary command dispatcher.
+        let browser = include_str!("browser.rs");
+        let shortcut = include_str!("browser/composer_input.rs");
+        assert!(shortcut.contains("(\"objective\", Some(\"start\")) => Some(\"start\")"));
+        assert!(browser.contains("budget_action(&button, &name, ev.is_trusted())"));
+        assert!(browser.contains("budget_change(&target, ev.is_trusted())"));
+        assert!(browser.contains("budget_start_witness()"));
+        assert!(browser.contains("let command = SESSION.with_borrow(|s| s.command("));
+        let rebind = include_str!("browser/rebind.rs");
+        assert!(rebind.matches("s.mission_budget.dirty()").count() >= 2);
+        let draft = include_str!("browser/mission_draft.rs");
+        assert!(draft.contains("s.mission_budget.same_intent(&sent.budget)"));
+        assert!(draft.contains("sent.objective"));
+    }
+
+    #[test]
+    fn mission_budget_retained_nonstart_denial_requires_explicit_reapply() {
+        let mut s = native_budget_state();
+        assert!(s.apply_budget());
+        let submitted = s.mission_budget.clone();
+        let fresh = s.data.clone().unwrap();
+        s.deny_access("profile.preflight", 403);
+        assert!(s.paired && s.data.as_ref() == Some(&fresh));
+        assert!(s.mission_budget.dirty() && s.mission_budget.same_intent(&submitted));
+        assert!(s.mission_budget.needs_reapply);
+        assert_eq!(s.budget_summary(), "Mission budget · Pending");
+        assert!(!s.start_submit_ready());
+        assert_eq!(s.command("r".into(), "start", "Goal").err(), Some(BUDGET_PENDING));
+        assert!(s.receive(fresh));
+        assert!(s.mission_budget.dirty() && !s.start_submit_ready());
+        assert!(s.apply_budget() && s.start_submit_ready());
+        assert!(s.command("r".into(), "start", "Goal").unwrap().payload.get("budget").is_some());
+
+        // Off is still the original unrestricted-by-optional-budget shape.
+        let mut off = native_budget_state();
+        let legacy = off.command("r".into(), "start", "Goal").unwrap();
+        off.deny_access("profile.preflight", 403);
+        assert!(off.paired && !off.mission_budget.dirty());
+        assert_eq!(off.command("r".into(), "start", "Goal").unwrap(), legacy);
+    }
+
+    #[test]
+    fn mission_budget_unconfirmed_start_demotes_both_readback_witnesses_before_publication() {
+        // Static source ordering only. Do not give a returned but unconfirmed
+        // limited Start a fresh presentation witness for either consumer.
+        let browser = include_str!("browser.rs");
+        let reply = browser.split_once("if s.receive(snapshot) {").unwrap().1;
+        let role = reply.find("role_workspace_accepted = !uncertain;").unwrap();
+        let handoff = reply.find("handoff_fresh = !uncertain;").unwrap();
+        let demote = reply.find("if budget_unconfirmed {").unwrap();
+        let role_false = reply.find("role_workspace_accepted = false;").unwrap();
+        let handoff_false = reply.find("handoff_fresh = false;").unwrap();
+        let retired = reply.find("s.mission_budget.invalidate();").unwrap();
+        let role_publish = reply.find("if role_workspace_accepted { relay_dom::role_workspace_read(role_read_stamp); }").unwrap();
+        let handoff_publish = reply.find("if handoff_fresh {").unwrap();
+        assert!(role < handoff && handoff < demote && demote < role_false
+            && role_false < handoff_false && handoff_false < retired
+            && retired < role_publish && retired < handoff_publish);
+        let conditional = &reply[demote..retired];
+        assert!(conditional.contains("role_workspace_accepted = false;"));
+        assert!(conditional.contains("handoff_fresh = false;"));
+        assert!(!reply[role..demote].contains("role_workspace_read("));
+        assert!(!reply[handoff..demote].contains("mission_handoff::enable_closed("));
+        assert!(!reply[demote..role_publish].contains("role_workspace_accepted = true;"));
+        assert!(!reply[demote..handoff_publish].contains("handoff_fresh = true;"));
+    }
+
+    #[test]
+    fn mission_objective_uses_exact_raw_utf8_byte_boundary_and_payload() {
+        let s = state();
+        let before = s.data.clone();
+        for text in [
+            "a".repeat(4096),
+            "🦀".repeat(1024),
+            format!(" {} ", "β".repeat(2047)),
+        ] {
+            assert_eq!(text.len(), 4096);
+            let command = s.command("request%3Aβ".into(), "start", &text).unwrap();
+            assert_eq!(command.request_id, "request%3Aβ");
+            assert_eq!(command.action, "start");
+            assert_eq!(command.project_id, "p%3A1");
+            assert_eq!(command.expected_revision, Some(12));
+            assert!(command.mission_id.is_none() && command.generation.is_none());
+            assert_eq!(
+                command.payload,
+                json!({"objective": &text, "profileId": "lead@1", "profileVersion": 9})
+            );
+            assert_eq!(command.payload["objective"].as_str().unwrap().as_bytes(), text.as_bytes());
+            let over = format!("{text} ");
+            assert_eq!(over.len(), 4097);
+            assert_eq!(
+                s.command("request%3Aβ".into(), "start", &over).err(),
+                Some("Mission objectives must be at most 4096 UTF-8 bytes. Shorten the objective and try again.")
+            );
+        }
+        assert_eq!(s.data, before);
+    }
+
+    #[test]
+    fn invalid_mission_objective_keeps_session_and_uses_existing_warning() {
+        let mut s = state();
+        s.drafting = true;
+        s.notice = Some("Existing notice".into());
+        let chat_draft = "Unsent β🦀 chat draft";
+        let caret = (1, 7, "backward".to_owned());
+        s.chat.drafts.insert(None, chat_draft.into());
+        s.chat.draft_positions.insert(None, caret.clone());
+        let before_data = s.data.clone();
+        let before_selection = (s.selected.clone(), s.profile.clone(), s.supervisor_mission.clone());
+        let before_flags = (s.paired, s.ready, s.drafting, s.start_stale, s.pending_revision);
+        let before_notice = s.notice.clone();
+        let over = "a".repeat(4097);
+        for (text, expected) in [
+            ("", "Describe your objective."),
+            (" \n\t\u{2003}", "Describe your objective."),
+            ("start\0here", "Mission objectives cannot contain NUL characters."),
+            ("\0", "Mission objectives cannot contain NUL characters."),
+            (over.as_str(), "Mission objectives must be at most 4096 UTF-8 bytes. Shorten the objective and try again."),
+        ] {
+            assert_eq!(s.command("r".into(), "start", text).err(), Some(expected));
+            assert_eq!(s.data, before_data);
+            assert_eq!((s.selected.clone(), s.profile.clone(), s.supervisor_mission.clone()), before_selection);
+            assert_eq!((s.paired, s.ready, s.drafting, s.start_stale, s.pending_revision), before_flags);
+            assert_eq!(s.notice, before_notice);
+            assert_eq!(s.chat.drafts.get(&None).map(String::as_str), Some(chat_draft));
+            assert_eq!(s.chat.draft_positions.get(&None), Some(&caret));
+
+            // Mirror the existing browser Err branch without submitting or
+            // altering the editing node: the notice is not a Lead warning.
+            let mut display = state();
+            display.drafting = true;
+            display.notice = Some(expected.into());
+            assert!(!view::inline_start_alert(&display));
+            let warning = view::notice(&display).into_string();
+            assert!(warning.contains("role=\"alert\"") && warning.contains(expected));
+        }
+
+        let exact = "  Dự án 🦀\r\nkeep these bytes  ";
+        let command = s.command("r".into(), "start", exact).unwrap();
+        assert_eq!(command.payload["objective"].as_str(), Some(exact));
+        assert_eq!(s.data, before_data);
+        assert_eq!(s.notice, before_notice);
+
+        // Do not turn objective validation into a different authority path.
+        s.start_stale = true;
+        assert_eq!(
+            s.command("r".into(), "start", "\0").err(),
+            Some("Refresh the workspace before starting a mission.")
+        );
+        s.data.as_mut().unwrap().capabilities.retain(|cap| cap != "start");
+        assert_eq!(
+            s.command("r".into(), "start", "\0").err(),
+            Some("This action is not available in this workspace.")
+        );
     }
 }

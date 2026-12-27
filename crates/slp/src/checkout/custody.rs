@@ -52,7 +52,7 @@ impl From<io::Error> for CustodyError {
     }
 }
 
-const SLOT: &str = "dreaming-custody-v1";
+pub(super) const SLOT: &str = "dreaming-custody-v1";
 
 impl Registration {
     fn valid(&self) -> Result<()> {

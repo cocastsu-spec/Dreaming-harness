@@ -501,9 +501,13 @@ struct Party {
 
 impl Party {
     fn new(actor: &str, role: Role, tree: &str) -> Self {
+        Self::with_mode(actor, role, tree, Mode::Supervised)
+    }
+    fn with_mode(actor: &str, role: Role, tree: &str, mode: Mode) -> Self {
         let mut profiles = ProfileService::default();
         let mut profile = profiles.detail(LOCAL_PLANNING, 1).unwrap().clone();
         profile.role = role;
+        profile.mode = mode;
         profile.runtime = "codex".into();
         profile.provider_instance = "provider".into();
         profile.worktree = tree.into();
@@ -1195,6 +1199,614 @@ fn stopped_review_is_unresolved_not_implicitly_passed_or_rejected() {
     assert_eq!(history[0].decision, ReviewDecision::Unresolved);
     assert!(!history[0].accepted);
     assert!(history[0].receipt_digests.is_empty());
+}
+
+// Use the existing native admission fixture with a real resolved manifest,
+// scoped dispatch and candidate observation; no external checkout or provider.
+fn pending_candidate_fixture(mode: Mode) -> (Mission, Party, Party, Intent, Artifact) {
+    let lead = Party::new(LEAD, Role::Lead, "lead");
+    let engineer = Party::new("engineer", Role::Engineer, "one");
+    let reviewer = Party::with_mode("reviewer", Role::Reviewer, "two", mode);
+    let mut m = Mission::new("mission".into(), "objective".into(), LEAD.into(), 2).unwrap();
+    let first = m.start_native(lead.manifest.clone()).unwrap();
+    authorized(
+        &mut m,
+        lead.command(Some(&first[0].id), Observation::None),
+        plan(vec![task("x", &[]), task("other", &[])]),
+    );
+    let empty = BTreeMap::new();
+    let assigned = authorized(
+        &mut m,
+        lead.command(None, engineer.target(&empty, None)),
+        Assign {
+            task: "x".into(),
+            engineer: "engineer".into(),
+            worktree: "one".into(),
+            manifest: engineer.pin(),
+        },
+    );
+    let candidate = artifact(1);
+    let submission = Submit {
+        task: "x".into(),
+        attempt_id: attempt(&m, "x"),
+        artifact: candidate.clone(),
+    };
+    authorized(
+        &mut m,
+        engineer.command(
+            Some(&assigned[0].id),
+            Observation::Candidate {
+                artifact: &candidate,
+                inputs: &empty,
+                checks: &[],
+                input_checks: &InputChecks::new(),
+            },
+        ),
+        submission,
+    );
+    let intent = request_candidate(&mut m, &lead, &reviewer, &candidate);
+    (m, lead, reviewer, intent, candidate)
+}
+
+fn request_candidate(
+    m: &mut Mission,
+    lead: &Party,
+    reviewer: &Party,
+    candidate: &Artifact,
+) -> Intent {
+    let empty = BTreeMap::new();
+    authorized(
+        m,
+        lead.command(None, reviewer.target(&empty, Some(candidate))),
+        RequestReview {
+            task: "x".into(),
+            reviewer: "reviewer".into(),
+            checkout: "two".into(),
+            manifest: reviewer.pin(),
+            artifact: candidate.clone(),
+        },
+    )
+    .remove(0)
+}
+
+fn assert_candidate_projection(
+    m: &Mission,
+    intent: &Intent,
+    actor: &str,
+    manifest: &Manifest,
+    expected: Option<&Artifact>,
+) {
+    let before = serde_json::to_vec(m).unwrap();
+    assert_eq!(m.pending_review_candidate(intent, actor, manifest), expected);
+    assert_eq!(serde_json::to_vec(m).unwrap(), before);
+}
+
+#[test]
+fn pending_review_candidate_exact_after_reload_and_checkpoint() {
+    let (mut m, _, reviewer, intent, candidate) = pending_candidate_fixture(Mode::Supervised);
+    assert_eq!(m.task("x").unwrap().review_rounds(), 1);
+    assert_eq!(m.pending().get("x"), Some(&intent.id));
+    assert_candidate_projection(&m, &intent, "reviewer", &reviewer.manifest, Some(&candidate));
+    let generation = m.generation();
+    let ids = [intent.id.clone()].into();
+    let old_revision = m.revision();
+    m.permission_checkpoint(generation, &ids).unwrap();
+    assert!(m.revision() > old_revision);
+    let bytes = serde_json::to_vec(&m).unwrap();
+    let restored: Mission = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+    assert_candidate_projection(
+        &restored, &intent, "reviewer", &reviewer.manifest, Some(&candidate),
+    );
+    assert_eq!(restored.task("x").unwrap().review_rounds(), 1);
+    assert_eq!(restored.task("x").unwrap().review_history()[0].decision, ReviewDecision::Unresolved);
+}
+
+#[test]
+fn pending_review_candidate_rejects_wrong_intent_or_manifest() {
+    let (m, lead, reviewer, intent, _) = pending_candidate_fixture(Mode::Supervised);
+    for actor in ["reviewer-other", LEAD, "engineer", ""] {
+        assert_candidate_projection(&m, &intent, actor, &reviewer.manifest, None);
+    }
+    let unrelated = Party::new("reviewer-other", Role::Reviewer, "two");
+    let wrong_tree = Party::new("reviewer", Role::Reviewer, "different");
+    for wrong in [&lead.manifest, &unrelated.manifest, &wrong_tree.manifest] {
+        assert_candidate_projection(&m, &intent, "reviewer", wrong, None);
+    }
+    // Keep the exact pin while changing the deserialized resolved snapshot.
+    let mut invalid = serde_json::to_value(&reviewer.manifest).unwrap();
+    invalid["snapshot"]["effective_model"] = serde_json::json!("tampered");
+    let invalid: Manifest = serde_json::from_value(invalid).unwrap();
+    assert_eq!(invalid.pin(), reviewer.manifest.pin());
+    assert_candidate_projection(&m, &intent, "reviewer", &invalid, None);
+
+    let mut wrong = intent.clone();
+    wrong.kind = "integration.review".into();
+    assert_candidate_projection(&m, &wrong, "reviewer", &reviewer.manifest, None);
+    wrong = intent.clone();
+    wrong.generation += 1;
+    assert_candidate_projection(&m, &wrong, "reviewer", &reviewer.manifest, None);
+    wrong = intent.clone();
+    wrong.id = sha256(b"other pending id");
+    assert_candidate_projection(&m, &wrong, "reviewer", &reviewer.manifest, None);
+
+    for (key, replacement) in [
+        ("task_id", serde_json::json!("other")),
+        ("assignment_id", serde_json::json!(sha256(b"wrong assignment"))),
+        ("attempt_id", serde_json::json!(sha256(b"wrong attempt"))),
+        ("mission_id", serde_json::json!("other-mission")),
+        ("generation", serde_json::json!(2)),
+        ("dependencies", serde_json::json!({"unexpected":artifact(2)})),
+        ("criteria", serde_json::json!([])),
+        ("extra_unknown", serde_json::json!(true)),
+    ] {
+        let mut wrong = intent.clone();
+        wrong.payload[key] = replacement;
+        assert_candidate_projection(&m, &wrong, "reviewer", &reviewer.manifest, None);
+    }
+    let mut wrong = intent.clone();
+    wrong.payload["candidate"]["digest"] = serde_json::json!(sha256(b"same commit, wrong digest"));
+    assert_candidate_projection(&m, &wrong, "reviewer", &reviewer.manifest, None);
+    wrong = intent.clone();
+    wrong.payload["reviewer"]["actor"] = serde_json::json!("other-reviewer");
+    assert_candidate_projection(&m, &wrong, "reviewer", &reviewer.manifest, None);
+    wrong = intent.clone();
+    wrong.payload["reviewer"]["worktree"] = serde_json::json!("other-tree");
+    assert_candidate_projection(&m, &wrong, "reviewer", &reviewer.manifest, None);
+}
+
+#[test]
+fn pending_review_candidate_omits_legacy_or_inconsistent_persisted_source() {
+    let (m, _, reviewer, intent, _) = pending_candidate_fixture(Mode::Supervised);
+    let original = serde_json::to_value(m).unwrap();
+    let reject = |changed: serde_json::Value| {
+        let restored: Mission = serde_json::from_value(changed).unwrap();
+        assert_candidate_projection(&restored, &intent, "reviewer", &reviewer.manifest, None);
+    };
+    let mut changed = original.clone();
+    changed.as_object_mut().unwrap().remove("native_lead");
+    reject(changed);
+    let mut changed = original.clone();
+    changed["lead_manifest"]["manifest_digest"] = serde_json::json!(sha256(b"other lead pin"));
+    reject(changed);
+    let mut changed = original.clone();
+    changed["native_lead"]["snapshot"]["worktree"] = serde_json::json!("tampered tree");
+    reject(changed);
+    let mut changed = original.clone();
+    changed["pending"]["other"] = serde_json::json!(intent.id);
+    reject(changed);
+    let mut changed = original.clone();
+    changed["pending"].as_object_mut().unwrap().remove("x");
+    reject(changed);
+    let mut changed = original.clone();
+    changed["tasks"]["x"]["assignment"]["actor"] = serde_json::json!("reviewer");
+    reject(changed);
+    let mut changed = original.clone();
+    changed["tasks"]["x"]["assignment"]["worktree"] = serde_json::json!("two");
+    reject(changed);
+    let mut changed = original.clone();
+    changed["tasks"]["x"]["artifact"]["digest"] = serde_json::json!(sha256(b"changed artifact"));
+    reject(changed);
+    let mut changed = original.clone();
+    changed["tasks"]["x"]["reviews"][0]["attempt_id"] = serde_json::json!(sha256(b"stale"));
+    reject(changed);
+    let mut changed = original.clone();
+    changed["tasks"]["x"]["reviews"][0]["decision"] = serde_json::json!(passed(1));
+    reject(changed);
+    let mut changed = original.clone();
+    changed["tasks"]["x"]["reviews"][0]["interrupted"] = serde_json::json!({
+        "intent_id":intent.id, "receipt_digest":sha256(b"closed"), "reason":"quota"
+    });
+    reject(changed.clone());
+    changed["tasks"]["x"]["reviews"][0]["decision"] = serde_json::json!(passed(1));
+    reject(changed);
+    let mut changed = original.clone();
+    changed["tasks"]["x"]["spec"]["dependencies"] = serde_json::json!(["other"]);
+    reject(changed);
+    let mut changed = original.clone();
+    // Only Stage can populate this field, and that transition leaves Running.
+    changed["staging"] = serde_json::json!({
+        "writer":{"actor":"writer","worktree":"stage","manifest":pin()},
+        "inputs":{},"artifact":null,"reviews":[]
+    });
+    reject(changed);
+    let mut changed = original.clone();
+    changed["tasks"]["x"]["status"] = serde_json::json!("reviewed");
+    reject(changed);
+    let mut changed = original;
+    changed["generation"] = serde_json::json!(2);
+    reject(changed);
+}
+
+#[test]
+fn pending_review_candidate_omits_non_supervised_and_consumed_but_accepts_fresh_review() {
+    // Actual native reducer accepts this Ask job, but it is not a Supervised
+    // setup approval candidate. The projection must not conflate them.
+    let (ask, _, ask_reviewer, ask_intent, _) = pending_candidate_fixture(Mode::Ask);
+    assert_eq!(ask.pending().get("x"), Some(&ask_intent.id));
+    assert_candidate_projection(&ask, &ask_intent, "reviewer", &ask_reviewer.manifest, None);
+
+    let (mut m, lead, reviewer, previous, candidate) = pending_candidate_fixture(Mode::Supervised);
+    m.reconcile_review(
+        Principal::Reconciler,
+        m.revision(),
+        ended(Some("x"), &previous.id, &sha256(b"review ended")),
+    )
+    .unwrap();
+    assert_candidate_projection(&m, &previous, "reviewer", &reviewer.manifest, None);
+    let fresh = request_candidate(&mut m, &lead, &reviewer, &candidate);
+    assert_ne!(fresh.id, previous.id);
+    assert_eq!(m.task("x").unwrap().review_rounds(), 2);
+    assert_candidate_projection(&m, &previous, "reviewer", &reviewer.manifest, None);
+    assert_candidate_projection(&m, &fresh, "reviewer", &reviewer.manifest, Some(&candidate));
+
+    // A second unresolved, consumed or contradictory historical row is not
+    // a unique subject, even though the latest intent still remains pending.
+    let recorded = serde_json::to_value(&m).unwrap();
+    let reject = |bad: serde_json::Value| {
+        let restored: Mission = serde_json::from_value(bad).unwrap();
+        assert_candidate_projection(&restored, &fresh, "reviewer", &reviewer.manifest, None);
+    };
+    let mut malformed = recorded.clone();
+    malformed["tasks"]["x"]["reviews"][0].as_object_mut().unwrap().remove("interrupted");
+    reject(malformed.clone());
+    // A prior PASS could not precede a new pending task review.
+    malformed["tasks"]["x"]["reviews"][0]["decision"] = serde_json::json!(passed(1));
+    reject(malformed.clone());
+    // RequestChanges must have minted a new attempt through Revise.
+    malformed["tasks"]["x"]["reviews"][0]["decision"] =
+        serde_json::json!(Verdict::RequestChanges { finding: "Repair".into() });
+    reject(malformed);
+    let mut malformed = recorded.clone();
+    malformed["tasks"]["x"]["reviews"][0]["artifact"]["digest"] =
+        serde_json::json!(sha256(b"same attempt and commit, different digest"));
+    reject(malformed);
+    let mut malformed = recorded.clone();
+    malformed["tasks"]["x"]["reviews"][0]["artifact"]["commit"] =
+        serde_json::json!(artifact(2).commit);
+    reject(malformed);
+    let mut malformed = recorded.clone();
+    malformed["tasks"]["x"]["reviews"][0]["interrupted"]["intent_id"] = serde_json::json!(fresh.id);
+    reject(malformed);
+    let mut malformed = recorded;
+    malformed["tasks"]["x"]["reviews"][0]["interrupted"]["receipt_digest"] = serde_json::json!("bad");
+    reject(malformed);
+
+    let verdict = passed(1);
+    let Verdict::Pass { evidence } = &verdict else { unreachable!() };
+    let action = decision(&m, 1, verdict.clone());
+    authorized(
+        &mut m,
+        reviewer.command(
+            Some(&fresh.id),
+            Observation::Candidate {
+                artifact: &candidate,
+                inputs: &BTreeMap::new(),
+                checks: evidence,
+                input_checks: &InputChecks::new(),
+            },
+        ),
+        action,
+    );
+    assert_candidate_projection(&m, &fresh, "reviewer", &reviewer.manifest, None);
+    let history = m.task("x").unwrap().review_history();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].decision, ReviewDecision::Interrupted);
+    assert_eq!(history[1].decision, ReviewDecision::Pass);
+    assert!(!history[1].accepted);
+}
+
+#[test]
+fn pending_review_candidate_accepts_real_new_attempt_after_request_changes() {
+    let (mut m, lead, reviewer, first, candidate) =
+        pending_candidate_fixture(Mode::Supervised);
+    let engineer = Party::new("engineer", Role::Engineer, "one");
+    let old_attempt = attempt(&m, "x");
+    let empty = BTreeMap::new();
+    let repair = decision(&m, 1, Verdict::RequestChanges { finding: "Repair".into() });
+    authorized(
+        &mut m,
+        reviewer.command(
+            Some(&first.id),
+            Observation::Candidate {
+                artifact: &candidate, inputs: &empty, checks: &[], input_checks: &InputChecks::new(),
+            },
+        ),
+        repair,
+    );
+    assert_candidate_projection(&m, &first, "reviewer", &reviewer.manifest, None);
+    let revised = authorized(
+        &mut m,
+        lead.command(None, engineer.target(&empty, Some(&candidate))),
+        Revise { task: "x".into() },
+    );
+    let new_attempt = attempt(&m, "x");
+    assert_ne!(old_attempt, new_attempt);
+    let second = artifact(2);
+    authorized(
+        &mut m,
+        engineer.command(
+            Some(&revised[0].id),
+            Observation::Candidate {
+                artifact: &second, inputs: &empty, checks: &[], input_checks: &InputChecks::new(),
+            },
+        ),
+        Submit { task:"x".into(), attempt_id:new_attempt, artifact:second.clone() },
+    );
+    let fresh = request_candidate(&mut m, &lead, &reviewer, &second);
+    let restored: Mission = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+    assert_candidate_projection(&restored, &first, "reviewer", &reviewer.manifest, None);
+    assert_candidate_projection(&restored, &fresh, "reviewer", &reviewer.manifest, Some(&second));
+    assert_eq!(restored.task("x").unwrap().review_history()[0].decision, ReviewDecision::RequestChanges);
+
+    // Blank findings or an apparent interruption that crosses attempts
+    // cannot make that same pending source valid.
+    let mut wrong = serde_json::to_value(&restored).unwrap();
+    wrong["tasks"]["x"]["reviews"][0]["decision"] =
+        serde_json::json!(Verdict::RequestChanges { finding: " ".into() });
+    let bad: Mission = serde_json::from_value(wrong.clone()).unwrap();
+    assert_candidate_projection(&bad, &fresh, "reviewer", &reviewer.manifest, None);
+    wrong["tasks"]["x"]["reviews"][0]["decision"] = serde_json::Value::Null;
+    wrong["tasks"]["x"]["reviews"][0]["interrupted"] = serde_json::json!({
+        "intent_id":first.id, "receipt_digest":sha256(b"old ended"), "reason":"quota"
+    });
+    let bad: Mission = serde_json::from_value(wrong).unwrap();
+    assert_candidate_projection(&bad, &fresh, "reviewer", &reviewer.manifest, None);
+}
+
+// A real modeled ProfileService role-tree allocation, as the server
+// binds an admitted mission template to one actor. Seed and actual tree
+// differ; the production companion receives the seed, not this resolved
+// authority-bearing Manifest, and never calls resolve_role_tree itself.
+fn modeled_engineer_seed_and_assignment(mode: Mode) -> (Manifest, Party) {
+    let mut profiles = ProfileService::default();
+    let mut profile = profiles.detail(LOCAL_PLANNING, 1).unwrap().clone();
+    profile.role = Role::Engineer;
+    profile.mode = mode;
+    profile.runtime = "codex".into();
+    profile.provider_instance = "provider".into();
+    profile.worktree = "mission".into();
+    profile.model = "test-model".into();
+    profiles.apply("profile.create", serde_json::json!({
+        "id":"engineer","name":"Engineer","profileVersion":0,"profile":profile
+    })).unwrap();
+    let seed_tree = format!("slp-{}", &sha256(b"mission\0engineer-seed")[7..]);
+    let actual_tree = format!("slp-{}", &sha256(b"mission\0engineer")[7..]);
+    let scope = LaunchScope {
+        actor: "engineer".into(), role: Role::Engineer,
+        mission_id: Some("mission".into()), provider: "codex".into(),
+        instance_id: "provider".into(), thread_id: "thread-engineer".into(),
+        session_id: "session-engineer".into(), generation: 1, context_epoch: 1,
+        model: "test-model".into(), injection: Injection::AdditionalContext,
+    };
+    let mut host = LaunchContext {
+        environment: profile.environment,
+        worktree: seed_tree,
+        context_id: scope.context_id(), provider_instance: profile.provider_instance,
+        runtime: profile.runtime, model: profile.model, reasoning: None,
+        injection: Injection::AdditionalContext, system: Default::default(),
+        operator: Default::default(), supported: Default::default(),
+        enforced: Default::default(), approvals_supported: true,
+        skill_bodies: Default::default(),
+    };
+    let seed = profiles.resolve("engineer", 1, Role::Engineer, &host).unwrap();
+    host.worktree = actual_tree;
+    let manifest = profiles.resolve_role_tree(&seed, &host).unwrap();
+    let mut expected = seed.snapshot().clone();
+    expected.worktree.clone_from(&host.worktree);
+    assert_eq!(manifest.snapshot(), &expected);
+    assert_ne!(manifest.snapshot().worktree, seed.snapshot().worktree);
+    assert_ne!(manifest.pin(), seed.pin());
+    let payload = profiles.prepare_launch(manifest.pin(), scope, &host).unwrap();
+    let receipt = payload.receipt(&payload.additional_context().unwrap(), None).unwrap();
+    (seed, Party { manifest, payload, receipt })
+}
+
+// Same actual native admission transitions as pending_candidate_fixture;
+// keep both the exact historical seed and the actual allocated Engineer
+// binding instead of reconstructing an attempt from a later receipt. Pure modeled inputs only.
+fn pending_engineer_candidate_fixture(
+    engineer_mode: Mode,
+    reviewer_mode: Mode,
+) -> (Mission, Party, Manifest, Party, Party, Intent, Artifact) {
+    let lead = Party::new(LEAD, Role::Lead, "lead");
+    let (seed, engineer) = modeled_engineer_seed_and_assignment(engineer_mode);
+    let reviewer = Party::with_mode("reviewer", Role::Reviewer, "two", reviewer_mode);
+    let mut m = Mission::new("mission".into(), "objective".into(), LEAD.into(), 2).unwrap();
+    let first = m.start_native(lead.manifest.clone()).unwrap();
+    authorized(
+        &mut m,
+        lead.command(Some(&first[0].id), Observation::None),
+        plan(vec![task("x", &[])]),
+    );
+    let empty = BTreeMap::new();
+    let assigned = authorized(
+        &mut m,
+        lead.command(None, engineer.target(&empty, None)),
+        Assign {
+            task: "x".into(),
+            engineer: "engineer".into(),
+            worktree: engineer.manifest.snapshot().worktree.clone(),
+            manifest: engineer.pin(),
+        },
+    );
+    let candidate = artifact(1);
+    let submission = Submit {
+        task: "x".into(),
+        attempt_id: attempt(&m, "x"),
+        artifact: candidate.clone(),
+    };
+    authorized(
+        &mut m,
+        engineer.command(
+            Some(&assigned[0].id),
+            Observation::Candidate {
+                artifact: &candidate,
+                inputs: &empty,
+                checks: &[],
+                input_checks: &InputChecks::new(),
+            },
+        ),
+        submission,
+    );
+    let intent = request_candidate(&mut m, &lead, &reviewer, &candidate);
+    (m, lead, seed, engineer, reviewer, intent, candidate)
+}
+
+fn assert_engineer_candidate_projection(
+    m: &Mission,
+    intent: &Intent,
+    reviewer: &Party,
+    engineer_actor: &str,
+    engineer_tree: &str,
+    engineer_seed: &Manifest,
+    expected: Option<&Artifact>,
+) {
+    let before = serde_json::to_vec(m).unwrap();
+    assert_eq!(
+        m.pending_review_candidate_with_engineer(
+            intent, "reviewer", &reviewer.manifest, engineer_actor, engineer_tree, engineer_seed,
+        ),
+        expected,
+    );
+    assert_eq!(serde_json::to_vec(m).unwrap(), before);
+}
+
+#[test]
+fn pending_review_candidate_with_engineer_exact_current_and_reload() {
+    for mode in [Mode::Ask, Mode::Supervised, Mode::FullAccess] {
+        let (mut m, _, seed, engineer, reviewer, intent, candidate) =
+            pending_engineer_candidate_fixture(mode, Mode::Supervised);
+        assert_candidate_projection(&m, &intent, "reviewer", &reviewer.manifest, Some(&candidate));
+        assert_eq!(m.task("x").unwrap().engineer(), Some("engineer"));
+        assert_ne!(seed.pin(), engineer.manifest.pin());
+        assert_eq!(m.task("x").unwrap().worktree(), Some(engineer.manifest.snapshot().worktree.as_str()));
+        assert_engineer_candidate_projection(
+            &m, &intent, &reviewer, "engineer", &engineer.manifest.snapshot().worktree, &seed, Some(&candidate),
+        );
+        let generation = m.generation();
+        let revision = m.revision();
+        m.permission_checkpoint(generation, &[intent.id.clone()].into()).unwrap();
+        assert!(m.revision() > revision);
+        let bytes = serde_json::to_vec(&m).unwrap();
+        let restored: Mission = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+        assert_engineer_candidate_projection(
+            &restored, &intent, &reviewer, "engineer", &engineer.manifest.snapshot().worktree, &seed, Some(&candidate),
+        );
+    }
+    // A genuinely admitted Ask Reviewer still has a pending review, but not
+    // the Supervised setup subject this accessor is meant to qualify.
+    let (m, _, seed, engineer, reviewer, intent, _) =
+        pending_engineer_candidate_fixture(Mode::Ask, Mode::Ask);
+    assert_eq!(m.pending().get("x"), Some(&intent.id));
+    assert_engineer_candidate_projection(&m, &intent, &reviewer, "engineer", &engineer.manifest.snapshot().worktree, &seed, None);
+}
+
+#[test]
+fn pending_review_candidate_with_engineer_omits_wrong_private_binding_and_manifest() {
+    let (m, lead, seed, engineer, reviewer, intent, candidate) =
+        pending_engineer_candidate_fixture(Mode::Ask, Mode::Supervised);
+    for actor in ["", "other-engineer", LEAD, "reviewer"] {
+        assert_engineer_candidate_projection(&m, &intent, &reviewer, actor, &engineer.manifest.snapshot().worktree, &seed, None);
+    }
+    let other = Party::with_mode("another-profile", Role::Engineer, "one", Mode::Ask);
+    let actual_tree = engineer.manifest.snapshot().worktree.as_str();
+    for wrong_tree in ["", "other-tree", seed.snapshot().worktree.as_str()] {
+        assert_engineer_candidate_projection(&m, &intent, &reviewer, "engineer", wrong_tree, &seed, None);
+    }
+    let role = Party::with_mode("engineer", Role::Reviewer, "one", Mode::Ask);
+    let mode = Party::with_mode("engineer", Role::Engineer, "one", Mode::Supervised);
+    for wrong in [&other.manifest, &role.manifest, &mode.manifest, &lead.manifest] {
+        assert_engineer_candidate_projection(&m, &intent, &reviewer, "engineer", actual_tree, wrong, None);
+    }
+    // A retained pin plus a tampered resolved snapshot is not canonical.
+    let mut raw = serde_json::to_value(&seed).unwrap();
+    raw["snapshot"]["prompt_digest"] = serde_json::json!(sha256(b"different prompt"));
+    let corrupt: Manifest = serde_json::from_value(raw).unwrap();
+    assert_eq!(corrupt.pin(), seed.pin());
+    assert_engineer_candidate_projection(&m, &intent, &reviewer, "engineer", actual_tree, &corrupt, None);
+
+    let original = serde_json::to_value(&m).unwrap();
+    // These syntactically valid but different private assignment fields can
+    // still satisfy the older Reviewer-only subject. They must not satisfy
+    // this companion proof with the original exact Engineer.
+    let mut bad_actor = original.clone();
+    bad_actor["tasks"]["x"]["assignment"]["actor"] = serde_json::json!("other-engineer");
+    let mut bad_tree = original.clone();
+    bad_tree["tasks"]["x"]["assignment"]["worktree"] = serde_json::json!("other-tree");
+    let mut bad_pin = original.clone();
+    bad_pin["tasks"]["x"]["assignment"]["manifest"] = serde_json::json!(other.pin());
+    for value in [bad_actor, bad_tree, bad_pin] {
+        let changed: Mission = serde_json::from_value(value).unwrap();
+        assert_candidate_projection(&changed, &intent, "reviewer", &reviewer.manifest, Some(&candidate));
+        assert_engineer_candidate_projection(&changed, &intent, &reviewer, "engineer", &engineer.manifest.snapshot().worktree, &seed, None);
+    }
+    let mut missing = original.clone();
+    missing["tasks"]["x"].as_object_mut().unwrap().remove("assignment");
+    let missing: Mission = serde_json::from_value(missing).unwrap();
+    assert_engineer_candidate_projection(&missing, &intent, &reviewer, "engineer", &engineer.manifest.snapshot().worktree, &seed, None);
+    let mut legacy = original;
+    legacy.as_object_mut().unwrap().remove("native_lead");
+    let legacy: Mission = serde_json::from_value(legacy).unwrap();
+    assert_engineer_candidate_projection(&legacy, &intent, &reviewer, "engineer", &engineer.manifest.snapshot().worktree, &seed, None);
+}
+
+#[test]
+fn pending_review_candidate_with_engineer_exact_revised_attempt_not_old_intent() {
+    let (mut m, lead, seed, engineer, reviewer, first, candidate) =
+        pending_engineer_candidate_fixture(Mode::Ask, Mode::Supervised);
+    let old_attempt = attempt(&m, "x");
+    let empty = BTreeMap::new();
+    let repair = decision(&m, 1, Verdict::RequestChanges { finding: "Repair".into() });
+    authorized(
+        &mut m,
+        reviewer.command(
+            Some(&first.id),
+            Observation::Candidate {
+                artifact: &candidate, inputs: &empty, checks: &[], input_checks: &InputChecks::new(),
+            },
+        ),
+        repair,
+    );
+    assert_engineer_candidate_projection(&m, &first, &reviewer, "engineer", &engineer.manifest.snapshot().worktree, &seed, None);
+    let revised = authorized(
+        &mut m,
+        lead.command(None, engineer.target(&empty, Some(&candidate))),
+        Revise { task: "x".into() },
+    );
+    let new_attempt = attempt(&m, "x");
+    assert_ne!(old_attempt, new_attempt);
+    assert_eq!(m.task("x").unwrap().engineer(), Some("engineer"));
+    assert_eq!(m.task("x").unwrap().worktree(), Some(engineer.manifest.snapshot().worktree.as_str()));
+    let second = artifact(2);
+    authorized(
+        &mut m,
+        engineer.command(
+            Some(&revised[0].id),
+            Observation::Candidate {
+                artifact: &second, inputs: &empty, checks: &[], input_checks: &InputChecks::new(),
+            },
+        ),
+        Submit { task: "x".into(), attempt_id: new_attempt, artifact: second.clone() },
+    );
+    let fresh = request_candidate(&mut m, &lead, &reviewer, &second);
+    assert_ne!(first.id, fresh.id);
+    let bytes = serde_json::to_vec(&m).unwrap();
+    let restored: Mission = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+    assert_engineer_candidate_projection(&restored, &first, &reviewer, "engineer", &engineer.manifest.snapshot().worktree, &seed, None);
+    assert_engineer_candidate_projection(
+        &restored, &fresh, &reviewer, "engineer", &engineer.manifest.snapshot().worktree, &seed, Some(&second),
+    );
+    // The fresh ID is not enough if the supplied attempt or candidate is old.
+    let mut wrong = fresh.clone();
+    wrong.payload["attempt_id"] = serde_json::json!(old_attempt);
+    assert_engineer_candidate_projection(&restored, &wrong, &reviewer, "engineer", &engineer.manifest.snapshot().worktree, &seed, None);
+    wrong = fresh.clone();
+    wrong.payload["candidate"] = serde_json::json!(candidate);
+    assert_engineer_candidate_projection(&restored, &wrong, &reviewer, "engineer", &engineer.manifest.snapshot().worktree, &seed, None);
+    assert_eq!(restored.task("x").unwrap().review_history()[0].decision, ReviewDecision::RequestChanges);
 }
 
 #[path = "mission/revision.rs"]

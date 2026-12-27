@@ -93,7 +93,9 @@ impl Host<'_> {
                     (self.observe.mail)(m, actor, Mail::Delivered(session));
                 }
                 Started(id) if sent && turn.is_none() => {
-                    (self.observe)(m.id(), actor, "active", &manifest.snapshot().worktree);
+                    let scope = launch.as_ref()
+                        .and_then(|bound| ObservationWitness::from_launch(m, actor, manifest, bound));
+                    (self.observe)(m.id(), actor, "active", &manifest.snapshot().worktree, scope.as_ref());
                     turn = Some(id);
                 }
                 Text(part) if turn.is_some() && text.len() + part.len() <= 524288 => {
@@ -211,11 +213,14 @@ impl Host<'_> {
                     visible.insert(field.into(), json!(value));
                 }
             }
+            let scope = launch.as_ref()
+                .and_then(|bound| ObservationWitness::from_launch(m, actor, manifest, bound));
             (self.observe)(
                 m.id(),
                 actor,
                 "decision",
                 &Value::Object(visible).to_string(),
+                scope.as_ref(),
             );
         } else if let Some(launch) = &launch {
             (self.observe.mail)(m, actor, Mail::Failed(&launch.scope().session_id));

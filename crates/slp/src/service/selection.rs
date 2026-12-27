@@ -13,9 +13,17 @@ pub struct Eligibility {
     pub requested_skills: usize,
 }
 
-/// Requested configuration of an exact, verified local planning revision.
-/// Its only effective capability is storing a plan request. The model field
-/// is the requested sentinel, never a native model or delivery confirmation.
+/// A verified native manifest records whether a reasoning effort was requested.
+/// Missing historical proof is represented by absence of the entire field.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "state", content = "effort", rename_all = "camelCase")]
+enum RequestedReasoning {
+    Unset,
+    Selected(String),
+}
+
+/// Requested configuration of the exact saved Lead revision. The planning
+/// sentinel and native settings are requests, never delivery confirmation.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RunProfileView {
@@ -25,9 +33,22 @@ pub struct RunProfileView {
     pub runtime: String,
     pub provider: String,
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_reasoning: Option<RequestedReasoning>,
     pub permission_mode: String,
     /// The revision remains selectable now. False never alters historical pins.
     pub current: bool,
+}
+
+impl RunProfileView {
+    /// This is read-only projection metadata: absent proof, verified unset,
+    /// or the exact requested effort. The nested option is not the wire format.
+    pub fn requested_reasoning(&self) -> Option<Option<&str>> {
+        self.requested_reasoning.as_ref().map(|request| match request {
+            RequestedReasoning::Unset => None,
+            RequestedReasoning::Selected(effort) => Some(effort.as_str()),
+        })
+    }
 }
 
 impl ProfileService {
@@ -79,6 +100,30 @@ impl ProfileService {
         if &exact != pin {
             return None;
         }
+        // Optional metadata only. A historical record that cannot prove
+        // its own canonical native snapshot (including a nullable reason)
+        // remains a usable Lead view under the prior pin contract. Do not
+        // consult the latest profile, change the pin, or affect Stop.
+        let requested_reasoning = mission
+            .native_lead()
+            .filter(|manifest| {
+                let snapshot = manifest.snapshot();
+                p.runtime != "planning"
+                    && snapshot.role == Role::Lead
+                    && snapshot.runtime == p.runtime
+                    && snapshot.provider_instance == p.provider_instance
+                    && snapshot.requested_model == p.model
+                    && snapshot.effective_model == p.model
+                    && snapshot.mode == p.mode
+                    && snapshot.reasoning == p.reasoning
+                    && snapshot.reasoning.as_ref().is_none_or(|effort| text(effort))
+                    && serde_json::to_vec(&(id, version, snapshot))
+                        .is_ok_and(|encoded| sha256(&encoded) == pin.manifest_digest)
+            })
+            .map(|manifest| match manifest.snapshot().reasoning.clone() {
+                None => RequestedReasoning::Unset,
+                Some(effort) => RequestedReasoning::Selected(effort),
+            });
         Some(RunProfileView {
             profile_id: exact.profile_id,
             profile_version: version,
@@ -86,6 +131,7 @@ impl ProfileService {
             runtime: p.runtime.clone(),
             provider: p.provider_instance.clone(),
             model: p.model.clone(),
+            requested_reasoning,
             permission_mode: permission_mode(p.mode).into(),
             current: self.detail(id, version).is_ok(),
         })

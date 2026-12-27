@@ -82,8 +82,10 @@ fn return_focus() {
     {
         for id in [
             "app-settings-open",
-            "project-title",
+            // If the rail became hidden while Settings was open, return
+            // to the mobile control that can reopen the rail.
             "toggle-nav",
+            "project-title",
             "toggle-rail",
         ] {
             focus(id);
@@ -270,7 +272,14 @@ fn select(name: &str, option: &str) {
 // The documented legacy Ctrl/Cmd+K path retains its original scope.
 pub(super) fn default_quick_switch(key: &KeyboardEvent) -> bool {
     CURRENT.get().quick_switch_key == QuickSwitchShortcut::Default
-        && (key.ctrl_key() || key.meta_key())
+        && (key.ctrl_key() ^ key.meta_key())
+        && !key.alt_key()
+        && !key.shift_key()
+        && !key.get_modifier_state("AltGraph")
+        && !key.default_prevented()
+        && !key.repeat()
+        && !key.is_composing()
+        && key.key_code() != 229
         && key.key().eq_ignore_ascii_case("k")
 }
 

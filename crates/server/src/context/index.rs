@@ -9,6 +9,7 @@ const MAX_FILES: usize = 24;
 const MAX_FILE_BYTES: usize = 64 * 1024;
 const MAX_TOTAL_BYTES: usize = 128 * 1024;
 const MAX_HITS: usize = 32;
+const MAX_QUERY_TERMS: usize = 16;
 
 // Declaration order is the first ranking key.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -151,23 +152,41 @@ impl Index {
         let mut terms = BTreeSet::new();
         for term in words(query) {
             terms.insert(term);
-            if terms.len() == 16 {
+            if terms.len() == MAX_QUERY_TERMS {
                 break;
             }
         }
         let mut best = BTreeSet::new();
         for (path, file) in &self.files {
-            let mut lines = BTreeMap::new();
+            // Shard::new emits each term's postings in ascending line order,
+            // at most once per line. Merge borrowed cursors rather than build
+            // a temporary map of every matching line. The same query bound
+            // sizes the cursor array: no additional term is discarded here.
+            let mut cursors: [&[(usize, Kind)]; MAX_QUERY_TERMS] = [&[]; MAX_QUERY_TERMS];
+            let mut used = 0;
             for &term in &terms {
                 if let Some(rows) = file.postings.get(term) {
-                    for &(line, kind) in rows {
-                        let row = lines.entry(line).or_insert((kind, 0u8));
-                        row.0 = row.0.min(kind);
-                        row.1 += 1;
-                    }
+                    cursors[used] = rows.as_slice();
+                    used += 1;
                 }
             }
-            for (line, (kind, count)) in lines {
+            let cursors = &mut cursors[..used];
+            while let Some(line) = cursors
+                .iter()
+                .filter_map(|rows| rows.first().map(|&(line, _)| line))
+                .min()
+            {
+                let mut kind = Kind::Literal;
+                let mut count = 0u8;
+                for rows in cursors.iter_mut() {
+                    if let Some((&(next, observed), tail)) = (*rows).split_first() {
+                        if next == line {
+                            kind = kind.min(observed);
+                            count += 1;
+                            *rows = tail;
+                        }
+                    }
+                }
                 best.insert((kind, Reverse(count), path, line));
                 if best.len() > limit {
                     best.pop_last();
@@ -202,6 +221,136 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The prior all-line map ranker is a test oracle, not the production
+    // implementation. Retain its original 16-term limit and ranking order.
+    fn map_reference(index: &Index, query: &str, limit: usize) -> Vec<Hit> {
+        let limit = limit.min(MAX_HITS);
+        if limit == 0 || query.len() > 4096 || query.trim().is_empty() {
+            return Vec::new();
+        }
+        let query = query.trim();
+        let mut terms = BTreeSet::new();
+        for term in words(query) {
+            terms.insert(term);
+            if terms.len() == 16 {
+                break;
+            }
+        }
+        let mut best = BTreeSet::new();
+        for (path, file) in &index.files {
+            let mut lines = BTreeMap::new();
+            for &term in &terms {
+                if let Some(rows) = file.postings.get(term) {
+                    for &(line, kind) in rows {
+                        let row = lines.entry(line).or_insert((kind, 0u8));
+                        row.0 = row.0.min(kind);
+                        row.1 += 1;
+                    }
+                }
+            }
+            for (line, (kind, count)) in lines {
+                best.insert((kind, Reverse(count), path, line));
+                if best.len() > limit {
+                    best.pop_last();
+                }
+            }
+        }
+        // Literal-only queries (e.g. "=>") and partial identifiers can still
+        // match. Never interpret a pattern, open a file, or broaden the scope.
+        if best.is_empty() {
+            'files: for (path, file) in &index.files {
+                for (n, line) in file.body.lines().enumerate() {
+                    if line.contains(query) {
+                        best.insert((Kind::Literal, Reverse(0), path, n + 1));
+                        if best.len() == limit {
+                            break 'files;
+                        }
+                    }
+                }
+            }
+        }
+        best.into_iter()
+            .map(|(kind, _, path, line)| Hit {
+                path: path.clone(),
+                line,
+                end_line: line,
+                kind,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn borrowed_posting_merge_matches_map_ranker_on_dense_and_mixed_inputs() {
+        let mut index = Index::default();
+        assert!(index.upsert("dense.txt", &"x\n".repeat(MAX_FILE_BYTES / 2)));
+        assert!(index.upsert(
+            "a.rs",
+            "pub fn x() {}\r\nuse crate::x;\nx x beta\nx beta β\nfn alpha_beta() {}\nalpha\nđọc giải_mã"
+        ));
+        assert!(index.upsert(
+            "b.txt",
+            "x beta β\nx x\n=>\nđọc giải_mã\nalpha_beta\nq0 q1 q2 q3 q4 q5 q6 q7 q8 q9 q10 q11 q12 q13 q14 q15\nq16 only"
+        ));
+        assert!(index.upsert("z.rs", "fn β() {}\nx beta beta\nuse crate::alpha_beta;"));
+        for (query, limit) in [
+            ("x", 1),
+            ("x", MAX_HITS),
+            ("x", usize::MAX),
+            ("x beta", 0),
+            ("x beta", 4),
+            ("x beta", MAX_HITS - 1),
+            ("x x beta", MAX_HITS),
+            ("x β", 8),
+            ("beta β", 2),
+            ("alpha_beta", 10),
+            ("alpha", 10),
+            ("đọc", 10),
+            ("Đọc", 10),
+            ("ải_m", 10),
+            ("=>", 10),
+            (".*", 10),
+            ("", 10),
+            (" \t ", 10),
+            ("missing", 10),
+            ("q0 q1 q2 q3 q4 q5 q6 q7 q8 q9 q10 q11 q12 q13 q14 q15 q16", 32),
+        ] {
+            assert_eq!(
+                index.query(query, limit),
+                map_reference(&index, query, limit),
+                "query {query:?}, limit {limit}"
+            );
+        }
+        assert_eq!(
+            index.query(&"q".repeat(4097), 1),
+            map_reference(&index, &"q".repeat(4097), 1)
+        );
+        let ranked = index.query("x beta", 4);
+        let ordered: Vec<_> = ranked
+            .iter()
+            .map(|hit| (hit.path.as_str(), hit.line, hit.kind))
+            .collect();
+        assert_eq!(
+            ordered,
+            [
+                ("a.rs", 1, Kind::Symbol),
+                ("a.rs", 2, Kind::Dependency),
+                ("a.rs", 3, Kind::Text),
+                ("a.rs", 4, Kind::Text),
+            ]
+        );
+        assert_eq!(index.query("x x beta", 4), ranked);
+        let wide = index.query(
+            "q0 q1 q2 q3 q4 q5 q6 q7 q8 q9 q10 q11 q12 q13 q14 q15 q16",
+            MAX_HITS,
+        );
+        assert_eq!(wide.len(), 1);
+        assert_eq!((wide[0].path.as_str(), wide[0].line), ("b.txt", 6));
+        let empty = Index::default();
+        for query in ["x", "=>", "", "β"] {
+            assert_eq!(empty.query(query, 32), map_reference(&empty, query, 32));
+        }
+    }
 
     #[test]
     fn ranks_declaration_import_and_text_without_duplicate_lines() {

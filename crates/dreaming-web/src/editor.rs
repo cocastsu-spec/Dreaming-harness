@@ -129,6 +129,25 @@ pub fn skill(row: &Value) -> Html {
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod installed;
 
+// The profile service limits the exact UTF-8 string, not the browser's
+// UTF-16 textarea length. Keep this local feedback aligned with that rule;
+// the service remains authoritative and validates every saved profile.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn profile_prompt_error(prompt: &str) -> Option<String> {
+    if prompt.trim().is_empty() {
+        Some("Profile instructions cannot be blank.".into())
+    } else if prompt.contains('\0') {
+        Some("Profile instructions cannot contain a NUL character.".into())
+    } else if prompt.len() > 4000 {
+        Some(format!(
+            "Profile instructions use {} UTF-8 bytes; the limit is 4,000. Shorten them and try again.",
+            prompt.len()
+        ))
+    } else {
+        None
+    }
+}
+
 fn launch_fields(p: &Value) -> Html {
     let c = choices::Choices::loading(p);
     html! {
@@ -190,7 +209,10 @@ pub fn dialog(action: &str, row: &ProfileRow, p: &Value) -> Html {
                             }
                             @if create || edit {
                                 label { "Profile instructions"
-                                    textarea #profile-prompt rows="3" required maxlength="4000" { "\n" (text(&p["system_prompt"])) }
+                                    textarea #profile-prompt rows="3" required maxlength="4000" aria-describedby="profile-prompt-limit" { "\n" (text(&p["system_prompt"])) }
+                                }
+                                small.meta #profile-prompt-limit {
+                                    "Up to 4,000 UTF-8 bytes. Accented characters and emoji may use more than one byte."
                                 }
                                 label.toggle { input #profile-supervises type="checkbox" checked[p["supervisor_default"]==true]; "Supervisor by default" }
                             }
@@ -265,6 +287,45 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_prompt_validation_matches_utf8_byte_semantics() {
+        for valid in [
+            "a".repeat(4000),
+            "ế".repeat(1333) + "a",
+            "🦀".repeat(1000),
+            "Ghi chú đ\r\nTiếp tục".into(),
+        ] {
+            assert_eq!(profile_prompt_error(&valid), None);
+        }
+        assert!(profile_prompt_error(&"a".repeat(4001))
+            .unwrap()
+            .contains("4001 UTF-8 bytes"));
+        assert!(profile_prompt_error(&"ế".repeat(1334))
+            .unwrap()
+            .contains("4002 UTF-8 bytes"));
+        assert!(profile_prompt_error(&"🦀".repeat(1001))
+            .unwrap()
+            .contains("4004 UTF-8 bytes"));
+        assert!(profile_prompt_error(" \t\n").unwrap().contains("blank"));
+        assert!(profile_prompt_error("").unwrap().contains("blank"));
+        assert!(profile_prompt_error("a\0b").unwrap().contains("NUL"));
+    }
+
+    #[test]
+    fn profile_prompt_limit_hint_is_linked_to_create_and_edit_only() {
+        let row = ProfileRow::default();
+        for action in ["profile.create", "profile.edit"] {
+            let html = dialog(action, &row, &Value::Null).into_string();
+            assert!(html.contains("aria-describedby=\"profile-prompt-limit\""));
+            assert!(html.contains("id=\"profile-prompt-limit\""));
+            assert!(html.contains("Up to 4,000 UTF-8 bytes."));
+        }
+        for action in ["profile.duplicate", "profile.archive"] {
+            let html = dialog(action, &row, &Value::Null).into_string();
+            assert!(!html.contains("profile-prompt-limit"));
+        }
+    }
+
     #[test]
     fn desktop_status_must_match_project_revision_and_saved_profile() {
         let query = json!({"projectId":"p","expectedRevision":3,"id":"builder","profileVersion":4});

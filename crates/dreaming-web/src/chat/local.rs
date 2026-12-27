@@ -209,8 +209,14 @@ pub(super) fn fields(chat: &Chat, w: &Workspace) -> Html {
                     aria-label=(format!("Next reasoning: {next}. Current: {source}{current}")) {
                     "Next reasoning: " (next)
                 }
-            } @else if selected.is_some_and(|m| m.reasoning.len() < 2) {
-                small { "No other listed effort" }
+            } @else if selected.is_some_and(|m| m.reasoning.is_empty()) {
+                small { "No reasoning efforts listed." }
+            } @else if let Some(model) = selected.filter(|m| m.reasoning.len() == 1) {
+                @if chat.effort.is_empty() && model.default_reasoning.is_none() {
+                    small { "Only listed effort: " (&model.reasoning[0]) ". Default not reported." }
+                } @else {
+                    small { "No other listed effort" }
+                }
             } @else if chat.model.is_empty() {
                 small { "Choose a listed model to cycle reasoning." }
             }
@@ -242,5 +248,119 @@ pub(super) fn note(chat: &Chat, w: &Workspace) -> Html {
                 "Local Codex CLI · " (catalog.models.len()) " models listed. Availability is checked on send."
             } @else { "Choose a listed model and effort or switch to Enter ID. No setting was changed automatically." }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn listed_chat(levels: &[&str], default: Option<&str>, effort: &str) -> (Chat, Workspace) {
+        let w = Workspace {
+            project_id: "p".into(),
+            revision: 3,
+            ..Default::default()
+        };
+        let mut chat = Chat {
+            open: true,
+            provider: "codex".into(),
+            model: "model".into(),
+            effort: effort.into(),
+            local: Local::loading(7),
+            snapshot: Some(serde_json::from_value(json!({
+                "projectId":"p","providers":[{
+                    "provider":"codex","detail":"Configured","available":true
+                }],"threads":[]
+            })).unwrap()),
+            ..Default::default()
+        };
+        let reply = json!({
+            "projectId":"p","revision":3,
+            "localCodex":{
+                "source":"codex-app-server","status":"available","observedAtMs":10,
+                "models":[{"id":"model","displayName":"Model","reasoning":levels,
+                           "defaultReasoning":default}]
+            }
+        });
+        assert!(chat.accept_local(7, "p", 3, &reply));
+        (chat, w)
+    }
+
+    #[test]
+    fn zero_and_one_without_reported_default_describe_only_listed_efforts() {
+        let (chat, w) = listed_chat(&[], None, "");
+        let markup = fields(&chat, &w).into_string();
+        assert!(markup.contains("<small>No reasoning efforts listed.</small>"));
+        assert!(!markup.contains("No other listed effort"));
+        assert!(!markup.contains("chat-effort-next"));
+        assert!(markup.contains("<option value=\"\" selected>Default</option>"));
+        assert!(chat.effort.is_empty() && chat.can_send(&w));
+
+        let (chat, w) = listed_chat(&["high"], None, "");
+        let markup = fields(&chat, &w).into_string();
+        assert!(markup.contains("<small>Only listed effort: high. Default not reported.</small>"));
+        assert!(!markup.contains("No other listed effort"));
+        assert!(!markup.contains("chat-effort-next"));
+        assert!(markup.contains("<option value=\"\" selected>Default</option>"));
+        assert!(markup.contains("<option value=\"high\">high</option>"));
+        assert!(chat.effort.is_empty() && chat.can_send(&w));
+    }
+
+    #[test]
+    fn one_known_default_or_explicit_selection_preserves_existing_label_and_options() {
+        let (chat, w) = listed_chat(&["high"], Some("high"), "");
+        let markup = fields(&chat, &w).into_string();
+        assert!(markup.contains("<small>No other listed effort</small>"));
+        assert!(markup.contains("<option value=\"\" selected>Default · high</option>"));
+        assert!(!markup.contains("Only listed effort:") && !markup.contains("chat-effort-next"));
+        assert!(chat.effort.is_empty() && chat.can_send(&w));
+
+        let (chat, w) = listed_chat(&["high"], None, "high");
+        let markup = fields(&chat, &w).into_string();
+        assert!(markup.contains("<small>No other listed effort</small>"));
+        assert!(markup.contains("<option value=\"high\" selected>high</option>"));
+        assert!(!markup.contains("Only listed effort:") && !markup.contains("chat-effort-next"));
+        assert_eq!(chat.effort, "high");
+        assert!(chat.can_send(&w));
+
+        let (chat, w) = listed_chat(&["high"], None, "low");
+        let markup = fields(&chat, &w).into_string();
+        assert!(markup.contains("<small>No other listed effort</small>"));
+        assert!(markup.contains("<option disabled selected>low · Not listed</option>"));
+        assert!(!markup.contains("Only listed effort:") && !markup.contains("chat-effort-next"));
+        assert_eq!(chat.effort, "low");
+        assert!(!chat.can_send(&w));
+    }
+
+    #[test]
+    fn larger_and_unverified_catalogs_keep_existing_actions_and_gates() {
+        let (chat, w) = listed_chat(&["minimal", "medium", "xhigh"], Some("medium"), "");
+        let markup = fields(&chat, &w).into_string();
+        assert!(markup.contains("Next reasoning: xhigh. Current: catalog default medium"));
+        assert!(
+            markup.find("value=\"minimal\"").unwrap()
+                < markup.find("value=\"medium\"").unwrap()
+                && markup.find("value=\"medium\"").unwrap()
+                    < markup.find("value=\"xhigh\"").unwrap()
+        );
+        assert!(!markup.contains("Only listed effort:"));
+        assert!(!markup.contains("No reasoning efforts listed."));
+        assert!(chat.effort.is_empty() && chat.can_send(&w));
+
+        let (chat, mut w) = listed_chat(&["high"], None, "");
+        w.revision += 1;
+        let stale = fields(&chat, &w).into_string();
+        assert!(!stale.contains("Only listed effort:"));
+        assert!(!stale.contains("No reasoning efforts listed."));
+        assert!(!stale.contains("No other listed effort"));
+        assert!(!stale.contains("chat-effort-next") && !chat.can_send(&w));
+
+        let (chat, w) = listed_chat(&["high"], Some("low"), "");
+        let invalid = fields(&chat, &w).into_string();
+        assert!(!invalid.contains("Only listed effort:"));
+        assert!(!invalid.contains("No reasoning efforts listed."));
+        assert!(!invalid.contains("No other listed effort"));
+        assert!(!invalid.contains("chat-effort-next") && !chat.can_send(&w));
     }
 }

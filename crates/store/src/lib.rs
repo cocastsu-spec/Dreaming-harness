@@ -4,7 +4,10 @@
 //! a crash. All process handoffs must run through the same serialized owner.
 pub mod archive;
 pub mod owner_rule;
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+pub mod project_notes;
+mod schema_guard;
+pub mod agent_enrollment;
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -237,6 +240,7 @@ impl Store {
                 state BLOB NOT NULL CHECK(length(state)<=4096)
             ) STRICT;",
         )?;
+        project_notes::migrate(&tx)?;
         // Additive v1 queue index. For one kind, SQLite uses implicit rowid
         // order without walking old settled or currently claimed effects.
         tx.execute(
@@ -259,14 +263,19 @@ impl Store {
     /// Private, owner-scoped native sessions. An invalid stored document
     /// must never silently reset conversation or pending-delivery history.
     pub fn chat_read<T: DeserializeOwned + Default>(&self) -> Result<T> {
-        let state: Option<Vec<u8>> = self
+        let state = self
             .db
             .query_row("SELECT state FROM chat WHERE singleton=1", [], |row| {
-                row.get(0)
+                // Decode a real BLOB before stepping past this row. Keep JSON
+                // errors separate from the query's rusqlite::Result.
+                Ok(match row.get_ref(0)? {
+                    ValueRef::Blob(bytes) => serde_json::from_slice(bytes),
+                    _ => serde_json::from_slice(&row.get::<_, Vec<u8>>(0)?),
+                })
             })
             .optional()?;
         match state {
-            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Some(decoded) => Ok(decoded?),
             None => Ok(T::default()),
         }
     }
@@ -424,6 +433,35 @@ impl Store {
         Ok(handoff(claim))
     }
 
+    /// Read-only projection witness at one exact observed workspace revision
+    /// and stream generation. Check the workspace, stream and all effect
+    /// states together in one SQLite read statement: a claim can change an
+    /// effect without incrementing the workspace revision.
+    /// Not a reservation, grant or decision. Actual mutations must still
+    /// use their transaction's existing quiet/authority checks.
+    pub fn quiet_at_revision(
+        &self,
+        stream: &str,
+        generation: u64,
+        expected_workspace_revision: u64,
+    ) -> Result<bool> {
+        required(stream)?;
+        if generation == 0
+            || generation > i64::MAX as u64
+            || expected_workspace_revision > i64::MAX as u64
+        {
+            return Ok(false);
+        }
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspace WHERE singleton=1 AND revision=?3)
+             AND EXISTS(SELECT 1 FROM streams WHERE id=?1 AND generation=?2)
+             AND NOT EXISTS(SELECT 1 FROM effects WHERE stream=?1
+                            AND state NOT IN ('cancelled','settled'))",
+            params![stream, generation, expected_workspace_revision],
+            |row| row.get(0),
+        )?)
+    }
+
     /// No payloads or secrets in the recovery list.
     pub fn outstanding(&self, stream: &str) -> Result<Vec<String>> {
         let mut stmt=self.db.prepare("SELECT id FROM effects WHERE stream=?1 AND state IN ('uncertain','claimed') ORDER BY id")?;
@@ -453,13 +491,22 @@ fn queued_head(db: &Connection, kind: &str) -> Result<Option<(String, String)>> 
 }
 
 fn snapshot<T: DeserializeOwned + Default>(db: &Connection) -> Result<Snapshot<T>> {
-    let (revision, bytes): (u64, Option<Vec<u8>>) = db.query_row(
+    let (revision, decoded) = db.query_row(
         "SELECT revision,state FROM workspace WHERE singleton=1",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |row| {
+            let revision: u64 = row.get(0)?;
+            let decoded = match row.get_ref(1)? {
+                ValueRef::Blob(bytes) => Some(serde_json::from_slice(bytes)),
+                _ => row
+                    .get::<_, Option<Vec<u8>>>(1)?
+                    .map(|bytes| serde_json::from_slice(&bytes)),
+            };
+            Ok((revision, decoded))
+        },
     )?;
-    let state = match bytes {
-        Some(x) => serde_json::from_slice(&x)?,
+    let state = match decoded {
+        Some(parsed) => parsed?,
         None if revision == 0 => T::default(),
         None => return Err(Error::Invalid),
     };
@@ -503,6 +550,34 @@ impl Mutation<'_> {
     /// authoritative Mission revision before calling. This creates no handoff
     /// or terminal process receipt and does not advance the stream generation.
     pub fn retire_queued_head(
+        &self,
+        stream: &str,
+        generation: u64,
+        id: &str,
+        kind: &str,
+        expected_revision: &u64,
+    ) -> Result<()> {
+        self.cancel_queued_native_head(stream, generation, id, kind, expected_revision)
+    }
+
+    /// Retire one never-claimed native SLP head after the trusted scheduler
+    /// proves permanent archive of the exact immutable Lead pin bound to
+    /// the persisted Mission in this same workspace transaction. A generic
+    /// stale/missing profile or
+    /// transport error is not archive evidence. Never free a claimed or
+    /// uncertain effect, generate a terminal receipt, or advance generation.
+    pub fn retire_revoked_queued_head(
+        &self,
+        stream: &str,
+        generation: u64,
+        id: &str,
+        kind: &str,
+        expected_revision: &u64,
+    ) -> Result<()> {
+        self.cancel_queued_native_head(stream, generation, id, kind, expected_revision)
+    }
+
+    fn cancel_queued_native_head(
         &self,
         stream: &str,
         generation: u64,
@@ -604,5 +679,150 @@ mod owner_tests {
         ));
         let recovered = open().unwrap();
         assert_eq!(recovered.read::<()>().unwrap().revision, 0);
+    }
+}
+
+#[cfg(test)]
+mod blob_read_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn large_typed_documents_survive_mutations_and_reopen() {
+        type Workspace = BTreeMap<String, String>;
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Store::open(dir.path(), "fixture", "owner").unwrap();
+        let text = "cà phê 🦀\n".repeat(8192);
+        let chat = vec![text.clone(), "kết thúc".to_owned()];
+        let mut db = open();
+        db.chat_write(&chat).unwrap();
+        assert_eq!(db.chat_read::<Vec<String>>().unwrap(), chat);
+        let first = db.mutate("user", "one", &1, |s: &mut Snapshot<Workspace>, _| {
+            assert_eq!(s.revision, 0);
+            s.state.insert("note".into(), text.clone());
+            Ok(())
+        });
+        assert_eq!(first.unwrap(), Replay::New(1));
+        drop(db);
+
+        let mut db = open();
+        assert_eq!(db.chat_read::<Vec<String>>().unwrap(), chat);
+        let second = db.mutate("user", "two", &2, |s: &mut Snapshot<Workspace>, _| {
+            assert_eq!(s.revision, 1);
+            assert_eq!(s.state["note"], text);
+            s.state.insert("tag".into(), "đã đọc".into());
+            Ok(())
+        });
+        assert_eq!(second.unwrap(), Replay::New(2));
+        let duplicate = db.mutate::<Workspace>("user", "one", &1, |_, _| panic!("reapplied"));
+        assert_eq!(duplicate.unwrap(), Replay::Duplicate(1));
+        drop(db);
+
+        let db = open();
+        let saved = db.read::<Workspace>().unwrap();
+        assert_eq!(saved.revision, 2);
+        assert_eq!(saved.state["note"], text);
+        assert_eq!(saved.state["tag"], "đã đọc");
+    }
+
+    #[test]
+    fn invalid_blobs_remain_json_errors_and_failed_mutation_leaves_no_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path(), "fixture", "owner").unwrap();
+        db.chat_write(&Vec::<String>::new()).unwrap();
+        db.mutate::<Vec<String>>("user", "seed", &0, |_, _| Ok(()))
+            .unwrap();
+        for bad in [&b""[..], b"{", b"{}", b"null"] {
+            db.db.execute("UPDATE chat SET state=?1", [bad]).unwrap();
+            db.db
+                .execute("UPDATE workspace SET state=?1", [bad])
+                .unwrap();
+            assert!(matches!(db.chat_read::<Vec<String>>(), Err(Error::Json(_))));
+            assert!(matches!(db.read::<Vec<String>>(), Err(Error::Json(_))));
+        }
+        // JSON null is present data when the requested document accepts it.
+        assert_eq!(db.chat_read::<Option<String>>().unwrap(), None);
+        assert_eq!(db.read::<Option<String>>().unwrap().state, None);
+
+        let failed = db.mutate::<Vec<String>>("user", "bad", &3, |_, _| panic!("bad state"));
+        assert!(matches!(failed, Err(Error::Json(_))));
+        assert!(db.fresh_request("user", "bad", 1).unwrap());
+        let raw = db.db.query_row("SELECT state FROM workspace", [], |r| {
+            r.get::<_, Vec<u8>>(0)
+        });
+        assert_eq!(raw.unwrap().as_slice(), b"null");
+        // Same request is still fresh after repairing only the disposable fixture.
+        db.db
+            .execute("UPDATE workspace SET state=?1", [&b"[]"[..]])
+            .unwrap();
+        assert_eq!(
+            db.mutate::<Vec<String>>("user", "bad", &3, |_, _| Ok(()))
+                .unwrap(),
+            Replay::New(2)
+        );
+    }
+
+    #[test]
+    fn nullable_workspace_missing_row_and_revision_error_precedence() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE workspace(singleton INTEGER PRIMARY KEY,revision,state)")
+            .unwrap();
+        assert!(matches!(
+            snapshot::<String>(&db),
+            Err(Error::Database(rusqlite::Error::QueryReturnedNoRows))
+        ));
+        db.execute("INSERT INTO workspace VALUES(1,0,NULL)", []).unwrap();
+        let empty = snapshot::<String>(&db).unwrap();
+        assert_eq!((empty.revision, empty.state), (0, String::new()));
+        db.execute("UPDATE workspace SET revision=1", []).unwrap();
+        assert!(matches!(snapshot::<String>(&db), Err(Error::Invalid)));
+        db.execute("UPDATE workspace SET state=x'6e756c6c'", []).unwrap();
+        let present = snapshot::<Option<String>>(&db).unwrap();
+        assert_eq!((present.revision, present.state), (1, None));
+        db.execute("UPDATE workspace SET revision='bad revision',state=x'7b'", []).unwrap();
+        let old = db.query_row("SELECT revision,state FROM workspace", [], |r| r.get::<_, u64>(0))
+            .unwrap_err();
+        assert!(matches!(snapshot::<String>(&db), Err(Error::Database(e)) if e == old));
+    }
+
+    #[test]
+    fn legacy_nonblobs_follow_original_row_conversions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "fixture", "owner").unwrap();
+        assert_eq!(store.chat_read::<String>().unwrap(), "");
+        // Shadow just this connection's strict production tables.
+        store.db.execute_batch(
+            "CREATE TEMP TABLE chat(singleton INTEGER, state);
+             CREATE TEMP TABLE workspace(singleton INTEGER, revision INTEGER, state);
+             INSERT INTO chat VALUES(1,NULL);
+             INSERT INTO workspace VALUES(1,2,NULL);",
+        ).unwrap();
+        let old_null = store.db.query_row("SELECT state FROM chat", [], |r| r.get::<_, Vec<u8>>(0))
+            .unwrap_err();
+        assert!(matches!(store.chat_read::<String>(), Err(Error::Database(e)) if e == old_null));
+        use rusqlite::types::Value;
+        for value in [Value::Integer(3), Value::Real(1.5), Value::Text("\"typed\"".into())] {
+            store.db.execute("UPDATE chat SET state=?1", [&value]).unwrap();
+            store.db.execute("UPDATE workspace SET state=?1", [&value]).unwrap();
+            let old_chat = store.db.query_row("SELECT state FROM chat", [], |r| r.get::<_, Vec<u8>>(0));
+            let old_workspace = store.db.query_row("SELECT revision,state FROM workspace", [], |r| {
+                r.get::<_, Option<Vec<u8>>>(1)
+            });
+            match old_chat {
+                Ok(b) => assert_eq!(
+                    store.chat_read::<String>().unwrap(),
+                    serde_json::from_slice::<String>(&b).unwrap()
+                ),
+                Err(old) => assert!(matches!(store.chat_read::<String>(), Err(Error::Database(e)) if e == old)),
+            }
+            match old_workspace {
+                Ok(Some(b)) => assert_eq!(
+                    store.read::<String>().unwrap().state,
+                    serde_json::from_slice::<String>(&b).unwrap()
+                ),
+                Ok(None) => panic!("non-null fixture converted to None"),
+                Err(old) => assert!(matches!(store.read::<String>(), Err(Error::Database(e)) if e == old)),
+            }
+        }
     }
 }

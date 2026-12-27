@@ -347,3 +347,225 @@ async fn approved_patch_survives_restart_decline_and_stop_are_terminal() {
         assert!(git(&["status", "--porcelain"]).is_empty());
     }
 }
+
+// Real disposable Git repository + selected Store mission, with the same
+// modeled native roles as the existing approval fixture. No provider CLI
+// or external repository. Drive the actual worker/approval transitions.
+fn setup_target_git(exe: &Path, project: &Path, args: &[&str]) -> String {
+    let mut command = std::process::Command::new(exe);
+    command.current_dir(project).env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+               "-c", "core.autocrlf=false"])
+        .args(args);
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", path);
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "fixture Git failed: {args:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+async fn setup_target_fixture() -> (TempDir, Service, std::path::PathBuf, String) {
+    let exe = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|d| d.join(format!("git{}", std::env::consts::EXE_SUFFIX)))
+        .find(|p| p.is_absolute() && p.is_file()).unwrap().canonicalize().unwrap();
+    let (root, mut service, _) = fixture_mode("supervised");
+    let project = root.path().join("project");
+    setup_target_git(&exe, &project, &["init", "--template=", "-b", "main", "-q"]);
+    std::fs::write(project.join("sample.txt"), b"seed\n").unwrap();
+    setup_target_git(&exe, &project, &["add", "--", "sample.txt"]);
+    setup_target_git(&exe, &project, &["commit", "-qm", "seed"]);
+    let base = setup_target_git(&exe, &project, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Engineer private checkout setup and proposed patch are genuine
+    // old gates, but neither may advertise a TASK review setup subject.
+    settle_fixture(&mut service, &exe, false).await;
+    let w = service.view().unwrap();
+    let execution = w.missions[0].execution.as_ref().unwrap();
+    assert_eq!(execution.phase, "awaiting_approval");
+    assert!(execution.approval.is_some() && execution.task_review_setup_target.is_none());
+    let setup = decision_command(&service, "target-engineer-setup", true);
+    service.command(setup).unwrap();
+    settle_fixture(&mut service, &exe, false).await;
+    let w = service.view().unwrap();
+    let execution = w.missions[0].execution.as_ref().unwrap();
+    assert!(execution.approval.as_ref().unwrap().summary.contains("Apply and commit"));
+    assert!(execution.task_review_setup_target.is_none());
+    let patch = decision_command(&service, "target-engineer-patch", true);
+    service.command(patch).unwrap();
+    settle_fixture(&mut service, &exe, true).await; // no provider replay of the approved patch
+    let w = service.view().unwrap();
+    assert_eq!(w.missions[0].tasks[0].status, "handback");
+    assert!(w.missions[0].execution.as_ref().unwrap().task_review_setup_target.is_none());
+
+    // The next real Lead decision requests review, rather than directly
+    // constructing an invented approval or modifying private counters.
+    let mut state = service.store.read::<Project>().unwrap().state;
+    let mission = state.missions.pop().unwrap();
+    let execution = state.executions.remove(mission.id()).unwrap();
+    let (id, stream) = service.store.next_queued(KIND).unwrap().unwrap();
+    assert_eq!(stream, mission.id());
+    let (generation, revision) = (mission.generation(), mission.revision());
+    service.store.dispatch(&id, |_| ()).unwrap();
+    let result = execution.plan.fixture_step(
+        mission, &state.profiles,
+        dreaming_slp::checkout::mission::Repository {
+            root: Path::new(&service.path), executable: &exe, data: &service.data,
+        },
+        |request| {
+            let q: Value = serde_json::from_str(request).unwrap();
+            assert_eq!(q["operation"], "decide");
+            assert_eq!(q["tasks"][0]["id"], "edit");
+            assert_eq!(q["tasks"][0]["status"], "handback");
+            json!({"type":"request_review","task":"edit"}).to_string()
+        },
+    ).await;
+    service.finish_step(&id, &stream, generation, revision, Ok(result)).unwrap();
+    assert!(service.store.next_queued(KIND).unwrap().is_none());
+    (root, service, exe, base)
+}
+
+fn exact_setup_target(service: &Service, base: &str) -> (dreaming_ui_contract::MissionApproval, TaskReviewSetupTarget) {
+    let snap = service.store.read::<Project>().unwrap();
+    let before = serde_json::to_vec(&snap.state).unwrap();
+    let mission = &snap.state.missions[0];
+    let artifact = mission.task("edit").unwrap().artifact.as_ref().unwrap();
+    let plan = &snap.state.executions[mission.id()].plan;
+    let old_gate = plan.approval(mission).unwrap();
+    assert!(service.store.quiet_at_revision(mission.id(), mission.generation(), snap.revision).unwrap());
+    assert!(service.store.outstanding(mission.id()).unwrap().is_empty());
+    let view = service.view().unwrap();
+    assert_eq!(view.revision, snap.revision);
+    let row = &view.missions[0];
+    assert_eq!((row.id.as_str(), row.generation, row.revision),
+               (mission.id(), mission.generation(), mission.revision()));
+    let execution = row.execution.as_ref().unwrap();
+    assert_eq!(execution.phase, "awaiting_approval");
+    assert_eq!(serde_json::to_vec(execution.approval.as_ref().unwrap()).unwrap(),
+               serde_json::to_vec(&old_gate).unwrap());
+    let target = execution.task_review_setup_target.as_ref().unwrap();
+    assert_eq!(target.base_commit, base);
+    assert_eq!(target.candidate_commit, artifact.commit);
+    assert_eq!(target.candidate_digest, artifact.digest);
+    assert_ne!(target.base_commit, target.candidate_commit);
+    let after = service.store.read::<Project>().unwrap();
+    assert_eq!(after.revision, snap.revision);
+    assert_eq!(serde_json::to_vec(&after.state).unwrap(), before);
+    assert!(service.store.next_queued(KIND).unwrap().is_none());
+    assert!(service.store.outstanding(mission.id()).unwrap().is_empty());
+    (old_gate, target.clone())
+}
+
+#[tokio::test]
+async fn task_review_setup_target_readback_reopens_and_preserves_exact_old_decisions() {
+    for allow in [true, false] {
+        let (root, service, exe, base) = setup_target_fixture().await;
+        let project = root.path().join("project");
+        let (gate, target) = exact_setup_target(&service, &base);
+        // This is the actual retained commit produced by the modeled
+        // workflow's Git capture, not an invented subject or task title.
+        assert_eq!(setup_target_git(&exe, &project, &["show",
+            &format!("{}:sample.txt", target.candidate_commit)]), "changed\n");
+        assert_eq!(std::fs::read(project.join("sample.txt")).unwrap(), b"seed\n");
+        assert_eq!(exact_setup_target(&service, &base), (gate.clone(), target.clone()));
+        drop(service);
+        let mut service = Service::open(&root.path().join("data"), &project).unwrap();
+        assert_eq!(exact_setup_target(&service, &base), (gate.clone(), target.clone()));
+
+        let mut stale = decision_command(&service, "wrong-review-id", allow);
+        stale.payload["id"] = json!("wrong");
+        assert!(matches!(service.command(stale), Err(Error::Conflict)));
+        let mut stale = decision_command(&service, "wrong-review-revision", allow);
+        stale.expected_revision = Some(stale.expected_revision.unwrap() - 1);
+        assert!(matches!(service.command(stale), Err(Error::Conflict)));
+        assert_eq!(exact_setup_target(&service, &base), (gate.clone(), target));
+
+        let decision = decision_command(&service, "explicit-review-setup", allow);
+        assert_eq!(decision.payload, json!({"id":gate.id,"allow":allow}));
+        let decided = service.command(decision.clone()).unwrap();
+        let execution = decided.missions[0].execution.as_ref().unwrap();
+        assert!(execution.task_review_setup_target.is_none() && execution.approval.is_none());
+        if allow {
+            assert_eq!(execution.phase, "approved");
+            assert!(service.store.next_queued(KIND).unwrap().is_some());
+        } else {
+            assert!(execution.error.is_some());
+            assert!(service.store.next_queued(KIND).unwrap().is_none());
+        }
+        assert_eq!(service.command(decision.clone()).unwrap().revision, decided.revision);
+        let mut replay = decision;
+        replay.request_id = "new-request-old-gate".into();
+        assert!(matches!(service.command(replay), Err(Error::Conflict)));
+    }
+}
+
+#[tokio::test]
+async fn task_review_setup_target_omits_stale_duplicate_active_and_unsettled_readback_only() {
+    let (root, mut service, _, base) = setup_target_fixture().await;
+    let (gate, target) = exact_setup_target(&service, &base);
+    let snapshot = service.store.read::<Project>().unwrap();
+    let mission = &snapshot.state.missions[0];
+    let id = mission.id().to_owned();
+    let generation = mission.generation();
+    let revision = mission.revision();
+
+    // An obsolete Workspace revision and a duplicate Mission projection
+    // must suppress only the new subject. Old gate facts remain untouched.
+    let stale = service.execution_row(&snapshot.state, mission, snapshot.revision - 1)
+        .unwrap().unwrap();
+    assert_eq!(stale.phase, "awaiting_approval");
+    assert_eq!(stale.approval.as_ref(), Some(&gate));
+    assert!(stale.task_review_setup_target.is_none());
+    let mut duplicate = service.store.read::<Project>().unwrap().state;
+    let copy = duplicate.missions[0].clone();
+    duplicate.missions.push(copy);
+    let duplicate_row = service.execution_row(&duplicate, &duplicate.missions[0], snapshot.revision)
+        .unwrap().unwrap();
+    assert_eq!(duplicate_row.approval.as_ref(), Some(&gate));
+    assert!(duplicate_row.task_review_setup_target.is_none());
+
+    // Model the scheduler map only in this disposable fixture: when
+    // active, even an unchanged old approval is not a quiet subject.
+    service.scheduler.active.insert(id.clone(), Active {
+        cancel: Arc::new(AtomicBool::new(false)), parallel: false,
+    });
+    let active = service.view().unwrap().missions[0].execution.clone().unwrap();
+    assert_eq!(active.approval.as_ref(), Some(&gate));
+    assert!(active.task_review_setup_target.is_none());
+    service.scheduler.active.remove(&id);
+    assert_eq!(exact_setup_target(&service, &base), (gate.clone(), target));
+
+    // Deliberately inconsistent disposable persisted *broker* queue with
+    // a still-pending internal review.start setup gate. The actual decision
+    // already rejects this state via tx.quiet. No fake provider/handoff
+    // result: only an actual queued row inserted by the test's Store fence.
+    service.store.mutate::<Project>("fixture", "contradictory-queued-review", &revision, |_, tx| {
+        tx.enqueue(&id, generation, "fixture-unsettled-review", KIND, &revision)
+    }).unwrap();
+    let pending = service.view().unwrap().missions[0].execution.clone().unwrap();
+    assert_eq!(pending.phase, "awaiting_approval");
+    assert_eq!(pending.approval.as_ref(), Some(&gate));
+    assert!(pending.task_review_setup_target.is_none());
+    assert!(service.store.outstanding(&id).unwrap().is_empty());
+    let blocked = decision_command(&service, "quiet-gate-rejects", true);
+    assert!(matches!(service.command(blocked), Err(Error::Conflict)));
+    let pending = service.view().unwrap().missions[0].execution.clone().unwrap();
+    assert_eq!(pending.approval.as_ref(), Some(&gate));
+    assert!(pending.task_review_setup_target.is_none());
+
+    // Claiming without delivery creates a real outstanding obligation,
+    // then reopening quarantines it. Neither is proof of a new setup.
+    service.store.dispatch("fixture-unsettled-review", |_| ()).unwrap();
+    let recovery = service.view().unwrap().missions[0].execution.clone().unwrap();
+    assert_eq!(recovery.phase, "recovery");
+    assert!(recovery.task_review_setup_target.is_none() && recovery.approval.is_none());
+    drop(service);
+    let service = Service::open(&root.path().join("data"), &root.path().join("project")).unwrap();
+    let recovery = service.view().unwrap().missions[0].execution.clone().unwrap();
+    assert_eq!(recovery.phase, "recovery");
+    assert!(recovery.task_review_setup_target.is_none() && recovery.approval.is_none());
+    assert_eq!(service.store.outstanding(&id).unwrap(), ["fixture-unsettled-review"]);
+}

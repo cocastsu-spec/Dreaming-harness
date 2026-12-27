@@ -82,26 +82,69 @@ pub(super) fn unsent() -> bool {
     })
 }
 
-pub(super) fn submitted() -> Option<(Scope, String)> {
-    Some((current()?, input_text("objective")?.value()))
+pub(super) struct Submitted {
+    scope: Scope,
+    objective: String,
+    budget: MissionBudgetDraft,
 }
 
-/// Clear only the exact acknowledged draft, never edits made in the meantime.
+impl Submitted {
+    pub(super) fn budgeted(&self) -> bool {
+        self.budget.applied().is_some()
+    }
+    // Called under the existing Session borrow, before receive replaces the
+    // prior authoritative workspace. No DOM-derived Mission identity.
+    pub(super) fn confirmed_budget_start(&self, s: &Session, after: &Workspace) -> Option<String> {
+        let prior = s.data.as_ref()?;
+        if !s.paired || self.scope.0 != prior.project_id || self.scope.1 != PAIRING.get()
+            || s.pending_revision.is_some_and(|revision| revision > after.revision)
+        {
+            return None;
+        }
+        self.budget.accepted_start(prior, after, &self.objective)
+    }
+}
+
+pub(super) fn submitted() -> Option<Submitted> {
+    Some(Submitted {
+        scope: current()?,
+        objective: input_text("objective")?.value(),
+        budget: SESSION.with_borrow(|s| s.mission_budget.clone()),
+    })
+}
+
+/// Clear only the exact acknowledged objective and budget together, never
+/// edits made in the meantime. A stale hint itself is not an owner edit.
 /// Run outside the Session borrow after accepting the authoritative reply.
-pub(super) fn consume(submitted: Option<(Scope, String)>) {
-    let Some((scope, sent)) = submitted else {
+pub(super) fn consume(submitted: Option<Submitted>) {
+    let Some(sent) = submitted else {
         return;
     };
     capture();
-    DRAFT.with_borrow_mut(|draft| {
-        let Some((bound, state)) = draft else {
-            return;
-        };
-        if *bound == scope && state.value == sent {
-            *state = Draft::default();
-            if let Some(field) = input_text("objective") {
-                field.set_value("");
-            }
-        }
+    let same_budget = SESSION.with_borrow(|s| {
+        s.mission_budget.same_intent(&sent.budget)
+            && sent.budget.applied().is_none_or(|binding| {
+                s.current_profile().is_some_and(|profile|
+                    profile.id == binding.profile && profile.version == binding.profile_version)
+            })
     });
+    if !same_budget {
+        return;
+    }
+    let cleared = DRAFT.with_borrow_mut(|draft| {
+        let Some((bound, state)) = draft else {
+            return false;
+        };
+        if *bound != sent.scope || state.value != sent.objective {
+            return false;
+        }
+        *state = Draft::default();
+        if let Some(field) = input_text("objective") {
+            field.set_value("");
+        }
+        true
+    });
+    if cleared {
+        SESSION.with_borrow_mut(|s| s.mission_budget = MissionBudgetDraft::default());
+    }
 }

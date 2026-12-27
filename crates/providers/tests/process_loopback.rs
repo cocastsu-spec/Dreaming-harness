@@ -150,6 +150,176 @@ fn challenge_consent(case: &str) {
     send(event("item/completed", "new"));
 }
 
+// Real local stdio request-ledger boundary cases, using this same test
+// executable as the child. No command or tool runs, no live provider and
+// no Decide frame is sent by the test owner. The last synthetic approval
+// request is withdrawn by the child itself. Observe the quiet input pipe
+// only at the ordered-text boundary, BEFORE the final terminal/fault.
+// This fixture has no independent observer of any postfault wire reply.
+#[cfg(target_os = "linux")]
+const LEDGER_CASES: [&str; 3] = [
+    "request-ledger-cap-resolution",
+    "request-ledger-cap-unknown-resolution",
+    "request-ledger-resolved-replay",
+];
+#[cfg(target_os = "linux")]
+const LEDGER_TEXT: &str = "Fixture ledger boundary witnessed.";
+#[cfg(target_os = "linux")]
+const LEDGER_GATE: &str = "Hypothetical ledger-only request; never execute";
+#[cfg(target_os = "linux")]
+const LEDGER_OWNER: &[u8] = b"disposable-process-loopback-ledger-v2";
+#[cfg(target_os = "linux")]
+const LEDGER_PARENT_WITNESS: &[u8] = b"parent-observed-ordered-text";
+#[cfg(target_os = "linux")]
+const LEDGER_PRE_FINAL_QUIET: &str = "ordered-text/observed-quiet-before-final";
+
+#[cfg(target_os = "linux")]
+fn ledger_approval_params(cwd: &std::path::Path) -> Value {
+    json!({"threadId":THREAD,"turnId":TURN,"itemId":"fixture-ledger-gate",
+        "startedAtMs":123,"kind":"command","command":LEDGER_GATE,
+        "cwd":cwd,"approvalId":null,"availableDecisions":["accept","decline","cancel"]})
+}
+
+#[cfg(target_os = "linux")]
+fn fixture_ledger_directory(case: &str) -> std::path::PathBuf {
+    let cwd = env::current_dir().unwrap();
+    let parent = cwd.parent().unwrap();
+    // These synthetic modes may not write into an arbitrary browser
+    // project: only the exact dedicated standalone test case directory.
+    assert!(LEDGER_CASES.contains(&case));
+    assert_eq!(cwd.file_name().unwrap().to_str(), Some(case));
+    assert_eq!(cwd.canonicalize().unwrap(), cwd);
+    assert_eq!(parent.parent(), Some(env::temp_dir().canonicalize().unwrap().as_path()));
+    let name = parent.file_name().unwrap().to_str().unwrap();
+    assert!(name
+        .strip_prefix("dreaming process 字 ")
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())));
+    let marker = cwd.join("fixture-ledger-owner");
+    assert!(marker.symlink_metadata().unwrap().file_type().is_file());
+    assert_eq!(fs::read(marker).unwrap().as_slice(), LEDGER_OWNER);
+    cwd
+}
+
+#[cfg(target_os = "linux")]
+fn ledger_mark(journal: &mut fs::File, mark: &str) {
+    writeln!(journal, "{mark}").unwrap();
+    journal.flush().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn ledger_response_boundary(cwd: &std::path::Path, journal: &mut fs::File) {
+    use std::os::fd::AsRawFd;
+
+    // Real host emission of the later ordered text proves the preceding
+    // request/resolution frames have been consumed. The child does not
+    // send its terminal or fault until the test parent writes this witness.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if fs::read(cwd.join("fixture-ledger-parent-boundary"))
+            .is_ok_and(|b| b.as_slice() == LEDGER_PARENT_WITNESS)
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "parent text witness missing");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // A known resolution is a notification, not a request. Observe the
+    // actual pipe once after the later host text and BEFORE any final frame.
+    // Also ask the *same* buffered stdin reader for already buffered bytes:
+    // a kernel poll alone cannot see bytes prefetched by receive(). Change
+    // only this disposable child's read-end flags, then restore them before
+    // the final blocking read. Neither observation is a timing benchmark.
+    let stdin = io::stdin();
+    let raw_fd = stdin.as_raw_fd();
+    let mut fd = libc::pollfd {
+        fd: raw_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 0, "unexpected reply or closed pipe");
+    assert_eq!(fd.revents, 0);
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    assert!(flags >= 0, "could not inspect fixture stdin flags");
+    assert_eq!(unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) }, 0);
+    let observed = std::io::BufRead::fill_buf(&mut stdin.lock()).map(|bytes| bytes.len());
+    assert_eq!(unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags) }, 0);
+    assert!(matches!(observed, Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+        "fixture stdin contained a response or closed before the final frame");
+    ledger_mark(journal, LEDGER_PRE_FINAL_QUIET);
+}
+
+#[cfg(target_os = "linux")]
+fn request_ledger_fixture(case: &str) {
+    let cwd = fixture_ledger_directory(case);
+    let mut journal = fs::File::create_new(cwd.join("fixture-ledger-child-journal")).unwrap();
+    let unsupported = |id: i64| {
+        json!({"id":id,"method":"fixture/requestLedgerProbe",
+               "params":{"threadId":THREAD,"turnId":TURN}})
+    };
+    let resolved = |id: Value| {
+        json!({"method":"serverRequest/resolved",
+               "params":{"threadId":THREAD,"turnId":TURN,"requestId":id}})
+    };
+    let full = case != LEDGER_CASES[2];
+    let count: i64 = if full { 255 } else { 1 };
+    for id in 0..count {
+        send(unsupported(id));
+        // Actual Rust transport reply for each unique, unsupported metadata
+        // method. This is not a tool approval or an executed command.
+        assert_eq!(receive(), json!({"id":id,"error":{
+            "code":-32601,"message":"Unsupported native action"}}));
+        ledger_mark(&mut journal, &format!("reply:{id}"));
+        send(resolved(json!(id)));
+    }
+    if full {
+        let last = json!("fixture-ledger-last");
+        send(json!({"id":last,"method":"item/commandExecution/requestApproval",
+            "params":ledger_approval_params(&cwd)}));
+        // No command runs, and the parent NEVER approves or declines it.
+        // The provider withdrawal resolves the existing 256th ID twice.
+        send(resolved(last.clone()));
+        send(resolved(last));
+        ledger_mark(&mut journal, "last-resolution-twice");
+    }
+    // A single completed assistant item emits the ordering witness.
+    // Do not leave another completion frame that could fail before the
+    // targeted ledger fault and create a false-positive negative test.
+    send(json!({"method":"item/completed",
+        "params":{"threadId":THREAD,"turnId":TURN,"item":{
+            "type":"agentMessage","id":"fixture-ledger-text","text":LEDGER_TEXT}}}));
+    ledger_response_boundary(&cwd, &mut journal);
+
+    if case == LEDGER_CASES[0] {
+        ledger_mark(&mut journal, "terminal");
+        send(json!({"method":"turn/completed","params":{"threadId":THREAD,
+                  "turn":{"id":TURN,"status":"completed","items":[]}}}));
+    } else {
+        // The invalid frame follows independently witnessed valid prefix
+        // processing. Remaining alive avoids a disconnect falsely looking
+        // like the exact protocol rejection.
+        ledger_mark(&mut journal, "fault");
+        if case == LEDGER_CASES[1] {
+            send(resolved(json!("fixture-ledger-overflow")));
+        } else {
+            // Below capacity: distinguish replay tombstone rejection from
+            // simple capacity exhaustion.
+            assert_eq!(case, LEDGER_CASES[2]);
+            send(unsupported(0));
+        }
+    }
+    // Best-effort extra guard only: the owner may kill/reap this child
+    // before it can record a final wire response. Missing this marker is
+    // not evidence that no postfault response was written.
+    let mut unexpected = String::new();
+    let bytes = io::stdin().read_line(&mut unexpected).unwrap();
+    if bytes != 0 {
+        ledger_mark(&mut journal, "unexpected-host-response");
+        panic!("unexpected host response after final ledger frame");
+    }
+    // The host owns pipe closure and reap; no child exit code is used to
+    // infer provider delivery, cancellation or descendants.
+}
+
 fn answer_fixture(prompt: &str) {
     let delta = |id: &str, text: &str| {
         json!({"method":"item/agentMessage/delta",
@@ -375,6 +545,10 @@ fn codex() {
     if prompt != "meter-before-ack" {
         send(started);
     }
+    #[cfg(target_os = "linux")]
+    if let Some(name) = prompt.as_str().filter(|p| LEDGER_CASES.contains(p)) {
+        return request_ledger_fixture(name);
+    }
     if let Some(name) = prompt.as_str().filter(|p| p.starts_with("meter-")) {
         return usage_fixture(name);
     }
@@ -504,6 +678,30 @@ fn codex() {
         let mut observed = completed.clone();
         observed["method"] = json!("item/started");
         send(observed);
+        // These are same-thread/turn completion-shaped notifications with a
+        // forbidden reply envelope member. Explicit null is still present.
+        if matches!(prompt.as_str(), Some("compact-hybrid-modern" | "compact-hybrid-then-clean")) {
+            for result in [Value::Null, json!({"private":"PRIVATE-HYBRID-COMPACTION"})] {
+                let mut hybrid = completed.clone();
+                hybrid["result"] = result;
+                send(hybrid);
+            }
+        }
+        if matches!(prompt.as_str(), Some("compact-hybrid-legacy" | "compact-hybrid-then-clean")) {
+            for result in [Value::Null, json!({"private":"PRIVATE-HYBRID-COMPACTION"})] {
+                let mut hybrid = legacy.clone();
+                hybrid["result"] = result;
+                send(hybrid);
+            }
+        }
+        if prompt == "compact-hybrid-then-clean" {
+            // After rejecting both hybrid forms, an independently clean
+            // canonical completion still counts; emittedAtMs is metadata,
+            // not a reply result and not a provider timestamp guarantee.
+            let mut clean = completed.clone();
+            clean["emittedAtMs"] = json!(124);
+            send(clean);
+        }
         if matches!(prompt.as_str(), Some("compact-both" | "compact-modern")) || isolated {
             send(completed.clone());
         }
@@ -543,6 +741,30 @@ fn codex() {
         send(
             json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":TURN,"item":item}}),
         );
+    } else if prompt == "file-activity-omission" {
+        // Display-only reports. No file is opened or edited, and there is no
+        // approval request. Keep the first filename within a 255-byte name
+        // while making its Unicode summary longer than the UI's 96 scalars.
+        let mut changes = vec![json!({
+            "path": format!("src/{}.rs", "β".repeat(100)),
+            "kind": {"type": "add"}, "diff": "+fixture"
+        })];
+        for n in 2..=16 {
+            changes.push(json!({
+                "path": format!("src/retained-{n:02}.rs"),
+                "kind": {"type": "add"}, "diff": "+fixture"
+            }));
+        }
+        changes.push(json!({
+            "path": "src/omitted-row-17.rs",
+            "kind": {"type": "add"}, "diff": "+fixture"
+        }));
+        assert_eq!(changes.len(), 17);
+        send(json!({"method":"item/completed","params":{
+            "threadId":THREAD,"turnId":TURN,"item":{
+                "id":"file-activity-omission","type":"fileChange","status":"completed",
+                "changes":changes,"metadata":"PRIVATE-OMISSION-NATIVE"
+            }}}));
     } else if prompt == "observations" {
         // No request or callable tools, only provider-reported observations.
         for (index, kind) in [
@@ -648,6 +870,125 @@ fn claude() {
     );
 }
 
+// Three named harness=false scenarios. Count them separately from the
+// historical cases array; do not treat them as three #[test] functions.
+#[cfg(target_os = "linux")]
+async fn run_request_ledger_cases(runtime: &NativeRuntime, root: &std::path::Path) {
+    for case in LEDGER_CASES {
+        let cwd = root.join(case);
+        fs::create_dir(&cwd).unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+        fs::File::create_new(cwd.join("fixture-ledger-owner"))
+            .unwrap()
+            .write_all(LEDGER_OWNER)
+            .unwrap();
+        let (controls, rx) = mpsc::channel(4);
+        let turn = NativeTurn {
+            provider: Provider::Codex,
+            prompt: case.into(),
+            cwd: cwd.clone(),
+            model: Some("fixture".into()),
+            effort: None,
+            resume: None,
+            writable: false,
+            no_tools: false,
+        };
+        let mut events = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            runtime.run_direct_codex(
+                turn,
+                rx,
+                |event| {
+                    // Observe only. The sender remains alive but no
+                    // NativeControl::Decide or Interrupt is ever sent.
+                    if let NativeEvent::Text(text) = &event {
+                        if text == LEDGER_TEXT {
+                            fs::File::create_new(cwd.join("fixture-ledger-parent-boundary"))
+                                .unwrap()
+                                .write_all(LEDGER_PARENT_WITNESS)
+                                .unwrap();
+                        }
+                    }
+                    events.push(event);
+                    Ok(())
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("controlled ledger child timed out");
+        drop(controls);
+
+        let full = case != LEDGER_CASES[2];
+        let count = if full { 255 } else { 1 };
+        let mut expected = (0..count)
+            .map(|id| format!("reply:{id}\n"))
+            .collect::<String>();
+        if full {
+            expected.push_str("last-resolution-twice\n");
+        }
+        expected.push_str(LEDGER_PRE_FINAL_QUIET);
+        expected.push('\n');
+        expected.push_str(if case == LEDGER_CASES[0] {
+            "terminal\n"
+        } else {
+            "fault\n"
+        });
+        assert_eq!(
+            fs::read_to_string(cwd.join("fixture-ledger-child-journal")).unwrap(),
+            expected,
+            "{case}: actual ordered replies and quiet pre-final witness; any observed extra marker fails"
+        );
+        assert_eq!(
+            fs::read(cwd.join("fixture-ledger-parent-boundary")).unwrap().as_slice(),
+            LEDGER_PARENT_WITNESS
+        );
+        // Exact event vectors, not an open wildcard over NativeEvent.
+        // Only the private generated approval ID is nondeterministic; require
+        // its precise format and reuse the identical ID for the one resolution.
+        let mut expected_events = vec![
+            NativeEvent::Session(THREAD.into()),
+            NativeEvent::Sending,
+            NativeEvent::Sent,
+            NativeEvent::Started(TURN.into()),
+        ];
+        if full {
+            let Some(NativeEvent::Approval { id, .. }) = events.get(expected_events.len()) else {
+                panic!("{case}: missing actual 256th approval request");
+            };
+            assert!(id.len() == 32 && id.bytes().all(|b|
+                b.is_ascii_digit() || matches!(b, b'a'..=b'f')));
+            expected_events.push(NativeEvent::Approval {
+                id: id.clone(),
+                description: format!("item/commandExecution/requestApproval\n{}", ledger_approval_params(&cwd)),
+            });
+            expected_events.push(NativeEvent::ApprovalResolved(id.clone()));
+        }
+        expected_events.push(NativeEvent::Text(LEDGER_TEXT.into()));
+        if case == LEDGER_CASES[0] {
+            result.unwrap();
+            expected_events.push(NativeEvent::ConfirmedTip(
+                DirectTip::observed(THREAD, TURN).unwrap(),
+            ));
+            expected_events.push(NativeEvent::StartModel("fixture".into()));
+            expected_events.push(NativeEvent::Completed);
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                "Invalid or uncorrelated native provider response.",
+                "{case}: not a disconnect/timeout or completion"
+            );
+        }
+        assert_eq!(events, expected_events,
+            "{case}: exact scoped events, one matching resolution, no unexpected events or replay");
+        // Remove only this generated, known disposable test case directory
+        // after the runtime has returned and reaped its direct child.
+        fs::remove_dir_all(&cwd).unwrap();
+    }
+    println!("{} isolated request-ledger process scenarios passed", LEDGER_CASES.len());
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     match env::args().nth(1).as_deref() {
@@ -682,6 +1023,9 @@ async fn main() {
         (Provider::Codex, "compact-legacy", Some(THREAD)),
         (Provider::Codex, "compact-start", Some(THREAD)),
         (Provider::Codex, "compact-error", None),
+        (Provider::Codex, "compact-hybrid-modern", None),
+        (Provider::Codex, "compact-hybrid-legacy", Some(THREAD)),
+        (Provider::Codex, "compact-hybrid-then-clean", None),
         (Provider::Codex, "plan-series", Some(THREAD)),
         (Provider::Codex, "retry-series", None),
         (Provider::Codex, "retry-series", Some(THREAD)),
@@ -698,6 +1042,7 @@ async fn main() {
         (Provider::Codex, "proposal-single-use", None),
         (Provider::Codex, "file-accept", None),
         (Provider::Codex, "file-decline", Some(THREAD)),
+        (Provider::Codex, "file-activity-omission", None),
         (Provider::Codex, "standard-meter-no-ack", None),
         (Provider::Codex, "standard-meter-bad-terminal", None),
         (Provider::Codex, "meter-hybrid", None),
@@ -878,7 +1223,7 @@ async fn main() {
             notices,
             usize::from(matches!(
                 prompt,
-                "compact-both" | "compact-modern" | "compact-legacy"
+                "compact-both" | "compact-modern" | "compact-legacy" | "compact-hybrid-then-clean"
             )),
             "{prompt}"
         );
@@ -945,6 +1290,8 @@ async fn main() {
                 assert!(!events
                     .iter()
                     .any(|e| matches!(e, NativeEvent::Tool(_) | NativeEvent::Approval { .. })));
+                assert!(!format!("{events:?}").contains("PRIVATE-SUMMARY"));
+                assert!(!format!("{events:?}").contains("PRIVATE-HYBRID-COMPACTION"));
             }
             _ if prompt.starts_with("proposal-") => {
                 assert_eq!(start_models, ["fixture"]);
@@ -980,6 +1327,35 @@ async fn main() {
                 _,
             ) => {
                 assert_eq!(start_models, ["fixture"])
+            }
+            ("file-activity-omission", _) => {
+                assert_eq!(start_models, ["fixture"]);
+                assert!(!events.iter().any(|event| matches!(event,
+                    NativeEvent::Approval { .. } | NativeEvent::ApprovalResolved(_))));
+                let tools: Vec<_> = events.iter().filter_map(|event| match event {
+                    NativeEvent::Tool(text) => Some(text.as_str()),
+                    _ => None,
+                }).collect();
+                assert_eq!(tools.len(), 1);
+                let raw = tools[0];
+                assert!(raw.len() <= 16_384);
+                assert!(!raw.contains("omitted-row-17") && !raw.contains("PRIVATE-OMISSION-NATIVE"));
+                let payload = raw.strip_prefix("item/completed ").unwrap();
+                let report: Value = serde_json::from_str(payload).unwrap();
+                let mut retained = vec![json!({
+                    "path": format!("src/{}.rs", "β".repeat(100)),
+                    "kind": {"type": "add"}, "diff": "+fixture"
+                })];
+                for n in 2..=16 {
+                    retained.push(json!({
+                        "path": format!("src/retained-{n:02}.rs"),
+                        "kind": {"type": "add"}, "diff": "+fixture"
+                    }));
+                }
+                assert_eq!(report, json!({
+                    "type": "fileChange", "status": "completed",
+                    "changes": retained, "omitted": true
+                }));
             }
             ("observations", _) => {
                 assert_eq!(start_models, ["fixture"]);
@@ -1086,6 +1462,27 @@ async fn main() {
                 "no stale, malformed or unacknowledged usage: {prompt}"
             )
         }
+        if prompt.starts_with("compact-hybrid-") {
+            // Assert the whole actual transport event sequence on the new
+            // cases. A hybrid must not mint a compaction note or another
+            // side effect; the clean-after-hybrid case adds exactly one note
+            // at the original successful terminal publication boundary.
+            let mut expected_events = vec![
+                NativeEvent::Session(THREAD.into()), NativeEvent::Sending,
+                NativeEvent::Sent, NativeEvent::Started(TURN.into()),
+                NativeEvent::Text("OK ".into()), NativeEvent::Text("字".into()),
+                NativeEvent::ConfirmedTip(DirectTip::observed(THREAD, TURN).unwrap()),
+            ];
+            if prompt == "compact-hybrid-then-clean" {
+                expected_events.push(NativeEvent::ContextCompacted);
+            }
+            expected_events.push(NativeEvent::StartModel("fixture".into()));
+            expected_events.push(NativeEvent::Usage(serde_json::from_value(
+                usage_frame(THREAD, TURN, 127)["params"]["tokenUsage"].clone()
+            ).unwrap()));
+            expected_events.push(NativeEvent::Completed);
+            assert_eq!(events, expected_events, "{prompt}: exact genuine fixture result");
+        }
         if matches!(prompt, "file-accept" | "file-decline") {
             let mut items = 0;
             let mut approvals = 0;
@@ -1155,6 +1552,8 @@ async fn main() {
             );
         }
     }
+    #[cfg(target_os = "linux")]
+    run_request_ledger_cases(&runtime, &cwd).await;
     fs::remove_dir(cwd).unwrap();
     println!("{} isolated process scenarios passed", cases.len());
 }

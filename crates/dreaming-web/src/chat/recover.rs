@@ -214,6 +214,7 @@ pub(super) fn followup(chat: &Chat, w: &Workspace, t: &Thread) -> Html {
 }
 
 pub(super) fn view(chat: &Chat, w: &Workspace) -> Html {
+    let can_copy = chat.can_recover(w);
     html! {
         div.title.run-controls {
             small #draft-recipient {
@@ -224,12 +225,20 @@ pub(super) fn view(chat: &Chat, w: &Workspace) -> Html {
                         bdi { (thread.model.as_deref().unwrap_or("CLI default")) }
                         @if let Some(effort)=&thread.effort { " · " (effort) }
                         ". Read-only draft. No history, profile or automatic send."
+                        @if can_copy && route.is_none() && thread.provider == "codex"
+                            && matches!(thread.status.as_str(), "failed" | "interrupted") {
+                            @if thread.mode == "workspace-write" {
+                                " Check changed files first."
+                            } @else if thread.mode == "read-only" {
+                                " If you individually approved any actions, they may have taken effect. Check prior results and changed files before sending again."
+                            }
+                        }
                     }
                     Err(why)=>{ (why) }
                 }
             }
             button #copy-draft type="button" data-action="chat.recover" data-id=(chat.selected.as_deref().unwrap_or_default())
-                aria-describedby="draft-recipient" disabled[!chat.can_recover(w)] { "Copy to new chat" }
+                aria-describedby="draft-recipient" disabled[!can_copy] { "Copy to new chat" }
         }
     }
 }
@@ -505,5 +514,78 @@ mod tests {
         assert_eq!(send["routerInstanceId"], "verified");
         assert_eq!(send["model"], "selected");
         assert_eq!(send["effort"], "high");
+    }
+    #[test]
+    fn eligible_unsent_followup_recovery_warns_about_previous_direct_codex_effects() {
+        let read_only = "If you individually approved any actions, they may have taken effect. Check prior results and changed files before sending again.";
+        let write = "Check changed files first.";
+        for status in ["failed", "interrupted"] {
+            for mode in ["read-only", "workspace-write"] {
+                let (mut c, w) = fixture();
+                let t = &mut c.snapshot.as_mut().unwrap().threads[0];
+                t.status = status.into();
+                t.mode = mode.into();
+                if mode == "read-only" {
+                    t.profile = None;
+                }
+                assert!(c.can_recover(&w));
+                let html = controls(&c, &w).into_string();
+                assert!(html.contains("data-action=\"chat.recover\""));
+                assert!(html.contains("Read-only draft. No history, profile or automatic send."));
+                assert_eq!(html.contains(read_only), mode == "read-only");
+                assert_eq!(html.contains(write), mode == "workspace-write");
+                assert_eq!(c.drafts[&c.selected], "unsent");
+                assert!(!c.drafts.contains_key(&None) && c.retry.is_none());
+            }
+        }
+
+        // Only the eligible direct terminal recovery is annotated. Even an
+        // otherwise eligible different provider/route or completed archived
+        // profile is not evidence of these previous direct terminal effects.
+        for case in ["claude", "cockpit", "archived-profile", "pending",
+                     "error", "retry", "relay-retry", "new-draft", "wrong-project",
+                     "provider-unavailable", "running", "archived", "no-draft"] {
+            let (mut c, mut w) = fixture();
+            let s = c.snapshot.as_mut().unwrap();
+            let t = &mut s.threads[0];
+            match case {
+                "claude" => {
+                    t.provider = "claude".into();
+                    t.mode = "read-only".into();
+                    t.profile = None;
+                    s.providers[0].provider = "claude".into();
+                }
+                "cockpit" => {
+                    t.mode = "read-only".into();
+                    t.profile = None;
+                    t.cockpit_pin = Some(json!({"instanceId":"verified","requested":"selected",
+                        "effective":"selected","execution":"native_codex","reasoning":"high"}));
+                    w.router = Some(json!({"execution":"native_codex","quota":{"stale":false},
+                        "instanceId":"verified","catalog":{"stale":false,"data":[{
+                        "id":"selected","capabilities":["completion","tools"],"reasoningEfforts":["high"]}]}}));
+                }
+                "archived-profile" => {
+                    t.status = "completed".into();
+                    s.local = true;
+                    s.archived_profile_turns.insert(t.turn_id.clone());
+                }
+                "pending" => c.pending = true,
+                "error" => c.error = Some("Delivery uncertain".into()),
+                "retry" => c.retry = Some(json!({"requestId":"unknown"})),
+                "relay-retry" => c.relay_retry = Some(json!({})),
+                "new-draft" => { c.drafts.insert(None, " ".into()); }
+                "wrong-project" => w.project_id = "another".into(),
+                "provider-unavailable" => s.providers[0].available = false,
+                "running" => t.status = "running".into(),
+                "archived" => t.archived = true,
+                "no-draft" => c.drafts.clear(),
+                _ => unreachable!(),
+            }
+            if matches!(case, "claude" | "cockpit" | "archived-profile") {
+                assert!(c.can_recover(&w), "{case}");
+            }
+            let html = controls(&c, &w).into_string();
+            assert!(!html.contains(read_only) && !html.contains(write), "{case}");
+        }
     }
 }
