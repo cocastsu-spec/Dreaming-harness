@@ -181,6 +181,20 @@ impl Relay {
                 .any(|a| a.config.thread_id == id || a.supervisor_thread_id == id)
     }
 
+    /// Include completed exchanges and disabled attachments. This bounded
+    /// readback helper avoids scanning the same history for each failed chat.
+    pub(super) fn owner_draft_exclusions(&self, limit: usize) -> Option<std::collections::HashSet<&str>> {
+        if self.exchanges.len().saturating_add(self.supervisors.len()) > limit {
+            return None;
+        }
+        Some(self.exchanges.iter()
+            .flat_map(|e| [e.sender.as_str(), e.recipient.as_str()])
+            .chain(self.supervisors.iter().flat_map(|a| [
+                a.config.thread_id.as_str(), a.supervisor_thread_id.as_str()
+            ]))
+            .collect())
+    }
+
     // Only the host's existing Mission event callback records attribution.
     // The attachment is the Mission scope; reconfiguration replaces its rows.
     #[cfg(test)]

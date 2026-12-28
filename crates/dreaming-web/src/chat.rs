@@ -100,6 +100,9 @@ pub struct Thread {
     // of readiness and does not replace native live continuation checks.
     #[serde(default)]
     pub(crate) continuation_unavailable_v1: bool,
+    // Optional positive source marker, not a grant or a replay witness.
+    #[serde(default, deserialize_with = "reuse::owner_request_index")]
+    pub(crate) owner_request_draft_v1: Option<u32>,
     pub stopping: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -1396,7 +1399,7 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                 }
             }
         } @else if !thread.is_some_and(Thread::active) {
-            (reuse::terminal(chat))
+            (reuse::terminal(chat,w))
         }
     }
 }

@@ -5,6 +5,7 @@ pub(crate) mod agent_enrollment;
 #[cfg(feature = "desktop")]
 pub(crate) mod agent_memory;
 mod archive;
+mod owner_request;
 #[cfg(feature = "desktop")]
 pub(crate) mod fork_draft;
 #[cfg(feature = "desktop")]
@@ -346,6 +347,7 @@ impl Chat {
             .relay
             .archive_dependencies()
             .collect::<std::collections::HashSet<_>>();
+        let owner_drafts = owner_request::draft_indices(h);
         let threads = h
             .threads
             .iter()
@@ -360,6 +362,9 @@ impl Chat {
             "usage":t.usage.as_ref().filter(|report| direct_report && report.is_valid()),
             "startModel":t.start_model.as_ref().filter(|_| direct_report),
             "model":t.model,"effort":t.effort,"cockpitPin":t.cockpit_pin,"stopping":t.stopping,"supervisorFor":t.supervisor_for});
+                if let Some(index) = owner_drafts.get(t.id.as_str()) {
+                    row["ownerRequestDraftV1"] = json!(index);
+                }
                 if archive_dependencies.contains(t.id.as_str()) {
                     row["archiveBlocked"] = json!(true);
                 }

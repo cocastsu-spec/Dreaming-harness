@@ -2,11 +2,35 @@
 //! Offer an explicit draft, never resend, clone a session or inherit edits.
 use super::*;
 
+pub(super) fn owner_request_index<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    // Invalid optional metadata withholds recovery, not the transcript.
+    let raw = <Option<Value> as serde::Deserialize>::deserialize(d)?;
+    Ok(raw.as_ref().and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| (*n as usize) < dreaming_ui_contract::fork_draft::MAX_PROVENANCE_ROWS))
+}
+
+fn action_id(w: &Workspace, thread: &Thread, index: u32) -> String {
+    // Canonical tuple, not a delimiter-based label. Legacy turn IDs can
+    // repeat in another accepted thread or project; a detached old button
+    // never acquires the destination that the current renderer now shows.
+    serde_json::to_string(&(&w.project_id, &thread.id, &thread.turn_id, index))
+        .expect("strings and bounded index serialize")
+}
+
 impl Chat {
-    fn source_request(&self) -> Option<(&Thread, &str)> {
+    fn source_request(&self, w: &Workspace) -> Option<(&Thread, &str, u32)> {
+        let snapshot = self.snapshot.as_ref()?;
         let thread = self.thread()?;
         if !self.open
+            || w.project_id.is_empty()
+            || snapshot.project_id != w.project_id
+            || thread.id.is_empty()
+            || thread.turn_id.is_empty()
+            || snapshot.threads.iter().filter(|t| t.id == thread.id).count() != 1
+            || snapshot.threads.iter().filter(|t| t.turn_id == thread.turn_id).count() != 1
             || thread.archived
+            || thread.approval.is_some()
             || !matches!(thread.status.as_str(), "failed" | "interrupted")
             || thread.stopping
             || !matches!(thread.provider.as_str(), "codex" | "claude")
@@ -22,16 +46,21 @@ impl Chat {
                 return None;
             }
         }
-        let text = &thread
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "user")?
-            .text;
+        // The index refers to the full transcript after validated prefix
+        // restoration. A stale/mismatched role or older owner row is no proof.
+        let index = thread.owner_request_draft_v1?;
+        if thread.messages.len() > dreaming_ui_contract::fork_draft::MAX_PROVENANCE_ROWS
+            || thread.messages.iter().any(|m| !matches!(m.role.as_str(),
+                "user" | "assistant" | "tool" | "context" | "system"))
+            || thread.messages.iter().rposition(|m| m.role == "user") != Some(index as usize)
+        {
+            return None;
+        }
+        let text = &thread.messages.get(index as usize)?.text;
         if text.trim().is_empty() || text.len() > 64 * 1024 || text.contains('\0') {
             return None;
         }
-        Some((thread, text))
+        Some((thread, text, index))
     }
 
     fn draft_free(&self) -> bool {
@@ -46,7 +75,6 @@ impl Chat {
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn draft_last_request(&mut self, w: &Workspace, id: Option<&str>) -> bool {
         if !self.draft_free()
-            || self.selected.as_deref() != id
             || w.project_id.is_empty()
             || self
                 .snapshot
@@ -55,9 +83,12 @@ impl Chat {
         {
             return false;
         }
-        let Some((thread, text)) = self.source_request() else {
+        let Some((thread, text, index)) = self.source_request(w) else {
             return false;
         };
+        if Some(action_id(w,thread,index).as_str()) != id {
+            return false;
+        }
         let request = text.to_owned();
         let provider = thread.provider.clone();
         // Only a same-project, same-direct-provider list can prefill an
@@ -137,9 +168,9 @@ pub(super) fn settings(chat: &Chat, w: &Workspace) -> Html {
     }
 }
 
-pub(super) fn terminal(chat: &Chat) -> Html {
+pub(super) fn terminal(chat: &Chat, w: &Workspace) -> Html {
     html! {
-        @if let Some((thread,_)) = chat.source_request() {
+        @if let Some((thread,_,index)) = chat.source_request(w) {
             section.request-recovery aria-label="Recover last request" {
                 @if chat.held_new() || chat.drafts.get(&None).is_some_and(|s|!s.is_empty()) {
                     small { "New chat already has a draft. Save or clear it before copying this request." }
@@ -157,13 +188,21 @@ pub(super) fn terminal(chat: &Chat) -> Html {
                 }
                 div.title.run-controls {
                     button data-action="chat.new" { "New chat" }
-                    button data-action="chat.reuse" data-id=(thread.id) disabled[!chat.draft_free()] {
+                    button data-action="chat.reuse" data-id=(action_id(w,thread,index)) disabled[!chat.draft_free()] {
                         "Draft with " @if thread.cockpit_pin.is_some() { "Cockpit" } @else { (name(&thread.provider)) }
                     }
                 }
             }
         } @else {
-            div.title.run-controls { small { "This session cannot continue." } button data-action="chat.new" { "New chat" } }
+            div.title.run-controls {
+                small {
+                    "This session cannot continue."
+                    @if chat.thread().is_some_and(|t| matches!(t.status.as_str(),"failed"|"interrupted")) {
+                        " The last owner request was not verified for automatic draft recovery. History is still available."
+                    }
+                }
+                button data-action="chat.new" { "New chat" }
+            }
         }
     }
 }
@@ -193,7 +232,7 @@ mod tests {
             snapshot: Some(serde_json::from_value(json!({
                 "projectId":"p", "providers":[{"provider":"codex","available":true,"detail":"Available"}],
                 "threads":[{"id":"failed","title":"original question","provider":"codex",
-                    "turnId":"turn-2","status":"failed","stopping":false,"mode":"workspace-write",
+                    "turnId":"turn-2","status":"failed","stopping":false,"mode":"workspace-write","ownerRequestDraftV1":1,
                     "profile":{"id":"engineer","version":1},
                     "messages":[{"role":"user","text":"original question"},
                                 {"role":"user","text":"\n  fix <code> β\n"},
@@ -214,7 +253,7 @@ mod tests {
             t.mode = "read-only".into();
             t.profile = None;
             t.status = status.into();
-            let html = terminal(&c).into_string();
+            let html = terminal(&c,&workspace()).into_string();
             assert!(html.contains(READ_ONLY_ADVISORY), "{status}");
             assert!(html.contains("Copy only your last message. No history, edit access or automatic send."));
             assert!(html.contains("data-action=\"chat.reuse\""));
@@ -252,7 +291,7 @@ mod tests {
                 "no user message" => t.messages.clear(),
                 _ => unreachable!(),
             }
-            let html = terminal(&c).into_string();
+            let html = terminal(&c,&workspace()).into_string();
             assert!(!html.contains(READ_ONLY_ADVISORY), "{case}");
             match case {
                 "workspace-write" => assert!(html.contains("Check changed files first.")),
@@ -276,14 +315,14 @@ mod tests {
         let t = &mut c.snapshot.as_mut().unwrap().threads[0];
         t.model = Some("requested".into());
         t.effort = Some("high".into());
-        assert!(!c.draft_last_request(&Workspace::default(), Some("failed")));
+        assert!(!c.draft_last_request(&Workspace::default(), Some(r#"["p","failed","turn-2",1]"#)));
         assert!(!c.draft_last_request(&workspace(), Some("stale")));
         assert!(c.drafts.is_empty() && !c.review_settings);
         assert_eq!(
             (&*c.provider, &*c.model, &*c.effort),
             ("claude", "old model", "high")
         );
-        assert!(c.draft_last_request(&workspace(), Some("failed")));
+        assert!(c.draft_last_request(&workspace(), Some(r#"["p","failed","turn-2",1]"#)));
         c.selected = None;
         let w = Workspace {
             project_id: "p".into(),
@@ -328,7 +367,7 @@ mod tests {
                 5 => t.model = Some("not-listed".into()),
                 _ => {}
             }
-            assert!(c.draft_last_request(&w, Some("failed")));
+            assert!(c.draft_last_request(&w, Some(r#"["p","failed","turn-2",1]"#)));
             c.selected = None;
             let expected = if case == 0 {
                 ("requested", "high")
@@ -346,11 +385,11 @@ mod tests {
     #[test]
     fn fresh_draft_keeps_only_last_user_text_and_recipient() {
         let mut c = terminal_turn();
-        assert!(terminal(&c)
+        assert!(terminal(&c,&workspace())
             .into_string()
             .contains("Check changed files first"));
         assert!(!c.draft_last_request(&workspace(), Some("stale")));
-        assert!(c.draft_last_request(&workspace(), Some("failed")));
+        assert!(c.draft_last_request(&workspace(), Some(r#"["p","failed","turn-2",1]"#)));
         assert!(c.retry.is_none() && !c.pending && c.local.pending.is_none());
         c.selected = None;
         let w = Workspace {
@@ -372,24 +411,24 @@ mod tests {
     fn no_overwrite_resume_or_surprise_route_on_recovery() {
         let mut c = terminal_turn();
         c.drafts.insert(None, "new text".into());
-        assert!(!c.draft_last_request(&workspace(), Some("failed")));
+        assert!(!c.draft_last_request(&workspace(), Some(r#"["p","failed","turn-2",1]"#)));
         assert_eq!(c.drafts[&None], "new text");
         c.drafts.clear();
         c.drafts
             .insert(c.selected.clone(), "typed meanwhile".into());
-        assert!(!c.draft_last_request(&workspace(), Some("failed")));
+        assert!(!c.draft_last_request(&workspace(), Some(r#"["p","failed","turn-2",1]"#)));
         c.drafts.clear();
         c.retry = Some(json!({"requestId":"in-doubt"}));
-        assert!(!c.draft_last_request(&workspace(), Some("failed")));
+        assert!(!c.draft_last_request(&workspace(), Some(r#"["p","failed","turn-2",1]"#)));
         c.retry = None;
         for state in ["approval", "running", "completed", "unknown"] {
             c.snapshot.as_mut().unwrap().threads[0].status = state.into();
-            assert!(!c.draft_last_request(&workspace(), Some("failed")));
+            assert!(!c.draft_last_request(&workspace(), Some(r#"["p","failed","turn-2",1]"#)));
         }
         let t = &mut c.snapshot.as_mut().unwrap().threads[0];
         t.status = "interrupted".into();
         t.cockpit_pin = Some(json!({"instanceId":"original pool"}));
-        assert!(c.draft_last_request(&workspace(), Some("failed")));
+        assert!(c.draft_last_request(&workspace(), Some(r#"["p","failed","turn-2",1]"#)));
         c.selected = None;
         assert_eq!(c.route.as_deref(), Some("original pool"));
         assert!(c.model.is_empty() && c.effort.is_empty());
@@ -397,4 +436,105 @@ mod tests {
             .command(&Workspace::default(), "chat.send", "test", "x")
             .is_none());
     }
+    #[test]
+    fn absent_malformed_or_out_of_range_owner_request_marker_keeps_history() {
+        for mark in [Value::Null, json!(false), json!(true), json!("1"), json!(-1),json!(1.25),
+            json!({"index":1}),json!([1]),json!(4096),json!(u64::MAX)]
+        {
+            let row: Thread = serde_json::from_value(json!({
+                "id":"fixture","turnId":"fixture-turn","title":"Old row","provider":"codex",
+                "status":"failed","stopping":false,"ownerRequestDraftV1":mark,
+                "messages":[{"role":"user","text":"kept"}]
+            })).unwrap();
+            assert_eq!(row.owner_request_draft_v1,None);
+            assert_eq!(row.messages[0].text.as_str(),"kept");
+        }
+        let row: Thread = serde_json::from_value(json!({
+            "id":"fixture","turnId":"fixture-turn","title":"Old row","provider":"codex",
+            "status":"failed","stopping":false,"messages":[{"role":"user","text":"kept"}]
+        })).unwrap();
+        assert_eq!(row.owner_request_draft_v1,None);
+    }
+
+    #[test]
+    fn owner_recovery_rechecks_exact_turn_row_and_project_before_copying() {
+        for case in ["legacy","older row","role mismatch","peer turn","unknown role",
+            "duplicate thread","duplicate turn","foreign project","unconfirmed"]
+        {
+            let mut c = terminal_turn();
+            let mut w = workspace();
+            match case {
+                "legacy" => c.snapshot.as_mut().unwrap().threads[0].owner_request_draft_v1=None,
+                "older row" => c.snapshot.as_mut().unwrap().threads[0].owner_request_draft_v1=Some(0),
+                "role mismatch" => c.snapshot.as_mut().unwrap().threads[0].owner_request_draft_v1=Some(2),
+                "peer turn" | "unknown role" => {
+                    let role=if case=="peer turn" {"peer"} else {"future"};
+                    c.snapshot.as_mut().unwrap().threads[0].messages.push(
+                        serde_json::from_value(json!({"role":role,"text":"not owner"})).unwrap());
+                }
+                "duplicate thread" | "duplicate turn" => {
+                    let row: Thread = serde_json::from_value(json!({
+                        "id": if case=="duplicate thread" {"failed"} else {"other"},
+                        "turnId": if case=="duplicate turn" {"turn-2"} else {"other-turn"},
+                        "provider":"claude","title":"Other","status":"failed","stopping":false,"messages":[]
+                    })).unwrap();
+                    c.snapshot.as_mut().unwrap().threads.push(row);
+                }
+                "foreign project" => w.project_id = "foreign".into(),
+                "unconfirmed" => c.retry = Some(json!({"requestId":"held"})),
+                _ => unreachable!(),
+            }
+            let html=terminal(&c,&w).into_string();
+            assert!(html.contains("New chat") || html.contains("already has a draft"),"{case}");
+            if case != "unconfirmed" {
+                assert!(!html.contains("data-action=\"chat.reuse\""),"{case}");
+                assert!(html.contains("History is still available."),"{case}");
+            }
+            assert!(!c.draft_last_request(&w,Some(r#"["p","failed","turn-2",1]"#)),"{case}");
+            assert!(c.drafts.is_empty(),"{case}");
+        }
+        let mut c = terminal_turn();
+        let t=&mut c.snapshot.as_mut().unwrap().threads[0];
+        t.turn_id="later-turn".into();
+        assert!(!c.draft_last_request(&workspace(),Some(r#"["p","failed","turn-2",1]"#)));
+        assert!(!c.draft_last_request(&workspace(),Some(r#"["p","failed","later-turn",0]"#)));
+        assert!(c.draft_last_request(&workspace(),Some(r#"["p","failed","later-turn",1]"#)));
+        assert_eq!(c.drafts[&None],"\n  fix <code> β\n");
+        assert!(c.retry.is_none() && c.profile.is_none() && c.choice==Choice::Read);
+    }
+
+    #[test]
+    fn stale_owner_recovery_button_never_retargets_another_thread_or_project() {
+        let w=workspace();
+        let origin=terminal_turn();
+        let old=action_id(&w,origin.thread().unwrap(),1);
+        assert_eq!(old,r#"["p","failed","turn-2",1]"#);
+
+        // Distinct current chat with the same legacy turn ID and same index.
+        let mut other=terminal_turn();
+        let target=&mut other.snapshot.as_mut().unwrap().threads[0];
+        target.id="second:chat".into();
+        target.messages[1].text="other owner's request".to_owned().into();
+        other.selected=Some("second:chat".into());
+        assert!(!other.draft_last_request(&w,Some(&old)));
+        assert!(other.drafts.is_empty());
+        let current=action_id(&w,other.thread().unwrap(),1);
+        assert_ne!(current,old);
+        assert!(other.draft_last_request(&w,Some(&current)));
+        assert_eq!(other.drafts[&None],"other owner's request");
+
+        // A different accepted project reuses both local identifiers.
+        let mut w2=workspace();
+        w2.project_id="project:β".into();
+        let mut other=terminal_turn();
+        other.snapshot.as_mut().unwrap().project_id=w2.project_id.clone();
+        other.snapshot.as_mut().unwrap().threads[0].messages[1].text="distinct project".to_owned().into();
+        assert!(!other.draft_last_request(&w2,Some(&old)));
+        assert!(other.drafts.is_empty());
+        let current=action_id(&w2,other.thread().unwrap(),1);
+        assert_ne!(current,old);
+        assert!(other.draft_last_request(&w2,Some(&current)));
+        assert_eq!(other.drafts[&None],"distinct project");
+    }
+
 }
