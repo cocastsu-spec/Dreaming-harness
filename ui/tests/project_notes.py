@@ -50,7 +50,7 @@ PROJECT_ID = r"sha256:[0-9a-f]{64}"
 TICKET = r"[0-9a-f]{64}"
 NOTE_ID = r"pn-v1-[0-9a-f]{16}-[0-9a-f]{64}"
 PRODUCT_PINS = {
-    "crates/server/src/embedded.rs": "16d8f3180f943059c74552fb80d79b89f3a4e149189e70c3d512cd4e54b4c9b3",
+    "crates/server/src/embedded.rs": "917a3811a4aeaaca9bc6e1b290f940d65ee996d6f09b53472762f6be11e618ba",
     "crates/server/src/lib.rs": "f70941e64e95e4dece6070618ab69f9c874489fc2f02eaad0df692d3021527f6",
     "crates/server/src/native.rs": "22e7b2e98eeb592dad9b5ac01165d92e0527cc25f435c89d05f7d4e30e63be5c",
     "crates/server/src/native/project_notes.rs": "7f3dbae2db94da9b3d725ce233ae7ad0a5fa2d1c80e27b577675b3fa2967bfac",
@@ -72,7 +72,7 @@ PRODUCT_PINS = {
     "crates/dreaming-web/src/view/workspace/project_notes.rs": "2b90a7ba93021070ca73d9774d20f2c0e81ef5903b1f5e0f5e8f91d49ce710eb",
     "crates/dreaming-web/src/view/workspace/agent_enrollment.rs": "7814dbf9e378860dd2e439aad4fa825eae437ca5d08b928fec7b86287357fbbc",
     "crates/server/src/native/agent_enrollment.rs": "c37083877659c03b5aac6114f87f28377911d7bae093cb37b7b419e473ab4775",
-    "crates/server/src/native/agent_memory.rs": "a43e36c6da0662aeb0390520cf15c1a9d9f204d648b985cfb64d0ca3c10593cc",
+    "crates/server/src/native/agent_memory.rs": "e4568f0f5447d31cfa7ce2fd993a162c4c4539a315df588fa5df384a9fa5005f",
     "crates/store/src/agent_enrollment.rs": "6c08b7bcc662bbe70dd9094eef36890f77b97291116b6ee9970a4d3021d40ed3",
     "crates/store/src/agent_enrollment/memory.rs": "184f3106b7db02439b4d293fcc6583d96a994af9d2dd37f25ad01b244f37f5fc",
     "crates/ui-contract/src/agent_memory.rs": "f6362a830df03895214c24ca55737e7f54df1714473a44381dc8c5dd96898c24",

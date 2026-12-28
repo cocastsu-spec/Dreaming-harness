@@ -190,6 +190,7 @@ struct Dispatch {
     bytes:Vec<u8>,
     generation:u64,
     revision:u64,
+    physical:String,
     // Only positive Save selection/readback depends on current chat
     // activity. Owner management of an unavailable enrolled lifetime is
     // independent; no claim of a live provider recipient in any operation.
@@ -337,7 +338,8 @@ fn checked(host:&Host,headers:&HeaderMap,query:Query)->Result<Dispatch,StatusCod
     } else if let Some(id)=retained {
         let _=acquire_ticket(&host.native,&scope,generation,reply_identity(&reply),&id,false)?;
     }
-    Ok(Dispatch{bytes,generation,revision,hints:check_hint.then(||host.native.changes.subscribe())})
+    Ok(Dispatch{bytes,generation,revision,physical:scope.physical,
+        hints:check_hint.then(||host.native.changes.subscribe())})
 }
 
 fn reply_identity(reply:&Reply)->&Identity {
@@ -380,9 +382,22 @@ pub(crate) async fn operate(State(host):State<Host>,headers:HeaderMap,body:Bytes
     }
     match result {
         Ok((Ok(result),_permit))=>{
+            // Observe the same held physical root again after the worker.
+            // This is a last observation, not an exclusive filesystem lease.
+            let physical_current=host.knowledge_root.as_deref().is_some_and(|pinned|{
+                crate::embedded::owner_rules::identity(&host.native.cwd,pinned)
+                    .is_ok_and(|physical|physical==result.physical)
+            });
+            // The metadata check can take time; original-cookie expiry still
+            // wins over any late conflict. Do not replay either outcome.
+            if !enrollment::authorized(&host,&headers) {
+                host.native.retire_enrollment_memory_presentations();
+                return crate::problem(StatusCode::UNAUTHORIZED);
+            }
             if host.native.enrollment_generation()!=Some(result.generation)
                 || *host.revisions.borrow()!=result.revision
                 || result.hints.as_ref().is_some_and(|h|h.has_changed().unwrap_or(true))
+                || !physical_current
             {
                 host.native.retire_agent_memory();
                 return crate::problem(StatusCode::CONFLICT);

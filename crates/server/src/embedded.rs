@@ -2188,6 +2188,56 @@ mod agent_memory_admission {
         let note=call(&restored,ROUTE,&note(project,&id,&actual["ticket"],&saved["noteId"],"read"),200).await;
         assert_eq!(note["body"],"private original physical");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_agent_memory_held_read_rechecks_physical_root_before_publication() {
+        let dir=tempfile::tempdir().unwrap();
+        let app=fixture(dir.path(),"owner",true).with_agent_enrollment().with_agent_memory();
+        let view=workspace(&app).await;let project=&view["projectId"];let sel=selected('b',4);
+        let id=enroll(&app,project,&sel).await;
+        let empty=call(&app,ROUTE,&list(project,&id,&sel),200).await;
+        let body="held physical read owner-only 🧪\nsecond line";
+        let saved=call(&app,ROUTE,&save(project,&id,&sel,&empty["ticket"],body),200).await;
+        let current=call(&app,ROUTE,&list(project,&id,&Value::Null),200).await;
+        let prior_stamp=memory_listing(&app).stamp;
+        let read=note(project,&id,&current["ticket"],&saved["noteId"],"read");
+        let path=dir.path().join("owner-project");let original=dir.path().join("held-original");
+        let issued=app.grant.lock().unwrap().issued;
+        let revision=*app.native_host.revisions.borrow();
+        let (arrived,resume)=app.chat.hold_memory_publication_for_test();
+        let (response,())=tokio::join!(
+            app.handle(WINDOW,post(ROUTE,&read)),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(5),arrived).await.unwrap().unwrap();
+                // The worker already encoded the private Read. Only the path
+                // occupant changes; no command changes pairing or revision.
+                fs::rename(&path,&original).unwrap();
+                fs::create_dir(&path).unwrap();
+                assert!(app.fresh()==Some(true));
+                assert!(app.grant.lock().unwrap().issued==issued);
+                assert_eq!(*app.native_host.revisions.borrow(),revision);
+                resume.send(()).unwrap();
+            }
+        );
+        assert_eq!(response.status(),StatusCode::CONFLICT);
+        assert_eq!(response.headers()[header::CACHE_CONTROL],"no-store");
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(response.body().as_slice(),br#"{"error":"Conflict"}"#);
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&original,&path).unwrap();
+        assert!(memory_listing(&app).stamp==prior_stamp);
+        // Restoration of the actual original object does not revive the
+        // denied presentation. A fresh accepted List permits an exact Read.
+        let stale=app.handle(WINDOW,post(ROUTE,&read)).await;
+        assert_eq!(stale.status(),StatusCode::CONFLICT);
+        assert_eq!(stale.body().as_slice(),br#"{"error":"Conflict"}"#);
+        let fresh=call(&app,ROUTE,&list(project,&id,&Value::Null),200).await;
+        assert_eq!(fresh["memoryRevision"],current["memoryRevision"]);
+        assert_eq!(fresh["liveCount"],1);
+        let actual=call(&app,ROUTE,&note(project,&id,&fresh["ticket"],&saved["noteId"],"read"),200).await;
+        assert_eq!(actual["body"],body);
+    }
 }
 
 
