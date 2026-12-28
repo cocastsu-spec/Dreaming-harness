@@ -140,6 +140,10 @@ fn section(text: &str) -> Option<File<'_>> {
             let (left, right) = ranges.split_once(" +")?;
             let left = hunk_range(left)?;
             let right = hunk_range(right)?;
+            // A nonexistent side has one boundary (0) and no lines.
+            if (a == "/dev/null" && left != (0..0)) || (b == "/dev/null" && right != (0..0)) {
+                return None;
+            }
             if left.start < old_end || right.start < new_end {
                 return None;
             }
@@ -333,6 +337,43 @@ mod tests {
             for marker in ["class=\"add\"", "class=\"remove\"", "class=\"hunk\""] {
                 assert!(!html.contains(marker), "{marker}");
             }
+        }
+    }
+
+    #[test]
+    fn null_file_side_requires_the_origin_for_render_and_evidence() {
+        let thread = |raw: &str| -> Thread {
+            serde_json::from_value(json!({
+                "id":"id","turnId":"t","title":"Fixture","provider":"codex",
+                "mode":"workspace-write","status":"completed","stopping":false,
+                "messages":[{"role":"user","text":"review"},
+                            {"role":"tool","text":format!("Diff\n{raw}")}]
+            })).unwrap()
+        };
+        let valid = format!("{CHANGE}{CREATE}{DELETE}");
+        let t = thread(&valid);
+        let names = vec!["src/β.rs", "a b/c.rs", "old"];
+        assert_eq!(t.reported_names().unwrap(), names);
+        assert_eq!(t.evidence_patch(), Some((1, names)));
+        assert!(render(&valid).into_string().contains("3 files"));
+
+        // Each contradiction still consumes exactly its declared line counts.
+        // Check a later file (no partial index) and a later hunk as well.
+        for bad in [
+            CREATE.replace("-0,0 +1 @@\n+new", "-1 +1 @@\n-old\n+new"),
+            DELETE.replace("-1 +0,0 @@\n-removed", "-1 +1 @@\n-removed\n+new"),
+            format!("{CREATE}@@ -1,0 +2 @@\n+another\n"),
+            format!("{DELETE}\n@@ -2 +1,0 @@\n-another\n"),
+        ] {
+            let raw = format!("{CHANGE}{bad}");
+            let t = thread(&raw);
+            assert!(t.reported_names().is_none() && t.evidence_patch().is_none());
+            let html = render(&raw).into_string();
+            assert!(html.contains("Raw patch"));
+            assert_eq!(html.matches("<code").count(), 1);
+            assert_eq!(html.matches(code(&raw, false).into_string().as_str()).count(), 1);
+            assert_eq!(html.matches("&lt;b&gt;new&lt;/b&gt;").count(), 1);
+            assert!(!html.contains("diff-file") && !html.contains("diff-stat"));
         }
     }
 

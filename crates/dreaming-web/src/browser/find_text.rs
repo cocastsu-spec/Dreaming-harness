@@ -42,6 +42,12 @@ fn detach() -> Option<anchor::Point> {
     if let Some(panel) = element(PANEL) {
         clear_hit();
         point = anchor::take();
+        if let Some(help) = panel
+            .previous_element_sibling()
+            .filter(|el| el.id() == "thread-quote-limit")
+        {
+            help.remove();
+        }
         panel.remove();
         chatting::sync_reader();
         if let Some(b) = element("thread-find") {
@@ -83,15 +89,27 @@ fn open() -> Option<()> {
             "thread-find"
         };
         let point = anchor::capture(&feed);
-        let hint = if insert::may_quote() {
+        let can_quote = insert::may_quote();
+        let hint = if can_quote {
             "Find in chat or quote an answer line"
         } else {
             "Find in chat"
         };
+        let guidance = "User messages and answers. Enter for next, Shift+Enter for previous. Escape returns to your place.";
+        let limit = "Quote requires an eligible answer line (at most 2,048 UTF-8 bytes).";
+        let description = if can_quote {
+            format!("{guidance} {limit}")
+        } else {
+            guidance.to_owned()
+        };
         let markup = html! {
+            // A separate line preserves the controls row at narrow widths.
+            @if can_quote {
+                p #thread-quote-limit.meta { (limit) }
+            }
             div #thread-search role="search" aria-label="Conversation text" data-origin=(origin) data-scroll=(feed.scroll_top()) {
                 input #thread-query type="text" autocomplete="off" maxlength="200" spellcheck="false"
-                    placeholder=(hint) aria-label="Find in chat" aria-description="User messages and answers. Enter for next, Shift+Enter for previous. Escape returns to your place.";
+                    placeholder=(hint) aria-label="Find in chat" aria-description=(description);
                 output #thread-count aria-label="Matches" {}
                 button type="button" data-action="chat.before" disabled title="Previous match (Shift+Enter)" aria-label="Previous match" { (icon("M5 15l7-7 7 7")) }
                 button type="button" data-action="chat.after" disabled title="Next match (Enter)" aria-label="Next match" { (icon("M5 9l7 7 7-7")) }
