@@ -808,6 +808,7 @@ fn codex() {
         prompt.as_str(),
         Some(
             "plan-series"
+                | "plan-hybrid-result"
                 | "plan-progress"
                 | "plan-pending"
                 | "isolated"
@@ -853,6 +854,26 @@ fn codex() {
         let mut clear = plan(THREAD, TURN, "completed");
         clear["params"]["plan"] = json!([]);
         send(clear);
+    } else if prompt == "plan-hybrid-result" {
+        // A reply member is malformed even when explicitly null. Foreign
+        // hybrids must not clear the current report; only same-scope ones do.
+        for (result, next) in [
+            (Value::Null, "pending"),
+            (json!({"private":"PRIVATE-HYBRID-PLAN"}), "completed"),
+        ] {
+            let mut other_turn = plan(THREAD, "unrelated", "completed");
+            other_turn["result"] = result.clone();
+            send(other_turn);
+            let mut other_thread = plan("foreign", TURN, "completed");
+            other_thread["result"] = result.clone();
+            send(other_thread);
+            let mut hybrid = plan(THREAD, TURN, "completed");
+            hybrid["result"] = result;
+            send(hybrid);
+            let mut clean = plan(THREAD, TURN, next);
+            clean["emittedAtMs"] = json!(124);
+            send(clean);
+        }
     } else if prompt.as_str().is_some_and(|s| s.starts_with("compact-")) || isolated {
         let completed = json!({"method":"item/completed","params":{"threadId":THREAD,"turnId":TURN,
             "item":{"type":"contextCompaction","id":"PRIVATE-ITEM","summary":"PRIVATE-SUMMARY"}}});
@@ -1267,6 +1288,7 @@ async fn main() {
         (Provider::Codex, "compact-hybrid-legacy", Some(THREAD)),
         (Provider::Codex, "compact-hybrid-then-clean", None),
         (Provider::Codex, "plan-series", Some(THREAD)),
+        (Provider::Codex, "plan-hybrid-result", Some(THREAD)),
         (Provider::Codex, "retry-series", None),
         (Provider::Codex, "retry-series", Some(THREAD)),
         (Provider::Codex, "proposal-ended", None),
@@ -1513,7 +1535,7 @@ async fn main() {
                 [Value::Null],
                 "A contradictory acknowledgment retires all live steps."
             );
-        } else if prompt != "plan-series" {
+        } else if !matches!(prompt, "plan-series" | "plan-hybrid-result") {
             assert!(reports.is_empty(), "{prompt}");
         }
         match (prompt, resume) {
@@ -1533,6 +1555,36 @@ async fn main() {
                 assert!(!events
                     .iter()
                     .any(|e| matches!(e, NativeEvent::Approval { .. } | NativeEvent::Tool(_))));
+            }
+            ("plan-hybrid-result", _) => {
+                let expected = |status: &str| json!([{"step":"Review <b>β</b>","status":status},{"step":"Compare totals","status":"pending"}]);
+                assert_eq!(
+                    reports,
+                    [
+                        expected("inProgress"),
+                        Value::Null,
+                        expected("pending"),
+                        Value::Null,
+                        expected("completed"),
+                    ]
+                );
+                assert!(result.is_ok());
+                let expected_events = [
+                    NativeEvent::Session(THREAD.into()), NativeEvent::Sending,
+                    NativeEvent::Sent, NativeEvent::Started(TURN.into()),
+                    NativeEvent::Text("OK ".into()), NativeEvent::Text("字".into()),
+                    NativeEvent::ConfirmedTip(DirectTip::observed(THREAD, TURN).unwrap()),
+                    NativeEvent::StartModel("fixture".into()),
+                    NativeEvent::Usage(serde_json::from_value(
+                        usage_frame(THREAD, TURN, 127)["params"]["tokenUsage"].clone()
+                    ).unwrap()),
+                    NativeEvent::Completed,
+                ];
+                assert_eq!(
+                    events.iter().filter(|event| !matches!(event, NativeEvent::ReportedPlan(_))).collect::<Vec<_>>(),
+                    expected_events.iter().collect::<Vec<_>>(),
+                    "{prompt}: preserve all non-plan observations"
+                );
             }
             ("command-scope", _) => {
                 assert_eq!(start_models, ["fixture"]);

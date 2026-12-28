@@ -789,6 +789,7 @@ pub(super) async fn run(
             "turn/plan/updated" if live_report_scope => {
                 let report = if frame.get("id").is_none()
                     && frame.get("error").is_none()
+                    && frame.get("result").is_none()
                     && p["error"].is_null()
                 {
                     ReportedPlan::read(&p["plan"])

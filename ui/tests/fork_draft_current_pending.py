@@ -43,7 +43,7 @@ PINNED_SOURCES = {
     "crates/dreaming-web/src/browser/chatting/archive.rs": "0ee30266a88a3b210804f0b5f3f1fd42af670c99f3df2203988105525436e1ac",
     "crates/dreaming-web/src/browser/chatting/fork_draft.rs": "bb1c4170375306c9c0dc1dfa21ae51c50c5139a30422ca292dec4bc887263dc5",
     "crates/dreaming-web/src/browser/chatting/pin.rs": "893378a02333a53106c065a992ead714d9a8bc2f1be719bbac7671e209e3b2ae",
-    "crates/dreaming-web/src/browser/chatting/title.rs": "a0f98ee2a6807f534c40f44810a472919dfdd3b009c9563135240a6ae07a3bea",
+    "crates/dreaming-web/src/browser/chatting/title.rs": "115de5ce2dfc67836c888bb2ad120a07b7e93db97b5d72621d12e5893c41e832",
     "crates/dreaming-web/src/chat/fork_draft.rs": "98826c49b96edbe6a25ff6ea73c935f2c0b9843407a1fd1b09c02822517fae93",
     "crates/server/examples/fork_draft_preview.rs": "988ba07b9d493c72c8701f1212efc541cd7ba27e553d660a74b767aaee337937",
     "ui/tests/fork_draft.py": "e79ae33adaf19f8f000ba740dac24a1eeffa79065a6fd70810f4cec42a16d65b"

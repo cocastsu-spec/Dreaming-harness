@@ -45,7 +45,7 @@ EPS = 0.1
 CLOCK_LIMIT = 2.0
 PRODUCT_PINS = {
     "crates/providers/src/process.rs": "b2c7b6ca5acedc1309189e393b1ed6126d90fa150201c5dd4828f233b6c28b02",
-    "crates/providers/src/process/codex.rs": "a0bb9abeded481460096ca300ca129a4a705e0c02e427058cee79502f4f8c306",
+    "crates/providers/src/process/codex.rs": "141290549cac4de4952130f1e1d0e81e023a8bbd3da4e88a498e0bc209caea0d",
     "crates/server/src/lib.rs": "f70941e64e95e4dece6070618ab69f9c874489fc2f02eaad0df692d3021527f6",
     "crates/dreaming-web/src/chat/local.rs": "446ea52443837c29d3e40318c447a59ab7c30fe1752b9bb5d68c571227d88149",
     "crates/dreaming-web/src/chat/prefix.rs": "4799b229a8aaa1ec795665e5ba801510fc7385837a18a0ef9abef1cfa7ec2a9e",
