@@ -6,6 +6,7 @@ pub mod archive;
 pub mod owner_rule;
 pub mod project_notes;
 mod schema_guard;
+mod direct_outbox;
 pub mod agent_enrollment;
 use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
