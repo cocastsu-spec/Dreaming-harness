@@ -665,6 +665,294 @@ impl Choices {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod named_worktree_bases {
+    use super::*;
+
+// The profile's optional Branch from browse uses the existing authenticated
+// inventory and writer. Never infer a branch/ref from a caption or typed text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorktreeBaseScope {
+    pub project: String,
+    pub revision: u64,
+    pub pairing: u32,
+    pub navigation: u32,
+    pub sequence: u32,
+}
+
+impl WorktreeBaseScope {
+    pub(crate) fn query(&self) -> Value {
+        serde_json::json!({"projectId":self.project,"expectedRevision":self.revision})
+    }
+    fn matches_reply(&self, reply: &Value) -> bool {
+        reply["projectId"].as_str() == Some(self.project.as_str())
+            && reply["revision"].as_u64() == Some(self.revision)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorktreeBaseChoice {
+    pub id: String,
+    pub label: String,
+    pub commit: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct WorktreeBases {
+    pub branches: Vec<WorktreeBaseChoice>,
+    pub truncated: bool,
+    known: std::collections::BTreeSet<String>,
+}
+
+pub(crate) struct NamedCreatedWorktree {
+    id: String,
+    rows: Vec<(String, String)>,
+    can_create: bool,
+}
+
+// The named-creation witness is closed over the raw JSON. Value's ordinary
+// deserializer keeps the last duplicate map key, so validating its key set
+// alone cannot prove that the native response contained one unambiguous
+// project, receipt or commit. Reject duplicates recursively before adoption.
+// This parser is local to the optional named-branch flow.
+pub(crate) fn decode_worktree_base_reply(raw: &str) -> Option<Value> {
+    let UniqueValue(value) = serde_json::from_str::<UniqueValue>(raw).ok()?;
+    value.is_object().then_some(value)
+}
+
+struct UniqueValue(Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueValue {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct UniqueVisitor;
+        impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+            type Value = UniqueValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON without repeated object keys")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Bool(value)))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Number(value.into())))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Number(value.into())))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(|number| UniqueValue(Value::Number(number)))
+                    .ok_or_else(|| E::custom("Invalid JSON number"))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::String(value.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::String(value)))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueValue(Value::Null))
+            }
+
+            fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S)
+                -> Result<Self::Value, S::Error>
+            {
+                let mut values = Vec::new();
+                while let Some(UniqueValue(value)) = seq.next_element::<UniqueValue>()? {
+                    values.push(value);
+                }
+                Ok(UniqueValue(Value::Array(values)))
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M)
+                -> Result<Self::Value, M::Error>
+            {
+                let mut values = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    // String keys are decoded already: escaped equivalents
+                    // count as duplicates, including repeated identical values.
+                    if values.contains_key(&key) {
+                        return Err(<M::Error as serde::de::Error>::custom("Repeated JSON object key"));
+                    }
+                    let UniqueValue(value) = map.next_value::<UniqueValue>()?;
+                    values.insert(key, value);
+                }
+                Ok(UniqueValue(Value::Object(values)))
+            }
+        }
+        decoder.deserialize_any(UniqueVisitor)
+    }
+}
+
+fn exact_keys(value: &Value, keys: &[&str]) -> bool {
+    value.as_object().is_some_and(|map|
+        map.len() == keys.len() && keys.iter().all(|key| map.contains_key(*key)))
+}
+
+fn hex_key(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|s|
+        s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+fn base_commit(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && value.bytes().any(|b| b != b'0')
+}
+
+fn base_label(value: &str) -> bool {
+    !value.trim().is_empty() && value.chars().count() <= 256 && !value.chars().any(|c|
+        c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+fn base_inventory<'a>(reply: &'a Value, scope: &WorktreeBaseScope) -> Option<&'a Value> {
+    if !scope.matches_reply(reply)
+        || !exact_keys(reply, &["projectId", "revision", "inventory"])
+    {
+        return None;
+    }
+    let inv = &reply["inventory"];
+    if !exact_keys(inv, &["repository", "canCreateWorktree", "localBases", "primary", "linked"])
+        || inv["repository"].as_str().is_none() || inv["canCreateWorktree"].as_bool().is_none()
+    {
+        return None;
+    }
+    Some(inv)
+}
+
+fn registered_ids(inv: &Value) -> Option<std::collections::BTreeSet<String>> {
+    let linked = inv["linked"].as_array()?;
+    if linked.len() >= 256 { return None; }
+    let mut ids = std::collections::BTreeSet::new();
+    for row in std::iter::once(&inv["primary"]).chain(linked.iter()) {
+        if !exact_keys(row, &["id", "branch", "head", "locked", "prunable", "missing",
+            "verifiedCreation", "cleanupState"])
+            || !(row["branch"].is_null() || row["branch"].as_str().is_some())
+            || !(row["head"].is_null() || row["head"].as_str().is_some())
+            || ["locked", "prunable", "missing", "verifiedCreation"].iter()
+                .any(|key| row[*key].as_bool().is_none())
+            || row["cleanupState"].as_str().is_none()
+        {
+            return None;
+        }
+        let id = row["id"].as_str().filter(|id| hex_key(id, "wt-"))?;
+        if !ids.insert(id.to_owned()) { return None; }
+    }
+    Some(ids)
+}
+
+impl WorktreeBases {
+    pub(crate) fn accept(reply: &Value, scope: &WorktreeBaseScope) -> Option<Self> {
+        let inv = base_inventory(reply, scope)?;
+        if inv["canCreateWorktree"] != true { return None; }
+        let known = registered_ids(inv)?;
+        let list = &inv["localBases"];
+        if !exact_keys(list, &["available", "truncated", "branches"])
+            || list["available"] != true { return None; }
+        let truncated = list["truncated"].as_bool()?;
+        let rows = list["branches"].as_array()?;
+        if rows.len() > 96 { return None; }
+        let (mut ids, mut labels) = (std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new());
+        let mut branches = Vec::with_capacity(rows.len());
+        for row in rows {
+            if !exact_keys(row, &["id", "label", "commit"]) { return None; }
+            let id = row["id"].as_str().filter(|id| hex_key(id, "base-"))?;
+            let label = row["label"].as_str().filter(|label| base_label(label))?;
+            let commit = row["commit"].as_str().filter(|commit| base_commit(commit))?;
+            if !ids.insert(id) || !labels.insert(label) { return None; }
+            branches.push(WorktreeBaseChoice { id:id.into(), label:label.into(), commit:commit.into() });
+        }
+        Some(Self { branches, truncated, known })
+    }
+
+    pub(crate) fn pick(&self, id: &str) -> Option<&WorktreeBaseChoice> {
+        self.branches.iter().find(|base| base.id == id)
+    }
+
+    pub(crate) fn write(&self, scope: &WorktreeBaseScope, selected: &str, request: &str)
+        -> Option<Value>
+    {
+        let base = self.pick(selected)?;
+        Some(serde_json::json!({"projectId":scope.project,"expectedRevision":scope.revision,
+            "requestId":request,"expectedBaseRef":base.id,"expectedBaseCommit":base.commit}))
+    }
+
+    // The existing writer checks the named ref/commit. Its response carries a
+    // created ID (not a commit); never accept an old or ambiguous checkout.
+    pub(crate) fn receipt(&self, reply: &Value, scope: &WorktreeBaseScope)
+        -> Option<NamedCreatedWorktree>
+    {
+        if !scope.matches_reply(reply) || !reply["runtimes"].is_array() { return None; }
+        let id = Choices::confirmed_worktree(reply).filter(|id| hex_key(id, "wt-"))?;
+        if self.known.contains(id) { return None; }
+        let can_create = reply["canCreateWorktree"].as_bool()?;
+        let entries = reply["worktrees"].as_array()?;
+        if entries.len() >= 256 { return None; }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut rows = Vec::with_capacity(entries.len());
+        for row in entries {
+            if !exact_keys(row, &["id", "label"]) { return None; }
+            let key = row["id"].as_str().filter(|id| hex_key(id, "wt-"))?;
+            let label = row["label"].as_str().filter(|label| base_label(label))?;
+            if !seen.insert(key) { return None; }
+            rows.push((key.into(), label.into()));
+        }
+        Some(NamedCreatedWorktree { id:id.into(), rows, can_create })
+    }
+
+    // One existing post-write read verifies the actual newly listed checkout
+    // at the selected immutable commit. It is not a new write or ownership grant.
+    pub(crate) fn confirms(&self, reply: &Value, scope: &WorktreeBaseScope,
+        selected: &WorktreeBaseChoice, created: &NamedCreatedWorktree) -> bool
+    {
+        if self.pick(&selected.id) != Some(selected) || self.known.contains(&created.id) {
+            return false;
+        }
+        let Some(inv) = base_inventory(reply, scope) else { return false; };
+        let Some(ids) = registered_ids(inv) else { return false; };
+        ids.contains(&created.id)
+            && inv["linked"].as_array().is_some_and(|rows| rows.iter().any(|row|
+                row["id"].as_str() == Some(created.id.as_str())
+                && row["head"].as_str() == Some(selected.commit.as_str())
+                && row["branch"].as_str().is_some_and(base_label)
+                && row["locked"] == false && row["prunable"] == false && row["missing"] == false))
+    }
+}
+
+impl Choices {
+    // Named creation updates only the authorized worktree projection. Keep the
+    // live model/runtime/reasoning, local catalog, environment and other draft.
+    pub(crate) fn accept_named_creation(&mut self, created: NamedCreatedWorktree) -> bool {
+        if !self.create_pending { return false; }
+        self.worktree.retain(|row| matches!(row.id.as_str(), "none" | "project" | "mission"));
+        for row in &mut self.worktree { row.selected = false; }
+        for (id, label) in created.rows {
+            self.worktree.push(Item::option(&id, &label, false));
+        }
+        retain(&mut self.worktree, &created.id);
+        self.can_create = created.can_create;
+        self.create_pending = false;
+        self.update_worktree_note(true);
+        true
+    }
+}
+
+
+}
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use named_worktree_bases::{decode_worktree_base_reply, WorktreeBaseScope, WorktreeBaseChoice, WorktreeBases};
+
+
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
@@ -1017,6 +1305,180 @@ mod tests {
         c.finish_discovery(&local_reply(), "p", 3);
         assert!(c.local.is_none() && c.local_note.is_empty() && !c.local_pending);
         assert!(!c.begin_discovery());
+    }
+
+
+    fn worktree_base_fixture() -> (WorktreeBaseScope, Value, String, String) {
+        let scope = WorktreeBaseScope { project:"fixture-project".into(), revision:9007199254740993,
+            pairing:4, navigation:9, sequence:11 };
+        let row = |id: char, branch: &str, head: String| json!({
+            "id":format!("wt-{}",id.to_string().repeat(64)), "branch":branch, "head":head,
+            "locked":false,"prunable":false,"missing":false,"verifiedCreation":false,
+            "cleanupState":"not_reviewed"
+        });
+        let base_a = format!("base-{}", "a".repeat(64));
+        let base_b = format!("base-{}", "b".repeat(64));
+        let reply = json!({"projectId":scope.project,"revision":scope.revision,"inventory":{
+            "repository":"Fixture","canCreateWorktree":true,
+            "localBases":{"available":true,"truncated":false,"branches":[
+                {"id":base_a,"label":"feature/<β>","commit":"1".repeat(40)},
+                {"id":base_b,"label":"other","commit":"2".repeat(40)}]},
+            "primary":row('a',"main","3".repeat(40)), "linked":[row('b',"existing","3".repeat(40))]
+        }});
+        (scope,reply,base_a,base_b)
+    }
+
+    #[test]
+    fn profile_branch_from_requires_explicit_exact_local_choice_and_current_inventory() {
+        let (scope, reply, a, b) = worktree_base_fixture();
+        // Exercise the raw decoder used by the actual named-branch exchange.
+        // Ordinary Value parsing otherwise silently adopts the last occurrence.
+        let raw = reply.to_string();
+        assert_eq!(decode_worktree_base_reply(&raw), Some(reply.clone()));
+        for repeated in [
+            raw.replacen(r#""projectId":"#, r#""projectId":"foreign","\u0070rojectId":"#, 1),
+            raw.replacen(r#""revision":"#, r#""revision":9007199254740993,"revision":"#, 1),
+            raw.replacen(r#""available":"#, r#""available":false,"available":"#, 1),
+        ] {
+            assert_ne!(repeated, raw);
+            assert_eq!(serde_json::from_str::<Value>(&repeated).unwrap(), reply);
+            assert!(decode_worktree_base_reply(&repeated).is_none());
+        }
+        assert!(decode_worktree_base_reply(&(raw.clone() + " null")).is_none());
+        assert!(decode_worktree_base_reply("[]").is_none());
+        let catalog = WorktreeBases::accept(&reply,&scope).unwrap();
+        let choice = catalog.pick(&a).unwrap();
+        assert_eq!(choice.commit,"1".repeat(40));
+        assert_eq!(catalog.pick(&b).unwrap().commit,"2".repeat(40));
+        assert!(catalog.write(&scope,"","uuid").is_none());
+        assert!(catalog.write(&scope,"head","uuid").is_none());
+        assert!(catalog.write(&scope,"refs/heads/feature","uuid").is_none());
+        assert_eq!(catalog.write(&scope,&a,"uuid").unwrap(), json!({"projectId":scope.project,
+            "expectedRevision":9007199254740993u64,"requestId":"uuid","expectedBaseRef":a,
+            "expectedBaseCommit":"1".repeat(40)}));
+        let markup = crate::editor_view::profile_worktree_base_picker(&catalog).into_string();
+        assert!(markup.contains("feature/&lt;β&gt;") && markup.contains("Choose a local branch"));
+        assert!(markup.contains("Create from selected branch"));
+        let tag=markup.split_once("id=\"profile-worktree-create-base\"").unwrap().1.split_once('>').unwrap().0;
+        assert!(tag.contains("disabled"));
+        assert!(!markup.contains("refs/heads/"));
+        let mut bad = scope.clone(); bad.project = "foreign".into();
+        assert!(WorktreeBases::accept(&reply,&bad).is_none());
+        bad=scope.clone();bad.revision-=1;assert!(WorktreeBases::accept(&reply,&bad).is_none());
+        bad=scope.clone();bad.pairing+=1;assert_ne!(bad,scope);
+        bad=scope.clone();bad.navigation+=1;assert_ne!(bad,scope);
+        bad=scope.clone();bad.sequence+=1;assert_ne!(bad,scope);
+        for n in 0..6 {
+            let mut bad=reply.clone();
+            match n {
+                0=>bad["inventory"]["localBases"]["branches"][1]["id"]=json!(a),
+                1=>bad["inventory"]["localBases"]["branches"][1]["label"]=json!("feature/<β>"),
+                2=>bad["inventory"]["localBases"]["branches"][0]["commit"]=json!("0".repeat(40)),
+                3=>bad["inventory"]["localBases"]["branches"][0]["reference"]=json!("/private/path"),
+                4=>bad["inventory"]["localBases"]["available"]=json!(false),
+                _=>bad["inventory"]["linked"][0]["id"]=bad["inventory"]["primary"]["id"].clone(),
+            }
+            assert!(WorktreeBases::accept(&bad,&scope).is_none());
+        }
+        let mut too_many=reply.clone();
+        too_many["inventory"]["localBases"]["branches"]=json!((0..97).map(|i|
+            json!({"id":format!("base-{i:064x}"),"label":format!("branch-{i}"),"commit":"3".repeat(40)}))
+            .collect::<Vec<_>>());
+        assert!(WorktreeBases::accept(&too_many,&scope).is_none());
+        let mut c = Choices::loading(&profile());
+        let unavailable = crate::editor_view::launch_fields(&c).into_string();
+        assert!(!unavailable.contains("profile-worktree-bases-read"));
+        c.apply(&live());
+        let available = crate::editor_view::launch_fields(&c).into_string();
+        assert!(available.contains("id=\"create-worktree\"") && available.contains("profile-worktree-bases-read"));
+        assert!(!available.contains("expectedBaseRef") && !available.contains("profile-worktree-base-ref"));
+    }
+
+    #[test]
+    fn profile_named_checkout_requires_new_receipt_and_exact_git_commit_before_selecting() {
+        let (scope, inventory, a, _) = worktree_base_fixture();
+        let catalog = WorktreeBases::accept(&inventory,&scope).unwrap();
+        let choice = catalog.pick(&a).unwrap();
+        let old = inventory["inventory"]["linked"][0]["id"].as_str().unwrap().to_owned();
+        let new = format!("wt-{}", "c".repeat(64));
+        let reply = json!({"projectId":scope.project,"revision":scope.revision,
+            "createdWorktree":new,"worktrees":[{"id":old,"label":"existing"},{"id":new,"label":"new branch"}],
+            "canCreateWorktree":false,"runtimes":[]});
+        let receipt=catalog.receipt(&reply,&scope).unwrap();
+        // The ordinary receipt has other typed projection fields. Preserve
+        // their valid nested arrays, scalar values and exact unsigned numbers.
+        let mut typed = reply.clone();
+        typed["router"] = json!({"extra":[null,true,false,-2,1.25,"β",
+            {"limit":u64::MAX}]});
+        let raw = typed.to_string();
+        let decoded = decode_worktree_base_reply(&raw).unwrap();
+        assert_eq!(decoded, typed);
+        assert!(catalog.receipt(&decoded,&scope).is_some());
+        let repeated = raw.replacen(r#""createdWorktree":"#, &format!(r#""createdWorktree":"{}","createdWorktree":"#,old), 1);
+        assert_ne!(repeated, raw);
+        assert_eq!(serde_json::from_str::<Value>(&repeated).unwrap(), typed);
+        assert!(decode_worktree_base_reply(&repeated).is_none());
+        let repeated = raw.replacen(r#""limit":"#, r#""limit":null,"limit":"#, 1);
+        assert_ne!(repeated, raw);
+        assert_eq!(serde_json::from_str::<Value>(&repeated).unwrap(), typed);
+        assert!(decode_worktree_base_reply(&repeated).is_none());
+        for n in 0..4 {
+            let mut wrong=reply.clone();
+            match n {
+                0=>wrong["createdWorktree"]=json!(old),
+                1=>wrong["worktrees"].as_array_mut().unwrap().push(json!({"id":new,"label":"duplicate"})),
+                2=>wrong["createdWorktree"]=json!(format!("wt-{}","d".repeat(64))),
+                _=>wrong["projectId"]=json!("foreign"),
+            }
+            assert!(catalog.receipt(&wrong,&scope).is_none());
+        }
+        let mut confirmed = inventory.clone();
+        confirmed["inventory"]["canCreateWorktree"]=json!(false);
+        confirmed["inventory"]["linked"].as_array_mut().unwrap().push(json!({
+            "id":new,"branch":"new branch","head":choice.commit,"locked":false,
+            "prunable":false,"missing":false,"verifiedCreation":false,"cleanupState":"not_reviewed"
+        }));
+        assert!(catalog.confirms(&confirmed,&scope,choice,&receipt));
+        let raw = confirmed.to_string();
+        let parsed = decode_worktree_base_reply(&raw).unwrap();
+        assert!(catalog.confirms(&parsed,&scope,choice,&receipt));
+        let head = format!(r#""head":"{}""#,choice.commit);
+        let foreign = format!(r#""head":"{}","head":"{}""#,"2".repeat(40),choice.commit);
+        let repeated = raw.replacen(&head,&foreign,1);
+        assert_ne!(repeated,raw);
+        // Old collapsed readback would have confirmed the expected commit.
+        let collapsed: Value=serde_json::from_str(&repeated).unwrap();
+        assert_eq!(collapsed,confirmed);
+        assert!(catalog.confirms(&collapsed,&scope,choice,&receipt));
+        assert!(decode_worktree_base_reply(&repeated).is_none());
+        for n in 0..5 {
+            let mut wrong=confirmed.clone();
+            match n {
+                0=>wrong["inventory"]["linked"][1]["head"]=json!("2".repeat(40)),
+                1=>wrong["inventory"]["linked"][1]["locked"]=json!(true),
+                2=>wrong["inventory"]["linked"][1]["missing"]=json!(true),
+                3=>wrong["revision"]=json!(scope.revision+1),
+                _=>wrong["inventory"]["linked"].as_array_mut().unwrap().pop().map(|_|()).unwrap(),
+            }
+            assert!(!catalog.confirms(&wrong,&scope,choice,&receipt));
+        }
+        assert!(!catalog.confirms(&inventory,&scope,choice,&receipt));
+        let mut c=direct();
+        assert!(c.begin_discovery());c.finish_discovery(&local_reply(),"p",3);
+        assert!(c.local.is_some() && c.choose("model","local") && c.choose("reasoning","xhigh"));
+        let runtime=selected(&c.runtime).to_owned();let model=c.model_id().to_owned();
+        let effort=selected(&c.reasoning).to_owned();let provider=c.provider_instance.clone();
+        let environment=c.environment.clone();let model_before=crate::editor_view::model_fields(&c).into_string();
+        assert!(!c.accept_named_creation(catalog.receipt(&reply,&scope).unwrap()));
+        c.create_pending=true;
+        assert!(c.accept_named_creation(receipt));
+        assert_eq!(selected(&c.worktree),new);
+        assert!(c.worktree_note.contains("Created and selected: new branch") && !c.can_create && !c.create_pending);
+        assert_eq!((selected(&c.runtime),c.model_id(),selected(&c.reasoning)),
+            (runtime.as_str(),model.as_str(),effort.as_str()));
+        assert_eq!(c.provider_instance,provider);assert_eq!(c.environment,environment);
+        assert_eq!(crate::editor_view::model_fields(&c).into_string(),model_before);
+        assert!(c.local.is_some());
     }
 
     #[test]

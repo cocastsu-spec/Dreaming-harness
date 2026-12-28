@@ -62,7 +62,7 @@ MARK = "dreaming:chat-readback"
 FIRST, OTHER = "Enrollment fixture first", "Enrollment fixture other"
 PRODUCT_PINS = {
     "assets/dreaming-slp/icon-192x192.png": "364e514d7acb72aa8cc95883f2042679de3191a9c8e1df40fee0800b1363983e",
-    "crates/dreaming-web/src/browser.rs": "46fdd4889bfe88371424a8bdd09159dc95de28402d0315d27e58306698018cdf",
+    "crates/dreaming-web/src/browser.rs": "c04686ea657fb88d0ea145934d47f7a45f1a0f495bd6e345f7ba99f0417533fc",
     "crates/dreaming-web/src/browser/chatting.rs": "ae8e2e420a215a45d20eda1b52004c268bb7ca36b4af86db0a99dae1268e0b83",
     "crates/dreaming-web/src/browser/chatting/archive.rs": "0ee30266a88a3b210804f0b5f3f1fd42af670c99f3df2203988105525436e1ac",
     "crates/dreaming-web/src/browser/chatting/pin.rs": "e5b56d54785e81a77d2b0940f97d84834228c9b1a98070ecda8790d907b2a684",
@@ -111,7 +111,7 @@ PRODUCT_PINS = {
 QA_REFS = {
     "ui/tests/browser.py": "7295a7bf7c7c6520dc2c81a9a231ae801119aaf9ba8beda4be4201cfb9279ada",
     "tools/qualification/browser_kit_preflight.py": "d11dbd12f12f1615c4f7ff158299363c9f1f575412007f45f5027bfe149626d6",
-    "ui/tests/project_notes.py": "ade53795bc74412f5b4d0fc83c716bdc4b37497023d94e8ac14d09381f9a02e3",
+    "ui/tests/project_notes.py": "f51142eb3237d8b60558aec591293f018cc751cc05ece8c43755d8e8a8c9cc97",
     "crates/server/examples/project_notes_preview.rs": "d3049cba4b19ed4f4f1cddd1999691314dc909b4219b327edc174340ff756b7f",
     "ui/tests/project_knowledge.py": "1970c20886aabdd84b37136b48723d7857e97707eee4163baf5219f9a7c6fbf1",
     "crates/server/examples/project_knowledge_preview.rs": "e9f1e31e8e4e850bb18869b95b937b14a9afc039e7f506fc5ef14604577587b7",

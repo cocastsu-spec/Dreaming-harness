@@ -2142,6 +2142,10 @@ pub fn mount() -> Result<(), JsValue> {
                     }
                 } else if name == "worktree.create" {
                     picker::create();
+                } else if name == "profile.worktree-bases" {
+                    if ev.is_trusted() { picker::read_worktree_bases(&button); }
+                } else if name == "profile.worktree-create-base" {
+                    if ev.is_trusted() { picker::create_from_worktree_base(&button); }
                 } else if name == "profile.models-page" {
                     if ev.is_trusted() {
                         picker::filter_models(Some(&button));
@@ -2214,6 +2218,10 @@ pub fn mount() -> Result<(), JsValue> {
                 if let Some(el) = target.dyn_ref::<HtmlInputElement>() {
                     insert::picked(el);
                 }
+                return;
+            }
+            if target.id() == "profile-worktree-base-ref" {
+                if ev.is_trusted() { picker::choose_worktree_base(&target); }
                 return;
             }
             picker::change(&target);

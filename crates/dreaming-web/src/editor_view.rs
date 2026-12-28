@@ -178,6 +178,33 @@ pub(crate) fn model_fields(c: &Choices) -> Html {
     }
 }
 
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn profile_worktree_base_picker(catalog: &crate::choices::WorktreeBases) -> Html {
+    html! {
+        @if catalog.truncated {
+            p.meta { "Showing eligible branches among the first 96 local refs." }
+        }
+        @if catalog.branches.is_empty() {
+            p.meta role="status" { "No eligible local starting branches were listed." }
+        } @else {
+            label for="profile-worktree-base-ref" { "Branch from"
+                select #profile-worktree-base-ref aria-describedby="profile-worktree-base-note" {
+                    option value="" selected disabled { "Choose a local branch" }
+                    @for branch in &catalog.branches {
+                        option value=(branch.id) {
+                            (branch.label) " · " (branch.commit.get(..12).unwrap_or(&branch.commit))
+                        }
+                    }
+                }
+            }
+            p.meta #profile-worktree-base-note role="status" { "Select a branch to review its exact starting commit." }
+            button #profile-worktree-create-base type="button" data-action="profile.worktree-create-base"
+                disabled aria-describedby="profile-worktree-base-note" { "Create from selected branch" }
+        }
+    }
+}
+
 pub(crate) fn launch_fields(c: &Choices) -> Html {
     html! {
         section.launch-setup {
@@ -225,6 +252,10 @@ pub(crate) fn launch_fields(c: &Choices) -> Html {
                         disabled[c.create_pending] aria-describedby="checkout-effect" {
                         @if c.create_pending { "Creating worktree…" } @else { "Create worktree" }
                     }
+                    p.meta { "Or choose a local starting branch without leaving this profile." }
+                    button #profile-worktree-bases-read type="button" data-action="profile.worktree-bases"
+                        disabled[c.create_pending || c.local_pending || !c.can_create] { "Read local starting branches" }
+                    div #profile-worktree-bases-pane role="group" aria-label="Local starting branch options" aria-live="polite" {}
                 }
             } @else if !c.loading {
                 p.meta #worktree-create-status role="status" {
