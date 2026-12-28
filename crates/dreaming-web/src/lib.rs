@@ -8,6 +8,8 @@ pub mod chat;
 mod choices;
 pub mod editor;
 mod editor_view;
+#[cfg(any(target_arch = "wasm32", test))]
+mod export_view;
 mod observation;
 #[cfg(any(target_arch = "wasm32", test))]
 mod palette_query;

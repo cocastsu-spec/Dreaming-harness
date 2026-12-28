@@ -101,6 +101,18 @@ fn read_scope(s: &Session) -> Option<LoadedRead> {
     })
 }
 
+// A separate advisory for a deliberate native pull. No search state,
+// authority, or generic read/acceptance gate changes. The caller must
+// independently check the visible selected view and host custody.
+pub(super) fn export_read_current(s: &Session) -> bool {
+    let Some(stamp) = read_scope(s) else { return false; };
+    s.chat.threads().len() <= 256
+        && !BUSY.get() && !rebind::preparing() && !insert::pending()
+        && !chatting::role_transport_busy() && !chatting::loaded_metadata_pending(s)
+        && !patch::reviewing()
+        && LOADED_READ.with_borrow(|read| read.as_ref() == Some(&stamp))
+}
+
 fn unique(id: &str) -> Option<Element> {
     let nodes = document().query_selector_all(&format!("#{id}")).ok()?;
     if nodes.length() != 1 { return None; }

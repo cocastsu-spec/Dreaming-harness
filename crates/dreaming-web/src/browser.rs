@@ -8,6 +8,7 @@ mod diff_find;
 mod drawer;
 mod editor_dom;
 mod events;
+mod export_view;
 mod find_text;
 mod insert;
 mod late_start;
@@ -52,6 +53,7 @@ thread_local! {
 }
 
 fn record_navigation() {
+    export_view::retire();
     mission_page::retire(false);
     palette::retire_loaded_read();
     task_review_setup_retire();
@@ -794,6 +796,7 @@ fn mission_approval_click(event: &Event, target: &Element) -> bool {
 }
 
 fn draw() {
+    export_view::retire();
     palette::loaded_draw();
     task_review_setup_retire();
     reading_place::before_leave();
@@ -2079,6 +2082,7 @@ pub fn mount() -> Result<(), JsValue> {
     if SESSION.with_borrow(|s| s.desktop) {
         mission_page::listen_native_preflight()?;
         rebind::listen()?;
+        export_view::listen()?;
         // A native menu grant is outside the renderer. Becoming active
         // re-reads it; we never carry or mint the grant here.
         let resume = Closure::wrap(Box::new(|| {

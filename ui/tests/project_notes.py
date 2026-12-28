@@ -76,14 +76,14 @@ PRODUCT_PINS = {
     "crates/store/src/agent_enrollment.rs": "7706b335e173b048c2aa6d1fb3ef792f2fc8a1882806675c95147999b946da34",
     "crates/store/src/agent_enrollment/memory.rs": "184f3106b7db02439b4d293fcc6583d96a994af9d2dd37f25ad01b244f37f5fc",
     "crates/ui-contract/src/agent_memory.rs": "f6362a830df03895214c24ca55737e7f54df1714473a44381dc8c5dd96898c24",
-    "crates/dreaming-web/src/browser.rs": "b96753bd641feb49d9bc4453ef8ce9ff6644e1fd686e3f9cfe0b1999197204c1",
-    "crates/dreaming-web/src/browser/palette.rs": "1ef40f58cbdf8bbe758d6e35c66d823d91f5ef9896f94f23c17ab8f68af3b36d",
+    "crates/dreaming-web/src/browser.rs": "8d425b8a11de51261c459ad66fcae05e97b56c005ccb7c71a7d626554e99d876",
+    "crates/dreaming-web/src/browser/palette.rs": "ed1426494bfe2158e63f29ebe887345a69ea2b5d3a58a5e41d140d5d57d3d251",
     "crates/dreaming-web/src/palette_query.rs": "423e9e266f86739900458bd4a523788cf47c04be0641dbcc61fe623280b0d5d5",
     "crates/dreaming-web/src/view.rs": "b097a1a68144590a49732bfcbe2017ecf3cb801afab4044134596eca639ff4fc",
     "crates/dreaming-web/src/browser/workspace/agent_enrollment/memory.rs": "6b7b789f548ba5f95cd140467cd096f05d223abae176f7053e6b4b2370047ff2",
     "crates/dreaming-web/src/view/workspace/agent_enrollment/memory.rs": "dd508ffbec832fb068d894a489fac47fd0991a47de10563a635f43db42237009",
     BRAND: "364e514d7acb72aa8cc95883f2042679de3191a9c8e1df40fee0800b1363983e",
-    "crates/dreaming-web/src/lib.rs": "5f0984a830c18c67e6dc8866e8e1fe102cc752390b579fefcb27f978deb525d7",
+    "crates/dreaming-web/src/lib.rs": "6c11877c795649f6cdbb086a0075075aaa72d761d8c6fa23c56678e54f6ad57d",
 }
 QA_REFS = {
     "ui/tests/browser.py": "7295a7bf7c7c6520dc2c81a9a231ae801119aaf9ba8beda4be4201cfb9279ada",

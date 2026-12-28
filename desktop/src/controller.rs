@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use tokio::sync::RwLock;
 
 pub(crate) mod chat_export_text;
+#[allow(dead_code)] // Private Stage B; no native menu or save caller yet.
+pub(crate) mod chat_export;
 pub(crate) mod owner_rule;
 
 pub struct Controller {

@@ -62,8 +62,8 @@ MARK = "dreaming:chat-readback"
 FIRST, OTHER = "Enrollment fixture first", "Enrollment fixture other"
 PRODUCT_PINS = {
     "assets/dreaming-slp/icon-192x192.png": "364e514d7acb72aa8cc95883f2042679de3191a9c8e1df40fee0800b1363983e",
-    "crates/dreaming-web/src/browser.rs": "b96753bd641feb49d9bc4453ef8ce9ff6644e1fd686e3f9cfe0b1999197204c1",
-    "crates/dreaming-web/src/browser/palette.rs": "1ef40f58cbdf8bbe758d6e35c66d823d91f5ef9896f94f23c17ab8f68af3b36d",
+    "crates/dreaming-web/src/browser.rs": "8d425b8a11de51261c459ad66fcae05e97b56c005ccb7c71a7d626554e99d876",
+    "crates/dreaming-web/src/browser/palette.rs": "ed1426494bfe2158e63f29ebe887345a69ea2b5d3a58a5e41d140d5d57d3d251",
     "crates/dreaming-web/src/browser/chatting.rs": "5e1d17109d54b30ac241b53da7ef2515028f25b395b9dac6d4dda4dfb0eb0ea9",
     "crates/dreaming-web/src/browser/chatting/archive.rs": "0ee30266a88a3b210804f0b5f3f1fd42af670c99f3df2203988105525436e1ac",
     "crates/dreaming-web/src/browser/chatting/pin.rs": "893378a02333a53106c065a992ead714d9a8bc2f1be719bbac7671e209e3b2ae",
@@ -106,16 +106,16 @@ PRODUCT_PINS = {
     "desktop/src/local.rs": "2e69ec1ad7501efcbd70a2f70b67d5bc0b044e7888f8308da427a40b3534f341",
     "desktop/src/shell.rs": "afdaa5b2114c92560f69492f0254669263f23872b79c9ef42500cb835fb00a52",
     "desktop/src/shell/navigation.rs": "e79637cc115afb68c31f0b6fdaca26571eb74fe2d1e4b1bfde0f0d128b4a42ec",
-    "crates/dreaming-web/src/lib.rs": "5f0984a830c18c67e6dc8866e8e1fe102cc752390b579fefcb27f978deb525d7",
+    "crates/dreaming-web/src/lib.rs": "6c11877c795649f6cdbb086a0075075aaa72d761d8c6fa23c56678e54f6ad57d",
     "crates/server/Cargo.toml": "fbf6a0d8a2eb87c052d9cd866cbfba664decaba04b435b50c09f2ff669bb4fbe",
     "Cargo.lock": "da4779f087b15c1916ccfc6a0706c2d0630f3cefbd694f159f4e8fce5da1cc32",
     "ui/conversations.css": "ab8f484774868875f6037f839cd6a2658b11898edffc2a0c865f12f953c9cb55",
 }
 QA_REFS = {
-    "ui/tests/agent_enrollment.py": "6fd0b57c8dcb4e2ae34f11aa4e1ab3f0fab04f2a5064c56d3e168821cf2faa9d",
+    "ui/tests/agent_enrollment.py": "4fffaaf841ac0092db6c707dcc17a1645d5eb57f37293d90a1ac3d805145e828",
     "ui/tests/browser.py": "7295a7bf7c7c6520dc2c81a9a231ae801119aaf9ba8beda4be4201cfb9279ada",
     "tools/qualification/browser_kit_preflight.py": "d11dbd12f12f1615c4f7ff158299363c9f1f575412007f45f5027bfe149626d6",
-    "ui/tests/project_notes.py": "0955858064e38db9eba44b3b6a0457e8267355e06079aac0f4c133477930865a",
+    "ui/tests/project_notes.py": "7533566df20a39c28c8080607f874c93fa5ad55ebe9199651195c8922e248e49",
     "crates/server/examples/project_notes_preview.rs": "d3049cba4b19ed4f4f1cddd1999691314dc909b4219b327edc174340ff756b7f",
     "ui/tests/project_knowledge.py": "1970c20886aabdd84b37136b48723d7857e97707eee4163baf5219f9a7c6fbf1",
     "crates/server/examples/project_knowledge_preview.rs": "e9f1e31e8e4e850bb18869b95b937b14a9afc039e7f506fc5ef14604577587b7",
