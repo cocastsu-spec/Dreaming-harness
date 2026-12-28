@@ -7,6 +7,7 @@ use dreaming_server::embedded::Embedded;
 use std::path::PathBuf;
 use tokio::sync::RwLock;
 
+pub(crate) mod chat_export_text;
 pub(crate) mod owner_rule;
 
 pub struct Controller {
