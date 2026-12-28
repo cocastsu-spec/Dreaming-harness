@@ -181,7 +181,9 @@ pub(super) async fn run(
             "stream_event" => text.stream_event(&v["event"], emit)?,
             "assistant" => text.assistant(&v["message"]["content"], emit)?,
             "result" => {
-                if v["subtype"] != "success" || v["is_error"] != false {
+                let subtype = v["subtype"].as_str().ok_or(INVALID)?;
+                let is_error = v["is_error"].as_bool().ok_or(INVALID)?;
+                if subtype != "success" || is_error {
                     return Err("Claude turn failed. Check native login, quota and model.".into());
                 }
                 text.result_fallback(&v["result"], emit)?;

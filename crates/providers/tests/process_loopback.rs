@@ -1067,6 +1067,37 @@ fn claude() {
     if prompt.starts_with("claude-init-") {
         return;
     }
+    if prompt.starts_with("claude-result-") {
+        if prompt != "claude-result-success-fallback" {
+            send(json!({"type":"stream_event","session_id":UUID,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial β"}}}));
+        }
+        let mut result = json!({"type":"result","session_id":UUID,"subtype":"success",
+            "is_error":false,"result":"terminal 字"});
+        match prompt {
+            "claude-result-missing-subtype" => {
+                result.as_object_mut().unwrap().remove("subtype");
+            }
+            "claude-result-null-subtype" => result["subtype"] = Value::Null,
+            "claude-result-wrong-subtype" => result["subtype"] = json!(1),
+            "claude-result-missing-is-error" => {
+                result.as_object_mut().unwrap().remove("is_error");
+            }
+            "claude-result-null-is-error" => result["is_error"] = Value::Null,
+            "claude-result-wrong-is-error" => {
+                // Even a non-success subtype must not bypass the type check.
+                result["subtype"] = json!("error_during_execution");
+                result["is_error"] = json!("false");
+            }
+            "claude-result-error-subtype" => {
+                result["subtype"] = json!("error_during_execution");
+            }
+            "claude-result-error-flag" => result["is_error"] = json!(true),
+            "claude-result-success-fallback" => {}
+            _ => unreachable!("{prompt}"),
+        }
+        send(result);
+        return;
+    }
     send(
         json!({"type":"stream_event","session_id":UUID,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"OK 字"}}}),
     );
@@ -1281,6 +1312,15 @@ async fn main() {
         (Provider::Claude, "claude-init-null-uuid", Some(UUID)),
         (Provider::Claude, "claude-init-invalid-uuid", None),
         (Provider::Claude, "claude-init-resume-mismatch", Some(UUID)),
+        (Provider::Claude, "claude-result-missing-subtype", None),
+        (Provider::Claude, "claude-result-null-subtype", Some(UUID)),
+        (Provider::Claude, "claude-result-wrong-subtype", None),
+        (Provider::Claude, "claude-result-missing-is-error", None),
+        (Provider::Claude, "claude-result-null-is-error", Some(UUID)),
+        (Provider::Claude, "claude-result-wrong-is-error", None),
+        (Provider::Claude, "claude-result-error-subtype", None),
+        (Provider::Claude, "claude-result-error-flag", Some(UUID)),
+        (Provider::Claude, "claude-result-success-fallback", None),
     ];
     for (provider, prompt, resume) in cases {
         let (tx, rx) = mpsc::channel(4);
@@ -1636,6 +1676,32 @@ async fn main() {
             };
             assert_eq!(result.unwrap_err(), expected, "{prompt}");
             assert_eq!(events, [NativeEvent::Sending, NativeEvent::Sent], "{prompt}");
+            continue;
+        }
+        if prompt.starts_with("claude-result-") {
+            let mut expected = vec![
+                NativeEvent::Sending,
+                NativeEvent::Sent,
+                NativeEvent::Session(UUID.into()),
+                NativeEvent::Started("event-uuid".into()),
+            ];
+            if prompt == "claude-result-success-fallback" {
+                result.unwrap();
+                expected.push(NativeEvent::Text("terminal 字".into()));
+                expected.push(NativeEvent::Completed);
+            } else {
+                let reason = match prompt {
+                    "claude-result-error-subtype" | "claude-result-error-flag" => {
+                        "Claude turn failed. Check native login, quota and model."
+                    }
+                    _ => "Invalid or uncorrelated native provider response.",
+                };
+                assert_eq!(result.unwrap_err(), reason, "{prompt}");
+                expected.push(NativeEvent::Text("partial β".into()));
+            }
+            // Exact vector also forbids any additional Send, tool, approval,
+            // duplicate text or false Completed on every rejected result.
+            assert_eq!(events, expected, "{prompt}");
             continue;
         }
         if matches!(prompt, "disconnect" | "invalid") {
