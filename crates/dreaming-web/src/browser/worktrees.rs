@@ -25,9 +25,11 @@ struct Scope {
 struct Report {
     repository: String,
     can_create_worktree: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "map_only")]
     local_bases: LocalBases,
+    #[serde(deserialize_with = "map_only")]
     primary: Row,
+    #[serde(deserialize_with = "map_rows")]
     linked: Vec<Row>,
 }
 
@@ -36,6 +38,7 @@ struct Report {
 struct LocalBases {
     available: bool,
     truncated: bool,
+    #[serde(deserialize_with = "map_rows")]
     branches: Vec<NamedBase>,
 }
 
@@ -73,7 +76,49 @@ struct Row {
 struct Reply {
     project_id: String,
     revision: u64,
+    #[serde(default, deserialize_with = "optional_map")]
     inventory: Option<Report>,
+}
+
+// Inventory is a typed JSON-object contract at each object boundary. Serde's
+// derived structs reject duplicate decoded and unknown fields when fed the
+// original map, but also accept positional sequences. Restrict those objects
+// to maps and preserve the existing field decoding/defaults, without first
+// parsing the response into a duplicate-collapsing serde_json::Value.
+struct MapOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for MapOnly<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = MapOnly<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(MapOnly)
+            }
+        }
+        d.deserialize_map(Object(std::marker::PhantomData))
+    }
+}
+
+fn map_only<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    MapOnly::<T>::deserialize(d).map(|object| object.0)
+}
+
+fn optional_map<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    Option::<MapOnly<T>>::deserialize(d).map(|value| value.map(|object| object.0))
+}
+
+fn map_rows<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Vec<T>, D::Error> {
+    Vec::<MapOnly<T>>::deserialize(d).map(|rows| rows.into_iter().map(|object| object.0).collect())
+}
+
+fn decode_inventory(raw: &str) -> Result<Reply, serde_json::Error> {
+    serde_json::from_str::<MapOnly<Reply>>(raw).map(|object| object.0)
 }
 
 struct View {
@@ -178,7 +223,7 @@ fn reason(state: &str) -> &'static str {
         "dirty" => "Kept: tracked or untracked changes are present.",
         "ignored_or_dirty" => "Kept: ignored or changed files are present.",
         "not_included" => "Kept: checkout commits are not proven included in the local base.",
-        "read_only_candidate" => "Preview passed. Removal is not available.",
+        "read_only_candidate" => "Kept: cleanup preview could not be verified. Refresh to try again.",
         _ => "Kept: cleanup status is unavailable.",
     }
 }
@@ -343,6 +388,14 @@ impl PreviewSummary {
     }
 }
 
+fn preview_status_text(preview: Option<PreviewSummary>) -> &'static str {
+    if preview.is_some() {
+        "Cleanup preview ready. Nothing was removed."
+    } else {
+        "Cleanup preview not verified. Nothing was removed. Refresh to try again."
+    }
+}
+
 fn preview_status(value: &str, available: bool) -> &str {
     if !available && value == PREVIEW_PASSED { "all" } else { value }
 }
@@ -425,7 +478,17 @@ fn registration_label(id: &str, labels: &Labels) -> Html {
     }
 }
 
-fn row(r: &Row, primary: bool, created: Option<&str>, labels: &Labels) -> Html {
+// Positive row wording is a projection of the accepted full preview, not
+// of a raw cleanup-state string in an ordinary or contradictory inventory.
+fn row_reason(r: &Row, primary: bool, preview: Option<PreviewSummary>) -> &'static str {
+    if !primary && preview.is_some() && preview_passed(r) {
+        "Preview passed. Removal is not available."
+    } else {
+        reason(&r.cleanup_state)
+    }
+}
+
+fn row(r: &Row, primary: bool, created: Option<&str>, labels: &Labels, preview: Option<PreviewSummary>) -> Html {
     html! {
         li.worktree-row {
             div.worktree-branch {
@@ -464,7 +527,7 @@ fn row(r: &Row, primary: bool, created: Option<&str>, labels: &Labels) -> Html {
                     span.worktree-kind { "Locked" }
                 }
             }
-            p.meta.worktree-reason { (reason(&r.cleanup_state)) }
+            p.meta.worktree-reason { (row_reason(r, primary, preview)) }
         }
     }
 }
@@ -474,6 +537,7 @@ fn inventory(
     created: Option<&str>,
     filter: &Filter,
     labels: &Labels,
+    preview: Option<PreviewSummary>,
 ) -> (Html, usize) {
     let primary = filter.matches(&report.primary, Group::Primary, &folded(&report.repository));
     let mut linked = report
@@ -493,7 +557,7 @@ fn inventory(
         @if primary {
             section aria-labelledby="worktree-primary" {
                 h3 #worktree-primary { (report.repository) " · Local base" }
-                ul.worktree-list { (row(&report.primary, true, created, labels)) }
+                ul.worktree-list { (row(&report.primary, true, created, labels, preview)) }
             }
         }
         @if !linked.is_empty() || (report.linked.is_empty() && !filter.active()) {
@@ -508,7 +572,7 @@ fn inventory(
                             h4.meta { (group.title()) }
                             ul.worktree-list {
                                 @for (kind, item) in &linked {
-                                    @if *kind == group { (row(item, false, created, labels)) }
+                                    @if *kind == group { (row(item, false, created, labels, preview)) }
                                 }
                             }
                         }
@@ -567,7 +631,7 @@ fn preview_pass_filter_uses_only_current_positive_reported_linked_rows() {
         ("dirty", PREVIEW_PASSED, 0), ("main", PREVIEW_PASSED, 0)]
     {
         let filter = Filter::from_controls(folded(query), status, true);
-        let (rendered, matched) = inventory(&report, None, &filter, &labels);
+        let (rendered, matched) = inventory(&report, None, &filter, &labels, Some(summary));
         assert_eq!(matched, count);
         let text = rendered.into_string();
         assert_eq!(text.matches("class=\"worktree-row\"").count(), count);
@@ -613,6 +677,176 @@ fn preview_pass_witness_refuses_ordinary_unknown_duplicate_and_contradictory_rep
 
 #[cfg(test)]
 #[test]
+fn cleanup_rows_never_claim_preview_pass_without_the_accepted_full_witness() {
+    let passed = "Preview passed. Removal is not available.";
+    let neutral = "Kept: cleanup preview could not be verified. Refresh to try again.";
+    let positive_report = preview_fixture();
+    let labels = Labels::new();
+    let render = |r: &Report, summary: Option<PreviewSummary>| {
+        let filter = Filter::from_controls(String::new(), "all", summary.is_some());
+        let (markup, matched) = inventory(r, None, &filter, &labels, summary);
+        assert_eq!(matched, r.linked.len() + 1);
+        let text = markup.into_string();
+        assert!(!text.contains("data-action="));
+        assert!(!text.contains(&r.primary.id));
+        assert!(r.linked.iter().all(|row| !text.contains(&row.id)));
+        text
+    };
+
+    let accepted = PreviewSummary::accepted(&positive_report, true, observations(&positive_report).as_ref());
+    assert_eq!(accepted, Some(PreviewSummary { passed: 1, linked: 3 }));
+    assert_eq!(preview_status_text(accepted), "Cleanup preview ready. Nothing was removed.");
+    let valid = render(&positive_report, accepted);
+    assert_eq!(valid.matches(passed).count(), 1);
+    assert!(!valid.contains(neutral));
+    assert!(valid.contains(reason("ignored_or_dirty")) && valid.contains(reason("status_unknown")));
+
+    let ordinary = PreviewSummary::accepted(&positive_report, false, observations(&positive_report).as_ref());
+    assert_eq!(ordinary, None);
+    let text = render(&positive_report, ordinary);
+    assert!(!text.contains(passed) && text.contains(neutral));
+    // Retiring an accepted summary cannot leave positive row wording behind,
+    // even when the same raw inventory is later rendered under a normal filter.
+    assert_eq!(render(&positive_report, None), text);
+    for fault in 0..13 {
+        let mut r = preview_fixture();
+        match fault {
+            0 => r.linked[0].locked = true,
+            1 => r.linked[0].missing = true,
+            2 => r.linked[0].prunable = true,
+            3 => r.linked[0].verified_creation = false,
+            4 => r.linked[0].head = None,
+            5 => r.linked[0].branch = None,
+            6 => r.linked[1].cleanup_state = "not_reviewed".into(),
+            7 => r.linked[1].cleanup_state = "future_unknown".into(),
+            8 => r.linked[1].id = r.linked[0].id.clone(),
+            9 => r.primary.head = None,
+            10 => r.primary.cleanup_state = "read_only_candidate".into(),
+            11 => r.linked[0].head = Some("0".repeat(40)),
+            12 => r.linked[0].head = Some("invalid".into()),
+            _ => unreachable!(),
+        }
+        let rejected = PreviewSummary::accepted(&r, true, observations(&r).as_ref());
+        assert_eq!(rejected, None, "{fault}");
+        assert_eq!(preview_status_text(rejected),
+            "Cleanup preview not verified. Nothing was removed. Refresh to try again.");
+        let text = render(&r, rejected);
+        assert!(!text.contains(passed) && text.contains(neutral), "{fault}");
+        assert!(text.contains(reason("status_unknown")));
+    }
+
+    let mut kept = preview_fixture();
+    kept.linked[0].cleanup_state = "metadata_unsupported".into();
+    let accepted = PreviewSummary::accepted(&kept, true, observations(&kept).as_ref());
+    assert_eq!(accepted, Some(PreviewSummary { passed: 0, linked: 3 }));
+    let text = render(&kept, accepted);
+    assert!(text.contains(reason("metadata_unsupported")));
+    assert!(!text.contains(passed) && !text.contains(neutral));
+    assert_eq!(preview_status_text(accepted), "Cleanup preview ready. Nothing was removed.");
+
+    // Exact raw server object shape, arrays only for linked/branch lists.
+    let row_json = |r: &Row| json!({
+        "id": r.id, "branch": r.branch, "head": r.head,
+        "locked": r.locked, "prunable": r.prunable, "missing": r.missing,
+        "verifiedCreation": r.verified_creation, "cleanupState": r.cleanup_state,
+    });
+    let wire = json!({
+        "projectId": "fixture", "revision": 7,
+        "inventory": {
+            "repository": "Fixture", "canCreateWorktree": true,
+            "localBases": {"available": true, "truncated": false,
+                "branches": [{"id":"base-fixture","label":"main","commit":"a".repeat(40)}]},
+            "primary": row_json(&positive_report.primary),
+            "linked": positive_report.linked.iter().map(row_json).collect::<Vec<_>>(),
+        },
+    });
+    let raw = wire.to_string();
+    let decoded = decode_inventory(&raw).unwrap();
+    assert_eq!(decoded.project_id, "fixture");
+    assert_eq!(decoded.revision, 7);
+    let report = decoded.inventory.unwrap();
+    assert_eq!(report.local_bases.branches.len(), 1);
+    assert_eq!(report.local_bases.branches[0].label, "main");
+    let accepted = PreviewSummary::accepted(&report, true, observations(&report).as_ref());
+    assert_eq!(accepted, Some(PreviewSummary { passed: 1, linked: 3 }));
+    assert_eq!(render(&report, accepted).matches(passed).count(), 1);
+    let ordinary = PreviewSummary::accepted(&report, false, observations(&report).as_ref());
+    assert!(!render(&report, ordinary).contains(passed));
+
+    // Contradictory first member followed by a valid one must not collapse
+    // into a positive typed report, even when the first key is escaped.
+    for (field, duplicate) in [
+        (r#""projectId":"fixture""#, r#""projectId":"other","projectId":"fixture""#),
+        (r#""projectId":"fixture""#, r#""project\u0049d":"other","projectId":"fixture""#),
+        (r#""revision":7"#, r#""revision":6,"revision":7"#),
+        (r#""inventory":"#, r#""inventory":null,"inventory":"#),
+        (r#""linked":"#, r#""linked":[],"linked":"#),
+        (r#""repository":"Fixture""#, r#""repository":"Other","repository":"Fixture""#),
+        (r#""cleanupState":"read_only_candidate""#,
+            r#""cleanupState":"dirty","cleanupState":"read_only_candidate""#),
+        (r#""cleanupState":"read_only_candidate""#,
+            r#""cleanup\u0053tate":"dirty","cleanupState":"read_only_candidate""#),
+        (r#""verifiedCreation":true"#, r#""verifiedCreation":false,"verifiedCreation":true"#),
+        (r#""available":true"#, r#""available":false,"available":true"#),
+        (r#""label":"main""#, r#""label":"other","label":"main""#),
+    ] {
+        assert!(raw.contains(field), "{field}");
+        let malformed = raw.replacen(field, duplicate, 1);
+        assert!(decode_inventory(&malformed).is_err(), "{field}");
+    }
+
+    // Positional structs could otherwise deserialize using field order.
+    let mut positional = Vec::new();
+    positional.push(json!(["fixture", 7, wire["inventory"]]));
+    let mut inventory_array = wire.clone();
+    inventory_array["inventory"] = json!([
+        wire["inventory"]["repository"], wire["inventory"]["canCreateWorktree"],
+        wire["inventory"]["localBases"], wire["inventory"]["primary"], wire["inventory"]["linked"]
+    ]);
+    positional.push(inventory_array);
+    let item = &wire["inventory"]["linked"][0];
+    let row_array = |r: &serde_json::Value| json!([
+        r["id"], r["branch"], r["head"], r["locked"], r["prunable"],
+        r["missing"], r["verifiedCreation"], r["cleanupState"]
+    ]);
+    let mut primary_array = wire.clone();
+    primary_array["inventory"]["primary"] = row_array(&wire["inventory"]["primary"]);
+    positional.push(primary_array);
+    let mut linked_array = wire.clone();
+    linked_array["inventory"]["linked"][0] = row_array(item);
+    positional.push(linked_array);
+    let mut bases_array = wire.clone();
+    bases_array["inventory"]["localBases"] = json!([true, false, wire["inventory"]["localBases"]["branches"]]);
+    positional.push(bases_array);
+    let mut branch_array = wire.clone();
+    branch_array["inventory"]["localBases"]["branches"][0] = json!(["base-fixture","main","a".repeat(40)]);
+    positional.push(branch_array);
+    for body in positional {
+        assert!(decode_inventory(&body.to_string()).is_err(), "{body}");
+    }
+
+    // Existing Option/default compatibility: absent/null inventory, absent
+    // localBases and absent optional branch/head are not positional objects.
+    for raw in [
+        r#"{"projectId":"fixture","revision":7}"#,
+        r#"{"projectId":"fixture","revision":7,"inventory":null}"#,
+    ] {
+        assert!(decode_inventory(raw).unwrap().inventory.is_none());
+    }
+    let mut legacy = wire.clone();
+    legacy["inventory"].as_object_mut().unwrap().remove("localBases");
+    let decoded = decode_inventory(&legacy.to_string()).unwrap().inventory.unwrap();
+    assert!(!decoded.local_bases.available && decoded.local_bases.branches.is_empty());
+    let row = legacy["inventory"]["linked"][0].as_object_mut().unwrap();
+    row.remove("branch");
+    row.remove("head");
+    let decoded = decode_inventory(&legacy.to_string()).unwrap().inventory.unwrap();
+    assert!(decoded.linked[0].branch.is_none() && decoded.linked[0].head.is_none());
+    assert!(PreviewSummary::accepted(&decoded, true, observations(&decoded).as_ref()).is_none());
+}
+
+#[cfg(test)]
+#[test]
 fn preview_pass_option_requires_witness_and_retirement_preserves_ordinary_filters() {
     let normal = markup().into_string();
     assert!(!normal.contains("Preview passed (read-only)"));
@@ -650,7 +884,7 @@ fn cleanup_row_marks_git_prunable_and_missing_directory_independently() {
             verified_creation: true,
             cleanup_state: (if prunable || missing { "missing" } else { "not_reviewed" }).into(),
         };
-        let rendered = row(&r, false, None, &Labels::new()).into_string();
+        let rendered = row(&r, false, None, &Labels::new(), None).into_string();
         assert_eq!(rendered.contains(&badge("Git marks registration prunable")), prunable);
         assert_eq!(rendered.contains(&badge("Checkout directory unavailable")), missing);
         assert_eq!(rendered.contains(&badge("Linked checkout")), !prunable && !missing);
@@ -679,7 +913,7 @@ fn cleanup_row_retains_lock_and_primary_labels_without_removal_action() {
     let labels = Labels::new();
     for (primary, group) in [(false, Group::Stale), (true, Group::Primary)] {
         r.cleanup_state = (if primary { "primary" } else { "missing" }).into();
-        let rendered = row(&r, primary, None, &labels).into_string();
+        let rendered = row(&r, primary, None, &labels, None).into_string();
         assert!(rendered.contains("Git marks registration prunable"));
         assert!(rendered.contains("Checkout directory unavailable"));
         assert_eq!(rendered.contains("<span class=\"worktree-kind\">Locked</span>"), !primary);
@@ -691,7 +925,7 @@ fn cleanup_row_retains_lock_and_primary_labels_without_removal_action() {
     r.prunable = false;
     r.missing = false;
     r.cleanup_state = "locked".into();
-    let rendered = row(&r, false, None, &labels).into_string();
+    let rendered = row(&r, false, None, &labels, None).into_string();
     assert!(rendered.contains("<span class=\"worktree-kind\">Locked</span>"));
     assert!(!rendered.contains("Git marks registration prunable"));
     assert!(!rendered.contains("Checkout directory unavailable"));
@@ -731,7 +965,7 @@ fn repository_context_survives_hiding_the_primary_row() {
         (linked, 1, false),
         (absent, 0, false),
     ] {
-        let (rendered, matched) = inventory(&report, None, &filter, &Labels::new());
+        let (rendered, matched) = inventory(&report, None, &filter, &Labels::new(), None);
         let text = rendered.into_string();
         assert_eq!(matched, expected);
         assert_eq!(
@@ -770,7 +1004,7 @@ fn registration_labels_correlate_equal_detached_rows_without_altering_the_render
     let before = observations(&report).unwrap();
     aliases.accept(Some(&before));
     let marker = |number| format!("<span class=\"worktree-kind\">Registration {number}</span>");
-    let (initial, count) = inventory(&report, None, &Filter::default(), aliases.current());
+    let (initial, count) = inventory(&report, None, &Filter::default(), aliases.current(), None);
     let initial = initial.into_string();
     assert_eq!(count, 3);
     assert!(initial.contains(&marker(2)) && initial.contains(&marker(3)));
@@ -803,8 +1037,8 @@ fn registration_labels_correlate_equal_detached_rows_without_altering_the_render
     );
     let assigned = aliases.current().clone();
     for (filter, expected) in [(detached, 2), (absent, 0), (Filter::default(), 3)] {
-        let (labelled, matched) = inventory(&report, None, &filter, aliases.current());
-        let (plain, plain_count) = inventory(&report, None, &filter, &empty);
+        let (labelled, matched) = inventory(&report, None, &filter, aliases.current(), None);
+        let (plain, plain_count) = inventory(&report, None, &filter, &empty, None);
         let labelled = labelled.into_string();
         assert_eq!((matched, plain_count), (expected, expected));
         assert!(!labelled.contains(&marker(3)));
@@ -965,6 +1199,7 @@ fn update_results(view: &View) {
         view.created.as_deref(),
         &filter,
         view.aliases.current(),
+        view.preview,
     );
     if let Some(list) = element("worktree-inventory") {
         list.set_inner_html(&markup.into_string());
@@ -1295,7 +1530,7 @@ pub(super) fn click(name: &str, button: &Element) {
     }
 }
 
-async fn exchange(path: &str, body: serde_json::Value) -> Result<serde_json::Value, u16> {
+async fn exchange_raw(path: &str, body: serde_json::Value) -> Result<String, u16> {
     let deadline = ReadbackDeadline::arm().map_err(|_| 0u16)?;
     let res = send(path, Some(body.to_string()), Some(&deadline))
         .await
@@ -1303,12 +1538,18 @@ async fn exchange(path: &str, body: serde_json::Value) -> Result<serde_json::Val
     if res.status() != 200 {
         return Err(res.status());
     }
-    let raw = JsFuture::from(res.text().map_err(|_| 0u16)?)
+    JsFuture::from(res.text().map_err(|_| 0u16)?)
         .await
         .ok()
         .and_then(|s| s.as_string())
         .filter(|s| s.len() <= 512 * 1024)
-        .ok_or(0u16)?;
+        .ok_or(0u16)
+}
+
+// The existing creation receipt keeps its original Value decoding and
+// handling. Inventory alone requires the original typed object witnesses.
+async fn exchange(path: &str, body: serde_json::Value) -> Result<serde_json::Value, u16> {
+    let raw = exchange_raw(path, body).await?;
     serde_json::from_str(&raw).map_err(|_| 0u16)
 }
 
@@ -1409,7 +1650,7 @@ fn request(read: Read) {
                 return present(&dialog, Err(hint), None, false, None);
             }
         }
-        let response = exchange("/api/v1/worktree-inventory", base_query).await;
+        let response = exchange_raw("/api/v1/worktree-inventory", base_query).await;
         // A closed or superseded dialog does not retire its pairing.
         if let Err(code @ (401 | 403)) = response {
             return editor_dom::denied(binding.pairing, code);
@@ -1419,11 +1660,13 @@ fn request(read: Read) {
         }
         let report = response
             .ok()
-            .and_then(|r| serde_json::from_value::<Reply>(r).ok())
+            .and_then(|raw| decode_inventory(&raw).ok())
             .filter(|r| r.project_id == binding.project && r.revision == binding.revision)
             .map(|r| r.inventory)
             .ok_or(if created.is_some() {
                 "Checkout created. The fresh list is unavailable. Use Refresh worktrees to check."
+            } else if preview {
+                preview_status_text(None)
             } else {
                 "Worktree inventory unavailable. Refresh to try again."
             });
@@ -1444,19 +1687,19 @@ fn present(
         v.busy = false;
         match result {
             Ok(Some(report)) => {
+                let current = observations(&report);
+                v.preview = PreviewSummary::accepted(&report, preview, current.as_ref());
                 let status_text = match created {
                     Some(id) if report.linked.iter().any(|r| r.id == id) => {
                         "Checkout created and verified in Git’s list."
                     }
                     Some(_) => "Git confirmed creation, but the checkout isn’t in the fresh list.",
-                    None if preview => "Cleanup preview ready. Nothing was removed.",
+                    None if preview => preview_status_text(v.preview),
                     None => "Worktree list updated.",
                 };
                 status(status_text);
                 // Keep aliases for the accepted previous full list while a
                 // read is pending. Allocate only here, from validated rows.
-                let current = observations(&report);
-                v.preview = PreviewSummary::accepted(&report, preview, current.as_ref());
                 let comparison_labels = v.aliases.accept(current.as_ref());
                 let summary = if let Some(previous) = before {
                     current.as_ref()

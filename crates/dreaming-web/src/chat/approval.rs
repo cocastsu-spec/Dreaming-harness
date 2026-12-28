@@ -634,6 +634,11 @@ pub(super) fn summarize(
                 (_, "unknown") => "Unknown",
                 _ => return None,
             };
+            if let Some(slot) = details {
+                *slot = Some(html! {
+                    p.context-note { "This record retains only reported kind/status. It does not contain tool arguments or results, or prove execution." }
+                });
+            }
             Some((label, format!("Reported status: {status}")))
         }
         _ => None,
@@ -907,6 +912,15 @@ mod tests {
                 let expected = format!("Reported status: {display}");
                 assert_eq!(summary(&raw), Some((label, expected.clone())));
                 let markup = super::super::activity(&raw).into_string();
+                // Out of scope, preserve the old disclosure. In scope, only the
+                // static note and existing raw caption follow the unchanged summary.
+                let extra = html! {
+                    p.context-note { "This record retains only reported kind/status. It does not contain tool arguments or results, or prove execution." }
+                    small.context-note { "Raw activity record (unchanged)" }
+                }.into_string();
+                assert!(!markup.contains("This record retains only"));
+                let scoped = super::super::activity_in_context(&raw, true).into_string();
+                assert_eq!(scoped, markup.replacen("</summary>", &format!("</summary>{extra}"), 1));
                 assert!(markup.contains(&expected));
                 assert!(markup.contains("data-kind=\"tool\""));
                 let escaped = html! { (&raw) }.into_string();
@@ -956,6 +970,8 @@ mod tests {
         ] {
             assert!(summary(raw).is_none(), "{raw}");
             let markup = super::super::activity(raw).into_string();
+            assert!(!markup.contains("This record retains only"));
+            assert_eq!(super::super::activity_in_context(raw, true).into_string(), markup, "{raw}");
             let escaped = html! { (raw) }.into_string();
             assert!(markup.contains("<strong>Tool activity</strong>"));
             assert!(markup.contains(&format!(">{escaped}</code>")));
