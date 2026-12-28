@@ -537,4 +537,113 @@ mod tests {
         assert_eq!(other.drafts[&None],"distinct project");
     }
 
+    #[test]
+    fn compact_owner_marker_recovery_uses_restored_rows_and_never_old_proof() {
+        let w = workspace();
+        let mut c = terminal_turn();
+        let t = c.thread().unwrap();
+        let wire = json!({
+            "projectId":w.project_id,
+            "workspaceWriteAvailable":true,
+            "providers":[{"provider":"codex","available":true,"detail":"Available"}],
+            "threads":[{
+                "id":t.id,"title":t.title,"provider":t.provider,"turnId":t.turn_id,
+                "status":t.status,"stopping":t.stopping,"mode":t.mode,"profile":t.profile,
+                "messages":t.messages.iter().map(|m|
+                    json!({"role":m.role,"text":m.text.as_str()})).collect::<Vec<_>>()
+            }]
+        });
+        let row_count = t.messages.len();
+        let frame = |reused, marker: Option<Value>| -> Snapshot {
+            let mut raw = wire.clone();
+            raw["messagePrefix"] = json!({
+                "id":format!("sha256:{}", "a".repeat(64)),
+                "counts":[row_count],"reused":reused
+            });
+            if reused {
+                raw["threads"][0]["messages"] = json!([]);
+            }
+            if let Some(marker) = marker {
+                raw["threads"][0]["ownerRequestDraftV1"] = marker;
+            }
+            serde_json::from_value(raw).unwrap()
+        };
+        let accept = |c: &mut Chat, mut next: Snapshot| {
+            assert!(next.restore_prefix(c.snapshot.as_ref()));
+            next.local = true; // model the already authenticated desktop read
+            c.replace_snapshot(next).unwrap()
+        };
+        let mut full = frame(false, Some(json!(1)));
+        assert!(full.restore_prefix(None));
+        full.local = true;
+        let _ = c.replace_snapshot(full);
+        let history = c.thread().unwrap().messages.clone();
+        let token = action_id(&w, c.thread().unwrap(), 1);
+        assert!(terminal(&c,&w).into_string().contains("data-action=\"chat.reuse\""));
+
+        // Readbacks and rejected recovery must not consume any unsent text.
+        let other = Some("unrelated draft".into());
+        c.drafts.insert(other.clone(), " untouched Việt 🦀 ".into());
+        c.draft_positions.insert(other, (2,6,"backward".into()));
+        let drafts = c.drafts.clone();
+        let positions = c.draft_positions.clone();
+        let profile = c.profile.clone();
+        let route = c.route.clone();
+        let choice = c.choice;
+        let unchanged = |c: &Chat| {
+            assert_eq!(c.selected.as_deref(), Some("failed"));
+            let t = c.thread().unwrap();
+            assert_eq!((t.id.as_str(), t.turn_id.as_str(), t.status.as_str()),
+                ("failed","turn-2","failed"));
+            assert!(t.messages == history);
+            assert!(t.messages.iter().zip(&history).all(|(a,b)| Rc::ptr_eq(&a.text,&b.text)));
+            assert_eq!(c.drafts,drafts);
+            assert_eq!(c.draft_positions,positions);
+            assert_eq!(c.profile,profile);
+            assert_eq!(c.route,route);
+            assert!(c.choice == choice && !c.pending && c.retry.is_none() && c.relay_retry.is_none());
+        };
+        for (label, marker, expected, offered) in [
+            ("positive",Some(json!(1)),Some(1),true),
+            ("missing",None,None,false),
+            ("older user",Some(json!(0)),Some(0),false),
+            ("assistant index",Some(json!(2)),Some(2),false),
+            ("malformed",Some(json!("1")),None,false),
+            ("fresh positive",Some(json!(1)),Some(1),true),
+        ] {
+            let next = frame(true, marker);
+            assert!(next.threads[0].messages.is_empty(), "{label}: compact wire");
+            let _ = accept(&mut c, next);
+            assert_eq!(c.thread().unwrap().owner_request_draft_v1, expected, "{label}");
+            let markup = terminal(&c,&w).into_string();
+            assert_eq!(markup.contains("data-action=\"chat.reuse\""), offered, "{label}");
+            if !offered {
+                assert!(markup.contains("History is still available."), "{label}");
+                assert!(!c.draft_last_request(&w,Some(&token)), "{label}");
+            }
+            unchanged(&c);
+        }
+        // Only an explicit action on the currently accepted positive marker
+        // copies the exact raw final owner row from the restored transcript.
+        assert!(c.draft_last_request(&w,Some(&token)));
+        let mut expected_drafts = drafts;
+        expected_drafts.insert(None, history[1].text.as_str().to_owned());
+        assert_eq!(c.drafts,expected_drafts);
+        assert_eq!(c.draft_positions,positions);
+        assert!(c.choice == Choice::Read && c.profile.is_none() && c.route.is_none());
+        assert!(c.model.is_empty() && c.effort.is_empty());
+        assert!(!c.pending && c.retry.is_none() && c.relay_retry.is_none());
+        assert!(c.thread().unwrap().messages == history);
+
+        // Incoming proof withdrawal cannot erase or rewrite that now-local
+        // draft, or make the old control able to copy a second time.
+        let _ = accept(&mut c, frame(true,None));
+        assert!(!terminal(&c,&w).into_string().contains("data-action=\"chat.reuse\""));
+        assert!(!c.draft_last_request(&w,Some(&token)));
+        assert_eq!(c.drafts,expected_drafts);
+        assert_eq!(c.draft_positions,positions);
+        assert!(c.thread().unwrap().messages == history);
+        assert!(!c.pending && c.retry.is_none() && c.relay_retry.is_none());
+    }
+
 }

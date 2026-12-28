@@ -826,3 +826,6 @@ mod blob_read_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod direct_outbox_transaction_tests;
