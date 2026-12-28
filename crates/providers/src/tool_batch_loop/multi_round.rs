@@ -1,5 +1,6 @@
 //! Portable multi-round Direct loop oracle. This is a controlled, test-only
-//! transport over one already-open read-only fixture file. Not a model,
+//! transport over one already-open read-only fixture file or fixed memory.
+//! Not a model,
 //! provider adapter, tool grant, durable request, external connection, or route.
 //! Keep the original one-shot oracle independent; reuse its literal peer,
 //! framing, owner cancellation and fixture setup, plus the existing ledger.
@@ -12,7 +13,7 @@ const MAX_TURN_READ_BYTES: u64 = 64;
 const VECTOR_LIMIT: usize = 4096;
 
 #[derive(Default, Debug, PartialEq, Eq)]
-struct LoopCounts {
+pub(crate) struct LoopCounts {
     requests: usize,
     read_attempts: usize,
     read_bytes_attempted: u64,
@@ -21,11 +22,11 @@ struct LoopCounts {
     terminal_accepted: usize,
 }
 
-struct MultiRound {
+pub(crate) struct MultiRound<R = File> {
     scope: Scope,
     grant: FixtureGrant,
     ledger: Ledger,
-    opened: File,
+    opened: R,
     size: u64,
     used: bool,
     counts: LoopCounts,
@@ -36,7 +37,7 @@ fn round_key(n: usize) -> String { format!("portable-fixture-round-{n}") }
 // Discriminated response framing is not a permissive decoder. Only the two
 // known response kinds, current owner-minted nonce and their exact size caps
 // may allocate. The matching END is still independently required.
-async fn reply(io: &mut DuplexStream, nonce: u64) -> Result<(u8, Vec<u8>), Fault> {
+async fn reply(io: &mut (impl AsyncRead + Unpin), nonce: u64) -> Result<(u8, Vec<u8>), Fault> {
     let mut head = [0u8; HEADER];
     io.read_exact(&mut head).await.map_err(|_| Fault::Transport)?;
     let kind = head[0];
@@ -49,7 +50,7 @@ async fn reply(io: &mut DuplexStream, nonce: u64) -> Result<(u8, Vec<u8>), Fault
     Ok((kind, bytes))
 }
 
-impl MultiRound {
+impl MultiRound<File> {
     fn new(local: &LocalFile) -> Self {
         // The existing independent local fixture creates the grant and opens
         // the fixed file. Never adopt a used one-shot or construct a second
@@ -60,6 +61,26 @@ impl MultiRound {
             size:host.size, used:false, counts:LoopCounts::default() }
     }
 
+}
+
+#[cfg(target_os = "linux")]
+impl MultiRound<std::io::Cursor<&'static [u8]>> {
+    // A fixed literal owned by the synthetic test host, not a path, a model
+    // argument or a generic resource supplied by an executable. One grant
+    // and ledger for this entire test exchange, including every round.
+    pub(crate) fn fixed_stdio() -> Self {
+        let bytes: &'static [u8] = b"abcdef";
+        let size = bytes.len() as u64;
+        let scope = Scope::new("fixture-owner", "fixture-project", "fixture-turn", "fixture-attempt", 1, 1)
+            .expect("fixed scope");
+        let grant = FixtureGrant::new(scope.clone(), &[(KEY, size)]).expect("fixed resource");
+        let ledger = Ledger::new(grant.clone());
+        Self { scope, grant, ledger, opened: std::io::Cursor::new(bytes), size, used: false,
+            counts: LoopCounts::default() }
+    }
+}
+
+impl<R: Read + Seek> MultiRound<R> {
     fn read_claimed(&mut self, request: &Request) -> Result<Vec<u8>, Fault> {
         let Request::ReadFixture { resource, offset, length } = request else {
             return Err(Fault::Denied);
@@ -80,7 +101,8 @@ impl MultiRound {
         Ok(bytes)
     }
 
-    async fn run(&mut self, mut io: DuplexStream, base: u64, mut control: watch::Receiver<Live>,
+    pub(crate) async fn run(&mut self, mut io: impl AsyncRead + AsyncWrite + Unpin,
+        base: u64, mut control: watch::Receiver<Live>,
         deadline: Duration) -> Result<String, Fault>
     {
         if self.used {
@@ -119,7 +141,7 @@ impl MultiRound {
         result
     }
 
-    async fn exchange(&mut self, io: &mut DuplexStream, base: u64,
+    async fn exchange(&mut self, io: &mut (impl AsyncRead + AsyncWrite + Unpin), base: u64,
         control: &watch::Receiver<Live>) -> Result<String, Fault>
     {
         for round in 0..=MAX_ROUNDS {
@@ -208,15 +230,29 @@ impl MultiRound {
         Err(Fault::Continuation)
     }
 
-    fn completed(&self, round: usize, n: usize) {
+    pub(crate) fn completed(&self, round: usize, n: usize) {
         let receipts = self.ledger.receipts(&self.scope, &round_key(round)).unwrap();
         assert_eq!(receipts.len(), n);
         assert!(receipts.iter().enumerate().all(|(i,r)| r.ordinal==i && r.status==Status::Completed));
     }
 
-    fn fenced(&mut self, round: usize) {
+    pub(crate) fn fenced(&mut self, round: usize) {
         assert_eq!(self.ledger.results(&self.scope, Some(&self.grant), &round_key(round)),
             Err(KernelError::Fenced));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn counters(&self) -> &LoopCounts { &self.counts }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn not_admitted(&self, round: usize) {
+        assert_eq!(self.ledger.receipts(&self.scope, &round_key(round)), Err(KernelError::NotReady));
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retire(&mut self) -> Result<(), Fault> {
+        self.used = true;
+        self.ledger.stop(&self.scope).map_err(|_| Fault::Tool)
     }
 }
 
@@ -241,7 +277,7 @@ async fn text(io: &mut DuplexStream, nonce: u64, bytes: &[u8]) {
     peer_send(io, TEXT, nonce, bytes).await;
     peer_send(io, END, nonce, &[]).await;
 }
-fn counts(requests: usize, reads: usize, bytes: u64, attempts: usize, flushed: usize, terminal: usize)
+pub(crate) fn counts(requests: usize, reads: usize, bytes: u64, attempts: usize, flushed: usize, terminal: usize)
     -> LoopCounts
 {
     LoopCounts { requests, read_attempts:reads, read_bytes_attempted:bytes,

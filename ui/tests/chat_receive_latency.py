@@ -44,7 +44,7 @@ TERMINAL_QUIET_LIMIT_MS = 4000
 EPS = 0.1
 CLOCK_LIMIT = 2.0
 PRODUCT_PINS = {
-    "crates/providers/src/process.rs": "b2c7b6ca5acedc1309189e393b1ed6126d90fa150201c5dd4828f233b6c28b02",
+    "crates/providers/src/process.rs": "a7bd0863ea2bcf80b2e2ec5a6467076e487f347ab07149b1578c7b99272c1a03",
     "crates/providers/src/process/codex.rs": "141290549cac4de4952130f1e1d0e81e023a8bbd3da4e88a498e0bc209caea0d",
     "crates/server/src/lib.rs": "f70941e64e95e4dece6070618ab69f9c874489fc2f02eaad0df692d3021527f6",
     "crates/dreaming-web/src/chat/local.rs": "446ea52443837c29d3e40318c447a59ab7c30fe1752b9bb5d68c571227d88149",

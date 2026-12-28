@@ -17,6 +17,8 @@ pub use scratch::with_inspection_directory;
 mod tree;
 #[cfg(test)]
 mod mcp_fixture;
+#[cfg(all(test, target_os = "linux"))]
+mod model_stdio_fixture;
 use crate::{
     readiness::{executable, ExecutableStamp},
     valid, Provider,

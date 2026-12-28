@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
     sync::watch,
     time::timeout,
 };
@@ -34,14 +34,14 @@ const KEY: &str = "fixture_key";
 const BATCH: &str = "fixture_batch";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Live {
+pub(crate) enum Live {
     Active,
     Stop,
     Revoked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fault {
+pub(crate) enum Fault {
     Framing,
     Transport,
     Timeout,
@@ -55,7 +55,7 @@ enum Fault {
     Used,
 }
 
-fn current(control: &watch::Receiver<Live>) -> Result<(), Fault> {
+pub(crate) fn current(control: &watch::Receiver<Live>) -> Result<(), Fault> {
     let state = *control.borrow();
     match state {
         Live::Stop => Err(Fault::Stopped),
@@ -66,7 +66,7 @@ fn current(control: &watch::Receiver<Live>) -> Result<(), Fault> {
 }
 
 async fn read_frame(
-    io: &mut DuplexStream,
+    io: &mut (impl AsyncRead + Unpin),
     kind: u8,
     nonce: u64,
     limit: usize,
@@ -85,7 +85,7 @@ async fn read_frame(
 }
 
 async fn write_frame(
-    io: &mut DuplexStream,
+    io: &mut (impl AsyncWrite + Unpin),
     kind: u8,
     nonce: u64,
     data: &[u8],
@@ -641,4 +641,4 @@ async fn duplex_wrong_continuation_or_second_call_frame_never_opens_another_read
     local.unchanged();
 }
 
-mod multi_round;
+pub(crate) mod multi_round;
