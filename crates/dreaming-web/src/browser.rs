@@ -1316,6 +1316,62 @@ fn composer_warning() -> bool {
     true
 }
 
+// In-memory witness for one Ask only. Pairing is the local owner epoch, never a credential.
+#[derive(PartialEq, Eq)]
+struct AskDraftScope {
+    pairing: u32,
+    project: String,
+    private: (String, String, u64),
+}
+
+impl AskDraftScope {
+    fn current(s: &Session) -> Option<Self> {
+        if !s.paired { return None; }
+        Some(Self {
+            pairing: PAIRING.get(),
+            project: s.data.as_ref()?.project_id.clone(),
+            private: s.private_binding()?,
+        })
+    }
+}
+
+struct SubmittedAsk {
+    scope: AskDraftScope,
+    text: String,
+}
+
+impl SubmittedAsk {
+    fn clear_on_ack(&self, current: Option<&AskDraftScope>, draft: &str) -> bool {
+        // Never carry old private input across a rebind or revocation. Within the
+        // same binding the ACK consumes only the exact untrimmed submitted text.
+        current != Some(&self.scope) || draft == self.text
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ask_ack_keeps_replacement_only_on_same_private_binding() {
+    let scope = || AskDraftScope {
+        pairing: 4, project: "project".into(),
+        private: ("source".into(), "conversation".into(), 7),
+    };
+    let sent = SubmittedAsk { scope: scope(), text: " A🦀 ".into() };
+    assert!(sent.clear_on_ack(Some(&scope()), " A🦀 "));
+    for draft in ["B", "A🦀", "", " A🦀  "] {
+        assert!(!sent.clear_on_ack(Some(&scope()), draft));
+    }
+    assert!(sent.clear_on_ack(None, "B"));
+    for changed in [
+        AskDraftScope { pairing: 5, ..scope() },
+        AskDraftScope { project: "other".into(), ..scope() },
+        AskDraftScope { private: ("other".into(), "conversation".into(), 7), ..scope() },
+        AskDraftScope { private: ("source".into(), "other".into(), 7), ..scope() },
+        AskDraftScope { private: ("source".into(), "conversation".into(), 8), ..scope() },
+    ] {
+        assert!(sent.clear_on_ack(Some(&changed), "B"));
+    }
+}
+
 fn submit(action: String, body: Option<String>) {
     submit_with_page_refresh(action, body, None);
 }
@@ -1324,6 +1380,15 @@ fn submit_with_page_refresh(
     action: String,
     body: Option<String>,
     page_refresh: Option<mission_page::RefreshWitness>,
+) {
+    submit_with_witness(action, body, page_refresh, None);
+}
+
+fn submit_with_witness(
+    action: String,
+    body: Option<String>,
+    page_refresh: Option<mission_page::RefreshWitness>,
+    submitted_ask: Option<SubmittedAsk>,
 ) {
     // A Stop can supersede pending readback. Late responses must not resurrect state.
     if rebind::preparing() || (BUSY.get() && action != "stop") {
@@ -1413,6 +1478,7 @@ fn submit_with_page_refresh(
         let mut handoff_fresh = false;
         let mut role_workspace_accepted = false;
         let mut accepted_objective = false;
+        let mut ask_ack = false;
         let mut retain_refresh_chat = false;
         let mut late_insert = None;
         let mut reading_lost = SESSION.with_borrow(|s| {
@@ -1461,6 +1527,7 @@ fn submit_with_page_refresh(
                         }
                         role_workspace_accepted = !uncertain;
                         handoff_fresh = !uncertain;
+                        ask_ack = submitted_ask.is_some() && !uncertain;
                         retain_refresh_chat =
                             s.same_current_chat_readback_view(chat_before_refresh.as_ref());
                         if uncertain { s.notice=Some(recovery::warning(&action)); }
@@ -1507,8 +1574,14 @@ fn submit_with_page_refresh(
             }
             reading_lost |= !s.paired || s.data.is_none() || s.start_stale
                 || s.pending_revision.is_some();
-            if binding != s.private_binding() || (action=="supervisor.ask" && s.notice.is_none()) {
-                if let Some(input)=input_text("question"){input.set_value("");}
+            if binding != s.private_binding() {
+                if let Some(input) = input_text("question") { input.set_value(""); }
+            } else if ask_ack {
+                if let (Some(sent), Some(input)) = (submitted_ask.as_ref(), input_text("question")) {
+                    if sent.clear_on_ack(AskDraftScope::current(s).as_ref(), &input.value()) {
+                        input.set_value("");
+                    }
+                }
             }
         });
         if role_workspace_accepted { relay_dom::role_workspace_read(role_read_stamp); }
@@ -1888,7 +1961,13 @@ fn perform_action(name: &str, id: Option<String>) {
             let command = SESSION.with_borrow(|s| s.command(crypto.random_uuid(), name, &text));
             match command {
                 Ok(c) => {
-                    return submit(name.into(), Some(serde_json::to_string(&c).unwrap_throw()))
+                    let body = Some(serde_json::to_string(&c).unwrap_throw());
+                    if name == "supervisor.ask" {
+                        let sent = SESSION.with_borrow(AskDraftScope::current)
+                            .map(|scope| SubmittedAsk { scope, text });
+                        return submit_with_witness(name.into(), body, None, sent);
+                    }
+                    return submit(name.into(), body);
                 }
                 Err(message) => SESSION.with_borrow_mut(|s| s.notice = Some(message.to_owned())),
             }
