@@ -640,3 +640,5 @@ async fn duplex_wrong_continuation_or_second_call_frame_never_opens_another_read
     }
     local.unchanged();
 }
+
+mod multi_round;
