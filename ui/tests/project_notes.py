@@ -52,7 +52,7 @@ NOTE_ID = r"pn-v1-[0-9a-f]{16}-[0-9a-f]{64}"
 PRODUCT_PINS = {
     "crates/server/src/embedded.rs": "2635247815e5c37e0470192f43d1900d860c552ab009b7f87edcd4ff9caf2d43",
     "crates/server/src/lib.rs": "f70941e64e95e4dece6070618ab69f9c874489fc2f02eaad0df692d3021527f6",
-    "crates/server/src/native.rs": "bf92f28236ae8b8dbcd15392976bd932c8231b27fb6254a7c8af3c5d6cceec86",
+    "crates/server/src/native.rs": "1136774aadf1a505b606ff6b9d03a8a52a0bb67190a5b07c84f6c9ed4724bb8c",
     "crates/server/src/native/project_notes.rs": "7f3dbae2db94da9b3d725ce233ae7ad0a5fa2d1c80e27b577675b3fa2967bfac",
     "crates/server/src/service.rs": "81eae16dec03d2882b9d8bd90b3f19f99a3d0136a5666dd30ecd2780bc2d08c8",
     "crates/server/src/service/project_notes.rs": "ba34bfd5e7f0fafa66eb6b7a1561400b82903bed37a364660d1c3855c129bad5",

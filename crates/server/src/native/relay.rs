@@ -1103,6 +1103,20 @@ pub(super) fn progress(
     persist(host, h).map_err(|_| "Receipt persistence failed.".into())
 }
 
+pub(super) fn has_exchange_turn(h: &History, id: &str) -> bool {
+    h.relay.exchanges.iter().any(|e| e.turn.as_deref() == Some(id))
+}
+
+// The caller has staged its exact ordinary terminal thread under History.
+// An exchange would require a different rollback policy; never mutate one
+// on this path. Preserve the old persist-then-drain order on success.
+pub(super) fn finish_unlinked(host: &Host, h: &mut History, id: &str) -> Result<(), Error> {
+    if has_exchange_turn(h, id) {
+        return Err(Error::Conflict);
+    }
+    commit_then_drain(host, h)
+}
+
 pub(super) fn finish(host: &Host, h: &mut History, id: &str, success: bool) {
     if let Some(i) = h
         .relay
@@ -1119,11 +1133,15 @@ pub(super) fn finish(host: &Host, h: &mut History, id: &str, success: bool) {
         }
         h.relay.exchanges[i] = e;
     }
-    if persist(host, h).is_err() {
-        return;
-    }
-    drain(host, h);
+    let _ = commit_then_drain(host, h);
 }
+
+fn commit_then_drain(host: &Host, h: &mut History) -> Result<(), Error> {
+    persist(host, h)?;
+    drain(host, h);
+    Ok(())
+}
+
 fn drain(host: &Host, h: &mut History) {
     for i in 0..h.relay.exchanges.len() {
         let mut e = h.relay.exchanges[i].clone();

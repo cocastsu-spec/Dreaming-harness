@@ -946,20 +946,37 @@ fn launch(
             }
             (None, route) => runtime.run_routed(turn, rx, emit, None, route).await,
         };
-        if let Err(reason) = result {
-            if let Ok(mut h) = worker.native.state.lock() {
-                if let Some(t) = h.threads.iter_mut().find(|t| t.turn_id == turn_id) {
-                    let note = sent.then(|| reports.stop_note(t, Some(&reason))).flatten();
-                    t.fail(reason);
-                    if let Some(text) = note {
-                        t.message("context", text.into());
-                    }
-                    h.active.remove(&turn_id);
-                    relay::finish(&worker, &mut h, &turn_id, false);
+        finish_worker_result(&worker, &turn_id, &reports, sent, result, &terminal_reports);
+    });
+}
+
+fn finish_worker_result(
+    worker: &Host,
+    turn_id: &str,
+    reports: &Reports,
+    sent: bool,
+    result: Result<(), String>,
+    terminal_reports: &TerminalReports,
+) {
+    // Only the local checked terminal commit can set this flag. The worker
+    // already retired the exact active turn and exposed uncertainty. Never
+    // retry its write, duplicate the failure note or drain Relay here.
+    if terminal_reports.durability_failed {
+        return;
+    }
+    if let Err(reason) = result {
+        if let Ok(mut h) = worker.native.state.lock() {
+            if let Some(t) = h.threads.iter_mut().find(|t| t.turn_id == turn_id) {
+                let note = sent.then(|| reports.stop_note(t, Some(&reason))).flatten();
+                t.fail(reason);
+                if let Some(text) = note {
+                    t.message("context", text.into());
                 }
+                h.active.remove(turn_id);
+                relay::finish(worker, &mut h, turn_id, false);
             }
         }
-    });
+    }
 }
 
 fn control(
@@ -1011,11 +1028,15 @@ fn control(
 // The adapter emits these terminal observations before it reaps the owned
 // child. Keep them private to that worker until the host accepts its terminal
 // result. A concurrent Stop or failed reap must not persist a partial sample.
+const TERMINAL_PERSIST_UNCERTAIN: &str = "Chat persistence failed. Delivery is uncertain.";
+
 #[derive(Default)]
 struct TerminalReports {
     compacted: bool,
     start_model: Option<String>,
     usage: Option<TokenUsage>,
+    // Worker-local witness, never provider text, wire state or durable grant.
+    durability_failed: bool,
 }
 
 impl TerminalReports {
@@ -1044,6 +1065,9 @@ fn observe(
     reports: &Reports,
     terminal_reports: &mut TerminalReports,
 ) -> Result<(), String> {
+    if terminal_reports.durability_failed {
+        return Err(TERMINAL_PERSIST_UNCERTAIN.into());
+    }
     let mut data = host
         .native
         .state
@@ -1052,11 +1076,23 @@ fn observe(
     relay::progress(host, &mut data, turn_id, &event)?;
     let edits_allowed = !matches!(event, NativeEvent::Sending | NativeEvent::AnswerTail(_))
         || host.native.edits_allowed(&data);
-    let t = data
+    let checked_direct_terminal = matches!(&event, NativeEvent::Completed | NativeEvent::Interrupted)
+        && matches!(reports, Reports::Direct(_))
+        && data.active.contains_key(turn_id)
+        && !relay::has_exchange_turn(&data, turn_id);
+    let index = data
         .threads
-        .iter_mut()
-        .find(|t| t.turn_id == turn_id)
+        .iter()
+        .position(|t| t.turn_id == turn_id)
         .ok_or("Stale native turn.")?;
+    let t = &mut data.threads[index];
+    // Only the ordinary unlinked local read-only Codex lane is checked here.
+    // The History lock hides tentative terminal values until the Store result.
+    // Retain the existing transcript without cloning it; terminal notes append.
+    let rollback_to = (checked_direct_terminal && t.provider == Provider::Codex
+        && t.mode == Mode::ReadOnly && !t.archived && t.profile.is_none()
+        && t.supervisor_for.is_none() && t.cockpit_pin.is_none())
+        .then_some(t.messages.len());
     let mut terminal = false;
     let success = event == NativeEvent::Completed && !t.stopping;
     let direct_report = t.provider == Provider::Codex
@@ -1208,8 +1244,29 @@ fn observe(
         }
     }
     if terminal {
+        // The native adapter has already reaped its owned child (or stopped
+        // before launch). Retire only this slot even if the Store is unavailable.
         data.active.remove(turn_id);
-        relay::finish(host, &mut data, turn_id, success);
+        if let Some(messages) = rollback_to {
+            if relay::finish_unlinked(host, &mut data, turn_id).is_err() {
+                // The checked unlinked commit did not enter drain on error,
+                // and did not change this index or any other thread.
+                let t = &mut data.threads[index];
+                t.messages.truncate(messages);
+                t.usage = None;
+                t.start_model = None;
+                t.fail(TERMINAL_PERSIST_UNCERTAIN.into());
+                *terminal_reports = TerminalReports {
+                    durability_failed: true,
+                    ..TerminalReports::default()
+                };
+                // This is a live uncertainty readback, not proof of storage.
+                host.native.changes.send_replace(());
+                return Err(TERMINAL_PERSIST_UNCERTAIN.into());
+            }
+        } else {
+            relay::finish(host, &mut data, turn_id, success);
+        }
         return Ok(());
     }
     persist(host, &data).map_err(|_| "Chat persistence failed. Delivery is uncertain.".to_owned())
@@ -1654,6 +1711,270 @@ mod terminal_report_tests {
         assert_eq!(context_count(&row, NOTE), 1);
         assert_eq!(stored(&host)["threads"][0]["usage"], sample_value());
         assert_eq!(row["messages"].as_array().unwrap().last().unwrap()["role"], "assistant");
+    }
+
+    // The existing Host/Store boundary must not expose a durable success
+    // when persistence is unavailable. The synthetic failure is a poisoned
+    // fixture service mutex, not a SQLite disk/transaction fault.
+    #[cfg(unix)]
+    #[test]
+    fn direct_terminal_failed_persistence_withholds_completion_and_continuation() {
+        use dreaming_providers::process::LocalImage;
+        use std::{cell::Cell, os::unix::fs::PermissionsExt};
+        assert!([
+            "DREAMING_COCKPIT_GRANT", "DREAMING_CODEX_BIN",
+            "DREAMING_CLAUDE_BIN", "DREAMING_PEER_BIN",
+        ].iter().all(|name| std::env::var_os(name).is_none()));
+
+        let (temp, mut host, _receiver, reports) = fixture();
+        // As in direct_resume_admission_tests, this inert image qualifies
+        // availability only. The fail-only commit below precludes launch.
+        let executable = temp.path().canonicalize().unwrap().join("inert-terminal-codex");
+        std::fs::write(&executable, b"# Inert fixture; no executable commands.\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let image = LocalImage::inspect(&executable).unwrap();
+        host.native.runtime = NativeRuntime::from_env().with_image(Provider::Codex, Some(image));
+        assert!(host.native.runtime.available(Provider::Codex));
+        let disk_before = stored(&host);
+        assert_eq!(disk_before["threads"][0]["status"], "running");
+        assert!(disk_before["threads"][0]["directTip"].is_null());
+        let mut staged = TerminalReports::default();
+        let tip = DirectTip::observed("fixture-session", "fixture-terminal-native-turn").unwrap();
+        send_report(&host, &reports, &mut staged, NativeEvent::ConfirmedTip(tip));
+        for event in observations() {
+            send_report(&host, &reports, &mut staged, event);
+        }
+        assert_eq!(stored(&host), disk_before);
+        assert_eq!(host.native.state.lock().unwrap().threads[0].direct_tip, Some(tip));
+        assert_no_reports(&host);
+        let changes = host.native.changes();
+
+        // No production fault hook, SQL mutation, real provider, or shared
+        // environment change. Catch only this owned fixture's deliberate panic.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _owned = host.service.lock().unwrap();
+            panic!("synthetic terminal fixture service mutex unavailable");
+        }));
+        assert!(poisoned.is_err() && host.service.is_poisoned());
+
+        let outcome = observe(&host, TURN, NativeEvent::Completed, &reports, &mut staged);
+        let row = public(&host);
+        let live_before_probe = memory(&host);
+        let (tip_retained, active_retired) = {
+            let history = host.native.state.lock().unwrap();
+            (history.threads[0].direct_tip.is_some(), history.active.is_empty())
+        };
+        // Only the test observer reads the poisoned fixture's existing Store.
+        // Never clear poison, retry a write, or allow a production bypass.
+        let disk_read = || -> Value {
+            let service = match host.service.lock() {
+                Err(poison) => poison.into_inner(),
+                Ok(_) => panic!("fixture fault was cleared unexpectedly"),
+            };
+            service.store.chat_read().unwrap()
+        };
+        let disk_unchanged = disk_read() == disk_before;
+        let request: SendRequest = serde_json::from_value(json!({
+            "requestId":"fixture-failed-persistence-followup",
+            "projectId":host.native.project,"threadId":THREAD,
+            "provider":"codex","prompt":"Unsent continuation probe"
+        })).unwrap();
+        let digest = dreaming_slp::sha256(&serde_json::to_vec(&request).unwrap());
+        let commit_calls = Cell::new(0usize);
+        let result = {
+            let mut history = host.native.state.lock().unwrap();
+            start_bound(&host, &mut history, request, digest, None, |_| {
+                commit_calls.set(commit_calls.get() + 1);
+                Err(Error::Rejected("Fixture committer refused before launch."))
+            })
+        };
+        // The follow-up probe is admission-only, with an unconditional
+        // committer rejection. Both live and durable histories must stay exact.
+        assert!(result.is_err());
+        assert_eq!(memory(&host), live_before_probe);
+        assert_eq!(disk_read(), disk_before);
+        assert!(host.native.state.lock().unwrap().active.is_empty());
+        assert!(host.service.is_poisoned());
+
+        let answer_retained = row["messages"].as_array().unwrap().iter().any(|m| {
+            m["role"] == "assistant" && m["text"] == "Current answer"
+        });
+        let generic_uncertainty = row["messages"].as_array().unwrap().iter().any(|m| {
+            m["role"] == "system"
+                && m["text"] == "Chat persistence failed. Delivery is uncertain."
+        });
+        let report_retained = !row["usage"].is_null() || !row["startModel"].is_null()
+            || context_count(&row, NOTE) != 1;
+        let readback_notified = changes.has_changed().unwrap();
+        eprintln!("TERMINAL_DURABILITY_RED fault=service_mutex_poison observation_ok={} status={} tip_retained={} reports_retained={} compaction_notes={} durable_preimage_unchanged={} active_retired={} answer_retained={} generic_uncertainty={} readback_notified={} committer_calls={} launch_path_reached=false",
+            outcome.is_ok(), row["status"], tip_retained, report_retained,
+            context_count(&row, NOTE), disk_unchanged, active_retired, answer_retained,
+            generic_uncertainty, readback_notified, commit_calls.get());
+
+        assert!(disk_unchanged && active_retired && answer_retained);
+        assert!(
+            outcome.is_err() && row["status"] == "failed" && !tip_retained
+                && !report_retained && generic_uncertainty && readback_notified
+                && commit_calls.get() == 0,
+            "undurable terminal result must not publish completion or admit continuation"
+        );
+    }
+
+    fn inert_unlinked_exchange(data: &mut History) {
+        // An unrelated, unclaimable synthetic exchange makes drain visible.
+        // It has no route/recipient/session to launch, and no provider call.
+        let mut value = serde_json::to_value(&data.relay).unwrap();
+        value["exchanges"] = json!([{
+            "sender":"missing-fixture-source","recipient":"missing-fixture-destination",
+            "mission":null,"generation":0,"turn":null,"offset":0,
+            "route":null,"seq":null,"delivery":null,"done":false
+        }]);
+        data.relay = serde_json::from_value(value).unwrap();
+    }
+
+    #[test]
+    fn checked_ordinary_terminal_commits_tip_before_unrelated_drain() {
+        let (_temp, host, _receiver, reports) = fixture();
+        {
+            let mut data = host.native.state.lock().unwrap();
+            inert_unlinked_exchange(&mut data);
+            persist(&host, &data).unwrap();
+        }
+        let before = stored(&host);
+        let mut staged = TerminalReports::default();
+        let tip = DirectTip::observed("fixture-session", "fixture-checked-terminal").unwrap();
+        send_report(&host, &reports, &mut staged, NativeEvent::ConfirmedTip(tip));
+        for event in observations() {
+            send_report(&host, &reports, &mut staged, event);
+        }
+        assert_eq!(stored(&host), before);
+        let changes = host.native.changes();
+        send_report(&host, &reports, &mut staged, NativeEvent::Completed);
+        let live = memory(&host);
+        let durable = stored(&host);
+        assert_eq!(live, durable);
+        assert_eq!(public(&host)["status"], "completed");
+        assert_eq!(public(&host)["usage"], sample_value());
+        assert_eq!(live["threads"][0]["directTip"], serde_json::to_value(tip).unwrap());
+        assert_eq!(live["relay"]["exchanges"][0]["done"], true);
+        assert!(!staged.durability_failed && changes.has_changed().unwrap());
+        assert!(host.native.state.lock().unwrap().active.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_ordinary_terminal_failure_retains_sibling_and_never_repeats() {
+        for interrupted in [false, true] {
+            let (temp, host, mut receiver, reports) = fixture();
+            let replay: SendRequest = serde_json::from_value(json!({
+                "requestId":"fixture-accepted-original",
+                "projectId":host.native.project,"threadId":THREAD,
+                "provider":"codex","prompt":"Current question"
+            })).unwrap();
+            let replay_digest = dreaming_slp::sha256(&serde_json::to_vec(&replay).unwrap());
+            let (sibling_sender, _sibling_receiver) = mpsc::channel(4);
+            {
+                let mut data = host.native.state.lock().unwrap();
+                let mut sibling = data.threads[0].clone();
+                sibling.id = "sibling-thread".into();
+                sibling.turn_id = "sibling-turn".into();
+                sibling.session = Some("sibling-session".into());
+                sibling.message("assistant", "Sibling observation".into());
+                data.threads.push(sibling);
+                data.active.insert("sibling-turn".into(), sibling_sender.clone());
+                data.receipts.insert(replay.request_id.clone(), replay_digest.clone());
+                data.selections.insert(replay.request_id.clone(), THREAD.into());
+                inert_unlinked_exchange(&mut data);
+                persist(&host, &data).unwrap();
+            }
+            let mut staged = TerminalReports::default();
+            let tip = DirectTip::observed("fixture-session", "fixture-checked-failure").unwrap();
+            send_report(&host, &reports, &mut staged, NativeEvent::ConfirmedTip(tip));
+            for event in observations() {
+                send_report(&host, &reports, &mut staged, event);
+            }
+            if interrupted {
+                let mut data = host.native.state.lock().unwrap();
+                control(&host, &mut data, Interrupt {
+                    project_id: host.native.project.clone(),
+                    thread_id: THREAD.into(), turn_id: TURN.into(),
+                }, None).unwrap();
+                assert!(matches!(receiver.try_recv(), Ok(NativeControl::Interrupt)));
+            }
+            let prev = memory(&host);
+            let disk_before = stored(&host);
+            let mut changes = host.native.changes();
+            let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _owned = host.service.lock().unwrap();
+                panic!("synthetic checked terminal fixture service mutex unavailable");
+            }));
+            assert!(poisoned.is_err() && host.service.is_poisoned());
+            let event = if interrupted { NativeEvent::Interrupted } else { NativeEvent::Completed };
+            let outcome = observe(&host, TURN, event, &reports, &mut staged);
+            assert_eq!(outcome, Err(TERMINAL_PERSIST_UNCERTAIN.into()));
+            assert!(staged.durability_failed && !staged.compacted
+                && staged.usage.is_none() && staged.start_model.is_none());
+            let after = memory(&host);
+            let row = &after["threads"][0];
+            assert_eq!(row["status"], "failed");
+            assert!(row["directTip"].is_null() && row["usage"].is_null()
+                && row["startModel"].is_null() && row["approval"].is_null());
+            assert_eq!(row["stopping"], false);
+            let old_messages = prev["threads"][0]["messages"].as_array().unwrap();
+            let current_messages = row["messages"].as_array().unwrap();
+            assert_eq!(&current_messages[..old_messages.len()], old_messages.as_slice());
+            assert_eq!(current_messages.len(), old_messages.len()+1);
+            assert_eq!(current_messages.last().unwrap()["role"], "system");
+            assert_eq!(current_messages.last().unwrap()["text"], TERMINAL_PERSIST_UNCERTAIN);
+            assert_eq!(after["threads"][1], prev["threads"][1]);
+            assert_eq!(after["receipts"], prev["receipts"]);
+            assert_eq!(after["selections"], prev["selections"]);
+            assert_eq!(after["relay"], prev["relay"]); // no unrelated drain
+            {
+                let data = host.native.state.lock().unwrap();
+                assert_eq!(data.active.len(), 1);
+                assert!(!data.active.contains_key(TURN));
+                assert!(data.active["sibling-turn"].same_channel(&sibling_sender));
+            }
+            assert!(changes.has_changed().unwrap());
+            let _ = changes.borrow_and_update();
+            // The actual outer worker-result helper consumes no provider text
+            // authority. Its local flag keeps an already-finalized fault from
+            // retrying a write, appending another note or draining other actors.
+            finish_worker_result(&host, TURN, &reports, true, outcome, &staged);
+            assert_eq!(observe(&host, TURN, NativeEvent::Completed, &reports, &mut staged),
+                Err(TERMINAL_PERSIST_UNCERTAIN.into()));
+            assert_eq!(memory(&host), after);
+            assert!(!changes.has_changed().unwrap());
+            {
+                let mut data = host.native.state.lock().unwrap();
+                let selected = start_bound(&host, &mut data, replay, replay_digest, None, |_| {
+                    panic!("historical accepted receipt must never reach new commit")
+                }).unwrap();
+                assert_eq!(selected.as_deref(), Some(THREAD));
+            }
+            assert_eq!(memory(&host), after);
+            let service = match host.service.lock() {
+                Err(poison) => poison.into_inner(),
+                Ok(_) => panic!("fixture fault was cleared unexpectedly"),
+            };
+            let durable: Value = service.store.chat_read().unwrap();
+            assert_eq!(durable, disk_before);
+            drop(service);
+            assert!(host.service.is_poisoned());
+            drop(host);
+            // Real reopen reads the old durable running state and applies the
+            // existing restart rule in memory; it does not fabricate a commit.
+            let service = Service::open(&temp.path().join("data"), &temp.path().join("project")).unwrap();
+            let restarted = Chat::new(&service).unwrap();
+            let data = restarted.state.lock().unwrap();
+            assert_eq!(data.threads[0].status, "failed");
+            assert!(data.threads[0].direct_tip.is_none() && data.active.is_empty());
+            assert_eq!(data.threads[0].messages.last().unwrap().text.as_str(),
+                "Host restarted during delivery. The turn was not replayed. Start a new conversation.");
+            let durable: Value = service.store.chat_read().unwrap();
+            assert_eq!(durable, disk_before);
+        }
     }
 
     #[test]
