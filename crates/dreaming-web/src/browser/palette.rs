@@ -128,6 +128,343 @@ fn status(text: &str) {
     }
 }
 
+// A separate, local filter of the already rendered Mission options. The
+// selected phase is a last accepted Workspace report, not a scheduler state.
+const BLOCKED_CONTROL: &str = "reported-blocked-filter";
+const BLOCKED_CONTROLS: &str = "reported-blocked-controls";
+const BLOCKED_UNAVAILABLE: &str = "Mission phase unavailable. Close Quick switch and refresh workspace.";
+
+#[derive(Clone, PartialEq, Eq)]
+struct BlockedScope {
+    project: String,
+    revision: u64,
+    pairing: u32,
+    navigation: u32,
+}
+
+#[derive(Clone)]
+struct BlockedMode {
+    dialog: HtmlDialogElement,
+    input: HtmlInputElement,
+    list: Element,
+    button: Element,
+    scope: Option<BlockedScope>,
+    retired: bool,
+}
+
+thread_local! {
+    static BLOCKED_MODE: RefCell<Option<BlockedMode>> = const { RefCell::new(None) };
+}
+
+fn blocked_mode_active() -> bool {
+    BLOCKED_MODE.with_borrow(|slot| slot.is_some())
+}
+
+fn blocked_mode() -> Option<BlockedMode> {
+    BLOCKED_MODE.with_borrow(|slot| slot.clone())
+}
+
+fn blocked_missions_unique(rows: &[MissionRow]) -> bool {
+    let mut ids = std::collections::BTreeSet::new();
+    rows.iter().all(|row| !row.id.trim().is_empty() && ids.insert(row.id.as_str()))
+}
+
+fn reported_blocked(row: &MissionRow) -> bool {
+    matches!(row.status.as_str(), "planning" | "running" | "integrating" | "stopping")
+        && row.execution.as_ref().is_some_and(|run| run.phase == "blocked")
+}
+
+fn blocked_scope(s: &Session) -> Option<BlockedScope> {
+    let w = s.data.as_ref()?;
+    (s.menu && !s.waiting_only && s.ready && s.paired
+        && !s.start_stale && s.pending_revision.is_none() && s.notice.is_none()
+        && !w.project_id.trim().is_empty()
+        && !rebind::preparing() && can_navigate()
+        && (!s.inspect || s.panel == Panel::Tasks)
+        // A normal Mission navigation may draw and run chatting::sync().
+        // Require the existing current Chat readback instead of initiating
+        // a new one as a consequence of this filter.
+        && !s.chat.pending && s.chat.error.is_none()
+        && s.chat.snapshot.as_ref().is_some_and(|view| view.project_id == w.project_id))
+        .then(|| BlockedScope {
+            project: w.project_id.clone(), revision: w.revision,
+            pairing: PAIRING.get(), navigation: NAVIGATION.get(),
+        })
+}
+
+fn blocked_mounted(mode: &BlockedMode) -> bool {
+    mode.dialog.open()
+        && unique("mission-search").as_ref() == Some(mode.dialog.unchecked_ref())
+        && unique("search").as_ref() == Some(mode.input.unchecked_ref())
+        && unique("matches").as_ref() == Some(&mode.list)
+        && unique(BLOCKED_CONTROL).as_ref() == Some(&mode.button)
+        && mode.dialog.contains(Some(mode.input.unchecked_ref()))
+        && mode.dialog.contains(Some(&mode.list))
+        && mode.dialog.contains(Some(&mode.button))
+        && mode.button.get_attribute("aria-pressed").as_deref() == Some("true")
+        && mode.input.get_attribute("role").as_deref() == Some("combobox")
+        && mode.list.get_attribute("role").as_deref() == Some("listbox")
+}
+
+fn blocked_live(mode: &BlockedMode) -> bool {
+    !mode.retired && blocked_mounted(mode)
+        && SESSION.with(|slot| slot.try_borrow().is_ok_and(|s| {
+            mode.scope.as_ref().is_some_and(|scope| blocked_scope(&s).as_ref() == Some(scope))
+                && s.data.as_ref().is_some_and(|w| blocked_missions_unique(&w.missions))
+        }))
+}
+
+fn blocked_control_mount() -> Option<()> {
+    if loaded_messages_active() { return None; }
+    // Mounting a static filter doesn't need geometry reads. Activation
+    // separately proves the actual visible native modal.
+    let dialog = unique("mission-search")?.dyn_into::<HtmlDialogElement>().ok()?;
+    if !dialog.open() { return None; }
+    if !blocked_mode_active() && !SESSION.with_borrow(|s| {
+        s.menu && !s.waiting_only && s.paired
+            && s.data.as_ref().is_some_and(|w| !w.missions.is_empty())
+    }) {
+        if let Some(control) = unique(BLOCKED_CONTROLS).filter(|el| dialog.contains(Some(el))) {
+            control.remove();
+        }
+        return None;
+    }
+    let list = unique("matches")?;
+    if !dialog.contains(Some(&list)) { return None; }
+    if element(BLOCKED_CONTROLS).is_none() {
+        list.insert_adjacent_html("beforebegin", concat!(
+            r#"<div class="search-bar" id="reported-blocked-controls">"#,
+            r#"<button type="button" id="reported-blocked-filter" aria-pressed="false" aria-describedby="reported-blocked-note">Reported blocked missions</button>"#,
+            r#"<span class="meta" id="reported-blocked-note">Last reported phase, not live execution.</span></div>"#
+        )).ok()?;
+    }
+    Some(())
+}
+
+fn retire_blocked_mode() {
+    let mode = BLOCKED_MODE.with_borrow_mut(|slot| {
+        let mode = slot.as_mut()?;
+        mode.retired = true;
+        Some(mode.clone())
+    });
+    let Some(mode) = mode else { return; };
+    // Retire the exact owned rows and active descendant, including when
+    // detached. No automatic fallback to a different Mission.
+    let _ = mode.input.remove_attribute("aria-activedescendant");
+    let mut row = mode.list.first_element_child();
+    while let Some(el) = row {
+        let _ = el.set_attribute("hidden", "");
+        let _ = el.set_attribute("aria-selected", "false");
+        row = el.next_element_sibling();
+    }
+    let _ = mode.button.set_attribute("aria-disabled", "true");
+    if blocked_mounted(&mode) {
+        status(BLOCKED_UNAVAILABLE);
+    }
+}
+
+fn blocked_boundary() {
+    if let Some(mode) = blocked_mode() {
+        if !mode.retired && !blocked_live(&mode) {
+            retire_blocked_mode();
+        }
+    }
+}
+
+fn clear_blocked_mode() {
+    BLOCKED_MODE.with_borrow_mut(|slot| *slot = None);
+}
+
+fn close_blocked_boundary() {
+    let Some(mode) = blocked_mode() else { return; };
+    retire_blocked_mode();
+    if unique("mission-search").as_ref() == Some(mode.dialog.unchecked_ref()) {
+        toggle(false);
+    } else {
+        clear_blocked_mode();
+        SESSION.with_borrow_mut(|s| {
+            s.menu = false;
+            s.waiting_only = false;
+            s.offer_starters = false;
+        });
+        if mode.dialog.open() { mode.dialog.close(); }
+        mode.dialog.remove();
+    }
+}
+
+// Validate the DOM option's existing index and displayed identity against
+// the admitted Workspace. Never interpret a title, phase string, or another
+// row's marker as its destination.
+fn blocked_row<'a>(button: &Element, w: &'a Workspace) -> Option<(usize, &'a MissionRow)> {
+    let id = button.id();
+    let index: usize = id.strip_prefix("mission-result-")?.parse().ok()?;
+    let row = w.missions.get(index)?;
+    if id != format!("mission-result-{index}")
+        || button.get_attribute("data-action").as_deref() != Some("mission")
+        || button.get_attribute("data-id").as_deref() != Some(row.id.as_str())
+        || button.get_attribute("title").as_deref() != Some(row.objective.as_str())
+        || button.get_attribute("aria-description").as_deref() != Some(row.status.as_str())
+        || button.get_attribute("role").as_deref() != Some("option")
+        || button.get_attribute("type").as_deref() != Some("button")
+        || button.tag_name() != "BUTTON"
+    {
+        return None;
+    }
+    let title = button.query_selector(":scope > span[dir=auto]").ok()??;
+    let state = button.query_selector(":scope > small[data-state]").ok()??;
+    (title.text_content().as_deref() == Some(row.objective.as_str())
+        && state.get_attribute("data-state").as_deref() == Some(row.status.as_str()))
+        .then_some((index, row))
+}
+
+fn blocked_query_matches(row: &MissionRow, terms: &[&str]) -> bool {
+    reported_blocked(row)
+        && crate::palette_query::matches(terms, &search_key(&row.objective), || search_key(&row.status))
+}
+
+// Restrict the existing title/status matcher to exact admitted blocked
+// Mission rows. The ordinary palette retains its own query/selection law.
+fn blocked_options() -> Option<std::collections::BTreeSet<String>> {
+    let mode = blocked_mode()?;
+    if !blocked_live(&mode) { return None; }
+    SESSION.with_borrow(|s| {
+        let w = s.data.as_ref()?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut dom_ids = std::collections::BTreeSet::new();
+        let mut allowed = std::collections::BTreeSet::new();
+        let mut child = mode.list.first_element_child();
+        while let Some(el) = child {
+            child = el.next_element_sibling();
+            let id = el.id();
+            if id.is_empty() || !dom_ids.insert(id) { return None; }
+            if el.get_attribute("data-action").as_deref() == Some("mission") {
+                let (index, row) = blocked_row(&el, w)?;
+                if !seen.insert(index) { return None; }
+                if reported_blocked(row) && !el.has_attribute("disabled")
+                    && el.get_attribute("aria-disabled").as_deref() != Some("true")
+                {
+                    allowed.insert(el.id());
+                }
+            }
+        }
+        (seen.len() == w.missions.len()).then_some(allowed)
+    })
+}
+
+fn blocked_toggle(button: &Element) -> Option<()> {
+    if !visible(button) || unique(BLOCKED_CONTROL).as_ref() != Some(button)
+        || button.get_attribute("aria-disabled").as_deref() == Some("true")
+        || loaded_messages_active()
+    {
+        return None;
+    }
+    let dialog = modal()?;
+    if !dialog.contains(Some(button)) { return None; }
+    if let Some(mode) = blocked_mode() {
+        if !blocked_live(&mode) || &mode.button != button {
+            retire_blocked_mode();
+            return None;
+        }
+        clear_blocked_mode();
+        let _ = button.set_attribute("aria-pressed", "false");
+        if let Some(entry) = unique("loaded-message-mode") {
+            let _ = entry.remove_attribute("hidden");
+        }
+        refresh();
+        focus("search");
+        return Some(());
+    }
+    // Even an unavailable explicit phase query owns an empty retired
+    // filter; never leave a generic option behind as the owner's result.
+    let scope = SESSION.with_borrow(|s| {
+        let scope = blocked_scope(s)?;
+        blocked_missions_unique(&s.data.as_ref()?.missions).then_some(scope)
+    });
+    let input = unique("search")?.dyn_into::<HtmlInputElement>().ok()?;
+    let list = unique("matches")?;
+    if !dialog.contains(Some(input.unchecked_ref())) || !dialog.contains(Some(&list))
+        || input.get_attribute("role").as_deref() != Some("combobox")
+        || list.get_attribute("role").as_deref() != Some("listbox")
+    {
+        return None;
+    }
+    button.set_attribute("aria-pressed", "true").ok()?;
+    if let Some(entry) = unique("loaded-message-mode") {
+        let _ = entry.set_attribute("hidden", "");
+    }
+    let query = input.value();
+    BLOCKED_MODE.with_borrow_mut(|slot| *slot = Some(BlockedMode {
+        dialog, input, list, button: button.clone(), scope, retired: false,
+    }));
+    apply(&query, None, false);
+    focus("search");
+    Some(())
+}
+
+fn blocked_target(button: &Element) -> Option<String> {
+    let mode = blocked_mode()?;
+    if !blocked_live(&mode) || modal().as_ref() != Some(&mode.dialog)
+        || !visible(button) || button.has_attribute("disabled")
+        || button.get_attribute("aria-disabled").as_deref() == Some("true")
+        || button.parent_element().as_ref() != Some(&mode.list)
+    {
+        return None;
+    }
+    let query = search_key(mode.input.value().trim());
+    let terms: Vec<_> = query.split_whitespace().collect();
+    SESSION.with_borrow(|s| {
+        let w = s.data.as_ref()?;
+        let (index, row) = blocked_row(button, w)?;
+        if unique(&format!("mission-result-{index}")).as_ref() != Some(button)
+            || !blocked_query_matches(row, &terms)
+        {
+            return None;
+        }
+        // Exactly one actual direct option for this admitted identity.
+        let options = mode.list.query_selector_all(":scope > button[data-action=mission]").ok()?;
+        let mut count = 0;
+        for i in 0..options.length() {
+            let el = options.item(i)?.dyn_into::<Element>().ok()?;
+            if el.get_attribute("data-id").as_deref() == Some(row.id.as_str()) { count += 1; }
+        }
+        (count == 1).then(|| row.id.clone())
+    })
+}
+
+fn blocked_choose(button: &Element) -> Option<()> {
+    let Some(id) = blocked_target(button) else {
+        retire_blocked_mode();
+        return None;
+    };
+    // Native close restores the original input/caret before the same
+    // existing local Mission action owns navigation. Clear the modal guard
+    // first; no extra readback, mutation, or deferred command.
+    toggle(false);
+    action("mission", Some(id));
+    Some(())
+}
+
+fn blocked_click(event: &Event, button: &Element) -> bool {
+    if button.id() == BLOCKED_CONTROL {
+        event.prevent_default();
+        if event.is_trusted() { let _ = blocked_toggle(button); }
+        return true;
+    }
+    if let Some(mode) = blocked_mode() {
+        // This pre-dispatch path owns every filtered option activation,
+        // including a hidden, detached or invalidated old result.
+        if mode.list.contains(Some(button))
+            || unique("matches").is_some_and(|list| list.contains(Some(button)))
+            || button.get_attribute("role").as_deref() == Some("option")
+        {
+            event.prevent_default();
+            if event.is_trusted() { let _ = blocked_choose(button); }
+            return true;
+        }
+    }
+    false
+}
+
 fn scrub_mode(mode: &mut LoadedMode, clear_query: bool) {
     mode.hits = None;
     for row in &mut mode.nodes {
@@ -163,6 +500,7 @@ pub(super) fn retire_loaded_read() {
         }
         status("Chat data changed. Search after the next accepted read, or close and reopen a chat.");
     }
+    blocked_boundary();
 }
 
 // A full redraw or accepted rebind must not silently remount a generic
@@ -190,6 +528,7 @@ fn close_loaded_boundary() {
 pub(super) fn loaded_draw() {
     retire_loaded_read();
     close_loaded_boundary();
+    close_blocked_boundary();
 }
 
 pub(super) fn begin_loaded_read(refresh: bool) -> Option<LoadedRead> {
@@ -222,8 +561,14 @@ fn current_read(s: &Session) -> Option<LoadedRead> {
         && LOADED_READ.with_borrow(|read| read.as_ref() == Some(&stamp))).then_some(stamp)
 }
 
-pub(super) fn loaded_mode_active() -> bool {
+fn loaded_messages_active() -> bool {
     LOADED_MODE.with_borrow(|slot| slot.is_some())
+}
+
+// The parent dispatcher and retained draw use this existing modal guard.
+// Both scoped option modes must close before navigation or caret capture.
+pub(super) fn loaded_mode_active() -> bool {
+    loaded_messages_active() || blocked_mode_active()
 }
 
 // Native rebind's accepted preparation can make the root inert while a
@@ -231,6 +576,7 @@ pub(super) fn loaded_mode_active() -> bool {
 pub(super) fn loaded_rebind() {
     retire_loaded_read();
     close_loaded_boundary();
+    close_blocked_boundary();
 }
 
 fn query_string(input: &HtmlInputElement) -> Result<String, loaded::Unavailable> {
@@ -259,6 +605,7 @@ fn mode_controls(active: bool) {
         ("loaded-message-mode", active), ("loaded-message-run", !active),
         ("loaded-message-back", !active), ("palette-key-help", active),
         ("palette-provenance", active),
+        (BLOCKED_CONTROLS, active),
     ] {
         if let Some(node) = unique(id) {
             let _ = node.toggle_attribute_with_force("hidden", hidden);
@@ -337,6 +684,14 @@ fn loaded_back(button: &Element) -> Option<()> {
 }
 
 pub(super) fn loaded_input_changed(input: &HtmlInputElement) {
+    if let Some(mode) = blocked_mode() {
+        if &mode.input == input && blocked_live(&mode) {
+            filter(&input.value());
+        } else {
+            retire_blocked_mode();
+        }
+        return;
+    }
     let exact = LOADED_MODE.with_borrow(|slot| slot.as_ref().is_some_and(|mode|
         &mode.input == input && mode_live(mode)));
     if !exact {
@@ -487,6 +842,7 @@ fn loaded_choose(button: &Element) -> Option<()> {
 
 pub(super) fn loaded_click(event: &Event, target: &Element) -> bool {
     let Ok(Some(button)) = target.closest("button") else { return false; };
+    if blocked_click(event, &button) { return true; }
     let result = button.has_attribute("data-loaded-message-result");
     let id = button.id();
     if !result && !matches!(id.as_str(), "loaded-message-mode" | "loaded-message-run" | "loaded-message-back") {
@@ -554,6 +910,7 @@ pub(super) fn start(id: Option<String>) {
 pub(super) fn toggle(waiting: bool) {
     if let Some(dialog) = element("mission-search") {
         clear_loaded_mode();
+        clear_blocked_mode();
         SESSION.with_borrow_mut(|s| {
             s.menu = false;
             s.waiting_only = false;
@@ -593,6 +950,7 @@ pub(super) fn toggle(waiting: bool) {
         }
     } else {
         clear_loaded_mode();
+        clear_blocked_mode();
         let markup = SESSION.with_borrow_mut(|s| {
             let w = s.data.as_ref()?;
             if waiting && view::waiting_count(s, w) == 0 {
@@ -671,6 +1029,8 @@ pub(super) fn activate() {
                 s.waiting_only = false;
                 s.offer_starters = false;
             });
+        } else {
+            let _ = blocked_control_mount();
         }
     }
 }
@@ -734,6 +1094,8 @@ pub(super) fn open_chat(id: Option<String>) {
 
 // Keep a folded toolbar current without recreating its focused button.
 pub(super) fn decisions_changed() {
+    // A failed Chat read can invalidate the phase scope without a rail redraw.
+    blocked_boundary();
     let Some(cue) = element("chat-awaiting") else {
         return;
     };
@@ -755,7 +1117,7 @@ pub(super) fn decisions_changed() {
 /// A second tab may create, finish or request approval while search is open.
 /// Keep the input, IME composition and selected identity, not a stale index.
 pub(super) fn refresh() {
-    if loaded_mode_active() {
+    if loaded_messages_active() {
         loaded_query_changed();
         return;
     }
@@ -797,6 +1159,7 @@ pub(super) fn refresh() {
     if let Some(first) = list.first_element_child() {
         let _ = first.set_attribute("aria-selected", "false");
     }
+    let _ = blocked_control_mount();
     apply(&input.value(), keep, true);
 }
 
@@ -804,7 +1167,7 @@ pub(super) fn refresh() {
 // owner select and erase the previous query to see the full list again.
 pub(super) fn clear() {
     if let Some(input) = element("search").and_then(|el| el.dyn_into::<HtmlInputElement>().ok()) {
-        if loaded_mode_active() {
+        if loaded_messages_active() {
             input.set_value("");
             loaded_input_changed(&input);
             focus("search");
@@ -820,7 +1183,7 @@ pub(super) fn filter(query: &str) {
     if let Some(button) = element("clear-switch") {
         let _ = button.toggle_attribute_with_force("hidden", query.is_empty());
     }
-    if loaded_mode_active() {
+    if loaded_messages_active() {
         loaded_query_changed();
         return;
     }
@@ -828,6 +1191,13 @@ pub(super) fn filter(query: &str) {
 }
 
 fn apply(query: &str, keep: Option<(String, String)>, live: bool) {
+    let blocked = if blocked_mode_active() {
+        let Some(options) = blocked_options() else {
+            retire_blocked_mode();
+            return;
+        };
+        Some(options)
+    } else { None };
     let query = search_key(query.trim());
     let terms: Vec<_> = query.split_whitespace().collect();
     let waiting = SESSION.with_borrow(|s| s.waiting_only);
@@ -836,7 +1206,13 @@ fn apply(query: &str, keep: Option<(String, String)>, live: bool) {
     let mut matched = false;
     // Compare only visible title and status, never the ID or transcript.
     while let Some(el) = row {
-        let show = if query.is_empty() {
+        if blocked.is_some() && el.set_attribute("aria-selected", "false").is_err() {
+            retire_blocked_mode();
+            return;
+        }
+        let show = if blocked.as_ref().is_some_and(|options| !options.contains(&el.id())) {
+            false
+        } else if query.is_empty() {
             true
         } else if !waiting
             && matches!(
@@ -864,16 +1240,18 @@ fn apply(query: &str, keep: Option<(String, String)>, live: bool) {
             })
         };
         if show {
-            if el.has_attribute("hidden") {
-                let _ = el.remove_attribute("hidden");
+            if el.has_attribute("hidden") && el.remove_attribute("hidden").is_err() && blocked.is_some() {
+                retire_blocked_mode();
+                return;
             }
             let exact = keep.is_some() && identity(&el) == keep;
             if first.is_none() || exact {
                 matched |= exact;
                 first = Some(el.clone());
             }
-        } else if !el.has_attribute("hidden") {
-            let _ = el.set_attribute("hidden", "");
+        } else if !el.has_attribute("hidden") && el.set_attribute("hidden", "").is_err() && blocked.is_some() {
+            retire_blocked_mode();
+            return;
         }
         row = el.next_element_sibling();
     }
@@ -892,17 +1270,21 @@ fn apply(query: &str, keep: Option<(String, String)>, live: bool) {
         }
         el.has_attribute("data-action-retired")
     });
-    let lost = live && !matched && first.is_some() && (waiting || retired);
+    let lost = live && !matched && first.is_some() && (waiting || retired || blocked.is_some());
     if lost {
         first = None;
     }
     if let Some(note) = element("no-matches") {
         if lost {
-            note.set_text_content(Some(if waiting {
+            note.set_text_content(Some(if blocked.is_some() {
+                "Choose a reported blocked Mission to open."
+            } else if waiting {
                 "Choose a chat to review."
             } else {
                 "Choose a result to open."
             }));
+        } else if blocked.is_some() {
+            note.set_text_content(Some("No matching reported blocked missions."));
         } else if element("matches").is_some_and(|list| list.first_element_child().is_some()) {
             note.set_text_content(Some("No matches."));
         }
@@ -944,12 +1326,15 @@ pub(super) fn reveal_row(list: &Element, row: &Element) {
 }
 
 pub(super) fn key(key: &KeyboardEvent) {
+    if blocked_mode_active() && (key.is_composing() || key.key_code() == 229) {
+        return;
+    }
     if key.key() == "Escape" || settings::default_quick_switch(key) {
         key.prevent_default();
         toggle(false);
         return;
     }
-    if loaded_mode_active() {
+    if loaded_messages_active() {
         if key.is_trusted() && !key.is_composing() && key.key_code() != 229
             && !key.repeat() && !key.ctrl_key() && !key.meta_key()
             && !key.alt_key() && !key.shift_key() && key.key() == "Enter"
@@ -971,6 +1356,14 @@ pub(super) fn key(key: &KeyboardEvent) {
         return;
     }
     key.prevent_default();
+    if let Some(mode) = blocked_mode() {
+        if !key.is_trusted() || mode.input.unchecked_ref::<Element>() != &input
+            || !blocked_live(&mode)
+        {
+            retire_blocked_mode();
+            return;
+        }
+    }
     let Some(active) = input
         .get_attribute("aria-activedescendant")
         .and_then(|id| element(&id))
@@ -980,6 +1373,10 @@ pub(super) fn key(key: &KeyboardEvent) {
             if let Some(row) = element("matches")
                 .and_then(|list| list.query_selector("button:not([hidden])").ok().flatten())
             {
+                if blocked_mode_active() && blocked_target(&row).is_none() {
+                    retire_blocked_mode();
+                    return;
+                }
                 if let Some(note) = element("no-matches") {
                     let _ = note.set_attribute("hidden", "");
                 }
@@ -988,7 +1385,21 @@ pub(super) fn key(key: &KeyboardEvent) {
         }
         return;
     };
+    if blocked_mode_active() && (blocked_target(&active).is_none()
+        || active.get_attribute("aria-selected").as_deref() != Some("true"))
+    {
+        retire_blocked_mode();
+        return;
+    }
     if name == "Enter" {
+        if blocked_mode_active() {
+            let one = blocked_mode().is_some_and(|mode| mode.list
+                .query_selector_all(":scope > button[aria-selected=true]:not([hidden])")
+                .ok().is_some_and(|rows| rows.length() == 1));
+            if one { let _ = blocked_choose(&active); }
+            else { retire_blocked_mode(); }
+            return;
+        }
         if let Some((name, id)) = identity(&active) {
             if matches!(name.as_str(), "mission" | "palette.chat" | "palette.start") {
                 action(&name, Some(id));
@@ -1013,9 +1424,46 @@ pub(super) fn key(key: &KeyboardEvent) {
         };
         let Some(row) = next else { break };
         if !row.has_attribute("hidden") {
+            if blocked_mode_active() && blocked_target(&row).is_none() {
+                retire_blocked_mode();
+                return;
+            }
             choose(Some(&row));
             break;
         }
         cursor = row;
+    }
+}
+
+#[cfg(test)]
+mod blocked_tests {
+    use super::*;
+
+    #[test]
+    fn blocked_palette_requires_exact_phase_and_active_unique_mission_identity() {
+        let mission = |id: &str, status: &str, phase: &str| MissionRow {
+            id: id.into(), status: status.into(),
+            execution: Some(dreaming_ui_contract::ExecutionRow {
+                phase: phase.into(), ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for status in ["planning", "running", "integrating", "stopping"] {
+            assert!(reported_blocked(&mission("a", status, "blocked")));
+        }
+        for phase in ["blocked.review_limit", "blocked.future", "recovery", "awaiting_approval", "Blocked", ""] {
+            assert!(!reported_blocked(&mission("a", "running", phase)));
+        }
+        for status in ["stopped", "completed", "failed", "blocked", ""] {
+            assert!(!reported_blocked(&mission("a", status, "blocked")));
+        }
+        let a = mission("a", "running", "blocked");
+        let b = mission("b", "running", "awaiting_approval");
+        assert!(blocked_missions_unique(&[a.clone(), b]));
+        assert!(!blocked_missions_unique(&[a.clone(), mission("a", "running", "awaiting_approval")]));
+        assert!(!blocked_missions_unique(&[a, mission(" ", "running", "blocked")]));
+        let mut missing = mission("b", "running", "blocked");
+        missing.execution = None;
+        assert!(!reported_blocked(&missing));
     }
 }

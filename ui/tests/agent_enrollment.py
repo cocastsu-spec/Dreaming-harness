@@ -66,7 +66,7 @@ PRODUCT_PINS = {
     "crates/dreaming-web/src/browser/chatting.rs": "5e1d17109d54b30ac241b53da7ef2515028f25b395b9dac6d4dda4dfb0eb0ea9",
     "crates/dreaming-web/src/browser/chatting/archive.rs": "0ee30266a88a3b210804f0b5f3f1fd42af670c99f3df2203988105525436e1ac",
     "crates/dreaming-web/src/browser/chatting/pin.rs": "893378a02333a53106c065a992ead714d9a8bc2f1be719bbac7671e209e3b2ae",
-    "crates/dreaming-web/src/browser/palette.rs": "f2d8e31d537fbb5e41dd339b68c3051d3b14e07583874cf1badc7ab1af3dea0c",
+    "crates/dreaming-web/src/browser/palette.rs": "1ef40f58cbdf8bbe758d6e35c66d823d91f5ef9896f94f23c17ab8f68af3b36d",
     "crates/dreaming-web/src/browser/rebind.rs": "b8fcff455492d43a2ac73e42500f9aee4b82927ee0e0716c8590638ae9ea3351",
     "crates/dreaming-web/src/browser/workspace.rs": "24db1baebb67021f7d2bc725d535f6fa75756801d35c243bb8041f5be6ac8202",
     "crates/dreaming-web/src/browser/workspace/agent_enrollment.rs": "37564796d372edad0e98a17a2e3d3f8fdc335c0d1a92f29b0094a7827e28d568",
@@ -111,7 +111,7 @@ PRODUCT_PINS = {
 QA_REFS = {
     "ui/tests/browser.py": "7295a7bf7c7c6520dc2c81a9a231ae801119aaf9ba8beda4be4201cfb9279ada",
     "tools/qualification/browser_kit_preflight.py": "d11dbd12f12f1615c4f7ff158299363c9f1f575412007f45f5027bfe149626d6",
-    "ui/tests/project_notes.py": "d93e3d8633dee826cd32850c2756e9fa1865caa94fb34ded839083e8e7185bc3",
+    "ui/tests/project_notes.py": "0955858064e38db9eba44b3b6a0457e8267355e06079aac0f4c133477930865a",
     "crates/server/examples/project_notes_preview.rs": "d3049cba4b19ed4f4f1cddd1999691314dc909b4219b327edc174340ff756b7f",
     "ui/tests/project_knowledge.py": "1970c20886aabdd84b37136b48723d7857e97707eee4163baf5219f9a7c6fbf1",
     "crates/server/examples/project_knowledge_preview.rs": "e9f1e31e8e4e850bb18869b95b937b14a9afc039e7f506fc5ef14604577587b7",

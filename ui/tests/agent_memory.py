@@ -63,7 +63,7 @@ FIRST, OTHER = "Enrollment fixture first", "Enrollment fixture other"
 PRODUCT_PINS = {
     "assets/dreaming-slp/icon-192x192.png": "364e514d7acb72aa8cc95883f2042679de3191a9c8e1df40fee0800b1363983e",
     "crates/dreaming-web/src/browser.rs": "b96753bd641feb49d9bc4453ef8ce9ff6644e1fd686e3f9cfe0b1999197204c1",
-    "crates/dreaming-web/src/browser/palette.rs": "f2d8e31d537fbb5e41dd339b68c3051d3b14e07583874cf1badc7ab1af3dea0c",
+    "crates/dreaming-web/src/browser/palette.rs": "1ef40f58cbdf8bbe758d6e35c66d823d91f5ef9896f94f23c17ab8f68af3b36d",
     "crates/dreaming-web/src/browser/chatting.rs": "5e1d17109d54b30ac241b53da7ef2515028f25b395b9dac6d4dda4dfb0eb0ea9",
     "crates/dreaming-web/src/browser/chatting/archive.rs": "0ee30266a88a3b210804f0b5f3f1fd42af670c99f3df2203988105525436e1ac",
     "crates/dreaming-web/src/browser/chatting/pin.rs": "893378a02333a53106c065a992ead714d9a8bc2f1be719bbac7671e209e3b2ae",
@@ -112,10 +112,10 @@ PRODUCT_PINS = {
     "ui/conversations.css": "ab8f484774868875f6037f839cd6a2658b11898edffc2a0c865f12f953c9cb55",
 }
 QA_REFS = {
-    "ui/tests/agent_enrollment.py": "0376659ca359cee31d36b650b5fe83bb2afda63254d054b3610ec3f4b6c8af61",
+    "ui/tests/agent_enrollment.py": "6fd0b57c8dcb4e2ae34f11aa4e1ab3f0fab04f2a5064c56d3e168821cf2faa9d",
     "ui/tests/browser.py": "7295a7bf7c7c6520dc2c81a9a231ae801119aaf9ba8beda4be4201cfb9279ada",
     "tools/qualification/browser_kit_preflight.py": "d11dbd12f12f1615c4f7ff158299363c9f1f575412007f45f5027bfe149626d6",
-    "ui/tests/project_notes.py": "d93e3d8633dee826cd32850c2756e9fa1865caa94fb34ded839083e8e7185bc3",
+    "ui/tests/project_notes.py": "0955858064e38db9eba44b3b6a0457e8267355e06079aac0f4c133477930865a",
     "crates/server/examples/project_notes_preview.rs": "d3049cba4b19ed4f4f1cddd1999691314dc909b4219b327edc174340ff756b7f",
     "ui/tests/project_knowledge.py": "1970c20886aabdd84b37136b48723d7857e97707eee4163baf5219f9a7c6fbf1",
     "crates/server/examples/project_knowledge_preview.rs": "e9f1e31e8e4e850bb18869b95b937b14a9afc039e7f506fc5ef14604577587b7",
