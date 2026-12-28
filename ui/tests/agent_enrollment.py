@@ -91,7 +91,7 @@ PRODUCT_PINS = {
     "crates/server/src/native/archive.rs": "314d228a1f11ce5a1bf55b551400e1b120dc84029e9701c20b3d655e05e98bc9",
     "crates/server/src/native/fork_draft.rs": "994db0cc5ef87c496138dc3afcad6c698d7c1f0691e3499d695f416dda4168cb",
     "crates/server/src/native/project_knowledge.rs": "708bd1abe58d0385b1ee0d20fd305dedbb513601bf3b7c4be47aead30da3fd35",
-    "crates/server/src/native/project_notes.rs": "f3a05ca7cf1ab35528d5539672cd30cdb46a24c1166caeead39f951a3364e55f",
+    "crates/server/src/native/project_notes.rs": "7f3dbae2db94da9b3d725ce233ae7ad0a5fa2d1c80e27b577675b3fa2967bfac",
     "crates/server/src/service.rs": "81eae16dec03d2882b9d8bd90b3f19f99a3d0136a5666dd30ecd2780bc2d08c8",
     "crates/server/src/service/worker.rs": "97954a9d788b51050e7d95da39148fe77254b15adcf917f935ec65e8ba0a5576",
     "crates/store/src/agent_enrollment.rs": "6c08b7bcc662bbe70dd9094eef36890f77b97291116b6ee9970a4d3021d40ed3",
@@ -111,7 +111,7 @@ PRODUCT_PINS = {
 QA_REFS = {
     "ui/tests/browser.py": "7295a7bf7c7c6520dc2c81a9a231ae801119aaf9ba8beda4be4201cfb9279ada",
     "tools/qualification/browser_kit_preflight.py": "d11dbd12f12f1615c4f7ff158299363c9f1f575412007f45f5027bfe149626d6",
-    "ui/tests/project_notes.py": "7792c9b6a449c2d3a125058b2626d4ea0788daf2bfe61907d4f8ad43b19e50d0",
+    "ui/tests/project_notes.py": "1db7526e1eeaedab6fd700ddd081dbc30c058ff882ec0bb2ac797e70d4a2b028",
     "crates/server/examples/project_notes_preview.rs": "d3049cba4b19ed4f4f1cddd1999691314dc909b4219b327edc174340ff756b7f",
     "ui/tests/project_knowledge.py": "1970c20886aabdd84b37136b48723d7857e97707eee4163baf5219f9a7c6fbf1",
     "crates/server/examples/project_knowledge_preview.rs": "e9f1e31e8e4e850bb18869b95b937b14a9afc039e7f506fc5ef14604577587b7",

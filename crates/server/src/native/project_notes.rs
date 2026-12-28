@@ -571,4 +571,169 @@ mod tests {
             assert_eq!(unaffected(&b),before_b);
         }
     }
+
+    // Distinct from credential expiry and held Read/List tests: the real
+    // mutation has already committed when its physical-root name changes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_notes_committed_save_physical_replacement_returns_no_receipt_or_duplicate() {
+        use axum::{body::to_bytes, http::Request, Router};
+        use serde_json::{json, Value};
+        use std::{fs, time::{Duration, Instant}};
+        use tower::ServiceExt;
+
+        fn fixture(project:&Path,data:&Path) -> (Host,Router,header::HeaderValue) {
+            fs::create_dir(project).unwrap();
+            let service=Service::open(data,project).unwrap();
+            let held=Arc::new(same_file::Handle::from_path(&service.path).unwrap());
+            let mut host=crate::host(service,"dreaming.localhost".into(),
+                crate::embedded::ORIGIN.into(),None,|_,_| Ok(Bytes::from_static(b"fixture"))).unwrap();
+            host.knowledge_root=Some(held);
+            host.native.configure_project_notes();
+            let key=crate::key().unwrap();
+            let mut cookie=header::HeaderValue::from_str(&format!("dreaming_session={key}")).unwrap();
+            cookie.set_sensitive(true);
+            {
+                let mut pairing=host.pairing.lock().unwrap();
+                assert!(pairing.code.is_none() && pairing.session.is_none());
+                pairing.session=Some(key);
+                pairing.issued=Instant::now();
+            }
+            let router=crate::router(host.clone(),false);
+            (host,router,cookie)
+        }
+        fn post(cookie:&header::HeaderValue,query:&Value)->Request<Body> {
+            Request::post(ROUTE)
+                .header(header::HOST,"dreaming.localhost")
+                .header(header::ORIGIN,crate::embedded::ORIGIN)
+                .header(header::COOKIE,cookie.clone())
+                .header(header::CONTENT_TYPE,"application/json")
+                .body(Body::from(serde_json::to_vec(query).unwrap())).unwrap()
+        }
+        async fn response(reply:Response,status:StatusCode)->Value {
+            assert_eq!(reply.status(),status);
+            assert_eq!(reply.headers()[header::CACHE_CONTROL],"no-store");
+            assert!(!reply.headers().contains_key(header::SET_COOKIE));
+            let bytes=to_bytes(reply.into_body(),MAX_RESPONSE_BYTES).await.unwrap();
+            let value:Value=serde_json::from_slice(&bytes).unwrap();
+            if status!=StatusCode::OK {
+                assert_eq!(value,json!({"error":status.canonical_reason().unwrap()}));
+            }
+            value
+        }
+        async fn call(router:&Router,cookie:&header::HeaderValue,query:&Value,status:StatusCode)->Value {
+            response(router.clone().oneshot(post(cookie,query)).await.unwrap(),status).await
+        }
+        fn list(host:&Host)->Value {
+            json!({"operation":"list","projectId":host.native.project,"expectedRevision":"0"})
+        }
+        fn unrelated(host:&Host)->(u64,Value,Value,bool,bool) {
+            let service=host.service.lock().unwrap();
+            let project=service.store.read::<Value>().unwrap();
+            (project.revision,project.state,service.store.chat_read::<Value>().unwrap(),
+                service.store.next_queued(dreaming_store::PLANNING_PENDING).unwrap().is_some(),
+                service.store.next_queued("native.slp.step.v1").unwrap().is_some())
+        }
+
+        const BODY:&str="committed A statement before physical replacement β";
+        let dir=tempfile::tempdir().unwrap();
+        let root_a=dir.path().join("owner-a");
+        let root_b=dir.path().join("owner-b");
+        let away=dir.path().join("held-a");
+        let (a,ar,ac)=fixture(&root_a,&dir.path().join("store-a"));
+        let (b,br,bc)=fixture(&root_b,&dir.path().join("store-b"));
+        let root_a=root_a.canonicalize().unwrap();
+        let root_b=root_b.canonicalize().unwrap();
+        let held_a=a.knowledge_root.as_deref().unwrap();
+        let held_b=b.knowledge_root.as_deref().unwrap();
+        let physical_a=crate::embedded::owner_rules::identity(&root_a,held_a).unwrap();
+        let physical_b=crate::embedded::owner_rules::identity(&root_b,held_b).unwrap();
+        assert_ne!(physical_a,physical_b);
+
+        let a_empty=call(&ar,&ac,&list(&a),StatusCode::OK).await;
+        assert_eq!(a_empty["noteRevision"],"0");
+        assert_eq!(a_empty["notes"],json!([]));
+        let b_empty=call(&br,&bc,&list(&b),StatusCode::OK).await;
+        assert_eq!(b_empty["noteRevision"],"0");
+        assert_eq!(b_empty["notes"],json!([]));
+        let before_a=unrelated(&a);
+        let before_b=unrelated(&b);
+        let generation=a.native.notes_generation().unwrap();
+        let save=json!({"operation":"save","projectId":a.native.project,"expectedRevision":"0",
+            "ticket":a_empty["ticket"],"body":BODY});
+        let request=post(&ac,&save);
+        assert!(authorized(&a,request.headers()));
+        let (arrived,resume)=a.native.hold_notes_publication_for_test();
+        let router=ar.clone();
+        let pending=tokio::spawn(async move {router.oneshot(request).await.unwrap()});
+        tokio::time::timeout(Duration::from_secs(5),arrived).await.unwrap().unwrap();
+
+        // No invented mutation: the real Store revision/readback already
+        // witnessed this body and its exact newly allocated ID before rename.
+        let committed={
+            let service=a.service.try_lock().unwrap();
+            let scope=service.current_project_notes_scope(held_a,&a.native.project,0).unwrap();
+            let listing=service.list_project_notes(&scope).unwrap();
+            assert_eq!(listing.stamp.revision(),1);
+            assert_eq!(listing.notes.len(),1);
+            let id=&listing.notes[0].id;
+            let note=service.read_project_note(&scope,&listing.stamp,id).unwrap();
+            assert_eq!(note.id,*id);
+            assert_eq!(note.body,BODY);
+            id.clone()
+        };
+        assert_eq!(a.native.project_notes.gate.available_permits(),0);
+        assert!(a.native.project_notes.current.lock().unwrap().is_none());
+        assert_eq!(a.native.notes_generation(),Some(generation));
+        assert_eq!(*a.revisions.borrow(),0);
+        call(&ar,&ac,&list(&a),StatusCode::TOO_MANY_REQUESTS).await;
+
+        fs::rename(&root_a,&away).unwrap();
+        fs::rename(&root_b,&root_a).unwrap();
+        assert!(same_file::Handle::from_path(&root_a).as_ref().is_ok_and(|h|h==held_b));
+        assert!(crate::embedded::owner_rules::identity(&root_a,held_a).is_err());
+        assert!(authorized(&a,post(&ac,&save).headers()));
+        assert_eq!(a.native.notes_generation(),Some(generation));
+        assert_eq!(*a.revisions.borrow(),0);
+        resume.send(()).unwrap();
+        let reply=tokio::time::timeout(Duration::from_secs(5),pending).await.unwrap().unwrap();
+        response(reply,StatusCode::CONFLICT).await;
+        assert!(a.native.project_notes.current.lock().unwrap().is_none());
+        assert_eq!(a.native.project_notes.gate.available_permits(),1);
+        call(&ar,&ac,&list(&a),StatusCode::CONFLICT).await;
+        assert_eq!(unrelated(&a),before_a);
+        assert_eq!(unrelated(&b),before_b);
+
+        fs::rename(&root_a,&root_b).unwrap();
+        fs::rename(&away,&root_a).unwrap();
+        assert_eq!(crate::embedded::owner_rules::identity(&root_a,held_a).unwrap(),physical_a);
+        assert_eq!(crate::embedded::owner_rules::identity(&root_b,held_b).unwrap(),physical_b);
+        // No synthesized retry: before any new ticket exists, the durable
+        // revision is exactly one. The old Save remains non-replayable.
+        {
+            let service=a.service.lock().unwrap();
+            let scope=service.current_project_notes_scope(held_a,&a.native.project,0).unwrap();
+            let listing=service.list_project_notes(&scope).unwrap();
+            assert_eq!(listing.stamp.revision(),1);
+            assert_eq!(listing.notes.len(),1);
+            assert_eq!(listing.notes[0].id,committed);
+        }
+        call(&ar,&ac,&save,StatusCode::CONFLICT).await;
+        let fresh=call(&ar,&ac,&list(&a),StatusCode::OK).await;
+        assert_ne!(fresh["ticket"],a_empty["ticket"]);
+        assert_eq!(fresh["noteRevision"],"1");
+        assert_eq!(fresh["notes"].as_array().unwrap().len(),1);
+        assert_eq!(fresh["notes"][0]["id"],committed);
+        let read=json!({"operation":"read","projectId":a.native.project,"expectedRevision":"0",
+            "ticket":fresh["ticket"],"noteId":committed});
+        let exact=call(&ar,&ac,&read,StatusCode::OK).await;
+        assert_eq!(exact["noteRevision"],"1");
+        assert_eq!(exact["provenance"],"owner-statement");
+        assert_eq!(exact["body"],BODY);
+        let other=call(&br,&bc,&list(&b),StatusCode::OK).await;
+        assert_eq!(other["noteRevision"],"0");
+        assert_eq!(other["notes"],json!([]));
+        assert_eq!(unrelated(&a),before_a);
+        assert_eq!(unrelated(&b),before_b);
+    }
 }
