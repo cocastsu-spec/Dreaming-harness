@@ -396,6 +396,30 @@ impl Host<'_> {
         Ok(())
     }
 
+    // Advisory projection only. Walk the Lead's already-read keys, never the
+    // Engineer's resource names; an unverified seed contributes no hint.
+    fn plan_writable_files<'a>(
+        &self,
+        m: &Mission,
+        plan: &Plan,
+        read: &'a BTreeMap<String, String>,
+    ) -> Option<Vec<&'a str>> {
+        let engineer = plan.team.get("engineer")?;
+        let profile = self.profiles.mission_profile(engineer.pin()).ok()?;
+        if read.len() > 24 || engineer.snapshot().effective.len() > 48
+            || !Plan::exact_team_pin(engineer, Role::Engineer, &tree_id(m, "engineer"))
+            || !Plan::matches_worker_profile(engineer, profile, Role::Engineer)
+        {
+            return None;
+        }
+        Some(read.keys().filter_map(|path| {
+            engineer.snapshot().effective.contains(&Grant {
+                capability: Capability::Write,
+                resource: format!("tracked:{path}"),
+            }).then_some(path.as_str())
+        }).collect())
+    }
+
     async fn lead(&self, m: &mut Mission, plan: &mut Plan) -> Result<Answer> {
         const MAX_PLAN_TASKS: usize = 32;
         const MAX_PLAN_TASK_ID_BYTES: usize = 128;
@@ -403,8 +427,15 @@ impl Host<'_> {
         let planning = m.status() == Status::Planning;
         let request = if planning {
             let read = files(&self.repo, &plan.base, &manifest)?;
-            json!({"operation":"plan","objective":m.objective(),"files":read,
-                "instructions":"Read the supplied repository files. Design your own DAG and acceptance criteria. Return {\"type\":\"plan\",\"tasks\":[{\"id\":\"unique\",\"objective\":\"...\",\"dependencies\":[],\"criteria\":[{\"id\":\"unique\",\"oracle\":\"tracked:relative-path\",\"expected\":\"literal text that must be present after the change\"}]}],\"integration\":[same criterion schema],\"assign\":[one or two ready task IDs]}. Use only paths in files. The broker runs git grep -F and git diff --check for every criterion. Do not supply commands. Assign two independent tasks when available."})
+            let mut request = json!({"operation":"plan","objective":m.objective(),"files":read,
+                "instructions":"Read the supplied repository files. Design your own DAG and acceptance criteria. Return {\"type\":\"plan\",\"tasks\":[{\"id\":\"unique\",\"objective\":\"...\",\"dependencies\":[],\"criteria\":[{\"id\":\"unique\",\"oracle\":\"tracked:relative-path\",\"expected\":\"literal text that must be present after the change\"}]}],\"integration\":[same criterion schema],\"assign\":[one or two ready task IDs]}. Use only paths in files. The broker runs git grep -F and git diff --check for every criterion. Do not supply commands. Assign two independent tasks when available."});
+            if let Some(paths) = self.plan_writable_files(m, plan, &read) {
+                request["planningHint"] = json!({
+                    "engineerWritableFiles": paths,
+                    "note": "Plan edits within the listed files. Criteria may also check read-only files. This hint does not authorize edits."
+                });
+            }
+            request
         } else {
             // Restored Missions must satisfy the same per-plan limits before
             // their task objectives enter a Lead request. Never truncate them.
@@ -996,11 +1027,17 @@ mod assignment_tests {
     }
 
     fn profiles() -> ProfileService {
+        profiles_with_files(&["one.txt"], "one.txt")
+    }
+
+    fn profiles_with_files(reads: &[&str], writable: &str) -> ProfileService {
         let mut profiles = ProfileService::default();
         for role in ["lead", "engineer", "reviewer"] {
-            let mut grants = vec![json!({"capability":"read","resource":"tracked:one.txt"})];
+            let mut grants: Vec<_> = reads.iter().map(|p| {
+                json!({"capability":"read","resource":format!("tracked:{p}")})
+            }).collect();
             if role == "engineer" {
-                grants.push(json!({"capability":"write","resource":"tracked:one.txt"}));
+                grants.push(json!({"capability":"write","resource":format!("tracked:{writable}")}));
             }
             profiles.apply("profile.create", json!({
                 "id":role,"name":role,"profileVersion":0,"profile":{
@@ -1011,6 +1048,81 @@ mod assignment_tests {
             })).unwrap();
         }
         profiles
+    }
+
+    fn feasibility_reply(request: &str, writable: &str, readonly: &str) -> String {
+        let q: Value = serde_json::from_str(request).unwrap();
+        match q["operation"].as_str().unwrap() {
+            "plan" => {
+                assert_eq!(q["objective"], "fixture");
+                assert_eq!(q["files"], json!({"one.txt":"seed\n","two.txt":"second\n"}));
+                assert_eq!(q["planningHint"]["engineerWritableFiles"], json!([writable]));
+                assert_eq!(q["planningHint"].as_object().unwrap().len(), 2);
+                assert_eq!(q.as_object().unwrap().len(), 5);
+                let criterion = |id: &str| json!({"id":id,"oracle":format!("tracked:{readonly}"),
+                    "expected":if readonly == "one.txt" { "seed" } else { "second" }});
+                json!({"type":"plan","tasks":[{"id":"t","objective":"Preserve the reference",
+                    "dependencies":[],"criteria":[criterion("task-check")]}],
+                    "integration":[criterion("integration-check")],"assign":["t"]})
+            }
+            "engineer" => {
+                assert!(q.get("planningHint").is_none());
+                assert_eq!(q["files"][writable][1], true);
+                assert_eq!(q["files"][readonly][1], false);
+                json!({"type":"submit","edits":{(readonly):"not allowed\n"}})
+            }
+            other => panic!("unexpected fixture operation: {other}"),
+        }.to_string()
+    }
+
+    #[tokio::test]
+    async fn plan_hint_tracks_pinned_engineer_writes_without_changing_read_criteria_or_edit_gate() {
+        for writable in ["one.txt", "two.txt"] {
+            let repo = Repo::new();
+            fs::write(repo.root.join("two.txt"), "second\n").unwrap();
+            repo.git(&["add", "--", "two.txt"]);
+            repo.git(&["commit", "-qm", "second fixture file"]);
+            let profiles = profiles_with_files(&["one.txt", "two.txt"], writable);
+            let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = Arc::clone(&started);
+            let mut observe = Observe::silent();
+            observe.event = Arc::new(move |_, actor, kind, _, _| {
+                if kind == "active" {
+                    seen.lock().unwrap().push(actor.to_owned());
+                }
+            });
+            let host = Host {
+                profiles: &profiles, repo: repo.repo(), cancel: Arc::new(AtomicBool::new(false)),
+                runtime: NativeRuntime::from_env(), observe,
+                fixture: Some(if writable == "one.txt" {
+                    |q| feasibility_reply(q, "one.txt", "two.txt")
+                } else {
+                    |q| feasibility_reply(q, "two.txt", "one.txt")
+                }),
+            };
+            let mut m = Mission::new("m".into(), "fixture".into(), "lead".into(), 2).unwrap();
+            let plan = super::super::start(&mut m, &profiles, "lead", 1, &repo.root, &repo.data)
+                .unwrap();
+
+            // If only one key is visible never disclose the other; a swapped
+            // role seed is not evidence even when its immutable profile exists.
+            let visible = BTreeMap::from([("one.txt".into(), "seed\n".into())]);
+            let expected: Vec<_> = (writable == "one.txt").then_some("one.txt").into_iter().collect();
+            assert_eq!(host.plan_writable_files(&m, &plan, &visible), Some(expected));
+            let mut wrong = plan.clone();
+            wrong.team.insert("engineer".into(), plan.team["reviewer"].clone());
+            assert!(host.plan_writable_files(&m, &wrong, &visible).is_none());
+
+            let engineer = writer(&m, "t");
+            let accepted = host.advance(m, plan).await.unwrap();
+            assert_eq!(accepted.mission.status(), Status::Running);
+            assert_eq!(accepted.plan.jobs.len(), 1);
+            assert_eq!(accepted.plan.jobs[0].actor, engineer);
+            assert_eq!(accepted.plan.receipts.len(), 1);
+            let denied = host.advance(accepted.mission, accepted.plan).await;
+            assert!(matches!(denied, Err("Edit denied. A decision cannot expand your file grants. Update the profile and start a new mission.")));
+            assert_eq!(*started.lock().unwrap(), vec!["lead".to_string(), engineer]);
+        }
     }
 
     fn fixture_batch(request: &str, second: &str) -> String {

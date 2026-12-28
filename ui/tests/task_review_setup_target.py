@@ -54,7 +54,7 @@ REFERENCE_PINS = {
 }
 PRODUCT_PINS = {
     "crates/server/src/orchestration/approval.rs": "7f15140acc1a8d1204947cd977f4172dd478691fc01cd6e2a0f1b8d8e198947d",
-    "crates/server/src/orchestration/workflow.rs": "1b0604246dc51dea876fb96217da1b7f0d1e1e68d3703cf2ec40948a1c93d73b",
+    "crates/server/src/orchestration/workflow.rs": "8d66b853eb8fe1e12bfd9fe285e81db0ed228b29fb1a2ceebc3a38dea0fe0562",
     "crates/server/src/orchestration/policy.rs": "c4d17465a84dbddbf81ce8568c7750250608afbb9c0fc7f8cdc5474650e49f38",
     "crates/slp/src/checkout.rs": "0b632e00577d1694c3a99cdf05fc92b23dabfa9348f3ab9a3e008165efd87394",
     "crates/slp/src/checkout/mission.rs": "7f5b8eb7b508d5c7d12c3cfba09b2aa13bd3cc0d42b60eb0d5fd607cfc16f9e3",
