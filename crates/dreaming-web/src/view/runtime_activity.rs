@@ -600,6 +600,7 @@ mod tests {
                 candidate_digest: "PRIVATE_SETUP_DIGEST".into(),
             }),
             mission_budget_readback: None,
+            mission_local_step_custody: None,
         }
     }
 

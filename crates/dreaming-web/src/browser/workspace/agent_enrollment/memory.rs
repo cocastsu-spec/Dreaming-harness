@@ -24,6 +24,7 @@ const STATUS:&str="agent-memory-status";
 const REVISION:&str="agent-memory-revision";
 const COUNT:&str="agent-memory-count";
 const READ:&str="agent-memory-read";
+const READ_LABEL:&str="agent-memory-read-label";
 const REVIEW:&str="agent-memory-confirm";
 const REVIEW_MESSAGE:&str="agent-memory-confirm-message";
 const DISCARD_GROUP:&str="agent-memory-discard";
@@ -102,7 +103,7 @@ impl Dom{
         let result=(||{
             let panel=unique(dialog,PANEL)?;if panel.parent_element().as_ref()!=Some(&slot){return None;}
             let mut fields=Vec::new();
-            for id in BUTTONS.into_iter().chain([ENTRY_STATUS,STATUS,REVISION,COUNT,READ,REVIEW,REVIEW_MESSAGE,DISCARD_GROUP]){
+            for id in BUTTONS.into_iter().chain([ENTRY_STATUS,STATUS,REVISION,COUNT,READ,READ_LABEL,REVIEW,REVIEW_MESSAGE,DISCARD_GROUP]){
                 let el=unique(dialog,id)?;let group=if matches!(id,OPEN|ENTRY_STATUS){&entry}else{&panel};
                 if !group.contains(Some(&el)) || (BUTTONS.contains(&id)&&!button(&el)){return None;}fields.push((id,el));
             }
@@ -149,7 +150,7 @@ impl Dom{
     fn focus(&self,id:&str){if let Some(e)=self.get(id).and_then(|e|e.dyn_ref::<HtmlElement>()){let o=web_sys::FocusOptions::new();o.set_prevent_scroll(true);let _=e.focus_with_options(&o);}}
     fn feedback(&self,dialog:&HtmlDialogElement,id:&str,value:&str){self.text(id,value);if let Some(e)=self.get(id).filter(|e|matches!(e.closest("[hidden], [inert], [aria-hidden=true]"),Ok(None))){reveal_knowledge(dialog,e);}}
     fn entry_visible(&self,value:bool){let _=self.entry.toggle_attribute_with_force("hidden",!value);let _=self.entry.toggle_attribute_with_force("inert",!value);self.enabled(OPEN,value);}
-    fn clear_read(&self){self.body.set_value("");self.show(READ,false);}
+    fn clear_read(&self){self.body.set_value("");self.text(READ_LABEL,view_memory::UNSELECTED_READ_LABEL);self.show(READ,false);}
     fn clear_review(&self){self.text(REVIEW_MESSAGE,"");self.text(CONFIRM,"Confirm");self.show(REVIEW,false);}
     fn clear_rows(&self){
         let old=std::mem::take(&mut *self.rows.borrow_mut());
@@ -519,7 +520,16 @@ impl Mount{
             if read_row.as_ref().is_some_and(|w|!mount.current_read_row(&scope,w)){mount.failed(&dialog,&scope,n,op,true);return;}
             let Some(reply)=raw.as_deref().and_then(view_memory::parse_reply) else{mount.failed(&dialog,&scope,n,op,true);return;};
             let (result,caret)={let mut c=mount.state.borrow_mut();let r=c.model.accept(&scope,n,reply);c.mutation=false;(r,c.caret.take())};
-            let result=if mount.render_list()&&(!matches!(&result,Some(Outcome::Viewed))||mount.checked_row(&scope).is_some()){result}else{
+            let rendered=mount.render_list();
+            let read_label=if rendered&&matches!(&result,Some(Outcome::Viewed)){
+                read_row.as_ref().zip(mount.checked_row(&scope)).and_then(|(expected,current)|{
+                    // The authenticated old row's node was replaced by the checked
+                    // render. Only the unchanged typed slot and count may label it.
+                    if expected.slot!=current.slot||expected.count!=current.count{return None;}
+                    mount.state.borrow().model.viewed_statement_label(&scope,current.slot,current.count)
+                })
+            }else{None};
+            let result=if rendered&&(!matches!(&result,Some(Outcome::Viewed))||read_label.is_some()){result}else{
                 mount.state.borrow_mut().model.clear();mount.dom.clear_list();None
             };
             mount.dom.clear_review();
@@ -530,7 +540,12 @@ impl Mount{
                     if save{"Current saved statements checked. Select a statement or review a new one.".into()}
                     else{"Current saved statements checked. Saving is unavailable in these checked options; viewing and withdrawal remain available for listed statements.".into()}
                 }
-                Some(Outcome::Viewed)=>{if let Some(body)=mount.state.borrow().model.shown(){mount.dom.body.set_value(body);mount.dom.show(READ,true);} "Full owner statement checked.".into()}
+                Some(Outcome::Viewed)=>{
+                    if let (Some(body),Some(label))=(mount.state.borrow().model.shown(),read_label.as_deref()){
+                        mount.dom.text(READ_LABEL,label);mount.dom.body.set_value(body);mount.dom.show(READ,true);
+                    }
+                    "Full owner statement checked.".into()
+                }
                 Some(Outcome::Saved(body))=>{if mount.dom.draft.value()==body{mount.dom.draft.set_value("");"Save confirmed. Refresh the list before another change.".into()}
                     else{"The confirmed statement was saved. Your current edit was kept. Refresh the list before another change.".into()}}
                 Some(Outcome::Withdrawn)=>"Withdrawal confirmed. Refresh the list before another change.".into(),

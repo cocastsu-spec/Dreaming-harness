@@ -244,11 +244,22 @@ impl Service {
         let Some(exec) = project.executions.get(m.id()) else {
             return Ok(None);
         };
-        let active = self.scheduler.is_active(m.id());
+        let held = self.scheduler.active.get(m.id());
+        let active = held.is_some();
         let expired = (exec.plan.phase() == "awaiting_approval")
             .then(|| exec.deadline(m).err())
             .flatten();
         let abandoned = !active && !self.store.outstanding(m.id())?.is_empty();
+        // A scheduler-held slot survives until real settlement, including
+        // cancellation. Read the same owner map and existing durable
+        // abandonment witness; no additional Store query or queue inference.
+        use dreaming_ui_contract::MissionLocalStepCustody as Custody;
+        let custody = match held {
+            Some(slot) if slot.cancel.load(Ordering::Acquire) => Custody::CancellationRequestedSlotHeld,
+            Some(_) => Custody::SlotHeld,
+            None if abandoned => Custody::UnconfirmedHandoff,
+            None => Custody::NoLocalSlotHeld,
+        };
         let phase = match m.status() {
             Status::Stopped => "stopped",
             Status::Completed => "completed",
@@ -308,6 +319,7 @@ impl Service {
             // Same exact owner-authorized native execution snapshot. This
             // reads its immutable policy; it never changes admission or time.
             mission_budget_readback: Some(exec.budget_readback()),
+            mission_local_step_custody: Some(custody),
         }))
     }
 

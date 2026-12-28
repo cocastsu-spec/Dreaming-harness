@@ -307,6 +307,31 @@ fn mission_budget_readback(s: &Session) -> Html {
     }
 }
 
+/// Read-only exact selected Mission scheduler custody from the accepted
+/// workspace. No claim that the provider is live or a queued job is ready.
+fn mission_local_step_custody(s: &Session) -> Html {
+    use dreaming_ui_contract::MissionLocalStepCustody as Custody;
+    let Some(row) = s.data.as_ref().and_then(|w| handoff_row(s, w)) else {
+        return html! {};
+    };
+    let Some(run) = &row.mission.execution else { return html! {}; };
+    let label = match run.mission_local_step_custody {
+        Some(Custody::SlotHeld) => "Local scheduler slot held.",
+        Some(Custody::CancellationRequestedSlotHeld) => "Cancellation requested; local slot still held.",
+        Some(Custody::UnconfirmedHandoff) => "Unconfirmed handoff; local recovery required.",
+        Some(Custody::NoLocalSlotHeld) => "No local scheduler slot held.",
+        Some(Custody::Unavailable) => "Local slot status unavailable.",
+        None => "Local slot status not reported by this host.",
+    };
+    html! {
+        section.requested aria-label="Local Mission step custody" {
+            h3 { "Local Mission step custody" }
+            p { strong { (label) } }
+            p.meta { "Last workspace readback. A held slot may include checkout, startup, waiting or cleanup; it does not prove a live provider or role. No held slot does not establish queue position or readiness. Refresh the workspace for a new readback." }
+        }
+    }
+}
+
 fn track(s: &Session) -> Html {
     html! {
         @if let Some(m) = s.mission() {
@@ -323,6 +348,7 @@ fn track(s: &Session) -> Html {
                     div.run-progress {
                         strong { "Reported workflow phase: " (run.phase.replace('.', " · ").replace('_'," ")) }
                         p.meta { "Last workspace readback; not proof of a live worker." }
+                        (mission_local_step_custody(s))
                         (mission_budget_readback(s))
                         @if let Some(gate)=run.approval.as_ref().filter(|_|run.phase=="awaiting_approval" && s.allowed("mission.approval")) {
                             section.approval aria-label="Mission approval" {
@@ -395,6 +421,66 @@ fn track(s: &Session) -> Html {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn selected_mission_custody_reports_only_current_exact_accepted_scope() {
+    use dreaming_ui_contract::{ExecutionRow, MissionLocalStepCustody as Custody};
+    let row = |id: &str, custody| MissionRow {
+        id:id.into(), objective:"Same title".into(), status:"planning".into(), generation:1, revision:1,
+        execution:Some(ExecutionRow { phase:"lead.plan".into(),
+            mission_local_step_custody:custody, ..Default::default() }),
+        ..Default::default()
+    };
+    let mut s=Session {
+        paired:true, ready:true, selected:Some("a".into()),
+        data:Some(Workspace { project_id:"current-project".into(), revision:12,
+            missions:vec![
+                row("a",Some(Custody::SlotHeld)),
+                row("b",Some(Custody::NoLocalSlotHeld)),
+                row("stopping",Some(Custody::CancellationRequestedSlotHeld)),
+                row("unknown",Some(Custody::UnconfirmedHandoff)),
+                row("legacy",None), row("malformed",Some(Custody::Unavailable)),
+            ], ..Default::default()
+        }), ..Default::default()
+    };
+    let card=|s:&Session| mission_local_step_custody(s).into_string();
+    let labels=[
+        ("a","Local scheduler slot held."),
+        ("b","No local scheduler slot held."),
+        ("stopping","Cancellation requested; local slot still held."),
+        ("unknown","Unconfirmed handoff; local recovery required."),
+        ("legacy","Local slot status not reported by this host."),
+        ("malformed","Local slot status unavailable."),
+    ];
+    for (id,label) in labels {
+        s.selected=Some(id.into());
+        let rendered=card(&s);
+        assert!(rendered.contains(&format!("<strong>{label}</strong>")));
+        for (other,foreign) in labels {
+            if other!=id { assert!(!rendered.contains(&format!("<strong>{foreign}</strong>"))); }
+        }
+        assert!(rendered.contains("Last workspace readback") && rendered.contains("does not prove a live provider or role"));
+        assert!(rendered.contains("does not establish queue position or readiness"));
+        assert!(!rendered.contains("data-action=") && track(&s).into_string().contains(&rendered));
+    }
+    s.selected=Some("a".into());
+    let before=handoff_row(&s,s.data.as_ref().unwrap()).unwrap().snapshot().unwrap();
+    s.data.as_mut().unwrap().missions[0].execution.as_mut().unwrap().mission_local_step_custody=Some(Custody::NoLocalSlotHeld);
+    assert_eq!(before,handoff_row(&s,s.data.as_ref().unwrap()).unwrap().snapshot().unwrap());
+    s.chat.open=true; assert!(card(&s).is_empty()); s.chat.open=false;
+    s.drafting=true; assert!(card(&s).is_empty()); s.drafting=false;
+    s.start_stale=true; assert!(card(&s).is_empty()); s.start_stale=false;
+    s.pending_revision=Some(13); assert!(card(&s).is_empty()); s.pending_revision=None;
+    s.notice=Some("readback failure".into()); assert!(card(&s).is_empty()); s.notice=None;
+    s.paired=false; assert!(card(&s).is_empty()); s.paired=true;
+    s.ready=false; assert!(card(&s).is_empty()); s.ready=true;
+    s.selected=Some("other-project-mission".into()); assert!(card(&s).is_empty());
+    s.selected=Some("a".into());
+    let w=s.data.as_mut().unwrap();
+    w.missions.push(w.missions[0].clone());
+    assert!(card(&s).is_empty());
 }
 
 #[cfg(test)]

@@ -193,6 +193,42 @@ fn budget_readback<'de, D: serde::Deserializer<'de>>(
     }))
 }
 
+/// Last owner-authorized native scheduler observation, not live provider
+/// or role-process telemetry, queue position, readiness or a launch grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionLocalStepCustody {
+    SlotHeld,
+    CancellationRequestedSlotHeld,
+    UnconfirmedHandoff,
+    NoLocalSlotHeld,
+    Unavailable,
+}
+
+// Only exact scalar names are accepted. Legacy absence/null and malformed
+// optional reports must never turn into "no slot" or invalidate Stop.
+fn local_step_custody_readback<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<MissionLocalStepCustody>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Text(String),
+        Unknown(serde::de::IgnoredAny),
+    }
+    use MissionLocalStepCustody as Custody;
+    Ok(Option::<Wire>::deserialize(deserializer)?.map(|wire| match wire {
+        Wire::Text(value) => match value.as_str() {
+            "slot_held" => Custody::SlotHeld,
+            "cancellation_requested_slot_held" => Custody::CancellationRequestedSlotHeld,
+            "unconfirmed_handoff" => Custody::UnconfirmedHandoff,
+            "no_local_slot_held" => Custody::NoLocalSlotHeld,
+            _ => Custody::Unavailable,
+        },
+        Wire::Unknown(_) => Custody::Unavailable,
+    }))
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionRow {
@@ -205,6 +241,8 @@ pub struct ExecutionRow {
     pub task_review_setup_target: Option<TaskReviewSetupTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "budget_readback")]
     pub mission_budget_readback: Option<MissionBudgetReadback>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "local_step_custody_readback")]
+    pub mission_local_step_custody: Option<MissionLocalStepCustody>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -429,6 +467,53 @@ mod tests {
         }
         let legacy: LegacyExecutionRow = from_value(wire).unwrap();
         assert_eq!(serde_json::to_string(&legacy).unwrap(), old);
+    }
+
+    #[test]
+    fn mission_local_step_custody_accepts_only_exact_scalar_and_preserves_legacy_wire() {
+        use MissionLocalStepCustody as Custody;
+        let old = json!({"phase":"lead.plan","receipt":"old-receipt","error":"old-error",
+            "approval":{"id":"old-gate","summary":"old summary"}});
+        let legacy = from_value::<ExecutionRow>(old.clone()).unwrap();
+        assert_eq!(legacy.mission_local_step_custody, None);
+        assert_eq!(to_value(&legacy).unwrap(), old);
+        let mut null = old.clone();
+        null["missionLocalStepCustody"] = Value::Null;
+        assert_eq!(to_value(from_value::<ExecutionRow>(null).unwrap()).unwrap(), old);
+
+        for (wire, expected) in [
+            ("slot_held", Custody::SlotHeld),
+            ("cancellation_requested_slot_held", Custody::CancellationRequestedSlotHeld),
+            ("unconfirmed_handoff", Custody::UnconfirmedHandoff),
+            ("no_local_slot_held", Custody::NoLocalSlotHeld),
+            ("unavailable", Custody::Unavailable),
+        ] {
+            let mut raw = old.clone();
+            raw["missionLocalStepCustody"] = json!(wire);
+            let mut row = serde_json::from_str::<ExecutionRow>(&raw.to_string()).unwrap();
+            assert_eq!(row.mission_local_step_custody, Some(expected));
+            assert_eq!(to_value(&row).unwrap(), raw);
+            row.mission_local_step_custody = None;
+            assert_eq!(to_value(&row).unwrap(), old);
+        }
+        for malformed in [
+            json!("future"), json!("SLOT_HELD"), json!("slot_held "), json!(""),
+            json!(true), json!(0), json!(["slot_held"]),
+            json!({"slot_held":null}), json!({"state":"no_local_slot_held"}),
+        ] {
+            let mut raw = old.clone();
+            raw["missionLocalStepCustody"] = malformed;
+            let mut row = serde_json::from_str::<ExecutionRow>(&raw.to_string()).unwrap();
+            assert_eq!(row.mission_local_step_custody, Some(Custody::Unavailable));
+            row.mission_local_step_custody = None;
+            assert_eq!(to_value(&row).unwrap(), old);
+        }
+        let duplicate = r#"{"phase":"lead.plan","receipt":null,"error":null,
+            "missionLocalStepCustody":"unconfirmed_handoff","missionLocalStepCustody":"slot_held"}"#;
+        assert!(serde_json::from_str::<ExecutionRow>(duplicate).is_err());
+        let decoded_duplicate = r#"{"phase":"lead.plan","receipt":null,"error":null,
+            "missionLocalStepCustody":"unconfirmed_handoff","missionLocalStep\u0043ustody":"slot_held"}"#;
+        assert!(serde_json::from_str::<ExecutionRow>(decoded_duplicate).is_err());
     }
 
     #[test]

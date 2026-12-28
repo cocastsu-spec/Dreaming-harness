@@ -160,6 +160,78 @@ async fn fifo_two_slots_out_of_order_settlement_and_targeted_stop() {
 }
 
 #[tokio::test]
+async fn local_step_custody_distinguishes_two_held_slots_stop_release_and_reopen() {
+    use dreaming_providers::Provider;
+    use dreaming_ui_contract::MissionLocalStepCustody as Custody;
+    let (root, mut s, _) = fixture();
+    s.runtime = s.runtime.clone().with_image(Provider::Codex,None).with_image(Provider::Claude,None);
+    assert!(!s.runtime.available(Provider::Codex) && !s.runtime.available(Provider::Claude));
+    configure(&mut s, limits()).unwrap();
+    add(&mut s, "second", true);
+    add(&mut s, "third", true);
+    let custody = |w: &Workspace, id: &str| {
+        let row=w.missions.iter().find(|m|m.id==id).unwrap();
+        row.execution.as_ref().unwrap().mission_local_step_custody
+    };
+    let phase = |w: &Workspace, id: &str| {
+        w.missions.iter().find(|m|m.id==id).unwrap().execution.as_ref().unwrap().phase.clone()
+    };
+
+    let before=s.view().unwrap();
+    for id in [FIRST,"second","third"] {
+        assert_eq!(custody(&before,id),Some(Custody::NoLocalSlotHeld));
+        assert_eq!(phase(&before,id),"lead.plan");
+    }
+    let first=claim(&mut s).unwrap();
+    let second=claim(&mut s).unwrap();
+    assert_eq!(first.stream,FIRST);
+    assert_eq!(second.stream,"second");
+    assert!(claim(&mut s).is_none());
+    let held=s.view().unwrap();
+    // Claiming a real slot does not change the persisted workspace revision.
+    // The owner can distinguish the same plan phase on a fresh readback.
+    assert_eq!(held.revision,before.revision);
+    assert_eq!(phase(&held,FIRST),phase(&held,"third"));
+    assert_eq!(custody(&held,FIRST),Some(Custody::SlotHeld));
+    assert_eq!(custody(&held,"second"),Some(Custody::SlotHeld));
+    assert_eq!(custody(&held,"third"),Some(Custody::NoLocalSlotHeld));
+    let stopped=stop(&mut s);
+    assert_eq!(custody(&stopped,FIRST),Some(Custody::CancellationRequestedSlotHeld));
+    assert_eq!(custody(&stopped,"second"),Some(Custody::SlotHeld));
+    assert_eq!(custody(&stopped,"third"),Some(Custody::NoLocalSlotHeld));
+    assert!(first.cancel.load(Ordering::Acquire) && !second.cancel.load(Ordering::Acquire));
+    finish(&mut s,second).await;
+    let mut third=claim(&mut s).unwrap();
+    assert_eq!(third.stream,"third");
+    let next=s.view().unwrap();
+    assert_eq!(custody(&next,FIRST),Some(Custody::CancellationRequestedSlotHeld));
+    assert_eq!(custody(&next,"second"),Some(Custody::NoLocalSlotHeld));
+    assert_eq!(custody(&next,"third"),Some(Custody::SlotHeld));
+    finish(&mut s,first).await;
+    let released=s.view().unwrap();
+    assert_eq!(custody(&released,FIRST),Some(Custody::NoLocalSlotHeld));
+    assert_eq!(custody(&released,"third"),Some(Custody::SlotHeld));
+    assert_eq!(released.missions.iter().find(|m|m.id==FIRST).unwrap().status,"stopped");
+    let third_id=third.id.clone();
+    // Let the actual bounded step return without committing settlement,
+    // simulating a lost owner after a durable claim. With both images absent
+    // and disposable checkout, no provider can be launched.
+    let _outcome=third.outcome().await;
+    assert_eq!(s.store.outstanding("third").unwrap(),[third_id.clone()]);
+    let runtime=s.runtime.clone();
+    drop(third);
+    drop(s);
+    let reopened=Service::open_with_runtime(&root.path().join("data"),&root.path().join("project"),runtime).unwrap();
+    assert!(reopened.scheduler.idle());
+    assert_eq!(reopened.store.outstanding("third").unwrap(),[third_id]);
+    let current=reopened.view().unwrap();
+    assert_eq!(custody(&current,"third"),Some(Custody::UnconfirmedHandoff));
+    assert_eq!(phase(&current,"third"),"recovery");
+    assert_eq!(custody(&current,FIRST),Some(Custody::NoLocalSlotHeld));
+    assert_eq!(custody(&current,"second"),Some(Custody::NoLocalSlotHeld));
+}
+
+#[tokio::test]
 async fn legacy_is_exclusive_in_both_directions_and_is_not_skipped() {
     let (_root, mut s, _) = fixture();
     configure(&mut s, limits()).unwrap();

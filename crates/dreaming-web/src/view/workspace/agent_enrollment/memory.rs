@@ -15,6 +15,7 @@ pub(crate) fn entry()->Html {
         p #agent-memory-entry-status role="status" {}
     }
 }
+pub(crate) const UNSELECTED_READ_LABEL:&str="Selected owner statement";
 pub(crate) fn panel()->Html {
     html! {
         section #agent-memory-panel aria-labelledby="agent-memory-title" {
@@ -28,7 +29,7 @@ pub(crate) fn panel()->Html {
             div #agent-memory-results {}
             p { button type="button" #agent-memory-view disabled { "View full statement" } }
             div #agent-memory-read hidden {
-                label for="agent-memory-body" { "Selected owner statement" }
+                label #agent-memory-read-label for="agent-memory-body" { (UNSELECTED_READ_LABEL) }
                 textarea #agent-memory-body rows="5" readonly {}
                 p { button type="button" #agent-memory-copy-draft disabled { "Copy into empty new statement draft" } }
                 p.meta { "Copy makes an unsaved statement draft in this private panel. The original is unchanged. Review and confirm separately to save a new statement." }
@@ -132,6 +133,13 @@ impl Model {
     }
     pub(crate) fn listing(&self)->Option<(&[Summary],i64,usize,bool)>{let l=self.listing.as_ref()?;Some((&l.notes,l.meta.revision,l.meta.count,l.can_save))}
     pub(crate) fn shown(&self)->Option<&str>{self.shown.as_ref().map(|s|s.body.as_str())}
+    // Presentation only: the checked slot is meaningful for just this accepted list.
+    pub(crate) fn viewed_statement_label(&self,c:&Scope,slot:usize,count:usize)->Option<String>{
+        let l=self.current_list(c)?;
+        if count>agent_memory::MAX_LIVE||self.selected_row_slot(c)!=Some((slot,count)){return None;}
+        let row=l.notes.get(slot)?;let shown=self.shown.as_ref()?;
+        (shown.id==row.id).then(||format!("Owner statement {} in this checked list",slot+1))
+    }
     pub(crate) fn prepared_count(&self)->Option<usize>{self.prepared.as_ref().map(|p|p.meta.count)}
     fn current_list(&self,c:&Scope)->Option<&Listing>{self.listing.as_ref().filter(|l|&l.scope==c && !self.pending() && !self.retired && !self.ended)}
     pub(crate) fn can_view(&self,c:&Scope)->bool{self.current_list(c).is_some_and(|l|self.selected.is_some_and(|i|i<l.notes.len()))}
@@ -260,6 +268,34 @@ mod tests{
     fn listed(c:&Scope,body:Option<&str>,can_save:bool)->Model{let mut m=Model::default();let n=m.list(c).unwrap();let (rev,notes)=body.map_or((0,vec![]),|s|(1,vec![summary(s)]));assert!(matches!(m.accept(c,n,list(c,rev,notes,can_save)),Some(Outcome::Listed)));m}
     fn read(c:&Scope,body:&str)->Reply{Reply::Read{project_id:c.context.project.clone(),revision:c.context.revision.to_string(),enrollment:c.identity.clone(),enrollment_epoch:"1".into(),memory_revision:"1".into(),live_count:1,ticket:ticket('f'),note_id:note(1,1,'e'),body:body.into(),provenance:Provenance::OwnerStatement}}
     fn viewed(c:&Scope,body:&str)->Model{let mut m=listed(c,Some(body),true);assert!(m.select(c,0));let n=m.read(c).unwrap();assert!(matches!(m.accept(c,n,read(c,body)),Some(Outcome::Viewed)));m}
+    #[test]
+    fn viewed_statement_label_is_exact_only_for_the_current_checked_slot(){
+        let c=scope();let a="Same preview\nAlpha";let b="Same preview\nBravo";
+        let first=summary(a);let mut second=summary(b);second.id=note(1,2,'f');
+        assert_eq!(first.preview,second.preview);assert_eq!(first.body_bytes,second.body_bytes);
+        let mut m=Model::default();let n=m.list(&c).unwrap();
+        assert!(matches!(m.accept(&c,n,list(&c,2,vec![first,second],true)),Some(Outcome::Listed)));
+        let readback=|body:&str,ordinal:i64,digest:char|{
+            let mut r=read(&c,body);
+            if let Reply::Read{memory_revision,live_count,note_id,..}=&mut r{
+                *memory_revision="2".into();*live_count=2;*note_id=note(1,ordinal,digest);
+            }
+            r
+        };
+        for (slot,body,digest,label) in [(1,b,'f',"Owner statement 2 in this checked list"),(0,a,'e',"Owner statement 1 in this checked list")]{
+            assert!(m.select(&c,slot));assert!(m.viewed_statement_label(&c,slot,2).is_none());
+            let n=m.read(&c).unwrap();assert!(m.viewed_statement_label(&c,slot,2).is_none());
+            assert!(matches!(m.accept(&c,n,readback(body,slot as i64+1,digest)),Some(Outcome::Viewed)));
+            assert_eq!(m.shown(),Some(body));assert_eq!(m.viewed_statement_label(&c,slot,2).as_deref(),Some(label));
+            assert!(m.viewed_statement_label(&c,1-slot,2).is_none());
+            for count in [0,1,3,agent_memory::MAX_LIVE+1,usize::MAX]{assert!(m.viewed_statement_label(&c,slot,count).is_none());}
+            let mut wrong=c.clone();wrong.context.navigation+=1;
+            assert!(m.viewed_statement_label(&wrong,slot,2).is_none());
+        }
+        let n=m.list(&c).unwrap();assert!(m.viewed_statement_label(&c,0,2).is_none());
+        assert!(m.fail(n));assert!(m.viewed_statement_label(&c,0,2).is_none());
+        m.retire();assert!(m.viewed_statement_label(&c,0,2).is_none());
+    }
     fn save(c:&Scope,rev:i64,count:usize)->Reply{Reply::Save{project_id:c.context.project.clone(),revision:c.context.revision.to_string(),enrollment:c.identity.clone(),enrollment_epoch:"1".into(),memory_revision:rev.to_string(),live_count:count,ticket:ticket('f'),note_id:note(1,rev,'e'),selection:c.context.selected.candidate.clone().unwrap()}}
     fn prepared(c:&Scope,t:String)->Reply{Reply::PrepareRevoke{project_id:c.context.project.clone(),revision:c.context.revision.to_string(),enrollment:c.identity.clone(),enrollment_epoch:"1".into(),memory_revision:"1".into(),live_count:1,consumed_ticket:t,ticket:revoke_ticket('a')}}
     fn retired(c:&Scope,withdrawn:usize)->Reply{Reply::RevokeWithMemory{project_id:c.context.project.clone(),revision:c.context.revision.to_string(),enrollment:c.identity.clone(),enrollment_epoch:"2".into(),memory_revision:"0".into(),live_count:0,ticket:revoke_ticket('a'),withdrawn_count:withdrawn}}
@@ -466,7 +502,12 @@ mod tests{
         let reply=&send[send.find("let response=send(ROUTE").unwrap()..];
         assert!(reply.find("editor_dom::denied(pairing,r.status())").unwrap()<reply.find("!mount.current_read_row(&scope,w)").unwrap());
         assert!(reply.rfind("!mount.current_read_row(&scope,w)").unwrap()<reply.find("parse_reply").unwrap());
-        assert!(reply.contains("matches!(&result,Some(Outcome::Viewed))||mount.checked_row(&scope).is_some()"));
+        assert!(reply.contains("read_row.as_ref().zip(mount.checked_row(&scope))")
+            &&reply.contains("expected.slot!=current.slot||expected.count!=current.count")
+            &&reply.contains("viewed_statement_label(&scope,current.slot,current.count)")
+            &&reply.contains("matches!(&result,Some(Outcome::Viewed))||read_label.is_some()"));
+        assert!(child.contains("self.text(READ_LABEL,view_memory::UNSELECTED_READ_LABEL)")
+            &&reply.contains("mount.dom.text(READ_LABEL,label);"));
     }
 
     #[test]

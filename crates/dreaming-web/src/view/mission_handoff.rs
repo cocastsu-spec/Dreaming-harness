@@ -466,6 +466,7 @@ mod tests {
                     parallel_missions:true,cost:None,
                 },
             }),
+            mission_local_step_custody: None,
         });
         b.tasks[0].worktree = Some("/private/path".into());
         b.tasks[1].waiting_on_prerequisites = vec!["UNKNOWN".repeat(CAP), "first-by-name".into(),
@@ -532,6 +533,7 @@ mod tests {
                     candidate_digest: "private setup digest".into(),
                 }),
                 mission_budget_readback: None,
+                mission_local_step_custody: None,
             });
             assert_eq!(legacy, packet(&m));
         }
