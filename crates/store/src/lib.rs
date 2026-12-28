@@ -281,15 +281,7 @@ impl Store {
     }
 
     pub fn chat_write<T: Serialize>(&mut self, state: &T) -> Result<()> {
-        if self.db.execute(
-            "INSERT INTO chat(singleton,state) VALUES(1,?1)
-             ON CONFLICT(singleton) DO UPDATE SET state=excluded.state",
-            [serde_json::to_vec(state)?],
-        )? != 1
-        {
-            return Err(Error::Conflict);
-        }
-        Ok(())
+        write_chat(&self.db, state)
     }
 
     /// Provenance only, written after Git confirms a fresh creation. Never
@@ -472,6 +464,21 @@ impl Store {
     }
 }
 
+// Retain the ordinary write's SQL, error order, and name resolution. This
+// helper owns no transaction: a caller holding the Store connection may
+// use it inside an existing transaction without making an independent commit.
+fn write_chat(db: &Connection, state: &impl Serialize) -> Result<()> {
+    if db.execute(
+        "INSERT INTO chat(singleton,state) VALUES(1,?1)
+             ON CONFLICT(singleton) DO UPDATE SET state=excluded.state",
+        [serde_json::to_vec(state)?],
+    )? != 1
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 // Keep the read hint and transactional retirement on the same FIFO rule.
 fn queued_head(db: &Connection, kind: &str) -> Result<Option<(String, String)>> {
     if kind == PLANNING_PENDING {
@@ -650,6 +657,220 @@ impl Mutation<'_> {
             params![stream, generation],
             |r| r.get(0),
         )?)
+    }
+}
+
+#[cfg(test)]
+mod chat_write_tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    struct Chat {
+        text: String,
+        items: Vec<String>,
+    }
+
+    fn chat(text: &str) -> Chat {
+        Chat {
+            text: text.into(),
+            items: vec!["cà phê 🦀".into(), "quote: \" and \n".into()],
+        }
+    }
+
+    fn open(path: &Path) -> Store {
+        Store::open(path, "fixture-chat-write", "owner").unwrap()
+    }
+
+    fn main_bytes(db: &Connection) -> Option<Vec<u8>> {
+        let n: i64 = db.query_row("SELECT COUNT(*) FROM main.chat", [], |r| r.get(0))
+            .unwrap();
+        assert!((0..=1).contains(&n));
+        let row = db.query_row(
+            "SELECT singleton,typeof(state),state FROM main.chat WHERE singleton=1",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?)),
+        ).optional().unwrap();
+        assert_eq!(row.is_some(), n == 1);
+        row.map(|(key, kind, bytes)| {
+            assert_eq!(key, 1);
+            assert_eq!(kind, "blob");
+            bytes
+        })
+    }
+
+    struct RejectSerialize;
+
+    impl Serialize for RejectSerialize {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            _: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("fixture serialization failure"))
+        }
+    }
+
+    #[test]
+    fn ordinary_chat_write_inserts_and_updates_exact_typed_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path());
+        assert_eq!(store.chat_read::<Chat>().unwrap(), Chat::default());
+        assert_eq!(main_bytes(&store.db), None);
+        for value in [chat("đầu"), chat("更新")] {
+            store.chat_write(&value).unwrap();
+            assert_eq!(main_bytes(&store.db), Some(serde_json::to_vec(&value).unwrap()));
+            assert_eq!(store.chat_read::<Chat>().unwrap(), value);
+            assert_eq!(store.read::<()>().unwrap().revision, 0);
+        }
+        let expected = main_bytes(&store.db);
+        drop(store);
+        let store = open(dir.path());
+        assert_eq!(main_bytes(&store.db), expected);
+        assert_eq!(store.chat_read::<Chat>().unwrap(), chat("更新"));
+    }
+
+    fn seed_marker(db: &Connection) {
+        // Inert fixture table, not a product schema/migration or outbox.
+        db.execute_batch(
+            "CREATE TABLE main.chat_write_fixture_marker (state BLOB NOT NULL) STRICT;
+             INSERT INTO main.chat_write_fixture_marker VALUES(x'00');",
+        ).unwrap();
+    }
+
+    fn marker(db: &Connection) -> Vec<u8> {
+        db.query_row("SELECT state FROM main.chat_write_fixture_marker", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn change_marker(db: &Connection) {
+        assert_eq!(db.execute("UPDATE main.chat_write_fixture_marker SET state=x'01'", [])
+            .unwrap(), 1);
+    }
+
+    #[test]
+    fn helper_joins_immediate_transaction_for_insert_update_rollback_and_commit() {
+        #[derive(Clone, Copy, Debug)]
+        enum Finish { Drop, Rollback, Commit }
+
+        for preexisting in [false, true] {
+            for finish in [Finish::Drop, Finish::Rollback, Finish::Commit] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut store = open(dir.path());
+                if preexisting { store.chat_write(&chat("old")).unwrap(); }
+                seed_marker(&store.db);
+                let before = main_bytes(&store.db);
+                let next = chat("new");
+                let encoded = Some(serde_json::to_vec(&next).unwrap());
+                let tx = store.db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+                // Exercise the actual extracted helper, not a duplicate UPSERT.
+                write_chat(&tx, &next).unwrap();
+                change_marker(&tx);
+                assert_eq!(main_bytes(&tx), encoded);
+                assert_eq!(marker(&tx), vec![1]);
+                match finish {
+                    Finish::Drop => drop(tx),
+                    Finish::Rollback => tx.rollback().unwrap(),
+                    Finish::Commit => tx.commit().unwrap(),
+                }
+                let (want, want_marker) = match finish {
+                    Finish::Drop | Finish::Rollback => (before, vec![0]),
+                    Finish::Commit => (encoded, vec![1]),
+                };
+                assert_eq!(main_bytes(&store.db), want, "{preexisting}/{finish:?}");
+                assert_eq!(marker(&store.db), want_marker);
+                drop(store);
+                let store = open(dir.path());
+                assert_eq!(main_bytes(&store.db), want);
+                assert_eq!(marker(&store.db), want_marker);
+                assert_eq!(store.read::<()>().unwrap().revision, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn serialization_error_preserves_bytes_and_transaction_can_rollback_marker() {
+        for preexisting in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = open(dir.path());
+            if preexisting { store.chat_write(&chat("old")).unwrap(); }
+            seed_marker(&store.db);
+            let before = main_bytes(&store.db);
+            assert!(matches!(store.chat_write(&RejectSerialize), Err(Error::Json(_))));
+            assert_eq!(main_bytes(&store.db), before);
+
+            let tx = store.db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            change_marker(&tx);
+            assert!(matches!(write_chat(&tx, &RejectSerialize), Err(Error::Json(_))));
+            assert_eq!(main_bytes(&tx), before);
+            assert_eq!(marker(&tx), vec![1]); // Caller, not helper, owns rollback.
+            drop(tx);
+            assert_eq!(main_bytes(&store.db), before);
+            assert_eq!(marker(&store.db), vec![0]);
+            drop(store);
+            let store = open(dir.path());
+            assert_eq!(main_bytes(&store.db), before);
+            assert_eq!(marker(&store.db), vec![0]);
+        }
+    }
+
+    #[test]
+    fn ordinary_shadow_name_resolution_and_error_precedence_remain_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path());
+        store.chat_write(&chat("main")).unwrap();
+        let before = main_bytes(&store.db);
+
+        // Legacy unqualified SQL resolves a valid TEMP shadow on this connection.
+        store.db.execute_batch("CREATE TEMP TABLE chat(singleton INTEGER PRIMARY KEY,state BLOB)")
+            .unwrap();
+        for text in ["shadow insert", "shadow update"] {
+            let value = chat(text);
+            store.chat_write(&value).unwrap();
+            let got: (String, Vec<u8>) = store.db.query_row(
+                "SELECT typeof(state),state FROM temp.chat WHERE singleton=1",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(got, ("blob".into(), serde_json::to_vec(&value).unwrap()));
+            assert_eq!(store.chat_read::<Chat>().unwrap(), value);
+            assert_eq!(main_bytes(&store.db), before);
+        }
+
+        // A malformed shadow lacking the UNIQUE constraint makes the original
+        // UPSERT a Database error, but serialization still fails first.
+        store.db.execute_batch(
+            "DROP TABLE temp.chat;
+             CREATE TEMP TABLE chat(singleton INTEGER,state BLOB);
+             INSERT INTO temp.chat VALUES(1,x'ffd8');",
+        ).unwrap();
+        let original = store.db.execute(
+            "INSERT INTO chat(singleton,state) VALUES(1,?1)
+             ON CONFLICT(singleton) DO UPDATE SET state=excluded.state",
+            [serde_json::to_vec(&chat("valid")).unwrap()],
+        ).unwrap_err();
+        assert!(matches!(store.chat_write(&chat("valid")),
+            Err(Error::Database(e)) if e == original));
+        assert!(matches!(store.chat_write(&RejectSerialize), Err(Error::Json(_))));
+        let untouched: Vec<u8> = store.db.query_row("SELECT state FROM temp.chat", [],
+            |r| r.get(0)).unwrap();
+        assert_eq!(untouched, vec![0xff, 0xd8]);
+        assert_eq!(main_bytes(&store.db), before);
+
+        // The ordinary row-count failure must still be Conflict rather than
+        // successful write on a fixture that ignores the UPSERT.
+        store.db.execute_batch(
+            "DROP TABLE temp.chat;
+             CREATE TEMP TABLE chat(singleton INTEGER PRIMARY KEY,state BLOB);
+             CREATE TEMP TRIGGER ignore_chat_fixture BEFORE INSERT ON temp.chat
+                 BEGIN SELECT RAISE(IGNORE); END;",
+        ).unwrap();
+        assert!(matches!(store.chat_write(&chat("ignored")), Err(Error::Conflict)));
+        assert_eq!(store.db.query_row("SELECT COUNT(*) FROM temp.chat", [], |r| r.get::<_, i64>(0))
+            .unwrap(), 0);
+        assert_eq!(main_bytes(&store.db), before);
+        drop(store);
+        let store = open(dir.path());
+        assert_eq!(main_bytes(&store.db), before);
+        assert_eq!(store.chat_read::<Chat>().unwrap(), chat("main"));
     }
 }
 
