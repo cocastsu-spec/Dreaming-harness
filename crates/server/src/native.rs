@@ -7,6 +7,8 @@ pub(crate) mod agent_memory;
 mod archive;
 mod owner_request;
 #[cfg(feature = "desktop")]
+pub(crate) mod chat_export;
+#[cfg(feature = "desktop")]
 pub(crate) mod fork_draft;
 #[cfg(feature = "desktop")]
 pub(crate) mod owner_direct;

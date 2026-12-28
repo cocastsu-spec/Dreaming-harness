@@ -272,11 +272,17 @@ fn persist_enroll(tx:&Transaction<'_>,old:&Stamp,new:&Stamp)->Result<()> {
 }
 
 impl Store {
-    /// Explicit native enrollment proof only. Read the actual durable
-    /// canonical chat singleton, not the ordinary default-on-absence path.
-    /// Reject before owned serde decoding outside the bounded BLOB domain.
-    /// This does not authorize an enrollment or change the old chat reader.
+    /// Explicit native enrollment proof only. Same existing bounded
+    /// durable chat read, not a separate permission or ordinary chat reader.
     pub fn agent_enrollment_chat_read<T:DeserializeOwned>(&self)->Result<T> {
+        self.owner_history_chat_read()
+    }
+
+    /// Bounded canonical chat singleton for deliberate native owner history
+    /// proof. Unlike the ordinary reader, absence and invalid BLOBs fail
+    /// closed before owned serde decoding. This grants no enrollment, export,
+    /// renderer access or other authority; the native caller checks scope.
+    pub fn owner_history_chat_read<T:DeserializeOwned>(&self)->Result<T> {
         let mut stmt=self.db.prepare_cached(
             "SELECT singleton,CASE WHEN typeof(state)='blob'
              AND length(state) BETWEEN 1 AND ?1 THEN state ELSE NULL END
