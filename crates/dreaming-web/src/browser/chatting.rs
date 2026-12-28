@@ -14,6 +14,7 @@ pub(super) use turns::sync as sync_reader;
 
 thread_local! {
     static DISCOVERY: Cell<u32> = const { Cell::new(0) };
+    static DIRECT_CHOICE: Cell<u32> = const { Cell::new(0) };
     static REQUEST: Cell<u32> = const { Cell::new(0) };
     static LOADING: Cell<bool> = const { Cell::new(false) };
     static DIRTY: Cell<bool> = const { Cell::new(false) };
@@ -397,15 +398,73 @@ pub(super) fn change(target: &Element) {
     mission_approval_sync();
 }
 
+fn direct_choice_scope(s: &Session, value: &str, serial: u32) -> Option<chat::DirectChoiceStamp> {
+    if rebind::preparing() || !s.paired || s.start_stale || s.pending_revision.is_some() { return None; }
+    s.chat.direct_choice_stamp(s.data.as_ref()?, value, chat::DirectChoiceEpochs {
+        pairing: PAIRING.get(), navigation: NAVIGATION.get(), workspace_sequence: SEQUENCE.get(),
+        chat_sequence: REQUEST.get(), choice_sequence: serial,
+    })
+}
+
+fn current_provider_control(target: &Element) -> bool {
+    target.is_connected() && element("chat-provider").as_ref() == Some(target)
+}
+
+pub(super) fn direct_provider_change(target: &Element, trusted: bool) -> bool {
+    let Some(el) = target.dyn_ref::<HtmlSelectElement>() else { return false; };
+    if el.id() != "chat-provider" { return false; }
+    let value = el.value();
+    if value == "cockpit" { return false; } // Keep the existing Cockpit event path.
+    if !current_provider_control(target) { return true; }
+    let serial = DIRECT_CHOICE.get().wrapping_add(1);
+    let stamp = if trusted && !el.disabled() {
+        SESSION.with_borrow(|s| direct_choice_scope(s, &value, serial))
+    } else { None };
+    let Some(stamp) = stamp else {
+        // Restoring a select value does not dispatch a change. Never clear
+        // settings or repaint a draft for a synthetic or unavailable choice.
+        SESSION.with_borrow(|s| el.set_value(s.chat.displayed_provider()));
+        mission_approval_sync();
+        return true;
+    };
+    DIRECT_CHOICE.set(serial);
+    let field = el.clone();
+    let control = target.clone();
+    let active = document().active_element();
+    // Commit and paint in one microtask after the mutable DOM listener
+    // returns. No irreversible clearing before this exact ownership check.
+    spawn_local(async move {
+        if DIRECT_CHOICE.get() != serial || !current_provider_control(&control) { return; }
+        let accepted = !field.disabled() && field.value() == value && SESSION.with_borrow_mut(|s| {
+            if direct_choice_scope(s, &value, serial).as_ref() != Some(&stamp) { return false; }
+            s.data.as_ref().is_some_and(|w| s.chat.choose_direct_provider(w, &value))
+        });
+        if !accepted {
+            SESSION.with_borrow(|s| field.set_value(s.chat.displayed_provider()));
+            return;
+        }
+        // Commit the explicit direct choice before checking the Cockpit
+        // display deadline, which may remove its old select option.
+        insert::clear();
+        cockpit::check();
+        let restore = document().active_element() == active;
+        render_controls();
+        if restore { focus(&control.id()); }
+    });
+    mission_approval_sync();
+    true
+}
+
 fn change_chat_choice(target: &Element) {
     let Some(el) = target.dyn_ref::<HtmlSelectElement>() else {
         return;
     };
-    // A change event may span the display deadline. Accept explicit
-    // direct choices even then. Never remove a just-selected Cockpit
-    // option before reading it: a native select would silently fall back
-    // to the first direct provider. Commit the choice before retiring it.
-    if !el.is_connected() || el.disabled() {
+    // Never remove a just-selected Cockpit option before reading it: a
+    // native select would silently fall back to the first direct provider.
+    // Direct choices use the trusted, separately scoped delegated event.
+    if !el.is_connected() || el.disabled()
+        || (el.id() == "chat-provider" && el.value() != "cockpit")
+    {
         return;
     }
     if el.id() == "chat-provider"
@@ -440,20 +499,14 @@ fn change_chat_choice(target: &Element) {
                 s.chat.confirm_provider = false;
                 s.chat.reset_access();
                 s.chat.local = chat::Local::default();
-                s.chat.route = if el.value() == "cockpit" {
-                    s.data
-                        .as_ref()
-                        .and_then(|w| w.router.as_ref())
-                        .and_then(|r| r["instanceId"].as_str())
-                        .map(str::to_owned)
-                } else {
-                    None
-                };
-                s.chat.provider = if el.value() == "cockpit" {
-                    "codex".into()
-                } else {
-                    el.value()
-                };
+                // Direct provider changes were handled above; the existing
+                // Cockpit confirmation and expiry path remains separate.
+                s.chat.route = s.data
+                    .as_ref()
+                    .and_then(|w| w.router.as_ref())
+                    .and_then(|r| r["instanceId"].as_str())
+                    .map(str::to_owned);
+                s.chat.provider = "codex".into();
                 s.chat.model.clear();
                 s.chat.effort.clear();
             });

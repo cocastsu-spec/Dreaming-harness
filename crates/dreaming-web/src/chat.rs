@@ -224,6 +224,35 @@ pub struct Chat {
     pub relay_retry: Option<Value>,
 }
 
+// A pending direct choice is local, ephemeral presentation intent only.
+// Pair/navigation/transport/choice epochs and the previous destination
+// must still match before a deferred change may clear any settings.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectChoiceEpochs {
+    pub(crate) pairing: u32,
+    pub(crate) navigation: u32,
+    pub(crate) workspace_sequence: u32,
+    pub(crate) chat_sequence: u32,
+    pub(crate) choice_sequence: u32,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(PartialEq, Eq)]
+pub(crate) struct DirectChoiceStamp {
+    epochs: DirectChoiceEpochs,
+    project: String,
+    revision: u64,
+    provider: String,
+    proposed: String,
+    route: Option<String>,
+    confirm_provider: bool,
+    mode: Choice,
+    profile: Option<(String, u64)>,
+    model: String,
+    effort: String,
+}
+
 // Match the native chat prompt and both HTTP/embedded request body ceilings.
 #[cfg(any(target_arch = "wasm32", test))]
 const MAX_SEND_PROMPT_BYTES: usize = 64 * 1024;
@@ -274,6 +303,64 @@ impl Chat {
             providers.iter().find(|p| &p.provider == key)
         }
     }
+    // A direct choice must name one currently offered native provider. A
+    // missing, duplicated or foreign-project row is not availability.
+    fn direct_provider_available(&self, w: &Workspace, value: &str) -> bool {
+        if !matches!(value, "codex" | "claude") || w.project_id.is_empty() {
+            return false;
+        }
+        let Some(snapshot) = self.snapshot.as_ref().filter(|s| s.project_id == w.project_id) else {
+            return false;
+        };
+        let mut rows = snapshot.providers.iter().filter(|p| p.provider == value);
+        rows.next().is_some_and(|p| p.available) && rows.next().is_none()
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn displayed_provider(&self) -> &str {
+        if self.confirm_provider {
+            ""
+        } else if self.route.is_some() {
+            "cockpit"
+        } else if self.provider.is_empty() {
+            self.provider().map_or("", |p| p.provider.as_str())
+        } else {
+            &self.provider
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn direct_choice_allowed(&self, w: &Workspace, value: &str) -> bool {
+        self.open && !self.pending && self.selected.is_none()
+            && self.direct_provider_available(w, value)
+            && (self.confirm_provider || self.route.is_some() || self.displayed_provider() != value)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn direct_choice_stamp(&self, w: &Workspace, value: &str, epochs: DirectChoiceEpochs) -> Option<DirectChoiceStamp> {
+        self.direct_choice_allowed(w, value).then(|| DirectChoiceStamp {
+            epochs, project: w.project_id.clone(), revision: w.revision,
+            provider: self.provider.clone(), proposed: value.into(), route: self.route.clone(),
+            confirm_provider: self.confirm_provider, mode: self.choice, profile: self.profile.clone(),
+            model: self.model.clone(), effort: self.effort.clone(),
+        })
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn choose_direct_provider(&mut self, w: &Workspace, value: &str) -> bool {
+        if !self.direct_choice_allowed(w, value) {
+            return false;
+        }
+        self.confirm_provider = false;
+        self.reset_access();
+        self.local = Local::default();
+        self.route = None;
+        self.provider = value.to_owned();
+        self.model.clear();
+        self.effort.clear();
+        true
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn replace_snapshot(&mut self, snapshot: Snapshot) -> Option<Snapshot> {
         self.check_held(&snapshot);
@@ -337,7 +424,9 @@ impl Chat {
             && self.access_valid(w)
             && self.valid_model(w)
             && !self.pending
-            && self.provider().is_some_and(|p| p.available)
+            && self.provider().is_some_and(|p| p.available
+                && (self.selected.is_some() || self.route.is_some()
+                    || self.direct_provider_available(w, &p.provider)))
             && (self.selected.is_none()
                 || self
                     .thread()
@@ -1205,8 +1294,9 @@ pub fn controls(chat: &Chat, w: &Workspace) -> Html {
                                 option disabled selected value=(chat.provider) { (name(&chat.provider)) " · Unavailable" }
                             }
                             @for p in chat.snapshot.iter().flat_map(|d| &d.providers) {
-                                option value=(p.provider) selected[!chat.confirm_provider && chat.route.is_none() && provider==Some(p)] {
-                                    (name(&p.provider)) @if !p.available { " · Unavailable" }
+                                @let available = chat.direct_provider_available(w, &p.provider);
+                                option value=(p.provider) selected[!chat.confirm_provider && chat.route.is_none() && provider==Some(p)] disabled[!available] {
+                                    (name(&p.provider)) @if !available { " · Unavailable" }
                                 }
                             }
                             @if offers_route(w) {
@@ -2831,5 +2921,192 @@ mod tests {
             !c.can_send(&w),
             "Restored provider still requires a fresh lookup or explicit manual choice"
         );
+    }
+
+    #[test]
+    fn provider_selector_disables_unavailable_and_retains_saved_choice() {
+        let mut c = active();
+        let w = workspace();
+        let initial = c.snapshot.take().unwrap();
+        c.replace_snapshot(initial);
+        c.snapshot.as_mut().unwrap().providers.push(Provider {
+            provider: "claude".into(), available: false, detail: "Not configured".into(),
+        });
+        c.snapshot.as_mut().unwrap().providers.push(Provider {
+            provider: "foreign".into(), available: true, detail: "Unknown".into(),
+        });
+        let markup = controls(&c, &w).into_string();
+        let options = markup.split_once("id=\"chat-provider\"").unwrap().1.split_once("</select>").unwrap().0;
+        assert!(options.contains("<option value=\"codex\" selected>Codex</option>"));
+        assert!(options.contains("<option value=\"claude\" disabled>Claude · Unavailable</option>"));
+        assert!(options.contains("<option value=\"foreign\" disabled>foreign · Unavailable</option>"));
+        c.provider = "claude".into();
+        c.model = "saved-model".into();
+        c.effort = "high".into();
+        c.drafts.insert(None, "Unsent Việt β".into());
+        assert_eq!(c.displayed_provider(), "claude");
+        assert!(!c.can_send(&w));
+        assert!(c.command(&w, "chat.send", "Unsent Việt β", "blocked").is_none());
+        let markup = controls(&c, &w).into_string();
+        let options = markup.split_once("id=\"chat-provider\"").unwrap().1.split_once("</select>").unwrap().0;
+        assert!(options.contains("<option value=\"claude\" selected disabled>Claude · Unavailable</option>"));
+        let mut removed = active().snapshot.take().unwrap();
+        c.replace_snapshot(removed);
+        let markup = controls(&c, &w).into_string();
+        let options = markup.split_once("id=\"chat-provider\"").unwrap().1.split_once("</select>").unwrap().0;
+        assert!(options.contains("<option disabled selected value=\"claude\">Claude · Unavailable</option>"));
+        assert!(!c.can_send(&w));
+        removed = active().snapshot.take().unwrap();
+        removed.providers.push(Provider {
+            provider: "claude".into(), available: true, detail: "Configured".into(),
+        });
+        c.replace_snapshot(removed);
+        let markup = controls(&c, &w).into_string();
+        let options = markup.split_once("id=\"chat-provider\"").unwrap().1.split_once("</select>").unwrap().0;
+        assert!(options.contains("<option value=\"claude\" selected>Claude</option>"));
+        assert_eq!((c.provider.as_str(), c.model.as_str(), c.effort.as_str()), ("claude", "saved-model", "high"));
+        assert_eq!(c.drafts[&None], "Unsent Việt β");
+    }
+
+    #[test]
+    fn rejected_direct_provider_choice_preserves_catalog_access_and_draft() {
+        let mut c = active();
+        let w = workspace();
+        let mut initial = c.snapshot.take().unwrap();
+        initial.local = true;
+        initial.workspace_write_available = true;
+        initial.providers.push(Provider {
+            provider: "claude".into(), available: false, detail: "Not configured".into(),
+        });
+        initial.providers.push(Provider {
+            provider: "foreign".into(), available: true, detail: "Unknown".into(),
+        });
+        c.replace_snapshot(initial);
+        c.local = Local::loading(7);
+        let reply = json!({"projectId":"p","revision":0,"localCodex":{
+            "source":"codex-app-server","status":"available","observedAtMs":1,
+            "models":[{"id":"alpha","displayName":"Alpha","reasoning":["high"]}]
+        }});
+        assert!(c.accept_local(7, "p", 0, &reply));
+        c.model = "alpha".into();
+        c.effort = "high".into();
+        c.choose_mode("workspace-write");
+        c.drafts.insert(None, "Unsent Việt β 🧪".into());
+        c.draft_positions.insert(None, (2, 9, "backward".into()));
+        let draft = c.drafts.clone();
+        let caret = c.draft_positions.clone();
+        let unchanged = |c: &Chat| {
+            assert_eq!((c.displayed_provider(), c.model.as_str(), c.effort.as_str()), ("codex", "alpha", "high"));
+            assert!(c.choice == Choice::Edit && c.profile.is_none() && c.route.is_none() && !c.confirm_provider);
+            assert_eq!(c.drafts, draft);
+            assert_eq!(c.draft_positions, caret);
+            let markup = controls(c, &w).into_string();
+            assert!(markup.contains("aria-label=\"Local Codex model\""));
+            assert!(markup.contains("<option value=\"alpha\" selected>Alpha · alpha</option>"));
+            assert!(markup.contains("<option value=\"high\" selected>high</option>"));
+        };
+        unchanged(&c);
+        for proposed in ["claude", "foreign", "", "CODEX", "codex", "cockpit"] {
+            assert!(!c.choose_direct_provider(&w, proposed));
+            unchanged(&c);
+        }
+        // Malformed duplicate rows cannot be interpreted as a positive
+        // native choice even when both say they are available.
+        c.snapshot.as_mut().unwrap().providers[1].available = true;
+        c.snapshot.as_mut().unwrap().providers.push(Provider {
+            provider: "claude".into(), available: true, detail: "Duplicate".into(),
+        });
+        assert!(!c.choose_direct_provider(&w, "claude"));
+        unchanged(&c);
+        assert!(c.snapshot.as_mut().unwrap().providers.pop().is_some());
+        let foreign = Workspace { project_id: "other".into(), ..Default::default() };
+        assert!(!c.choose_direct_provider(&foreign, "claude"));
+        unchanged(&c);
+        let epochs = DirectChoiceEpochs { pairing: 1, navigation: 2, workspace_sequence: 3, chat_sequence: 4, choice_sequence: 5 };
+        let stamp = c.direct_choice_stamp(&w, "claude", epochs).unwrap();
+        assert!(c.direct_choice_stamp(&w, "claude", epochs).as_ref() == Some(&stamp));
+        for newer in [
+            DirectChoiceEpochs { pairing: 9, ..epochs },
+            DirectChoiceEpochs { navigation: 9, ..epochs },
+            DirectChoiceEpochs { workspace_sequence: 9, ..epochs },
+            DirectChoiceEpochs { chat_sequence: 9, ..epochs },
+            DirectChoiceEpochs { choice_sequence: 9, ..epochs },
+        ] {
+            assert!(c.direct_choice_stamp(&w, "claude", newer).as_ref() != Some(&stamp));
+        }
+        assert!(c.direct_choice_stamp(&foreign, "claude", epochs).is_none());
+        let newer_workspace = Workspace { project_id: "p".into(), revision: 1, ..Default::default() };
+        assert!(c.direct_choice_stamp(&newer_workspace, "claude", epochs).as_ref() != Some(&stamp));
+        c.model = "newer-model".into();
+        assert!(c.direct_choice_stamp(&w, "claude", epochs).as_ref() != Some(&stamp));
+        c.model = "alpha".into();
+        c.choice = Choice::Read;
+        assert!(c.direct_choice_stamp(&w, "claude", epochs).as_ref() != Some(&stamp));
+        c.choice = Choice::Edit;
+        c.profile = Some(("newer-pin".into(), 7));
+        assert!(c.direct_choice_stamp(&w, "claude", epochs).as_ref() != Some(&stamp));
+        c.profile = None;
+        unchanged(&c);
+        // A true accepted refresh may invalidate the old local model
+        // observation, but a change from the old available option must
+        // not additionally clear settings, access or draft.
+        let mut refreshed = active().snapshot.take().unwrap();
+        refreshed.local = true;
+        refreshed.workspace_write_available = true;
+        refreshed.providers.push(Provider {
+            provider: "claude".into(), available: false, detail: "Not configured".into(),
+        });
+        refreshed.providers.push(Provider {
+            provider: "foreign".into(), available: true, detail: "Unknown".into(),
+        });
+        c.replace_snapshot(refreshed);
+        let after_refresh = controls(&c, &w).into_string();
+        assert!(!c.can_send(&w));
+        assert!(c.direct_choice_stamp(&w, "claude", epochs).is_none());
+        assert!(!c.choose_direct_provider(&w, "claude"));
+        assert_eq!(controls(&c, &w).into_string(), after_refresh);
+        assert_eq!((c.displayed_provider(), c.model.as_str(), c.effort.as_str()), ("codex", "alpha", "high"));
+        assert_eq!(c.drafts, draft);
+        assert_eq!(c.draft_positions, caret);
+        c.local = Local::loading(8);
+        assert!(c.accept_local(8, "p", 0, &reply));
+        c.profile = Some(("pin".into(), 3));
+        assert!(!c.choose_direct_provider(&w, "claude"));
+        assert_eq!(c.profile.as_ref(), Some(&("pin".into(), 3)));
+        c.profile = None;
+        unchanged(&c);
+        c.snapshot.as_mut().unwrap().providers[1].available = true;
+        c.pending = true;
+        assert!(!c.choose_direct_provider(&w, "claude"));
+        c.pending = false;
+        unchanged(&c);
+        c.selected = Some("t%3Aβ".into());
+        assert!(!c.choose_direct_provider(&w, "claude"));
+        c.selected = None;
+        unchanged(&c);
+        // A genuine different available choice keeps the old reset and
+        // never changes the draft text/caret or sends a request itself.
+        assert!(c.choose_direct_provider(&w, "claude"));
+        assert_eq!((c.displayed_provider(), c.model.as_str(), c.effort.as_str()), ("claude", "", ""));
+        assert!(c.choice == Choice::Read && c.profile.is_none() && c.route.is_none() && !c.confirm_provider);
+        assert_eq!(c.drafts, draft);
+        assert_eq!(c.draft_positions, caret);
+        assert!(!controls(&c, &w).into_string().contains("Local Codex model"));
+        c.confirm_provider = true;
+        assert_eq!(c.displayed_provider(), "");
+        assert!(c.choose_direct_provider(&w, "claude"));
+        assert!(!c.confirm_provider);
+        c.route = Some("pool".into());
+        c.provider = "codex".into();
+        c.model = "routed-model".into();
+        c.effort = "medium".into();
+        assert!(!c.choose_direct_provider(&w, "foreign"));
+        assert_eq!((c.displayed_provider(), c.model.as_str(), c.effort.as_str()), ("cockpit", "routed-model", "medium"));
+        assert_eq!(c.route.as_deref(), Some("pool"));
+        assert!(c.choose_direct_provider(&w, "codex"));
+        assert_eq!(c.displayed_provider(), "codex");
+        assert!(c.route.is_none() && c.model.is_empty() && c.effort.is_empty());
+        assert_eq!(c.drafts, draft);
+        assert_eq!(c.draft_positions, caret);
     }
 }

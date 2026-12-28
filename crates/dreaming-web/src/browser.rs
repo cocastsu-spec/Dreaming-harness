@@ -2208,6 +2208,9 @@ pub fn mount() -> Result<(), JsValue> {
             if settings::change(&ev, &target) {
                 return;
             }
+            if target.id() == "chat-provider" && chatting::direct_provider_change(&target, ev.is_trusted()) {
+                return;
+            }
             if target.id() == "worktree-base-ref" {
                 return worktrees::base_changed();
             }
