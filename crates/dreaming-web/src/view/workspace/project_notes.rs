@@ -26,6 +26,7 @@ pub(crate) fn section() -> Html {
             div #project-notes-read hidden {
                 label for="project-notes-body" { "Selected owner statement" }
                 textarea #project-notes-body rows="6" readonly {}
+                p { button type="button" #project-notes-review-copy disabled { "Review use in new chat draft…" } }
                 p { button type="button" #project-notes-review-withdraw disabled { "Review withdrawal" } }
             }
             label for="project-notes-draft" { "New owner statement" }
@@ -139,17 +140,20 @@ pub(crate) fn parse_reply(body: &str) -> Option<Reply> {
 pub(crate) enum Review {
     Save { ticket: String, revision: i64, body: String },
     Withdraw { ticket: String, revision: i64, note_id: String, body: String },
+    Copy { context: Context, read_sequence: u64, ticket: String, revision: i64, note_id: String, body: String },
 }
 impl Review {
     pub(crate) fn saving(&self) -> bool { matches!(self,Self::Save{..}) }
+    pub(crate) fn copying(&self) -> bool { matches!(self,Self::Copy{..}) }
     pub(crate) fn body(&self) -> &str {
-        match self { Self::Save{body,..} | Self::Withdraw{body,..} => body }
+        match self { Self::Save{body,..} | Self::Withdraw{body,..} | Self::Copy{body,..} => body }
     }
 }
 
 enum Witness {
     List,
     Read { revision: i64, summary: Summary },
+    CopyRead { revision: i64, summary: Summary, body: String },
     Save { revision: i64, old_ids: Vec<String> },
     Withdraw { revision: i64 },
 }
@@ -170,6 +174,11 @@ impl Attempt {
     pub(crate) fn mutation(&self) -> bool {
         matches!(&self.query,Query::Save{..}|Query::Withdraw{..})
     }
+    pub(crate) fn copying(&self) -> bool { matches!(&self.witness,Witness::CopyRead{..}) }
+    fn context(&self) -> Option<Context> {
+        Some(Context{project:self.query.project_id().to_owned(),
+            revision:parse_workspace_revision(self.query.expected_revision())?})
+    }
     fn same_context(&self, project: &str, revision: &str) -> bool {
         project==self.query.project_id()
             && revision==self.query.expected_revision()
@@ -186,6 +195,13 @@ impl Attempt {
                     && echo==*ticket && id==*note_id && parse_note_revision(&note_revision)==Some(*old)
                     && provenance==Provenance::OwnerStatement && body_matches(&body,summary) =>
                 Some(Accepted::Read {id,body}),
+            (Query::Read{ticket,note_id,..},Witness::CopyRead{revision:old,summary,body:reviewed},
+             Reply::Read{project_id,revision,note_revision,ticket:echo,note_id:id,body,provenance})
+                if self.same_context(&project_id,&revision)
+                    && echo==*ticket && id==*note_id && parse_note_revision(&note_revision)==Some(*old)
+                    && provenance==Provenance::OwnerStatement && body_matches(&body,summary)
+                    && body==*reviewed =>
+                Some(Accepted::CopyRead {id,body}),
             (Query::Save{ticket,..},Witness::Save{revision:old,old_ids},
              Reply::Save{project_id,revision,note_revision,ticket:echo,note_id})
                 if self.same_context(&project_id,&revision) && echo==*ticket
@@ -201,13 +217,13 @@ impl Attempt {
     }
 }
 
-enum Accepted { Listed(Listing), Read {id:String,body:String}, Saved, Withdrawn }
-pub(crate) enum Outcome { Listed, Read(String), Saved, Withdrawn }
+enum Accepted { Listed(Listing), Read {id:String,body:String}, CopyRead{id:String,body:String}, Saved, Withdrawn }
+pub(crate) enum Outcome { Listed, Read(String), CopyRead(String), Saved, Withdrawn }
 
 // One bounded exact body witness belongs only to the current visible Read.
 // It is not a hidden cache: selection, List, new Read, mutation admission,
 // rejection, retirement and detached/denied view cleanup all drop it.
-struct Shown { id:String, body:String }
+struct Shown { id:String, body:String, context:Context, sequence:u64 }
 
 #[derive(Default)]
 pub(crate) struct Model {
@@ -235,6 +251,10 @@ impl Model {
     pub(crate) fn can_withdraw(&self) -> bool {
         self.active() && self.listing.as_ref().is_some_and(|l| l.revision.checked_add(1).is_some())
             && self.chosen().is_some_and(|n| self.shown.as_ref().is_some_and(|shown|shown.id==n.id))
+    }
+    pub(crate) fn can_copy(&self,body:&str) -> bool {
+        self.active() && self.chosen().is_some_and(|n| body_matches(body,n)
+            && self.shown.as_ref().is_some_and(|shown|shown.id==n.id && shown.body==body))
     }
     pub(crate) fn select(&mut self, slot: usize) -> Option<bool> {
         if !self.active() || self.listing.as_ref()?.notes.get(slot).is_none() { return None; }
@@ -278,8 +298,19 @@ impl Model {
         let l=self.listing.as_ref()?;
         Some(Review::Withdraw{ticket:l.ticket.clone(),revision:l.revision,note_id:self.chosen()?.id.clone(),body})
     }
+    // Explicit local preview of an already accepted, fully shown statement.
+    // Confirmation still requires a second exact current read; the cached
+    // body, listing ticket, or same-looking preview alone cannot be copied.
+    pub(crate) fn review_copy(&self,c:&Context,body:String) -> Option<Review> {
+        if !self.can_copy(&body){return None;}
+        let shown=self.shown.as_ref().filter(|shown|shown.context==*c)?;
+        let l=self.listing.as_ref()?;
+        Some(Review::Copy{context:c.clone(),read_sequence:shown.sequence,
+            ticket:l.ticket.clone(),revision:l.revision,note_id:shown.id.clone(),body})
+    }
     pub(crate) fn confirm(&mut self,c:&Context,review:Review,current_body:&str) -> Option<Attempt> {
         if !self.active() || review.body()!=current_body { return None; }
+        let copying=review.copying();
         let l=self.listing.as_ref()?;
         let (q,witness)=match review {
             Review::Save{ticket,revision,body} if self.can_save() && ticket==l.ticket && revision==l.revision =>
@@ -291,11 +322,26 @@ impl Model {
                     && shown.body==body && shown.body.as_str()==current_body) =>
                 (Query::Withdraw{project_id:c.project.clone(),expected_revision:c.revision.to_string(),ticket,note_id},
                  Witness::Withdraw{revision}),
+            Review::Copy{context,read_sequence,ticket,revision,note_id,body}
+                if context==*c && ticket==l.ticket && revision==l.revision
+                    && self.can_copy(&body)
+                    && self.chosen().is_some_and(|n|n.id==note_id)
+                    && self.shown.as_ref().is_some_and(|shown|shown.context==*c
+                        && shown.sequence==read_sequence && shown.id==note_id && shown.body==body) =>
+                (Query::Read{project_id:c.project.clone(),expected_revision:c.revision.to_string(),
+                    ticket,note_id},Witness::CopyRead{revision,summary:self.chosen()?.clone(),body}),
             _=>return None,
         };
-        // Consumed locally before dispatch; no mutation response, even a
-        // success, can reinstall a ticket. Only explicit List can do so.
-        self.begin(q,witness,true)
+        // Mutations consume the listing locally before dispatch. Copy is
+        // a new read, never a mutation, and retains only the listing.
+        self.begin(q,witness,!copying)
+    }
+    // A completed exact CopyRead is only material for the still-current
+    // empty destination. A refused adoption clears that projection, not
+    // unrelated input (or a newer accepted List/Read).
+    pub(crate) fn clear_copy_read(&mut self,sequence:u64)->bool {
+        if !self.active() || !self.shown.as_ref().is_some_and(|s|s.sequence==sequence){return false;}
+        self.clear_listing();true
     }
     pub(crate) fn owns(&self,sequence:u64) -> bool {
         !self.retired && self.pending==Some(sequence)
@@ -312,7 +358,15 @@ impl Model {
             Accepted::Listed(l)=>{self.listing=Some(l);Some(Outcome::Listed)}
             Accepted::Read{id,body}=>{
                 if !self.chosen().is_some_and(|n| n.id==id) {self.clear_listing();return None;}
-                self.shown=Some(Shown{id,body:body.clone()});Some(Outcome::Read(body))
+                let context=attempt.context()?;
+                self.shown=Some(Shown{id,body:body.clone(),context,sequence:attempt.sequence});
+                Some(Outcome::Read(body))
+            }
+            Accepted::CopyRead{id,body}=>{
+                if !self.chosen().is_some_and(|n| n.id==id) {self.clear_listing();return None;}
+                let context=attempt.context()?;
+                self.shown=Some(Shown{id,body:body.clone(),context,sequence:attempt.sequence});
+                Some(Outcome::CopyRead(body))
             }
             Accepted::Saved=>Some(Outcome::Saved),
             Accepted::Withdrawn=>Some(Outcome::Withdrawn),
@@ -568,5 +622,130 @@ mod tests {
         let read=m.list(&c).unwrap();assert!(m.fail(read.sequence));assert!(!m.can_save());
         let read=m.list(&c).unwrap();m.retire();
         assert!(m.accept(&read,list_reply(&c,'f',0,vec![])).is_none() && m.list(&c).is_none());
+    }
+
+    fn copy_fixture(c:&Context,raw:&str)->Model {
+        let mut m=Model::default();
+        let first=raw.split('\n').find(|l|!l.trim().is_empty()).unwrap();
+        let preview=Summary{id:id(1),preview:first.into(),body_bytes:raw.len(),
+            preview_truncated:first!=raw};
+        let list=m.list(c).unwrap();
+        assert!(matches!(m.accept(&list,list_reply(c,'c',1,vec![preview])),Some(Outcome::Listed)));
+        m
+    }
+    fn copy_read(c:&Context,raw:&str)->Reply {
+        Reply::Read{project_id:c.project.clone(),revision:c.revision.to_string(),
+            note_revision:"1".into(),ticket:ticket('c'),note_id:id(1),body:raw.into(),
+            provenance:Provenance::OwnerStatement}
+    }
+    fn show_copy_fixture(c:&Context,raw:&str)->Model {
+        let mut m=copy_fixture(c,raw);
+        m.select(0);
+        let read=m.read(c).unwrap();
+        assert!(matches!(m.accept(&read,copy_read(c,raw)),Some(Outcome::Read(body)) if body==raw));
+        m
+    }
+    #[test]
+    fn owner_note_copy_requires_full_read_and_confirmed_second_matching_read() {
+        let c=context();let raw="Owner\n  Tiếng Việt 🦀\t\n";
+        let mut m=copy_fixture(&c,raw);
+        assert!(m.review_copy(&c,raw.into()).is_none());
+        m.select(0);
+        assert!(m.review_copy(&c,raw.into()).is_none());
+        let read=m.read(&c).unwrap();
+        assert!(matches!(m.accept(&read,copy_read(&c,raw)),Some(Outcome::Read(body)) if body==raw));
+        assert!(m.review_copy(&c,"Owner".into()).is_none());
+        let review=m.review_copy(&c,raw.into()).unwrap();
+        let second=m.confirm(&c,review,raw).unwrap();
+        assert!(second.copying() && !second.mutation() && !m.can_copy(raw));
+        assert!(m.listing().is_some() && m.shown.is_none());
+        let wire:serde_json::Value=serde_json::from_str(&second.wire().unwrap()).unwrap();
+        assert_eq!(wire,serde_json::to_value(Query::Read{project_id:c.project.clone(),
+            expected_revision:c.revision.to_string(),ticket:ticket('c'),note_id:id(1)}).unwrap());
+        assert!(matches!(m.accept(&second,copy_read(&c,raw)),Some(Outcome::CopyRead(body)) if body==raw));
+        assert!(m.accept(&second,copy_read(&c,raw)).is_none());
+        assert!(!m.clear_copy_read(read.sequence)); // never clear another completed read
+        assert!(m.clear_copy_read(second.sequence));
+        assert!(m.listing().is_none() && !m.can_copy(raw));
+    }
+    #[test]
+    fn owner_note_copy_rejects_stale_full_body_revision_ticket_id_and_context() {
+        let c=context();let raw="Owner\nA";let altered="Owner\nB";
+        let mut m=show_copy_fixture(&c,raw);
+        assert!(m.review_copy(&c,altered.into()).is_none());
+        let review=m.review_copy(&c,raw.into()).unwrap();
+        assert!(m.confirm(&c,review,altered).is_none());
+        let foreign=Context{project:"sha256:other".into(),revision:c.revision};
+        assert!(m.review_copy(&foreign,raw.into()).is_none());
+        let review=m.review_copy(&c,raw.into()).unwrap();
+        assert!(m.confirm(&foreign,review,raw).is_none());
+        for case in 0..5{
+            let mut m=show_copy_fixture(&c,raw);
+            let review=m.review_copy(&c,raw.into()).unwrap();
+            let second=m.confirm(&c,review,raw).unwrap();
+            let mut reply=copy_read(&c,raw);
+            if let Reply::Read{body,note_revision,ticket,note_id,project_id,..}=&mut reply{
+                match case{
+                    0=>*body=altered.into(), // same first-line preview and byte count
+                    1=>*note_revision="2".into(),
+                    2=>*ticket="d".repeat(64),
+                    3=>*note_id=id(2),
+                    4=>*project_id=foreign.project.clone(),
+                    _=>unreachable!(),
+                }
+            }
+            assert!(m.accept(&second,reply).is_none() && !m.can_copy(raw),"case {case}");
+        }
+    }
+    #[test]
+    fn owner_note_copy_review_cannot_revive_after_selection_read_or_retirement() {
+        let c=context();let raw="Owner\nA";
+        let mut m=show_copy_fixture(&c,raw);
+        let review=m.review_copy(&c,raw.into()).unwrap();
+        let again=m.read(&c).unwrap();
+        assert!(matches!(m.accept(&again,copy_read(&c,raw)),Some(Outcome::Read(_))));
+        assert!(m.confirm(&c,review,raw).is_none()); // same note/body but a different accepted read
+        let review=m.review_copy(&c,raw.into()).unwrap();
+        let second=m.confirm(&c,review,raw).unwrap();
+        m.retire();
+        assert!(m.accept(&second,copy_read(&c,raw)).is_none());
+        assert!(m.review_copy(&c,raw.into()).is_none());
+
+        // A later, identical full Read in the same list cannot revive the
+        // old review when selection went A -> B -> A.
+        let mut m=Model::default();
+        let list=m.list(&c).unwrap();
+        let note=Summary{id:id(1),preview:"Owner".into(),body_bytes:raw.len(),preview_truncated:true};
+        assert!(matches!(m.accept(&list,list_reply(&c,'c',2,vec![note,summary(2,"Other")])),Some(Outcome::Listed)));
+        m.select(0);
+        let mut reply=copy_read(&c,raw);
+        if let Reply::Read{note_revision,..}=&mut reply{*note_revision="2".into();}
+        let a=m.read(&c).unwrap();assert!(matches!(m.accept(&a,reply.clone()),Some(Outcome::Read(_))));
+        let old=m.review_copy(&c,raw.into()).unwrap();
+        m.select(1);m.select(0);
+        let a=m.read(&c).unwrap();assert!(matches!(m.accept(&a,reply),Some(Outcome::Read(_))));
+        assert!(m.confirm(&c,old,raw).is_none());
+    }
+
+    #[test]
+    fn owner_note_copy_source_wiring_remains_local_trusted_and_never_dispatches_chat_send() {
+        // Static source wiring only, not browser/runtime acceptance.
+        let html=section().into_string();
+        assert!(html.contains("id=\"project-notes-review-copy\"") && !html.contains("data-action"));
+        let dom=include_str!("../../browser/workspace/project_notes.rs");
+        assert!(dom.contains("!event.is_trusted() || !current("));
+        let target=&dom[dom.find("fn copy_target(").unwrap()..dom.find("fn visible_note(").unwrap()];
+        for fence in ["exact_unique(\"dialog[open]\"", "NAVIGATION.get()", "knowledge_pending(dialog)",
+            "agent_enrollment::blocks_navigation(dialog)", "chatting::role_transport_busy()", "nodes.draft.value().is_empty()"] {
+            assert!(target.contains(fence),"{fence}");
+        }
+        let choose=&dom[dom.find("Some(Outcome::CopyRead(body))").unwrap()..dom.find("Some(Outcome::Saved)").unwrap()];
+        assert!(choose.find("copy_target(").unwrap() < choose.find("adopt_owner_note(").unwrap());
+        assert!(choose.find("adopt_owner_note(").unwrap() < choose.find("chatting::action(\"chat.new\",None)").unwrap());
+        assert!(choose.contains("agent_enrollment::guard_close(&dialog)") && !choose.contains("chatting::action(\"chat.send\""));
+        let completion=&dom[dom.find("let result=match response.text()").unwrap()..dom.find("model.accept(&attempt,reply)").unwrap()];
+        assert!(completion.contains("copy_target(&dialog,&nodes,&expected)") && completion.contains("failure(&dialog,&nodes,&state,&attempt,true)"));
+        assert!(choose.contains("clear_copy_read(") && !choose.contains("nodes.body.set_value(&body)"));
+        assert!(!dom.contains("local_storage(") && !dom.contains("session_storage("));
     }
 }

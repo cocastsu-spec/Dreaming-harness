@@ -93,7 +93,46 @@ impl Caret {
         let _=field.set_selection_range_with_direction(self.start,self.end,&self.direction);
     }
 }
-struct PendingReview { review:Review, caret:Option<Caret> }
+// The dialogue owns this local destination witness, not a provider grant.
+#[derive(Clone, PartialEq, Eq)]
+struct CopyTarget {
+    scope: Scope,
+    navigation: u32,
+    draft: chat::fork_draft::OwnerNoteTarget,
+}
+
+fn exact_unique(selector:&str,node:&web_sys::Node)->bool{
+    document().query_selector_all(selector).ok().is_some_and(|rows|
+        rows.length()==1 && rows.item(0).is_some_and(|row|row.is_same_node(Some(node))))
+}
+
+fn copy_target(dialog:&HtmlDialogElement,nodes:&Nodes,expected:&Scope)->Option<CopyTarget>{
+    // A private reviewed note must never dismiss another dirty project panel
+    // or use a stale/held/occupied destination. A mere DOM click is not proof.
+    if !nodes.live(dialog) || scope().as_ref()!=Some(expected)
+        || !exact_unique("#workspace-actions",dialog.unchecked_ref())
+        || !exact_unique("dialog[open]",dialog.unchecked_ref())
+        || !exact_unique("#project-notes-body",nodes.body.unchecked_ref())
+        || !nodes.body.read_only() || !nodes.draft.value().is_empty()
+        || BUSY.get() || rebind::preparing() || chatting::role_transport_busy()
+        || patch::reviewing() || insert::pending() || drawer::covering()
+        || knowledge_pending(dialog) || agent_enrollment::blocks_navigation(dialog)
+    {return None;}
+    let draft=SESSION.with_borrow(|s|{
+        if !s.desktop || !s.paired || !s.ready || s.start_stale || s.pending_revision.is_some()
+            || s.notice.is_some() || s.menu || s.nav || s.inspect || s.waiting_only
+        {return None;}
+        chat::fork_draft::owner_note_target(&s.chat,s.data.as_ref()?)
+    })?;
+    Some(CopyTarget{scope:expected.clone(),navigation:NAVIGATION.get(),draft})
+}
+
+fn visible_note(nodes:&Nodes)->bool{
+    nodes.get("#project-notes-read").is_some_and(|el|!el.has_attribute("hidden") && el.is_connected())
+        && nodes.body.read_only()
+}
+
+struct PendingReview { review:Review, caret:Option<Caret>, copy_target:Option<CopyTarget> }
 
 #[derive(Default)]
 struct State {
@@ -135,6 +174,8 @@ fn draft_controls(nodes:&Nodes,state:&State){
     nodes.draft.set_disabled(retired || (!state.editable && raw.is_empty()));
     let _=if locked{nodes.draft.set_attribute("readonly","")}else{nodes.draft.remove_attribute("readonly")};
     nodes.enabled("#project-notes-review-save",!locked && state.model.can_save() && valid);
+    nodes.enabled("#project-notes-review-copy",!locked && raw.is_empty()
+        && visible_note(nodes) && state.model.can_copy(&nodes.body.value()));
     if let Some(count)=nodes.get("#project-notes-count"){
         count.set_text_content(Some(&format!("{} / 4096 UTF-8 bytes{}",raw.len(),
             if !raw.is_empty() && !valid{" · Unsupported or blank text"}else{""})));
@@ -281,7 +322,7 @@ fn click_note(dialog:&HtmlDialogElement,nodes:&Nodes,expected:&Scope,state:&Rc<R
     if state.borrow().model.pending(){return;}
     let id=button.id();
     let exact=matches!(id.as_str(),"project-notes-list"|"project-notes-view"|"project-notes-review-save"
-        |"project-notes-review-withdraw"|"project-notes-confirm-cancel"|"project-notes-confirm-action"
+        |"project-notes-review-withdraw"|"project-notes-review-copy"|"project-notes-confirm-cancel"|"project-notes-confirm-action"
         |"project-notes-keep"|"project-notes-discard-action") && nodes.exact_button(&button);
     if state.borrow().discard{
         if !exact{return;}
@@ -308,20 +349,30 @@ fn click_note(dialog:&HtmlDialogElement,nodes:&Nodes,expected:&Scope,state:&Rc<R
         match id.as_str(){
             "project-notes-confirm-cancel"=>{
                 let review=state.borrow_mut().review.take();
+                let copying=review.as_ref().is_some_and(|r|r.review.copying());
                 controls(nodes,&state.borrow());
-                if let Some(PendingReview{review,caret})=review{
+                if let Some(PendingReview{review,caret,..})=review{
                     if review.saving(){
                         if let Some(caret)=caret.filter(|_|nodes.draft.value()==review.body()){caret.restore(&nodes.draft);}
                         else{nodes.local_focus("#project-notes-draft");}
-                    }else{nodes.local_focus("#project-notes-review-withdraw");}
+                    }else if review.copying(){nodes.local_focus("#project-notes-review-copy");}
+                    else{nodes.local_focus("#project-notes-review-withdraw");}
                 }
-                nodes.feedback(dialog,"Review canceled. Nothing was saved or withdrawn.");
+                nodes.feedback(dialog,if copying{"Review canceled. No chat draft was created."}
+                    else{"Review canceled. Nothing was saved or withdrawn."});
             }
             "project-notes-confirm-action"=>{
-                let Some(PendingReview{review,..})=state.borrow_mut().review.take() else{return;};
+                let Some(PendingReview{review,copy_target:target,..})=state.borrow_mut().review.take() else{return;};
                 let raw=if review.saving(){nodes.draft.value()}else{nodes.body.value()};
+                if review.copying() && (target.is_none() || !visible_note(nodes)
+                    || !exact_unique("#project-notes-confirm-action",button.unchecked_ref())
+                    || copy_target(dialog,nodes,expected).as_ref()!=target.as_ref()){
+                    controls(nodes,&state.borrow());
+                    nodes.feedback(dialog,"Note or New chat destination changed. No chat draft was created. Review again.");
+                    return;
+                }
                 let attempt=state.borrow_mut().model.confirm(&expected.context,review,&raw);
-                if let Some(attempt)=attempt{dispatch(dialog,nodes,expected,state,attempt);}
+                if let Some(attempt)=attempt{dispatch(dialog,nodes,expected,state,attempt,target);}
                 else{controls(nodes,&state.borrow());nodes.feedback(dialog,"The note or selection changed. Review again.");}
             }
             _=>{}
@@ -342,21 +393,31 @@ fn click_note(dialog:&HtmlDialogElement,nodes:&Nodes,expected:&Scope,state:&Rc<R
     match id.as_str(){
         "project-notes-list"=>{
             let attempt=state.borrow_mut().model.list(&expected.context);
-            if let Some(attempt)=attempt{dispatch(dialog,nodes,expected,state,attempt);}
+            if let Some(attempt)=attempt{dispatch(dialog,nodes,expected,state,attempt,None);}
         }
         "project-notes-view"=>{
             let attempt=state.borrow_mut().model.read(&expected.context);
-            if let Some(attempt)=attempt{dispatch(dialog,nodes,expected,state,attempt);}
+            if let Some(attempt)=attempt{dispatch(dialog,nodes,expected,state,attempt,None);}
         }
         "project-notes-review-save"=>{
             let raw=nodes.draft.value();let caret=Caret::capture(&nodes.draft);
             let review=state.borrow().model.review_save(raw);
-            if let Some(review)=review{show_review(dialog,nodes,state,PendingReview{review,caret});}
+            if let Some(review)=review{show_review(dialog,nodes,state,PendingReview{review,caret,copy_target:None});}
             else{nodes.feedback(dialog,"Enter a supported nonblank statement of at most 4096 UTF-8 bytes and list notes first.");}
         }
         "project-notes-review-withdraw"=>{
             let review=state.borrow().model.review_withdraw(nodes.body.value());
-            if let Some(review)=review{show_review(dialog,nodes,state,PendingReview{review,caret:None});}
+            if let Some(review)=review{show_review(dialog,nodes,state,PendingReview{review,caret:None,copy_target:None});}
+        }
+        "project-notes-review-copy"=>{
+            let target=copy_target(dialog,nodes,expected).filter(|_|
+                visible_note(nodes) && exact_unique("#project-notes-review-copy",button.unchecked_ref()));
+            let review=state.borrow().model.review_copy(&expected.context,nodes.body.value());
+            if let (Some(target),Some(review))=(target,review){
+                show_review(dialog,nodes,state,PendingReview{review,caret:None,copy_target:Some(target)});
+            }else{
+                nodes.feedback(dialog,"View the full note and finish other panels and chat readback. Use an empty New chat draft in this local project.");
+            }
         }
         _=>{}
     }
@@ -364,13 +425,15 @@ fn click_note(dialog:&HtmlDialogElement,nodes:&Nodes,expected:&Scope,state:&Rc<R
 
 fn show_review(dialog:&HtmlDialogElement,nodes:&Nodes,state:&RefCell<State>,review:PendingReview){
     let saving=review.review.saving();
+    let copying=review.review.copying();
     state.borrow_mut().review=Some(review);
     if let Some(msg)=nodes.get("#project-notes-confirm-message"){
         msg.set_text_content(Some(if saving{"Save this exact statement for this local project? It is not sent to any agent."}
+            else if copying{"Copy this exact owner statement as quoted, unverified context into an empty New chat draft in this project? This resets only the new draft's destination choices to read-only with no provider selected. Nothing is sent. Select a provider separately if you decide to send. Withdrawal does not erase copies."}
             else{"Withdraw this selected statement from the live list? Backups and copies are not erased."}));
     }
     if let Some(button)=nodes.get("#project-notes-confirm-action"){
-        button.set_text_content(Some(if saving{"Save note"}else{"Withdraw note"}));
+        button.set_text_content(Some(if saving{"Save note"}else if copying{"Open unsent chat draft"}else{"Withdraw note"}));
     }
     controls(nodes,&state.borrow());nodes.local_focus("#project-notes-confirm-cancel");
     if let Some(group)=nodes.get("#project-notes-confirm"){reveal_knowledge(dialog,&group);}
@@ -379,19 +442,32 @@ fn show_review(dialog:&HtmlDialogElement,nodes:&Nodes,state:&RefCell<State>,revi
 fn failure(dialog:&HtmlDialogElement,nodes:&Nodes,state:&RefCell<State>,attempt:&Attempt,uncertain:bool){
     if state.borrow_mut().model.fail(attempt.sequence){
         nodes.hide_read();nodes.results.set_text_content(None);controls(nodes,&state.borrow());
-        nodes.feedback(dialog,if !uncertain{"No note request was sent. Refresh notes to try again."}
+        nodes.feedback(dialog,if attempt.copying(){"The current note could not be verified. No chat draft was created. Refresh notes before reviewing again."}
+            else if !uncertain{"No note request was sent. Refresh notes to try again."}
             else if attempt.mutation(){UNCONFIRMED}else{"Could not verify these notes. Refresh notes to try a new read."});
     }
 }
-fn dispatch(dialog:&HtmlDialogElement,nodes:&Nodes,expected:&Scope,state:&Rc<RefCell<State>>,attempt:Attempt){
+fn clear_copy_read(nodes:&Nodes,state:&RefCell<State>,attempt:&Attempt){
+    if state.borrow_mut().model.clear_copy_read(attempt.sequence){
+        nodes.hide_read();nodes.results.set_text_content(None);controls(nodes,&state.borrow());
+    }
+}
+fn dispatch(dialog:&HtmlDialogElement,nodes:&Nodes,expected:&Scope,state:&Rc<RefCell<State>>,attempt:Attempt,target:Option<CopyTarget>){
+    if attempt.copying()!=target.is_some(){
+        failure(dialog,nodes,state,&attempt,false);return;
+    }
     // The Model consumed any mutating ticket before reaching this call.
     nodes.hide_read();if state.borrow().model.listing().is_none(){nodes.results.set_text_content(None);}
     controls(nodes,&state.borrow());
-    nodes.feedback(dialog,if attempt.mutation(){"Waiting for confirmation. If access is lost, reopen and refresh notes before another change."}else{"Reading this project's notes…"});
+    nodes.feedback(dialog,if attempt.copying(){"Checking the exact current statement again before opening an unsent draft…"}
+        else if attempt.mutation(){"Waiting for confirmation. If access is lost, reopen and refresh notes before another change."}else{"Reading this project's notes…"});
     let Some(wire)=attempt.wire() else{failure(dialog,nodes,state,&attempt,false);return;};
     let (dialog,nodes,expected,state)=(dialog.clone(),nodes.clone(),expected.clone(),Rc::clone(state));
     spawn_local(async move{
         if !current(&dialog,&nodes,&expected,&state) || !state.borrow().model.owns(attempt.sequence){return;}
+        if target.as_ref().is_some_and(|t|copy_target(&dialog,&nodes,&expected).as_ref()!=Some(t)){
+            failure(&dialog,&nodes,&state,&attempt,false);return;
+        }
         let Ok(deadline)=ReadbackDeadline::arm() else{failure(&dialog,&nodes,&state,&attempt,false);return;};
         let response=send(ROUTE,Some(wire),Some(&deadline)).await;
         // Current-origin authorization denial belongs to the pairing even
@@ -407,6 +483,11 @@ fn dispatch(dialog:&HtmlDialogElement,nodes:&Nodes,expected:&Scope,state:&Rc<Ref
             Err(_)=>None,
         };
         if !current(&dialog,&nodes,&expected,&state) || !state.borrow().model.owns(attempt.sequence){return;}
+        // A retained modal can outlive an in-place chat/navigation change.
+        // Do not accept or reveal its old CopyRead even if the note matches.
+        if target.as_ref().is_some_and(|t|copy_target(&dialog,&nodes,&expected).as_ref()!=Some(t)){
+            failure(&dialog,&nodes,&state,&attempt,true);return;
+        }
         let Some(reply)=result.as_deref().and_then(view_notes::parse_reply) else{
             failure(&dialog,&nodes,&state,&attempt,true);return;
         };
@@ -420,6 +501,35 @@ fn dispatch(dialog:&HtmlDialogElement,nodes:&Nodes,expected:&Scope,state:&Rc<Ref
                 nodes.body.set_value(&body);nodes.show("#project-notes-read",true);
                 nodes.feedback(&dialog,"Selected owner statement. This is not an instruction to an agent.");
             }
+            Some(Outcome::CopyRead(body))=>{
+                // No copy on a changed destination, modal, pairing or local
+                // selection, even if the second owner's read itself matched.
+                let accepted=target.as_ref().is_some_and(|t|
+                    copy_target(&dialog,&nodes,&expected).as_ref()==Some(t)
+                    && !agent_enrollment::guard_close(&dialog)
+                    && SESSION.with_borrow_mut(|s|{
+                        let Some(w)=s.data.as_ref() else{return false;};
+                        chat::fork_draft::adopt_owner_note(&mut s.chat,w,&t.draft,&body)
+                    }));
+                if accepted{
+                    // The ordinary New chat navigation is not chat.send.
+                    // Its usual read-only refresh may run. Preserve the
+                    // existing modal close guards, rather than bypassing them.
+                    super::close();
+                    if !current_dialog(&dialog){
+                        chatting::action("chat.new",None);
+                    }else{
+                        clear_copy_read(&nodes,&state,&attempt);
+                        nodes.feedback(&dialog,"Unsent draft created. Close Project actions, then choose New chat. Nothing was sent.");
+                    }
+                    return;
+                }
+                // No late disclosure on a guard/destination mismatch.
+                // Clear only the accepted projection; unexpected local
+                // unsaved note text remains untouched.
+                clear_copy_read(&nodes,&state,&attempt);
+                nodes.feedback(&dialog,"The New chat destination changed. No draft was created. Refresh notes and review again.");
+            }
             Some(Outcome::Saved)=>{
                 if attempt.save_body().is_some_and(|raw|nodes.draft.value()==raw){
                     nodes.draft.set_value("");nodes.feedback(&dialog,"Note saved. List / refresh notes to see it.");
@@ -432,7 +542,8 @@ fn dispatch(dialog:&HtmlDialogElement,nodes:&Nodes,expected:&Scope,state:&Rc<Ref
             }
             None=>{
                 nodes.hide_read();nodes.results.set_text_content(None);
-                nodes.feedback(&dialog,if attempt.mutation(){UNCONFIRMED}else{"Could not verify these notes. Refresh notes."});
+                nodes.feedback(&dialog,if attempt.copying(){"The note changed. No chat draft was created. Refresh notes."}
+                    else if attempt.mutation(){UNCONFIRMED}else{"Could not verify these notes. Refresh notes."});
             }
         }
         controls(&nodes,&state.borrow());

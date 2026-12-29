@@ -62,6 +62,40 @@ impl Chat {
             .filter(|(project, revision, _)| project == &w.project_id && *revision == w.revision)
             .map(|(_, _, catalog)| catalog)
     }
+    // Exact accepted native observation, not a provider/launch grant.
+    // Keep private discovery internals out of DOM attributes and never
+    // reconstruct a catalog from the selected option's label.
+    pub(crate) fn local_finder_catalog(&self, w: &Workspace) -> Option<(u32, &LocalCatalog)> {
+        if !self.direct() || self.provider != "codex" || !self.direct_provider_available(w, "codex")
+            || !self.access_valid(w) || self.confirm_provider || self.pending
+            || self.error.is_some() || self.retry.is_some() || self.relay_retry.is_some()
+            || self.local.pending.is_some() || self.local.notice.is_some() || self.held_new()
+            || self.stop_uncertain() || self.pending_feedback().is_some()
+        {
+            return None;
+        }
+        Some((self.local.generation, self.catalog(w)?))
+    }
+
+    // Same model is a true no-op, *before* any repaint or housekeeping.
+    // A different exact current catalog row uses the existing local model
+    // transition: set only model and clear effort for explicit reselection.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn choose_local_finder(
+        &mut self, w: &Workspace, generation: u32, observed: &LocalCatalog, id: &str,
+    ) -> Option<bool> {
+        let (current, catalog) = self.local_finder_catalog(w)?;
+        if current != generation || catalog != observed
+            || catalog.models.iter().filter(|row| row.id == id).take(2).count() != 1
+        {
+            return None;
+        }
+        if self.model == id { return Some(false); }
+        self.model = id.to_owned();
+        self.effort.clear();
+        Some(true)
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     pub(super) fn listed_request(&self, w: &Workspace, t: &Thread) -> bool {
         if t.provider != "codex"
@@ -248,8 +282,30 @@ pub(super) fn note(chat: &Chat, w: &Workspace) -> Html {
                 "Local Codex CLI · " (catalog.models.len()) " models listed. Availability is checked on send."
             } @else { "Choose a listed model and effort or switch to Enter ID. No setting was changed automatically." }
         }
+        @if chat.local_finder_catalog(w).is_some() {
+            // This is a sibling after the existing Send form, not its field.
+            // It does not use the generic action/submit/change dispatcher.
+            details #chat-model-finder {
+                summary #chat-model-finder-title { "Find and compare local models" }
+                label for="chat-model-finder-query" { "Search model ID, name or reasoning effort" }
+                input #chat-model-finder-query type="search" autocomplete="off" spellcheck="false"
+                    aria-describedby="chat-model-finder-status" disabled;
+                small #chat-model-finder-status role="status" { "Open to browse the last accepted local catalog." }
+                div #chat-model-finder-results {}
+                nav aria-label="Local model search pages" {
+                    button #chat-model-finder-previous type="button" disabled { "Previous models" }
+                    button #chat-model-finder-next type="button" disabled { "Next models" }
+                }
+            }
+        }
     }
 }
+
+// The new leaf's pure matcher tests also run in the existing native web
+// suite; its DOM controller is WASM-only. No second production module.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../browser/chatting/model_finder.rs"]
+mod finder_native_tests;
 
 #[cfg(test)]
 mod tests {
@@ -362,5 +418,62 @@ mod tests {
         assert!(!invalid.contains("No reasoning efforts listed."));
         assert!(!invalid.contains("No other listed effort"));
         assert!(!invalid.contains("chat-effort-next") && !chat.can_send(&w));
+    }
+
+    #[test]
+    fn local_finder_same_id_preserves_effort_and_all_chat_draft_settings() {
+        let (mut c,w)=listed_chat(&["low","high"],Some("low"),"high");
+        c.drafts.insert(None,"Tiếng Việt 🦀".into());
+        c.review_settings=true;
+        let (generation,catalog)=c.local_finder_catalog(&w).unwrap();
+        let catalog=catalog.clone();
+        let old=c.drafts.clone();
+        assert_eq!(c.choose_local_finder(&w,generation,&catalog,"model"),Some(false));
+        assert_eq!(c.model,"model");assert_eq!(c.effort,"high");
+        assert_eq!(c.drafts,old);assert!(c.review_settings);
+        assert!(c.selected.is_none()&&c.route.is_none()&&c.profile.is_none());
+    }
+
+    #[test]
+    fn local_finder_requires_exact_generation_and_distinct_canonical_choice() {
+        let (mut c,w)=listed_chat(&["low","high"],Some("low"),"high");
+        let (old_generation,old_catalog)=c.local_finder_catalog(&w).unwrap();
+        let old_catalog=old_catalog.clone();
+        c.local=Local::loading(old_generation+1);
+        let reply=json!({"projectId":"p","revision":3,"localCodex":{
+            "source":"codex-app-server","status":"available","observedAtMs":10,
+            "models":[{"id":"model","displayName":"Same label","reasoning":["low","high"],"defaultReasoning":"low"},
+                {"id":"other","displayName":"Same label","reasoning":["medium"],"defaultReasoning":"medium"}]
+        }});
+        assert!(c.accept_local(old_generation+1,"p",3,&reply));
+        c.drafts.insert(None,"keep".into());c.review_settings=true;
+        let (generation,observed)=c.local_finder_catalog(&w).unwrap();let observed=observed.clone();
+        assert_eq!(c.choose_local_finder(&w,old_generation,&old_catalog,"other"),None);
+        assert_eq!(c.choose_local_finder(&w,generation,&observed,"Same label"),None);
+        assert_eq!(c.choose_local_finder(&w,generation,&observed,"OTHER"),None);
+        assert_eq!(c.effort,"high");assert_eq!(c.model,"model");
+        assert_eq!(c.choose_local_finder(&w,generation,&observed,"other"),Some(true));
+        assert_eq!(c.model,"other");assert!(c.effort.is_empty());
+        assert_eq!(c.drafts.get(&None).map(String::as_str),Some("keep"));assert!(c.review_settings);
+        c.confirm_provider=true;assert!(c.local_finder_catalog(&w).is_none());
+        assert_eq!(c.choose_local_finder(&w,generation,&observed,"model"),None);
+    }
+
+    #[test]
+    fn local_finder_markup_follows_send_form_and_keeps_existing_model_controls() {
+        let (mut c,w)=listed_chat(&["low","high"],Some("low"),"high");
+        c.model="retained-unlisted".into();
+        let controls=super::super::controls(&c,&w).into_string();
+        let close=controls.find("</form>").unwrap();let finder=controls.find("id=\"chat-model-finder\"").unwrap();
+        assert!(close<finder);
+        let fields=fields(&c,&w).into_string();
+        for old in ["id=\"chat-model\"","CLI default","Enter ID","Refresh models","Not listed"] {
+            assert!(fields.contains(old),"{old}");
+        }
+        let markup=note(&c,&w).into_string();
+        assert!(markup.contains("Find and compare local models")&&markup.contains("type=\"button\""));
+        assert!(!markup.contains("data-action=")&&!markup.contains(" name=")&&!markup.contains(" form="));
+        c.local=Local::error("unavailable");
+        assert!(!note(&c,&w).into_string().contains("chat-model-finder"));
     }
 }

@@ -366,6 +366,12 @@ pub(crate) fn adopt(c: &mut Chat, w: &Workspace, receipt: &Receipt, include_earl
     let Some(draft) = receipt.material.draft_text(include_earlier) else {
         return false;
     };
+    put_reviewed_new_draft(c, draft);
+    true
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn put_reviewed_new_draft(c: &mut Chat, draft: String) {
     // Selected source chat and its existing draft/caret are intentionally
     // kept. Only the empty, ordinary new-chat slot is populated; its
     // destination must be chosen independently.
@@ -380,6 +386,85 @@ pub(crate) fn adopt(c: &mut Chat, w: &Workspace, receipt: &Receipt, include_earl
     c.review_settings = false;
     c.draft_positions.remove(&None);
     c.drafts.insert(None, draft);
+}
+
+// The project-notes dialog is the only caller. A local destination witness,
+// never a provider grant or a receipt for the note. The dialog must own a
+// fresh exact note Read and retain its own current navigation/DOM witness.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct OwnerNoteTarget {
+    project: String,
+    revision: u64,
+    epoch: String,
+    selected: Option<(String, String, u32)>,
+    choice: Choice,
+    profile: Option<(String, u64)>,
+    provider: String,
+    model: String,
+    effort: String,
+    route: Option<String>,
+    confirm_provider: bool,
+    review_settings: bool,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn owner_note_target(c: &Chat, w: &Workspace) -> Option<OwnerNoteTarget> {
+    let snapshot = c.snapshot.as_ref()?;
+    let epoch = snapshot.fork_draft_epoch_v1.as_ref().filter(|e| digest_text(e))?;
+    if !c.open || c.archive_open || !draft_free(c) || c.local.pending.is_some()
+        || !snapshot.local || w.project_id.is_empty() || snapshot.project_id != w.project_id
+    {
+        return None;
+    }
+    let selected = if c.selected.is_some() {
+        let (_, thread) = eligible(c, w)?;
+        Some((thread.id.clone(), thread.turn_id.clone(), thread.archive_revision))
+    } else {
+        None
+    };
+    Some(OwnerNoteTarget {
+        project: w.project_id.clone(),
+        revision: w.revision,
+        epoch: epoch.clone(),
+        selected,
+        choice: c.choice,
+        profile: c.profile.clone(),
+        provider: c.provider.clone(),
+        model: c.model.clone(),
+        effort: c.effort.clone(),
+        route: c.route.clone(),
+        confirm_provider: c.confirm_provider,
+        review_settings: c.review_settings,
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn owner_note_text(body: &str) -> Option<String> {
+    if !dreaming_ui_contract::project_notes::valid_body(body) {
+        return None;
+    }
+    // Ordinary user draft, not a system instruction. Preserve each literal
+    // line (including blank/trailing lines), quoting the owner's statement.
+    let mut draft = String::from("Owner-saved project note (unverified context):\n");
+    for line in body.split('\n') {
+        draft.push_str("> ");
+        draft.push_str(line);
+        draft.push('\n');
+    }
+    draft.push('\n');
+    (draft.len() <= 64 * 1024).then_some(draft)
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn adopt_owner_note(
+    c: &mut Chat, w: &Workspace, target: &OwnerNoteTarget, body: &str,
+) -> bool {
+    if owner_note_target(c, w).as_ref() != Some(target) {
+        return false;
+    }
+    let Some(draft) = owner_note_text(body) else { return false; };
+    put_reviewed_new_draft(c, draft);
     true
 }
 
@@ -1009,5 +1094,74 @@ mod tests {
         assert!(source(&c, &w, 2).is_none());
         assert!(!button(&c, &w).into_string().contains("thread-fork-draft"));
         assert!(!c.drafts.contains_key(&None));
+    }
+
+    #[test]
+    fn owner_note_draft_is_quoted_unsent_and_does_not_touch_other_chat() {
+        let (mut c, w) = fixture();
+        let target = owner_note_target(&c, &w).unwrap();
+        let raw = "  Tiếng Việt 🦀\n\n> literal <script>\t\n";
+        assert!(adopt_owner_note(&mut c, &w, &target, raw));
+        assert_eq!(c.drafts[&None],
+            "Owner-saved project note (unverified context):\n>   Tiếng Việt 🦀\n> \n> > literal <script>\t\n> \n\n");
+        assert_eq!(c.selected.as_deref(), Some("source"));
+        assert_eq!(c.drafts[&Some("source".into())], "original unsent");
+        assert_eq!(c.draft_positions[&Some("source".into())], (1, 3, "forward".into()));
+        assert!(c.choice == Choice::Read && c.profile.is_none() && c.route.is_none());
+        assert!(c.provider.is_empty() && c.model.is_empty() && c.effort.is_empty());
+        assert!(c.confirm_provider && !c.review_settings && !c.pending);
+        let before = c.drafts[&None].clone();
+        assert!(!adopt_owner_note(&mut c, &w, &target, raw));
+        assert_eq!(c.drafts[&None], before);
+    }
+
+    #[test]
+    fn owner_note_draft_denies_stale_target_and_existing_or_pending_new_draft() {
+        for case in 0..11 {
+            let (mut c, mut w) = fixture();
+            let target = owner_note_target(&c, &w).unwrap();
+            match case {
+                0 => { c.drafts.insert(None, "do not replace".into()); }
+                1 => c.pending = true,
+                2 => c.retry = Some(json!({})),
+                3 => c.relay_retry = Some(json!({})),
+                4 => c.local = Local::loading(1),
+                5 => c.snapshot.as_mut().unwrap().local = false,
+                6 => w.revision += 1,
+                7 => c.snapshot.as_mut().unwrap().fork_draft_epoch_v1 =
+                    Some(format!("sha256:{}", "b".repeat(64))),
+                8 => c.selected = None,
+                9 => c.provider = "different destination".into(),
+                10 => c.snapshot.as_mut().unwrap().threads[0].archive_revision += 1,
+                _ => unreachable!(),
+            }
+            let before = c.drafts.clone();
+            assert!(!adopt_owner_note(&mut c, &w, &target, "Owner note"), "case {case}");
+            assert_eq!(c.drafts, before);
+        }
+        let (mut c, w) = fixture();
+        c.snapshot.as_mut().unwrap().threads[0].status = "running".into();
+        assert!(owner_note_target(&c, &w).is_none());
+        c.selected = None;
+        assert!(owner_note_target(&c, &w).is_some());
+    }
+
+    #[test]
+    fn owner_note_draft_refuses_held_new_slot_and_invalid_raw_body() {
+        let (c, w) = fixture();
+        let mut s = Session { desktop: true, paired: true, ready: true,
+            data: Some(w), chat: c, ..Session::default() };
+        s.chat.route = None;
+        s.chat.drafts.insert(None, "held unsent".into());
+        let held = crate::chat::held::Held::capture(&s).unwrap();
+        s.chat.held = held;
+        s.chat.drafts.remove(&None);
+        assert!(owner_note_target(&s.chat, s.data.as_ref().unwrap()).is_none());
+        for raw in ["", " \t", "invalid\r", "invalid\0"] {
+            assert!(owner_note_text(raw).is_none());
+        }
+        let exact = "x".repeat(dreaming_ui_contract::project_notes::MAX_BODY_BYTES);
+        assert!(owner_note_text(&exact).is_some());
+        assert!(owner_note_text(&format!("{exact}x")).is_none());
     }
 }

@@ -2,7 +2,7 @@ mod mission_handoff;
 pub(crate) mod mission_page;
 mod palette_names;
 mod palette_provenance;
-mod task_prerequisites;
+pub(crate) mod task_prerequisites;
 #[cfg(test)]
 mod task_identity_tests;
 #[cfg(test)]
@@ -336,6 +336,8 @@ fn track(s: &Session) -> Html {
     html! {
         @if let Some(m) = s.mission() {
             @let visible_prerequisites = task_prerequisites::visible(m);
+            @let navigation = task_prerequisites::navigation_mission(s).filter(|m|
+                (0..m.tasks.len()).any(|index| !task_prerequisites::destinations(m, index).is_empty()));
             @let criteria_allowed = s.paired && s.ready
                 && s.data.as_ref().is_some_and(review_criteria_within_workspace);
             section.mission-thread aria-label="Mission record" {
@@ -393,12 +395,15 @@ fn track(s: &Session) -> Html {
                         }
                     }
                 } @else {
-                    ol.tasks aria-label="Tasks" {
-                        @for task in &m.tasks {
-                            li {
+                    ol.tasks id=[navigation.map(|_| "mission-prerequisite-tasks")] aria-label="Tasks" {
+                        @for (index, task) in m.tasks.iter().enumerate() {
+                            li data-prerequisite-row=[navigation.map(|_| index)] tabindex=[navigation.map(|_| "-1")] {
                                 div.title { strong { (task.title) } (status(&task.status)) }
                                 div.meta { (task.id) " · " (task.owner.as_deref().unwrap_or("Unassigned")) }
                                 (task_prerequisites::row(task, &visible_prerequisites))
+                                @if let Some(current) = navigation {
+                                    (task_prerequisites::navigation_controls(current, index))
+                                }
                                 @if let Some(path) = &task.worktree { code { (path) } }
                                 @if let Some(sha) = &task.candidate { p { "Candidate " code { (sha) } } }
                                 @if let Some(n) = task.review_rounds { small { "Review " (n) " / 6" } }

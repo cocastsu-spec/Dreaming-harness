@@ -2,6 +2,7 @@
 //! newer approval or draft and chat traffic must not serialize Mission Stop.
 use super::*;
 mod archive;
+mod model_finder;
 pub(super) mod fork_draft;
 mod pin;
 pub(super) mod session_info;
@@ -23,6 +24,7 @@ thread_local! {
 }
 
 pub(super) fn sync() {
+    model_finder::sync();
     patch::retire_detached_result_browse();
     pin::sync();
     archive::sync();
@@ -45,6 +47,7 @@ pub(super) fn invalidated() {
 }
 
 fn invalidated_inner(trailing: bool) {
+    model_finder::retire();
     palette::retire_loaded_read();
     session_info::retire();
     insert::clear();
@@ -234,6 +237,7 @@ fn perform_chat_action(name: &str, id: Option<String>) {
             }
         }
         "chat.new" | "chat.open" => {
+            model_finder::detach();
             reading_place_dom::before_leave();
             patch::retire_result_browse();
             record_navigation();
@@ -427,6 +431,7 @@ pub(super) fn direct_provider_change(target: &Element, trusted: bool) -> bool {
         mission_approval_sync();
         return true;
     };
+    model_finder::retire();
     DIRECT_CHOICE.set(serial);
     let field = el.clone();
     let control = target.clone();
@@ -479,6 +484,9 @@ fn change_chat_choice(target: &Element) {
         if el.disabled() {
             return;
         }
+    }
+    if matches!(el.id().as_str(),"chat-mode"|"chat-profile"|"chat-provider"|"chat-model"|"chat-effort") {
+        model_finder::retire();
     }
     if el.id().starts_with("chat-") {
         insert::clear();
@@ -659,6 +667,7 @@ fn refresh_fork_opener(visible: bool) -> Option<()> {
 }
 
 pub(super) fn render_controls() {
+    model_finder::detach();
     // Async control/choice/discovery replies can move layout or focus without
     // replacing the chat snapshot. Do not attribute that to pending input.
     reading_place_dom::cancel_input();
@@ -691,6 +700,7 @@ pub(super) fn render_controls() {
         pin::sync();
         archive::sync();
     }
+    model_finder::sync();
     mission_approval_sync();
 }
 
@@ -1076,6 +1086,7 @@ fn request_inner(action: &str, explicit_refresh: bool, trailing: bool, direct_ro
         }
     }
     let refresh = action == "chat.refresh";
+    if !refresh { model_finder::retire(); }
     let relay_action = action.starts_with("relay.");
     let configure = matches!(action, "relay.configure" | "relay.disable");
     // Do not capture a private role source in the queued future. Its opaque
@@ -1828,6 +1839,7 @@ fn request_inner(action: &str, explicit_refresh: bool, trailing: bool, direct_ro
         {
             palette::accept_loaded_read(loaded_read);
         }
+        model_finder::sync();
         runtime_activity::sync();
         relay_dom::sync_role_controls();
         mission_approval_sync();
@@ -1837,6 +1849,7 @@ fn request_inner(action: &str, explicit_refresh: bool, trailing: bool, direct_ro
 }
 
 fn discover() {
+    model_finder::retire();
     if BUSY.get() {
         return;
     }

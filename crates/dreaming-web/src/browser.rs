@@ -15,6 +15,7 @@ mod late_start;
 mod mission_draft;
 mod mission_handoff;
 mod mission_page;
+mod task_prerequisites;
 mod palette;
 mod patch;
 mod picker;
@@ -704,6 +705,7 @@ fn mission_approval_sync() {
     mission_page::sync();
     workspace::memory_scope_sync();
     task_review_setup_sync();
+    task_prerequisites::sync();
     let Some(nodes) = MissionApprovalNavNodes::current() else {
         MISSION_APPROVAL_NAV.replace(None);
         return;
@@ -852,6 +854,7 @@ fn draw() {
     if BUSY.get() || rebind::preparing() { mission_handoff::retire(); }
     relay_dom::sync_role_controls();
     task_review_setup_mount();
+    task_prerequisites::mount();
     mission_approval_sync();
     mark("dreaming:dom-commit");
 }
@@ -2049,6 +2052,7 @@ fn perform_action(name: &str, id: Option<String>) {
         draw();
     } else {
         task_review_setup_mount();
+        task_prerequisites::mount();
     }
     if name == "mission" {
         focus("feed");
@@ -2188,6 +2192,7 @@ pub fn mount() -> Result<(), JsValue> {
         if palette::loaded_click(&ev, &target) { return; }
         if mission_approval_click(&ev, &target) { return; }
         if mission_handoff::click(&ev, &target) { return; }
+        if task_prerequisites::click(&ev, &target) { return; }
         if target.id() == "chat-file" {
             if !ev.is_trusted() || !insert::choose() {
                 ev.prevent_default();

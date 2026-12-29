@@ -69,6 +69,7 @@ fn prepare() {
             mission_handoff::retire();
             task_review_setup_retire();
             let _ = root.set_attribute("inert", "");
+            task_prerequisites::retire();
             if held.empty() {
                 "eligible"
             } else {
@@ -206,6 +207,7 @@ fn before_switch() {
         SWITCHING.set(true);
         mission_handoff::retire();
         task_review_setup_retire();
+        task_prerequisites::retire();
         let _ = root.set_attribute(
             "data-project-change",
             if unsent { "draft" } else { "eligible" },
