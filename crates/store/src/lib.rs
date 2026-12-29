@@ -8,6 +8,7 @@ pub mod project_notes;
 mod schema_guard;
 mod direct_outbox;
 pub mod agent_enrollment;
+pub mod child_roster;
 use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
