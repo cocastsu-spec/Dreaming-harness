@@ -21,16 +21,17 @@ fn valid_observation(catalog: &LocalCatalog) -> bool {
 }
 
 // Canonical raw IDs are always retained as the actual selection key. A
-// second reversible visible spelling disambiguates *every* non-ASCII or
-// literal backslash, even invisible/format characters, homoglyphs and
-// a raw ASCII string resembling an escape. Nothing is silently rewritten.
+// second reversible visible spelling disambiguates *every* non-ASCII,
+// ASCII space, or literal backslash. Internal ASCII spaces are valid Direct
+// IDs but normal HTML whitespace collapses runs. Never collapse or trim
+// the canonical ID, including a raw ASCII string resembling an escape.
 fn escaped_id(id: &str) -> Option<String> {
-    if id.chars().all(|ch| ch.is_ascii() && ch != '\\') { return None; }
+    if id.chars().all(|ch| ch.is_ascii() && ch != '\\' && ch != ' ') { return None; }
     use std::fmt::Write;
     let mut out=String::new();
     for ch in id.chars() {
         if ch=='\\' { out.push_str("\\\\"); }
-        else if ch.is_ascii() { out.push(ch); }
+        else if ch.is_ascii() && ch != ' ' { out.push(ch); }
         else { write!(&mut out,"\\u{{{:04x}}}",ch as u32).ok()?; }
     }
     Some(out)
@@ -807,5 +808,66 @@ mod tests{
                 assert_eq!(summary_intent(trusted,current,captured,owned),expected);
             }}
         }}
+    }
+
+    // Use the same accepted catalog boundary as production, not only a
+    // mutated already-valid fixture. Every model has an identical display label.
+    fn ids_catalog(ids:&[&str])->LocalCatalog{
+        let rows=ids.iter().map(|id|json!({"id":id,"displayName":"Same label",
+            "reasoning":["low","high"],"defaultReasoning":"high"})).collect::<Vec<_>>();
+        LocalCatalog::from_reply(&json!({"projectId":"p","revision":3,"localCodex":{
+            "source":"codex-app-server","status":"available","observedAtMs":10,"models":rows}}),"p",3).unwrap()
+    }
+
+    #[test]
+    fn finder_visible_ascii_spaces_are_exact_and_literal_escape_distinct(){
+        let ids=["model a","model  a",r"model\u{0020}a","model-a"];
+        let c=ids_catalog(&ids);
+        assert_eq!(c.models.iter().map(|m|m.id.as_str()).collect::<Vec<_>>(),ids);
+        assert_eq!(escaped_id(ids[0]).as_deref(),Some(r"model\u{0020}a"));
+        assert_eq!(escaped_id(ids[1]).as_deref(),Some(r"model\u{0020}\u{0020}a"));
+        assert_eq!(escaped_id(ids[2]).as_deref(),Some(r"model\\u{0020}a"));
+        assert!(escaped_id(ids[3]).is_none());
+        let p=page(&c,"",0).unwrap();
+        assert_eq!(p.indices,vec![0,1,2,3]);
+        assert_eq!(page(&c,"model  a",0).unwrap().indices,vec![1]);
+        assert_eq!(page(&c,r"model\u{0020}a",0).unwrap().indices,vec![2]);
+        let html=rows(&c,ids[1],&p).into_string();
+        for exact in [r"model\u{0020}a",r"model\u{0020}\u{0020}a",r"model\\u{0020}a"] {
+            assert!(html.contains(&format!("Exact escaped ID: <code dir=\"ltr\">{exact}</code>")),"{exact}");
+        }
+        assert_eq!(html.matches("Exact escaped ID: ").count(),3);
+        assert_eq!(html.matches("Keep current model").count(),1);
+        assert!(html.contains("data-model-finder-slot=\"1\">Keep current model"));
+        assert!(!html.contains("data-action"));
+        assert_eq!(c.models.iter().map(|m|m.id.as_str()).collect::<Vec<_>>(),ids);
+    }
+
+    #[test]
+    fn finder_mixed_invisible_and_ascii_spaces_never_rewrite_raw_selection(){
+        let ids=["model \u{200b} a","model \u{200b}  a","model\u{00a0}a",
+            r"model\u{0020}\u{200b}\u{0020}a","model-\u{200b}a","model-a"];
+        let c=ids_catalog(&ids);
+        let exact=[r"model\u{0020}\u{200b}\u{0020}a",
+            r"model\u{0020}\u{200b}\u{0020}\u{0020}a",
+            r"model\u{00a0}a",r"model\\u{0020}\\u{200b}\\u{0020}a",r"model-\u{200b}a"];
+        for (raw,visible) in ids[..5].iter().zip(exact) {
+            assert_eq!(escaped_id(raw).as_deref(),Some(visible));
+        }
+        assert!(escaped_id(ids[5]).is_none());
+        let all=page(&c,"",0).unwrap();
+        assert_eq!(all.indices,vec![0,1,2,3,4,5]);
+        // Every distinct canonical current ID has exactly its own selected
+        // slot. This only proves pure markup, not an actual DOM gesture.
+        for (i,current) in ids.iter().enumerate() {
+            let html=rows(&c,current,&all).into_string();
+            assert_eq!(html.matches("Keep current model").count(),1);
+            assert!(html.contains(&format!("data-model-finder-slot=\"{i}\">Keep current model")));
+            assert_eq!(html.matches("Exact escaped ID: ").count(),5);
+            for visible in exact {
+                assert!(html.contains(&format!("Exact escaped ID: <code dir=\"ltr\">{visible}</code>")),"{visible}");
+            }
+        }
+        assert_eq!(c.models.iter().map(|m|m.id.as_str()).collect::<Vec<_>>(),ids);
     }
 }
