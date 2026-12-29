@@ -424,6 +424,32 @@ pub struct PreparedMutation(pending::Prepared);
 pub struct ConfirmedReceipt(pending::Confirmed);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum RecoveredAction { Create, Cancel }
+/// Bounded inert correlation for an explicitly reviewed historical receipt.
+/// Never a reusable mutation ticket, authority, or proof of noncommit.
+/// Only the independently authorized native owner may use this selector.
+pub struct HistoricalSelector {
+    request: String,
+    action: RecoveredAction,
+    historical_revision: u64,
+    known_child: Option<String>,
+}
+impl HistoricalSelector {
+    /// Create may not yet know its resulting child. Cancel must know the
+    /// exact original nonzero child; the old planned revision is derived
+    /// from the immutable stored row, never supplied by the renderer.
+    pub fn new(request:&str,action:RecoveredAction,historical_revision:u64,
+        known_child:Option<&str>)->Result<Self>
+    {
+        if !pending::valid_historical(request,action,historical_revision,known_child) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {request:request.into(),action,historical_revision,
+            known_child:known_child.map(str::to_owned)})
+    }
+    fn operation(&self)->Action {
+        match self.action {RecoveredAction::Create=>Action::Create,RecoveredAction::Cancel=>Action::Cancel}
+    }
+}
 pub enum PendingRecovery {
     NoPending, // not proof of an absent/rolled-back original operation
     OtherParent,
@@ -516,6 +542,32 @@ impl Store {
     }
     pub fn child_roster_reconcile(&mut self,scope:&Scope,current_parent:&str)->Result<PendingRecovery>{
         Ok(match pending::reconcile(self,scope,current_parent)? {
+            pending::Recovery::NoPending=>PendingRecovery::NoPending,
+            pending::Recovery::OtherParent=>PendingRecovery::OtherParent,
+            pending::Recovery::Unknown=>PendingRecovery::Unknown,
+            pending::Recovery::Confirmed(x)=>PendingRecovery::Confirmed(ConfirmedReceipt(x)),
+        })
+    }
+    /// Read-only reproof of one consumed original request when native
+    /// receipt memory was lost. This is not historical enumeration, replay,
+    /// Prepare, Ack or a declaration that an absent receipt did not commit.
+    /// Native code must reauthorize physical owner, parent and review scope.
+    pub fn child_roster_recheck_receipt(&mut self,scope:&Scope,current_parent:&str,
+        selector:&HistoricalSelector)->Result<PendingRecovery>
+    {
+        Ok(match pending::recheck_historical(self,scope,current_parent,selector)? {
+            pending::Recovery::NoPending=>PendingRecovery::NoPending,
+            pending::Recovery::OtherParent=>PendingRecovery::OtherParent,
+            pending::Recovery::Unknown=>PendingRecovery::Unknown,
+            pending::Recovery::Confirmed(x)=>PendingRecovery::Confirmed(ConfirmedReceipt(x)),
+        })
+    }
+    /// Read-only recheck using a retained actual opaque positive receipt.
+    /// The current stamp is refreshed, never inferred from absence or Ack.
+    pub fn child_roster_recheck_accepted(&mut self,scope:&Scope,current_parent:&str,
+        accepted:&ConfirmedReceipt)->Result<PendingRecovery>
+    {
+        Ok(match pending::recheck_accepted(self,scope,current_parent,&accepted.0)? {
             pending::Recovery::NoPending=>PendingRecovery::NoPending,
             pending::Recovery::OtherParent=>PendingRecovery::OtherParent,
             pending::Recovery::Unknown=>PendingRecovery::Unknown,
@@ -871,5 +923,367 @@ mod tests {
         s.db.execute("UPDATE main.child_roster_receipts_v1 SET digest=zeroblob(32) WHERE request=?1",[&a]).unwrap();
         assert!(s.child_roster_acknowledge(&sc,&p,&x).is_err());
         assert_eq!(pending_rows(&s),0);assert_eq!(roster_counts(&s),(1,1));
+    }
+
+    // All reproof fixtures use actual production Prepare/Apply/Ack for
+    // their target receipt. Raw SQL is used only for isolated corruption
+    // or for the explicitly identified saturated-ledger background.
+    type SqlImage=Vec<(String,Vec<Vec<rusqlite::types::Value>>)>;
+    fn reproof_image(s:&Store)->SqlImage {
+        let mut out=Vec::new();
+        for (name,sql) in [
+            ("sqlite_schema","SELECT type,name,tbl_name,rootpage,sql FROM main.sqlite_schema ORDER BY name"),
+            ("sqlite_temp_schema","SELECT type,name,tbl_name,rootpage,sql FROM temp.sqlite_schema ORDER BY name"),
+            (CHILD,"SELECT * FROM main.child_roster_v1 ORDER BY seq"),
+            (RECEIPT,"SELECT * FROM main.child_roster_receipts_v1 ORDER BY seq"),
+            (pending::NAME,"SELECT * FROM main.child_roster_pending_v1 ORDER BY slot"),
+        ] {
+            if name!="sqlite_schema" && name!="sqlite_temp_schema" {
+                let exists:bool=s.db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name=?1)",
+                    [name],|r|r.get(0)).unwrap();
+                if !exists {continue;}
+            }
+            let mut q=s.db.prepare(sql).unwrap();
+            let width=q.column_count();
+            let rows=q.query_map([],|r|(0..width).map(|i|r.get::<_,rusqlite::types::Value>(i))
+                .collect::<rusqlite::Result<Vec<_>>>()).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            out.push((name.to_owned(),rows));
+        }
+        out
+    }
+    fn reproof_positive(result:Result<PendingRecovery>)->ConfirmedReceipt {
+        match result.unwrap() {
+            PendingRecovery::Confirmed(x)=>x,_=>panic!("exact historical proof expected"),
+        }
+    }
+    fn no_positive(result:Result<PendingRecovery>) {
+        assert!(!matches!(result,Ok(PendingRecovery::Confirmed(_))));
+    }
+    fn historical(request:&str,action:RecoveredAction,revision:u64,child:Option<&str>)->HistoricalSelector {
+        HistoricalSelector::new(request,action,revision,child).unwrap()
+    }
+    fn check_positive(x:&ConfirmedReceipt,action:RecoveredAction,request:&str,child:&str,
+        revision:u64,current:Stamp)
+    {
+        assert_eq!(x.action(),action);assert_eq!(x.request(),request);assert_eq!(x.child_id(),child);
+        assert_eq!(x.historical_revision(),revision);assert_eq!(x.current_stamp(),current);
+    }
+    fn production_cancel(s:&mut Store,sc:&Scope,parent:&str,stamp:Stamp,child:&str,
+        sequence:u64,request:&str)->Receipt
+    {
+        let prepared=s.child_roster_prepare_cancel(sc,parent,stamp,child,sequence,request).unwrap();
+        s.child_roster_apply_cancel(sc,parent,stamp,child,sequence,request,prepared).unwrap()
+    }
+
+    #[test]
+    fn historical_create_recheck_is_readonly_pending_then_after_actual_ack_and_reopen() {
+        let (dir,mut s)=fresh();let sc=scope();let p=key(9);let o=key(8);let req=key(1);let sp=spec();
+        let want=historical(&req,RecoveredAction::Create,1,None);
+        seed_ancillary(&mut s);let untouched=ancillary(&s);
+        let empty=reproof_image(&s);
+        assert!(matches!(s.child_roster_recheck_receipt(&sc,&p,&want).unwrap(),PendingRecovery::Unknown));
+        assert_eq!(reproof_image(&s),empty); // no first-read DDL
+        let r=production_create(&mut s,&sc,&p,&o,Stamp::Absent,&req,&sp);
+        let pending_image=reproof_image(&s);
+        let first=reproof_positive(s.child_roster_recheck_receipt(&sc,&p,&want));
+        check_positive(&first,RecoveredAction::Create,&req,&r.child_id,1,Stamp::Current(1));
+        // A pending Create contains no child; its optional known result
+        // is only compared after positive immutable receipt proof.
+        let wrong=historical(&req,RecoveredAction::Create,1,Some(&key(700)));
+        assert!(matches!(s.child_roster_recheck_receipt(&sc,&p,&wrong).unwrap(),PendingRecovery::Unknown));
+        let known=historical(&req,RecoveredAction::Create,1,Some(&r.child_id));
+        let x=reproof_positive(s.child_roster_recheck_receipt(&sc,&p,&known));
+        check_positive(&x,RecoveredAction::Create,&req,&r.child_id,1,Stamp::Current(1));
+        let retained=reproof_positive(s.child_roster_recheck_accepted(&sc,&p,&first));
+        check_positive(&retained,RecoveredAction::Create,&req,&r.child_id,1,Stamp::Current(1));
+        assert_eq!(pending_rows(&s),1);assert_eq!(reproof_image(&s),pending_image);
+        assert_eq!(s.child_roster_acknowledge(&sc,&p,&retained).unwrap(),PendingAck::Removed);
+        let settled=reproof_image(&s);
+        let retained=reproof_positive(s.child_roster_recheck_accepted(&sc,&p,&first));
+        check_positive(&retained,RecoveredAction::Create,&req,&r.child_id,1,Stamp::Current(1));
+        assert_eq!(reproof_image(&s),settled);
+        drop(first);drop(x);drop(retained);drop(s);
+        let mut s=Store::open(dir.path(),"project","owner").unwrap(); // native witness lost
+        assert!(matches!(s.child_roster_reconcile(&sc,&p).unwrap(),PendingRecovery::NoPending));
+        for selector in [&want,&known,&want] {
+            let x=reproof_positive(s.child_roster_recheck_receipt(&sc,&p,selector));
+            check_positive(&x,RecoveredAction::Create,&req,&r.child_id,1,Stamp::Current(1));
+            assert_eq!(reproof_image(&s),settled);
+            assert_eq!(s.child_roster_acknowledge(&sc,&p,&x).unwrap(),PendingAck::AlreadyAbsent);
+        }
+        assert!(matches!(s.child_roster_recheck_receipt(&sc,&p,&wrong).unwrap(),PendingRecovery::Unknown));
+        assert!(s.child_roster_prepare_create(&sc,&p,&o,Stamp::Current(1),&req,&sp).is_err());
+        assert_eq!(reproof_image(&s),settled);assert_eq!(ancillary(&s),untouched);
+    }
+
+    #[test]
+    fn historical_cancel_and_original_create_survive_later_settled_receipt_with_distinct_stamps() {
+        let (dir,mut s)=fresh();let sc=scope();let p=key(9);let o=key(8);let a=key(1);let b=key(2);let c=key(3);let sp=spec();
+        let made=production_create(&mut s,&sc,&p,&o,Stamp::Absent,&a,&sp);
+        let original=clear_positive(&mut s,&sc,&p);
+        let stopped=production_cancel(&mut s,&sc,&p,Stamp::Current(1),&made.child_id,1,&b);
+        assert_eq!(stopped.revision,2);
+        let cancel=historical(&b,RecoveredAction::Cancel,2,Some(&made.child_id));
+        let pending_image=reproof_image(&s);
+        let x=reproof_positive(s.child_roster_recheck_receipt(&sc,&p,&cancel));
+        check_positive(&x,RecoveredAction::Cancel,&b,&made.child_id,2,Stamp::Current(2));
+        assert_eq!(reproof_image(&s),pending_image);
+        assert_eq!(s.child_roster_acknowledge(&sc,&p,&x).unwrap(),PendingAck::Removed);
+        let mut different=spec();different.profile_version="8".into();different.profile_digest=format!("sha256:{}","b".repeat(64));
+        production_create(&mut s,&sc,&p,&o,Stamp::Current(2),&c,&different);clear_positive(&mut s,&sc,&p);
+        let settled=reproof_image(&s);
+        let refreshed=reproof_positive(s.child_roster_recheck_accepted(&sc,&p,&original));
+        check_positive(&refreshed,RecoveredAction::Create,&a,&made.child_id,1,Stamp::Current(3));
+        let refreshed_cancel=reproof_positive(s.child_roster_recheck_accepted(&sc,&p,&x));
+        check_positive(&refreshed_cancel,RecoveredAction::Cancel,&b,&made.child_id,2,Stamp::Current(3));
+        assert_eq!(reproof_image(&s),settled);
+        drop(original);drop(x);drop(refreshed);drop(refreshed_cancel);drop(s);
+        let mut s=Store::open(dir.path(),"project","owner").unwrap();
+        let create=historical(&a,RecoveredAction::Create,1,Some(&made.child_id));
+        let first=reproof_positive(s.child_roster_recheck_receipt(&sc,&p,&create));
+        let second=reproof_positive(s.child_roster_recheck_receipt(&sc,&p,&cancel));
+        check_positive(&first,RecoveredAction::Create,&a,&made.child_id,1,Stamp::Current(3));
+        check_positive(&second,RecoveredAction::Cancel,&b,&made.child_id,2,Stamp::Current(3));
+        for wrong in [
+            historical(&b,RecoveredAction::Create,2,None),
+            historical(&a,RecoveredAction::Create,2,None),
+            historical(&c,RecoveredAction::Cancel,3,Some(&made.child_id)),
+        ] {
+            assert!(matches!(s.child_roster_recheck_receipt(&sc,&p,&wrong).unwrap(),PendingRecovery::Unknown));
+        }
+        let detail=s.child_roster_read(&sc,&p,Stamp::Current(3),&made.child_id).unwrap();
+        assert_eq!(detail.row.phase,Phase::Cancelled);assert_eq!(detail.row.sequence,1);
+        assert_eq!(detail.row.revision,2);assert_eq!(detail.row.origin_turn,o);
+        assert_eq!(detail.profile_digest,sp.profile_digest);assert_eq!(detail.objective,sp.objective);
+        assert_eq!(s.child_roster_acknowledge(&sc,&p,&second).unwrap(),PendingAck::AlreadyAbsent);
+        assert_eq!(reproof_image(&s),settled);
+    }
+
+    #[test]
+    fn historical_selector_rejects_invalid_identifiers_ordinals_and_unowned_scope() {
+        let (_dir,mut s)=fresh();let sc=scope();let p=key(9);let o=key(8);let req=key(1);let sp=spec();
+        let r=production_create(&mut s,&sc,&p,&o,Stamp::Absent,&req,&sp);clear_positive(&mut s,&sc,&p);
+        let before=reproof_image(&s);
+        for bad_request in [String::new(),key(0),"A".repeat(64),"g".repeat(64),"a".repeat(65),format!("a\0{}","a".repeat(62))] {
+            assert!(HistoricalSelector::new(&bad_request,RecoveredAction::Create,1,None).is_err());
+        }
+        for bad_child in [String::new(),key(0),"A".repeat(64),"a".repeat(65)] {
+            assert!(HistoricalSelector::new(&req,RecoveredAction::Create,1,Some(&bad_child)).is_err());
+            assert!(HistoricalSelector::new(&req,RecoveredAction::Cancel,2,Some(&bad_child)).is_err());
+        }
+        for revision in [0,MAX_RECEIPTS,MAX_RECEIPTS+1,u64::MAX] {
+            assert!(HistoricalSelector::new(&req,RecoveredAction::Create,revision,None).is_err());
+        }
+        for revision in [0,1,MAX_RECEIPTS+1,u64::MAX] {
+            assert!(HistoricalSelector::new(&req,RecoveredAction::Cancel,revision,Some(&r.child_id)).is_err());
+        }
+        assert!(HistoricalSelector::new(&req,RecoveredAction::Cancel,2,None).is_err());
+        assert!(HistoricalSelector::new(&req,RecoveredAction::Create,MAX_RECEIPTS-1,None).is_ok());
+        assert!(HistoricalSelector::new(&req,RecoveredAction::Cancel,MAX_RECEIPTS,Some(&r.child_id)).is_ok());
+        for wrong in [
+            historical(&key(99),RecoveredAction::Create,1,None),
+            historical(&req,RecoveredAction::Create,2,None),
+            historical(&req,RecoveredAction::Cancel,2,Some(&r.child_id)),
+            historical(&req,RecoveredAction::Create,1,Some(&key(99))),
+        ] {
+            assert!(matches!(s.child_roster_recheck_receipt(&sc,&p,&wrong).unwrap(),PendingRecovery::Unknown));
+        }
+        let want=historical(&req,RecoveredAction::Create,1,None);
+        assert!(matches!(s.child_roster_recheck_receipt(&sc,&key(7),&want).unwrap(),PendingRecovery::Unknown));
+        assert!(s.child_roster_recheck_receipt(&sc,"malformed",&want).is_err());
+        for bad in [
+            Scope::new("project","owner","different-root").unwrap(),
+            Scope::new("other-project","owner","held-root").unwrap(),
+            Scope::new("project","other-owner","held-root").unwrap(),
+        ] {
+            assert!(s.child_roster_recheck_receipt(&bad,&p,&want).is_err());
+        }
+        let retained=reproof_positive(s.child_roster_recheck_receipt(&sc,&p,&want));
+        assert!(s.child_roster_recheck_accepted(&sc,&key(7),&retained).is_err());
+        let foreign=Scope::new("project","owner","different-root").unwrap();
+        assert!(s.child_roster_recheck_accepted(&foreign,&p,&retained).is_err());
+        assert_eq!(reproof_image(&s),before);
+    }
+
+    #[test]
+    fn historical_old_receipt_never_claims_or_acks_newer_pending_same_or_other_parent() {
+        for foreign_parent in [false,true] {
+            let (_dir,mut s)=fresh();let sc=scope();let p=key(9);let other=key(7);let o=key(8);let a=key(1);let b=key(2);let sp=spec();
+            let r=production_create(&mut s,&sc,&p,&o,Stamp::Absent,&a,&sp);clear_positive(&mut s,&sc,&p);
+            let want=historical(&a,RecoveredAction::Create,1,Some(&r.child_id));
+            let retained=reproof_positive(s.child_roster_recheck_receipt(&sc,&p,&want));
+            let next=if foreign_parent{&other}else{&p};
+            let mut prepared=Some(s.child_roster_prepare_create(&sc,next,&o,Stamp::Current(1),&b,&sp).unwrap());
+            for committed in [false,true] {
+                // A live new positive receipt is just as much a barrier as
+                // a prepared-only row. Do not disclose foreign identity.
+                let before=reproof_image(&s);
+                let is_expected=|result:Result<PendingRecovery>|matches!((foreign_parent,result.unwrap()),
+                    (false,PendingRecovery::Unknown)|(true,PendingRecovery::OtherParent));
+                assert!(is_expected(s.child_roster_recheck_receipt(&sc,&p,&want)));
+                assert!(is_expected(s.child_roster_recheck_accepted(&sc,&p,&retained)));
+                assert!(s.child_roster_acknowledge(&sc,&p,&retained).is_err());
+                assert_eq!(reproof_image(&s),before);
+                if !committed {
+                    // Move-only production token consumed exactly once.
+                    // The new actual row stays pending after commit.
+                    s.child_roster_apply_create(&sc,next,&o,Stamp::Current(1),&b,&sp,prepared.take().unwrap()).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn historical_reproof_never_falls_back_to_old_receipt_when_pending_metadata_disagrees() {
+        let (_dir,mut s)=fresh();let sc=scope();let p=key(9);let o=key(8);let a=key(1);let b=key(2);let sp=spec();
+        let r=production_create(&mut s,&sc,&p,&o,Stamp::Absent,&a,&sp);
+        let want=historical(&a,RecoveredAction::Create,1,Some(&r.child_id));
+        let retained=reproof_positive(s.child_roster_recheck_receipt(&sc,&p,&want));
+        // Fixture-only corrupt/superseding pending identity. An exact old
+        // receipt still exists, but its historical lookup is NOT available
+        // while any other pending identity owns this singleton.
+        s.db.execute("UPDATE main.child_roster_pending_v1 SET request=?1 WHERE slot=1",[&b]).unwrap();
+        let mismatch=reproof_image(&s);
+        assert!(matches!(s.child_roster_recheck_receipt(&sc,&p,&want).unwrap(),PendingRecovery::Unknown));
+        assert!(matches!(s.child_roster_recheck_accepted(&sc,&p,&retained).unwrap(),PendingRecovery::Unknown));
+        assert_eq!(reproof_image(&s),mismatch);
+        s.db.execute("UPDATE main.child_roster_pending_v1 SET request=?1,witness=zeroblob(32) WHERE slot=1",[&a]).unwrap();
+        let corrupt=reproof_image(&s);
+        no_positive(s.child_roster_recheck_receipt(&sc,&p,&want));
+        no_positive(s.child_roster_recheck_accepted(&sc,&p,&retained));
+        assert_eq!(pending_rows(&s),1);assert_eq!(reproof_image(&s),corrupt);
+    }
+
+    #[test]
+    fn historical_prepare_only_restart_stays_unknown_and_cannot_reissue() {
+        let (dir,mut s)=fresh();let sc=scope();let p=key(9);let o=key(8);let req=key(1);let sp=spec();
+        let want=historical(&req,RecoveredAction::Create,1,None);
+        drop(s.child_roster_prepare_create(&sc,&p,&o,Stamp::Absent,&req,&sp).unwrap());
+        let pending_image=reproof_image(&s);drop(s);
+        let mut s=Store::open(dir.path(),"project","owner").unwrap();
+        assert!(matches!(s.child_roster_recheck_receipt(&sc,&p,&want).unwrap(),PendingRecovery::Unknown));
+        assert!(matches!(s.child_roster_recheck_receipt(&sc,&key(7),&want).unwrap(),PendingRecovery::OtherParent));
+        assert!(s.child_roster_prepare_create(&sc,&p,&o,Stamp::Absent,&req,&sp).is_err());
+        assert_eq!(roster_counts(&s),(0,0));assert_eq!(pending_rows(&s),1);
+        assert_eq!(reproof_image(&s),pending_image);
+    }
+
+    #[test]
+    fn historical_reproof_refuses_inconsistent_create_rows_receipts_schema_and_caps_without_repair() {
+        for sql in [
+            "UPDATE main.child_roster_v1 SET objective=x'646966666572656e74'",
+            "UPDATE main.child_roster_v1 SET title='different valid title'",
+            "UPDATE main.child_roster_v1 SET profile_id='another-profile'",
+            "UPDATE main.child_roster_v1 SET profile_version='8'",
+            "UPDATE main.child_roster_v1 SET profile_digest='sha256:'||lower(hex(zeroblob(32)))",
+            "UPDATE main.child_roster_v1 SET origin_turn=lower(hex(zeroblob(32)))",
+            "UPDATE main.child_roster_receipts_v1 SET digest=zeroblob(32)",
+            "UPDATE main.child_roster_receipts_v1 SET parent_thread=lower(hex(zeroblob(32)))",
+            "UPDATE main.child_roster_receipts_v1 SET scope=lower(hex(zeroblob(32)))",
+            "UPDATE main.child_roster_receipts_v1 SET action='cancel'",
+            "UPDATE main.child_roster_receipts_v1 SET seq=2",
+            "UPDATE main.child_roster_v1 SET child_id=lower(hex(zeroblob(32))); UPDATE main.child_roster_receipts_v1 SET child_id=lower(hex(zeroblob(32)))",
+            "PRAGMA ignore_check_constraints=ON; UPDATE main.child_roster_receipts_v1 SET digest=zeroblob(4096); PRAGMA ignore_check_constraints=OFF",
+            "PRAGMA ignore_check_constraints=ON; UPDATE main.child_roster_v1 SET objective=zeroblob(4097); PRAGMA ignore_check_constraints=OFF",
+            "PRAGMA ignore_check_constraints=ON; UPDATE main.child_roster_receipts_v1 SET child_id='a'||char(0)||printf('%04096d',0); PRAGMA ignore_check_constraints=OFF",
+            "CREATE TEMP TABLE child_roster_v1(alias TEXT)",
+            "CREATE TRIGGER foreign_change AFTER UPDATE ON child_roster_v1 BEGIN SELECT 1; END",
+        ] {
+            let (_dir,mut s)=fresh();let sc=scope();let p=key(9);let o=key(8);let req=key(1);let sp=spec();
+            production_create(&mut s,&sc,&p,&o,Stamp::Absent,&req,&sp);
+            let retained=clear_positive(&mut s,&sc,&p);
+            let want=historical(&req,RecoveredAction::Create,1,None);
+            s.db.execute_batch(sql).unwrap();
+            let corrupt=reproof_image(&s);
+            no_positive(s.child_roster_recheck_receipt(&sc,&p,&want));
+            no_positive(s.child_roster_recheck_accepted(&sc,&p,&retained));
+            assert_eq!(reproof_image(&s),corrupt,"{sql}");
+        }
+    }
+
+    #[test]
+    fn historical_cancel_reproof_checks_original_actual_child_sequence_not_renderer_guess() {
+        let (_dir,mut s)=fresh();let sc=scope();let p=key(9);let o=key(8);let a=key(1);let b=key(2);let c=key(3);let sp=spec();
+        let first=production_create(&mut s,&sc,&p,&o,Stamp::Absent,&a,&sp);clear_positive(&mut s,&sc,&p);
+        let second=production_create(&mut s,&sc,&p,&o,Stamp::Current(1),&b,&sp);clear_positive(&mut s,&sc,&p);
+        production_cancel(&mut s,&sc,&p,Stamp::Current(2),&first.child_id,1,&c);
+        let retained=clear_positive(&mut s,&sc,&p);
+        let exact=historical(&c,RecoveredAction::Cancel,3,Some(&first.child_id));
+        let wrong=historical(&c,RecoveredAction::Cancel,3,Some(&second.child_id));
+        let x=reproof_positive(s.child_roster_recheck_receipt(&sc,&p,&exact));
+        check_positive(&x,RecoveredAction::Cancel,&c,&first.child_id,3,Stamp::Current(3));
+        no_positive(s.child_roster_recheck_receipt(&sc,&p,&wrong));
+        // Same historical digest and ordinal with a different child and
+        // its different original sequence; even the forged selector fails.
+        s.db.execute("UPDATE main.child_roster_v1 SET phase='planned',revision=1 WHERE child_id=?1",[&first.child_id]).unwrap();
+        s.db.execute("UPDATE main.child_roster_v1 SET phase='cancelled',revision=3 WHERE child_id=?1",[&second.child_id]).unwrap();
+        s.db.execute("UPDATE main.child_roster_receipts_v1 SET child_id=?1 WHERE request=?2",params![second.child_id,c]).unwrap();
+        let corrupt=reproof_image(&s);
+        no_positive(s.child_roster_recheck_receipt(&sc,&p,&exact));
+        no_positive(s.child_roster_recheck_receipt(&sc,&p,&wrong));
+        no_positive(s.child_roster_recheck_accepted(&sc,&p,&retained));
+        assert_eq!(reproof_image(&s),corrupt);
+    }
+
+    #[test]
+    fn historical_reproof_rejects_inconsistent_global_cardinality_and_retained_stamp_regression() {
+        let (_dir,mut s)=fresh();let sc=scope();let p=key(9);let o=key(8);let a=key(1);let b=key(2);let c=key(3);let sp=spec();
+        let first=production_create(&mut s,&sc,&p,&o,Stamp::Absent,&a,&sp);clear_positive(&mut s,&sc,&p);
+        production_cancel(&mut s,&sc,&p,Stamp::Current(1),&first.child_id,1,&b);clear_positive(&mut s,&sc,&p);
+        let second=production_create(&mut s,&sc,&p,&o,Stamp::Current(2),&c,&sp);clear_positive(&mut s,&sc,&p);
+        let want=historical(&a,RecoveredAction::Create,1,None);
+        let retained=reproof_positive(s.child_roster_recheck_receipt(&sc,&p,&want));
+        assert_eq!(retained.current_stamp(),Stamp::Current(3));
+        // The selected old cancelled row/receipts remain structurally
+        // intact, but a separate live row disappears. Reject global drift.
+        s.db.execute("DELETE FROM main.child_roster_v1 WHERE child_id=?1",[&second.child_id]).unwrap();
+        let corrupt=reproof_image(&s);
+        no_positive(s.child_roster_recheck_receipt(&sc,&p,&want));
+        no_positive(s.child_roster_recheck_accepted(&sc,&p,&retained));
+        assert_eq!(reproof_image(&s),corrupt);
+        // A coherent lower snapshot cannot satisfy the retained stamp.
+        s.db.execute("DELETE FROM main.child_roster_receipts_v1 WHERE seq=3",[]).unwrap();
+        let lower=reproof_image(&s);
+        assert!(matches!(s.child_roster_recheck_accepted(&sc,&p,&retained).unwrap(),PendingRecovery::Unknown));
+        assert_eq!(reproof_image(&s),lower);
+    }
+
+    #[test]
+    fn historical_reproof_accepts_actual_final_create_and_cancel_at_reserved_boundary() {
+        let (_dir,mut s)=fresh();let sc=scope();let p=key(9);let o=key(8);let sp=spec();
+        // Test-only background: efficiently materialize 9,999 canonical
+        // already cancelled children and their two exact historical rows.
+        // This does NOT claim 19,998 production operations have run.
+        let tx=s.db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        install(&tx).unwrap();
+        for i in 1..MAX_CHILDREN {
+            let create=i*2-1;let cancel=i*2;let child=key(100_000+i);
+            let a=key(create);let b=key(cancel);
+            tx.execute("INSERT INTO main.child_roster_v1(seq,child_id,scope,parent_thread,origin_turn,generation,revision,
+                phase,title,profile_id,profile_version,profile_digest,objective)
+                VALUES(?1,?2,?3,?4,?5,1,?6,'cancelled',?7,?8,?9,?10,?11)",
+                params![create,child,sc.digest,p,o,cancel,sp.title,sp.profile_id,sp.profile_version,sp.profile_digest,sp.objective.as_bytes()]).unwrap();
+            let cw=hash(&serde_json::to_vec(&("child-roster-create-v1",&sc.digest,&p,&o,create-1,&a,&sp)).unwrap());
+            let xw=hash(&serde_json::to_vec(&("child-roster-cancel-v1",&sc.digest,&p,cancel-1,&child,create,&b)).unwrap());
+            record(&tx,&sc,&p,&a,Action::Create,&child,create,cw).unwrap();
+            record(&tx,&sc,&p,&b,Action::Cancel,&child,cancel,xw).unwrap();
+        }
+        tx.commit().unwrap();
+        // The two targeted operations are actual production APIs.
+        let a=key(MAX_RECEIPTS-1);let b=key(MAX_RECEIPTS);
+        let made=production_create(&mut s,&sc,&p,&o,Stamp::Current(MAX_RECEIPTS-2),&a,&sp);
+        assert_eq!(made.revision,MAX_RECEIPTS-1);clear_positive(&mut s,&sc,&p);
+        let stopped=production_cancel(&mut s,&sc,&p,Stamp::Current(MAX_RECEIPTS-1),&made.child_id,MAX_RECEIPTS-1,&b);
+        assert_eq!(stopped.revision,MAX_RECEIPTS);clear_positive(&mut s,&sc,&p);
+        let before=reproof_image(&s);
+        let create=historical(&a,RecoveredAction::Create,MAX_RECEIPTS-1,None);
+        let cancel=historical(&b,RecoveredAction::Cancel,MAX_RECEIPTS,Some(&made.child_id));
+        let x=reproof_positive(s.child_roster_recheck_receipt(&sc,&p,&create));
+        let y=reproof_positive(s.child_roster_recheck_receipt(&sc,&p,&cancel));
+        check_positive(&x,RecoveredAction::Create,&a,&made.child_id,MAX_RECEIPTS-1,Stamp::Current(MAX_RECEIPTS));
+        check_positive(&y,RecoveredAction::Cancel,&b,&made.child_id,MAX_RECEIPTS,Stamp::Current(MAX_RECEIPTS));
+        assert_eq!(s.child_roster_acknowledge(&sc,&p,&y).unwrap(),PendingAck::AlreadyAbsent);
+        assert_eq!(roster_counts(&s),(MAX_CHILDREN as i64,MAX_RECEIPTS as i64));
+        assert_eq!(reproof_image(&s),before);
     }
 }

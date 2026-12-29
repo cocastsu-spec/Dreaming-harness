@@ -10,7 +10,7 @@
 use super::{
     by_id, capacity, detail, guard, hash, id, replay, state, summary, Action, Detail,
     Error, Hash, Phase, Receipt, Result, Scope, Spec, Stamp, Store,
-    MAX_RECEIPTS,
+    HistoricalSelector, RecoveredAction, MAX_RECEIPTS,
 };
 use rusqlite::{params, types::ValueRef, Transaction, TransactionBehavior};
 
@@ -428,6 +428,124 @@ pub(super) fn reconcile(store: &mut Store, scope: &Scope, current_parent: &str) 
         Some(confirmed) => Recovery::Confirmed(confirmed),
         None => Recovery::Unknown,
     }) // read-only drop; no DDL, Delete, commit or replay of a mutation
+}
+
+pub(super) fn valid_historical(request:&str,action:RecoveredAction,revision:u64,
+    known_child:Option<&str>)->bool
+{
+    nonzero_id(request) && known_child.is_none_or(nonzero_id) && match action {
+        // Every Create reserves a future terminal Cancel, so it cannot
+        // consume the last receipt ordinal. Cancel can consume that ordinal.
+        RecoveredAction::Create=>(1..MAX_RECEIPTS).contains(&revision),
+        RecoveredAction::Cancel=>(2..=MAX_RECEIPTS).contains(&revision) && known_child.is_some(),
+    }
+}
+
+fn valid_reproof_capacity(proof:&PendingSchemaProof<'_,'_,'_>)->Result<()> {
+    // Reuse bounded aggregate child/receipt and future-reserve validation.
+    // A legitimate full ledger is valid for a READ even though capacity()
+    // rejects its next mutation. All inconsistent counts remain errors.
+    match capacity(proof.tx,proof.current,false) {
+        Ok(_)=>Ok(()),
+        Err(Error::Conflict) if proof.current==Stamp::Current(MAX_RECEIPTS)=>Ok(()),
+        Err(error)=>Err(error),
+    }
+}
+
+// Entire lookup and materialization stay inside the same inspected
+// transaction. The exact consumed request is inert correlation, not a
+// historical search or an authorization. Never load an overlong payload.
+fn historical_pending(proof:&PendingSchemaProof<'_,'_,'_>,parent:&str,
+    selector:&HistoricalSelector)->Result<Option<PendingRow>>
+{
+    if proof.current==Stamp::Absent || selector.historical_revision>proof.current.val()? {
+        return Ok(None);
+    }
+    let mut q=proof.tx.prepare("SELECT child_id,digest FROM main.child_roster_receipts_v1
+        WHERE request=?1 AND scope=?2 AND parent_thread=?3 AND action=?4 AND seq=?5
+        AND typeof(child_id)='text' AND octet_length(child_id)=64
+        AND typeof(digest)='blob' AND length(digest)=32 LIMIT 2")?;
+    let mut rows=q.query(params![selector.request,proof.scope.digest,parent,
+        selector.operation().label(),selector.historical_revision])?;
+    let Some(raw)=rows.next()? else {return Ok(None);};
+    let child=guard::bounded_text(raw.get_ref(0)?,64)?.to_owned();
+    let witness:Hash=match raw.get_ref(1)? {
+        ValueRef::Blob(bytes)=>bytes.try_into().map_err(|_|Error::Invalid)?,
+        _=>return Err(Error::Invalid),
+    };
+    if !nonzero_id(&child) || rows.next()?.is_some() {return Err(Error::Invalid);}
+    drop(rows);drop(q);
+    let value=summary(proof.tx,proof.scope,parent,by_id(proof.tx,&child)?,proof.current)?;
+    if value.child_id!=child {return Err(Error::Conflict);}
+    let expected=selector.historical_revision.checked_sub(1).ok_or(Error::Invalid)?;
+    let kind=match selector.operation() {
+        Action::Create if value.sequence==selector.historical_revision=>
+            Kind::Create {origin:value.origin_turn},
+        Action::Cancel if value.phase==Phase::Cancelled
+            && value.revision==selector.historical_revision && value.sequence<=expected=>
+            Kind::Cancel {child,expected_row:value.sequence},
+        _=>return Err(Error::Conflict),
+    };
+    // Only reconstruct bounded proof metadata, not a Prepared or a
+    // mutation body. prove_receipt re-computes the persisted immutable
+    // Create detail or Cancel witness from the actual scoped stored row.
+    // No claim against coherent arbitrary rewrite of row AND digest by
+    // an out-of-band database writer, or restored backups.
+    Ok(Some(PendingRow {scope:proof.scope.digest.clone(),parent:parent.into(),
+        request:selector.request.clone(),expected,kind,witness}))
+}
+
+pub(super) fn recheck_historical(store:&mut Store,scope:&Scope,current_parent:&str,
+    selector:&HistoricalSelector)->Result<Recovery>
+{
+    if !id(current_parent) || !valid_historical(&selector.request,selector.action,
+        selector.historical_revision,selector.known_child.as_deref()) {return Err(Error::Invalid);}
+    let tx=store.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let proof=PendingSchemaProof::inspect(&tx,scope)?;
+    let row=match proof.pending()? {
+        Some(row)=>{
+            if row.parent!=current_parent {return Ok(Recovery::OtherParent);}
+            if row.request!=selector.request || row.operation()!=selector.operation()
+                || row.ordinal()?!=selector.historical_revision {return Ok(Recovery::Unknown);}
+            // Create's pending row has no child. Compare a known positive
+            // child ONLY after proving the actual returned durable receipt.
+            row
+        }
+        None=>{
+            let Some(row)=historical_pending(&proof,current_parent,selector)? else {
+                return Ok(Recovery::Unknown);
+            };
+            row
+        }
+    };
+    // Prepare-only has no committed receipt yet, including on restart.
+    if selector.historical_revision>proof.current.val()? {return Ok(Recovery::Unknown);}
+    valid_reproof_capacity(&proof)?;
+    Ok(match prove_receipt(&proof,&row)? {
+        Some(positive) if selector.known_child.as_ref().is_none_or(|id|id==&positive.child)
+            && positive.revision==selector.historical_revision=>Recovery::Confirmed(positive),
+        _=>Recovery::Unknown,
+    }) // read-only drop; never Ack, write, install, commit or repeat mutation
+}
+
+pub(super) fn recheck_accepted(store:&mut Store,scope:&Scope,current_parent:&str,
+    accepted:&Confirmed)->Result<Recovery>
+{
+    if !id(current_parent) || accepted.row.scope!=scope.digest
+        || accepted.row.parent!=current_parent {return Err(Error::Conflict);}
+    let tx=store.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let proof=PendingSchemaProof::inspect(&tx,scope)?;
+    if let Some(row)=proof.pending()? {
+        if row.parent!=current_parent {return Ok(Recovery::OtherParent);}
+        if row!=accepted.row {return Ok(Recovery::Unknown);}
+    }
+    if proof.current.val()?<accepted.current.val()? {return Ok(Recovery::Unknown);}
+    valid_reproof_capacity(&proof)?;
+    Ok(match prove_receipt(&proof,&accepted.row)? {
+        Some(positive) if positive.child==accepted.child && positive.revision==accepted.revision=>
+            Recovery::Confirmed(positive),
+        _=>Recovery::Unknown,
+    }) // readonly even if an old matching pending singleton exists
 }
 
 // Only after the native owner/renderer actually accepted an exact positive
