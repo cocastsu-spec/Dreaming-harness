@@ -34,7 +34,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
         d.deserialize_map(MapOnly(PhantomData))
     }
 }
-fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+pub(super) fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice::<Object<T>>(bytes).map(|x| x.0).map_err(|_| Fault::Wire)
 }
 

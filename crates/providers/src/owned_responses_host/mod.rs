@@ -12,6 +12,8 @@ mod wire;
 mod lease;
 mod ledger;
 mod child;
+mod catalog_wire;
+pub mod catalog;
 
 pub use child::{ChildObservation,ChildTicket};
 pub use lease::{Receipt,Status,StopSignal,Ticket};
