@@ -446,9 +446,21 @@ enum Applied {
     Duplicate { operation: Operation, revision: i64 },
 }
 
+// The exact S1 digest domains and tuple order are shared by the original
+// mutations and the staged read-only previous-receipt lookup.
+fn enqueue_digest(scope: Hash, expected: Expected, key: &str, pending: &Pending) -> Result<Hash> {
+    Ok(hash(&serde_json::to_vec(&("direct-outbox-enqueue-v1", scope, expected, key, pending))?))
+}
+
+fn cancel_digest(scope: Hash, expected: Stamp, key: &str, intent: &str) -> Result<Hash> {
+    Ok(hash(&serde_json::to_vec(&("direct-outbox-cancel-v1", scope, expected, key, intent))?))
+}
+
 // Scope was checked and ledger validated first. Historical receipt equality
-// precedes fresh revision/anchor checks; replay never changes a snapshot.
-fn replay(ledger: &Ledger, key: &str, operation: Operation, digest: Hash) -> Result<Option<Applied>> {
+// precedes fresh revision/anchor checks. This matcher never changes a snapshot.
+fn exact_receipt<'a>(ledger: &'a Ledger, key: &str, operation: Operation, digest: Hash)
+    -> Result<Option<(&'a Entry, Receipt)>>
+{
     for entry in &ledger.entries {
         let mut saved = None;
         if entry.key == key {
@@ -460,13 +472,84 @@ fn replay(ledger: &Ledger, key: &str, operation: Operation, digest: Hash) -> Res
         }
         if let Some((op, receipt)) = saved {
             return if operation == op && digest == receipt.digest {
-                Ok(Some(Applied::Duplicate { operation: op, revision: receipt.revision }))
+                Ok(Some((entry, receipt)))
             } else {
                 Err(Error::Conflict)
             };
         }
     }
     Ok(None)
+}
+
+fn replay(ledger: &Ledger, key: &str, operation: Operation, digest: Hash) -> Result<Option<Applied>> {
+    Ok(exact_receipt(ledger, key, operation, digest)?
+        .map(|(_, receipt)| Applied::Duplicate { operation, revision: receipt.revision }))
+}
+
+// A future trusted host must retain the original typed operation, not just
+// the receipt key or a digest. The historical stamp is an input to the
+// original digest, never the current revision precondition for this read.
+enum PreviousOperation<'a> {
+    Enqueue { expected: Expected, key: &'a str, pending: &'a Pending },
+    Cancel { expected: Stamp, key: &'a str, intent: &'a str },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PreviousReceipt {
+    operation: Operation,
+    historical_revision: i64,
+    current_stamp: Stamp,
+}
+
+// Private staged read-only recovery. This does not attest physical custody,
+// authorize, grant, or say that the intent is still pending. The caller must
+// prove current owner/root scope independently. None or any error is not
+// proof of a rollback; an expired or lost original memo means no lookup,
+// no reconstruction from current state and no retry of a mutation.
+fn previous_receipt(
+    store: &mut Store, scope: &Scope<'_>, original: PreviousOperation<'_>,
+) -> Result<Option<PreviousReceipt>> {
+    let tx = store.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let scope = scope_key(&tx, scope)?;
+    let present = schema(&tx)?;
+    let (key, operation, digest, expected, intent) = match original {
+        PreviousOperation::Enqueue { expected, key, pending } => {
+            if !token(key, MAX_KEY) || !pending.valid() { return Err(Error::Invalid); }
+            (key, Operation::Enqueue, enqueue_digest(scope, expected, key, pending)?, expected, key)
+        }
+        PreviousOperation::Cancel { expected, key, intent } => {
+            if !token(key, MAX_KEY) || !token(intent, MAX_KEY) { return Err(Error::Invalid); }
+            (key, Operation::Cancel, cancel_digest(scope, expected, key, intent)?, Expected::Current(expected), intent)
+        }
+    };
+    // Reject a malformed original stamp even on an absent ledger or key.
+    // This positive expected+1 is historical, not a new mutation revision.
+    let (historical_revision, incarnation) = match expected {
+        Expected::Absent => (1, None),
+        Expected::Current(stamp) => {
+            if stamp.revision <= 0 || stamp.incarnation == [0; 16] {
+                return Err(Error::Invalid);
+            }
+            (stamp.revision.checked_add(1).ok_or(Error::Invalid)?, Some(stamp.incarnation))
+        }
+    };
+    let Some(stored) = load(&tx, present, scope)? else { return Ok(None); };
+    let Some((entry, receipt)) = exact_receipt(&stored.ledger, key, operation, digest)? else {
+        return Ok(None);
+    };
+    // A canonical ledger has continuous unique receipt ordinals, but this
+    // alone does not bind a matched digest to its original transition or
+    // cancellation target. Do not change the original mutation replay.
+    if incarnation.is_some_and(|epoch| epoch != stored.ledger.stamp.incarnation)
+        || receipt.revision != historical_revision || entry.key != intent
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(Some(PreviousReceipt {
+        operation,
+        historical_revision: receipt.revision,
+        current_stamp: stored.ledger.stamp,
+    })) // drops read transaction; no new receipt, DDL or commit
 }
 
 fn fresh_incarnation(db: &Connection) -> Result<[u8; 16]> {
@@ -499,7 +582,7 @@ fn enqueue_tx(
     let scope = scope_key(tx, scope)?;
     let present = schema(tx)?;
     let stored = load(tx, present, scope)?;
-    let digest = hash(&serde_json::to_vec(&("direct-outbox-enqueue-v1", scope, expected, key, pending))?);
+    let digest = enqueue_digest(scope, expected, key, pending)?;
     if let Some(s) = &stored {
         if let Some(result) = replay(&s.ledger, key, Operation::Enqueue, digest)? {
             return Ok(result);
@@ -553,7 +636,7 @@ fn cancel_tx(
     let scope = scope_key(tx, scope)?;
     let present = schema(tx)?;
     let Stored { old, mut ledger } = load(tx, present, scope)?.ok_or(Error::Conflict)?;
-    let digest = hash(&serde_json::to_vec(&("direct-outbox-cancel-v1", scope, expected, key, intent))?);
+    let digest = cancel_digest(scope, expected, key, intent)?;
     if let Some(result) = replay(&ledger, key, Operation::Cancel, digest)? {
         return Ok(result);
     }
@@ -643,6 +726,320 @@ mod tests {
     fn new_cancel(store: &mut Store, expected: Stamp, key: &str, intent: &str, revision: i64) {
         assert_eq!(cancel(store, &SCOPE, expected, key, intent).unwrap(),
             Applied::New { operation: Operation::Cancel, revision });
+    }
+
+    // Observer only for these bounded disposable fixtures, not a product
+    // schema/DB reader. Compare raw chat, ledger, workspace, receipts and DDL.
+    fn receipt_fixture_schema(store: &Store) -> Vec<(String, String, String, String, Option<String>)> {
+        let mut q = store.db.prepare(
+            "SELECT 'main',type,name,tbl_name,sql FROM main.sqlite_schema
+             UNION ALL SELECT 'temp',type,name,tbl_name,sql FROM temp.sqlite_schema
+             ORDER BY 1,2,3"
+        ).unwrap();
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        rows
+    }
+
+    #[test]
+    fn previous_receipt_absent_or_fresh_key_never_admits_an_intent() {
+        let (_dir, mut store) = fresh();
+        let a = pending(&store, "a");
+        let before = (raw(&store), unrelated(&store), receipt_fixture_schema(&store));
+        assert_eq!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+            expected: Expected::Absent, key: "a", pending: &a,
+        }).unwrap(), None);
+        assert_eq!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Cancel {
+            expected: Stamp { incarnation: [1;16], revision: 1 }, key: "c", intent: "a",
+        }).unwrap(), None);
+        let malformed = [
+            Stamp { incarnation: [0;16], revision: 1 },
+            Stamp { incarnation: [1;16], revision: 0 },
+            Stamp { incarnation: [1;16], revision: -1 },
+            Stamp { incarnation: [1;16], revision: i64::MAX },
+        ];
+        for expected in malformed {
+            assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+                expected: Expected::Current(expected), key: "a", pending: &a,
+            }), Err(Error::Invalid)));
+            assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Cancel {
+                expected, key: "c", intent: "a",
+            }), Err(Error::Invalid)));
+        }
+        assert_eq!((raw(&store), unrelated(&store), receipt_fixture_schema(&store)), before);
+        new_enq(&mut store, Expected::Absent, "a", &a, 1);
+        let current = stamp(&mut store);
+        let b = pending(&store, "b");
+        let before = (raw(&store), unrelated(&store), receipt_fixture_schema(&store));
+        // Both fresh operations would be admissible through their mutation
+        // methods; a lookup must not create either receipt or change state.
+        assert_eq!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+            expected: Expected::Current(current), key: "b", pending: &b,
+        }).unwrap(), None);
+        assert_eq!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Cancel {
+            expected: current, key: "c", intent: "a",
+        }).unwrap(), None);
+        for expected in malformed {
+            assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+                expected: Expected::Current(expected), key: "b", pending: &b,
+            }), Err(Error::Invalid)));
+            assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Cancel {
+                expected, key: "c", intent: "a",
+            }), Err(Error::Invalid)));
+        }
+        assert_eq!((raw(&store), unrelated(&store), receipt_fixture_schema(&store)), before);
+    }
+
+    #[test]
+    fn previous_receipt_lost_ack_reopen_exact_historical_and_current_stamp_distinct() {
+        let (dir, mut store) = fresh();
+        let a = pending(&store, "same-thread");
+        new_enq(&mut store, Expected::Absent, "a", &a, 1);
+        let a_stamp = stamp(&mut store);
+        new_cancel(&mut store, a_stamp, "a-cancel", "a", 2);
+        let cancelled_stamp = stamp(&mut store);
+        let b = pending(&store, "same-thread");
+        new_enq(&mut store, Expected::Current(cancelled_stamp), "b", &b, 3);
+        let current = stamp(&mut store);
+        // Independent literal S1 wire oracle: do not compare just the new
+        // shared helper against itself. The cancelled entry lost its body.
+        let ledger = read(&mut store, &SCOPE).unwrap().ledger.unwrap();
+        let scope = ledger.scope;
+        assert_eq!(ledger.entries[0].accepted.digest,
+            hash(&serde_json::to_vec(&("direct-outbox-enqueue-v1", scope, Expected::Absent, "a", &a)).unwrap()));
+        let Stage::Cancelled(c) = &ledger.entries[0].stage else { panic!("cancelled expected"); };
+        assert_eq!(c.receipt.digest,
+            hash(&serde_json::to_vec(&("direct-outbox-cancel-v1", scope, a_stamp, "a-cancel", "a")).unwrap()));
+        assert_eq!(ledger.entries[1].accepted.digest,
+            hash(&serde_json::to_vec(&("direct-outbox-enqueue-v1", scope,
+                Expected::Current(cancelled_stamp), "b", &b)).unwrap()));
+        // Legitimate old writer advances chat without changing ledger.
+        store.chat_write(&vec!["x".repeat(MAX_CHAT_BYTES)]).unwrap();
+        let before = (raw(&store), unrelated(&store), receipt_fixture_schema(&store));
+        assert!(before.0.0.len() > MAX_CHAT_BYTES);
+        drop(store);
+        let mut store = open(dir.path());
+        assert_eq!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+            expected: Expected::Absent, key: "a", pending: &a,
+        }).unwrap(), Some(PreviousReceipt {
+            operation: Operation::Enqueue, historical_revision: 1, current_stamp: current,
+        }));
+        assert_eq!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Cancel {
+            expected: a_stamp, key: "a-cancel", intent: "a",
+        }).unwrap(), Some(PreviousReceipt {
+            operation: Operation::Cancel, historical_revision: 2, current_stamp: current,
+        }));
+        assert_eq!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+            expected: Expected::Current(cancelled_stamp), key: "b", pending: &b,
+        }).unwrap(), Some(PreviousReceipt {
+            operation: Operation::Enqueue, historical_revision: 3, current_stamp: current,
+        }));
+        assert_eq!((raw(&store), unrelated(&store), receipt_fixture_schema(&store)), before);
+    }
+
+    #[test]
+    fn previous_receipt_wrong_original_fields_scope_or_verb_never_confirm() {
+        let (_dir, mut store) = fresh();
+        let a = pending(&store, "a");
+        new_enq(&mut store, Expected::Absent, "a", &a, 1);
+        let a_stamp = stamp(&mut store);
+        new_cancel(&mut store, a_stamp, "c", "a", 2);
+        let current = stamp(&mut store);
+        let before = (raw(&store), unrelated(&store), receipt_fixture_schema(&store));
+        // Each independently changed field is still a valid shape.
+        let mut changed = Vec::new();
+        for i in 0..6 {
+            let mut p = a.clone();
+            match i {
+                0 => p.text.push('!'),
+                1 => p.thread.push('!'),
+                2 => p.predecessor = [11;32],
+                3 => p.session_binding = [12;32],
+                4 => p.route_binding = [13;32],
+                _ => p.anchor = ChatAnchor::Blob { bytes: 1, digest: [14;32], shape: Shape::NonNullJson },
+            }
+            assert!(p.valid());
+            changed.push(p);
+        }
+        for p in &changed {
+            assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+                expected: Expected::Absent, key: "a", pending: p,
+            }), Err(Error::Conflict)));
+        }
+        for original in [
+            PreviousOperation::Enqueue { expected: Expected::Current(a_stamp), key: "a", pending: &a },
+            PreviousOperation::Enqueue { expected: Expected::Absent, key: "c", pending: &a },
+            PreviousOperation::Cancel { expected: a_stamp, key: "a", intent: "a" },
+            PreviousOperation::Cancel { expected: current, key: "c", intent: "a" },
+            PreviousOperation::Cancel { expected: a_stamp, key: "c", intent: "other" },
+            PreviousOperation::Cancel { expected: Stamp { incarnation: [19;16], revision: a_stamp.revision }, key: "c", intent: "a" },
+        ] {
+            assert!(matches!(previous_receipt(&mut store, &SCOPE, original), Err(Error::Conflict)));
+        }
+        for scope in [
+            Scope { project: "other", owner: SCOPE.owner, root_witness: SCOPE.root_witness },
+            Scope { project: SCOPE.project, owner: "other", root_witness: SCOPE.root_witness },
+            Scope { project: SCOPE.project, owner: SCOPE.owner, root_witness: [8;32] },
+            Scope { project: SCOPE.project, owner: SCOPE.owner, root_witness: [0;32] },
+        ] {
+            assert!(previous_receipt(&mut store, &scope, PreviousOperation::Enqueue {
+                expected: Expected::Absent, key: "a", pending: &a,
+            }).is_err());
+        }
+        for bad in [" ".to_owned(), "x".repeat(MAX_KEY+1), "x\0y".to_owned()] {
+            assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+                expected: Expected::Absent, key: &bad, pending: &a,
+            }), Err(Error::Invalid)));
+            assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Cancel {
+                expected: a_stamp, key: &bad, intent: "a",
+            }), Err(Error::Invalid)));
+            assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Cancel {
+                expected: a_stamp, key: "c", intent: &bad,
+            }), Err(Error::Invalid)));
+        }
+        for i in 0..10 {
+            let mut p = a.clone();
+            match i {
+                0 => p.text = " ".into(),
+                1 => p.text = "x".repeat(MAX_BODY+1),
+                2 => p.text = "x\0y".into(),
+                3 => p.thread = " ".into(),
+                4 => p.thread = "x".repeat(MAX_KEY+1),
+                5 => p.thread = "x\0y".into(),
+                6 => p.predecessor = [0;32],
+                7 => p.session_binding = [0;32],
+                8 => p.route_binding = [0;32],
+                _ => p.anchor = ChatAnchor::Missing,
+            }
+            assert!(!p.valid());
+            assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+                expected: Expected::Absent, key: "a", pending: &p,
+            }), Err(Error::Invalid)));
+        }
+        assert_eq!((raw(&store), unrelated(&store), receipt_fixture_schema(&store)), before);
+    }
+
+    #[test]
+    fn previous_receipt_guard_or_malformed_ledger_failure_never_resets() {
+        let (_dir, mut store) = fresh();
+        let a = pending(&store, "a");
+        new_enq(&mut store, Expected::Absent, "a", &a, 1);
+        store.db.execute_batch("CREATE TEMP TRIGGER fixture AFTER UPDATE ON main.chat BEGIN SELECT 1; END").unwrap();
+        let before = (raw(&store), unrelated(&store), receipt_fixture_schema(&store));
+        assert!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+            expected: Expected::Absent, key: "a", pending: &a,
+        }).is_err());
+        assert_eq!((raw(&store), unrelated(&store), receipt_fixture_schema(&store)), before);
+        store.db.execute_batch("DROP TRIGGER temp.fixture").unwrap();
+        store.db.execute("UPDATE main.direct_outbox_v1 SET state=?1", [b"{".as_slice()]).unwrap();
+        let before = (raw(&store), unrelated(&store), receipt_fixture_schema(&store));
+        assert!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+            expected: Expected::Absent, key: "a", pending: &a,
+        }).is_err());
+        assert_eq!((raw(&store), unrelated(&store), receipt_fixture_schema(&store)), before);
+
+        // Independent synthetic canonical-but-misbound ledger: three
+        // accepts then three cancels, all revisions 1..6. Existing S1
+        // structural validation MUST accept each corruption below; reject
+        // only because lookup binds the original transition and target.
+        let (_dir, mut store) = fresh();
+        let a = pending(&store, "a");
+        let b = pending(&store, "b");
+        let c = pending(&store, "c");
+        new_enq(&mut store, Expected::Absent, "a", &a, 1);
+        let s1 = stamp(&mut store);
+        new_enq(&mut store, Expected::Current(s1), "b", &b, 2);
+        let s2 = stamp(&mut store);
+        new_enq(&mut store, Expected::Current(s2), "c", &c, 3);
+        let s3 = stamp(&mut store);
+        new_cancel(&mut store, s3, "ca", "a", 4);
+        let s4 = stamp(&mut store);
+        new_cancel(&mut store, s4, "cb", "b", 5);
+        let s5 = stamp(&mut store);
+        new_cancel(&mut store, s5, "cc", "c", 6);
+        let good = raw(&store).1.unwrap();
+        let scope = scope_key(&store.db, &SCOPE).unwrap();
+        let current = stamp(&mut store);
+        for case in 0..4 {
+            let mut ledger: Ledger = serde_json::from_slice(&good).unwrap();
+            match case {
+                0 => {
+                    // Exchange ordinals C accepted3 / A cancelled4.
+                    ledger.entries[2].accepted.revision = 4;
+                    let Stage::Cancelled(ca) = &mut ledger.entries[0].stage else { panic!() };
+                    ca.receipt.revision = 3;
+                }
+                1 => {
+                    // Exchange cancellation records (key + digest + rev)
+                    // between A/B, leaving exact original ordinal intact.
+                    let (a, b) = ledger.entries.split_at_mut(1);
+                    std::mem::swap(&mut a[0].stage, &mut b[0].stage);
+                }
+                2 => {
+                    // Incarnation changed; exact original Current digest
+                    // and ordinal still match, but historical epoch differs.
+                    ledger.stamp.incarnation = if current.incarnation == [7;16] { [8;16] } else { [7;16] };
+                }
+                _ => {
+                    // Exchange accepted keys/digests A/B but leave numeric
+                    // ordinals at 1,2. Original Absent receipt now lies at 2.
+                    let (a, b) = ledger.entries.split_at_mut(1);
+                    std::mem::swap(&mut a[0].key, &mut b[0].key);
+                    std::mem::swap(&mut a[0].accepted.digest, &mut b[0].accepted.digest);
+                }
+            }
+            let corrupted = ledger.encoded(scope).unwrap();
+            assert_ne!(corrupted, good);
+            store.db.execute("UPDATE main.direct_outbox_v1 SET state=?1", [&corrupted]).unwrap();
+            // Validate through the same loader as production lookup,
+            // not just the serializer; no rejection by unrelated guards.
+            {
+                let tx = store.db.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+                assert!(schema(&tx).unwrap());
+                assert!(load(&tx,true,scope).unwrap().is_some());
+            }
+            let before = (raw(&store), unrelated(&store), receipt_fixture_schema(&store));
+            match case {
+                0 => {
+                    assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+                        expected: Expected::Current(s2), key: "c", pending: &c,
+                    }), Err(Error::Conflict)));
+                    assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Cancel {
+                        expected: s3, key: "ca", intent: "a",
+                    }), Err(Error::Conflict)));
+                }
+                1 => {
+                    assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Cancel {
+                        expected: s3, key: "ca", intent: "a",
+                    }), Err(Error::Conflict)));
+                    assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Cancel {
+                        expected: s4, key: "cb", intent: "b",
+                    }), Err(Error::Conflict)));
+                }
+                2 => {
+                    assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+                        expected: Expected::Current(s1), key: "b", pending: &b,
+                    }), Err(Error::Conflict)));
+                    assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Cancel {
+                        expected: s3, key: "ca", intent: "a",
+                    }), Err(Error::Conflict)));
+                }
+                _ => assert!(matches!(previous_receipt(&mut store, &SCOPE, PreviousOperation::Enqueue {
+                    expected: Expected::Absent, key: "a", pending: &a,
+                }), Err(Error::Conflict))),
+            }
+            assert_eq!((raw(&store), unrelated(&store), receipt_fixture_schema(&store)), before);
+            // Pure legacy replay still reports the matching old stored
+            // ordinal; no old mutation or fresh receipt invoked.
+            let (key, op, digest, revision) = match case {
+                0 => ("c", Operation::Enqueue, enqueue_digest(scope, Expected::Current(s2), "c", &c).unwrap(), 4),
+                1 => ("ca", Operation::Cancel, cancel_digest(scope, s3, "ca", "a").unwrap(), 4),
+                2 => ("b", Operation::Enqueue, enqueue_digest(scope, Expected::Current(s1), "b", &b).unwrap(), 2),
+                _ => ("a", Operation::Enqueue, enqueue_digest(scope, Expected::Absent, "a", &a).unwrap(), 2),
+            };
+            assert_eq!(replay(&ledger,key,op,digest).unwrap(),
+                Some(Applied::Duplicate { operation: op, revision }));
+        }
     }
 
     #[test]
