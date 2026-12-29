@@ -6,6 +6,7 @@
 mod mailbox;
 #[cfg(test)]
 mod mcp_registry;
+pub mod mcp_local_diagnostic;
 pub mod owned_responses_host;
 pub mod process;
 mod protocol;
