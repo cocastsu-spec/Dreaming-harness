@@ -51,7 +51,7 @@ fn ident(obj: &Map<String, Value>, field: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
-fn contains_secret(value: &Value, secret: &Secret) -> bool {
+pub(crate) fn contains_secret(value: &Value, secret: &Secret) -> bool {
     match value {
         Value::String(s) => secret.contains(s.as_bytes()),
         Value::Array(a) => a.iter().any(|v| contains_secret(v, secret)),

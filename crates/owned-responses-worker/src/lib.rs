@@ -14,6 +14,7 @@
 
 const _: () = assert!(matches!(log::STATIC_MAX_LEVEL, log::LevelFilter::Off));
 
+mod catalog;
 mod ipc;
 mod responses;
 mod route;
@@ -77,6 +78,12 @@ type Result<T> = std::result::Result<T, Failure>;
 /// Returns false on protocol rejection or unavailable host integration.
 pub fn run_stdio(input: impl std::io::Read, output: impl std::io::Write) -> bool {
     ipc::serve(input, output, ipc::Authority::Missing).is_ok()
+}
+
+/// Separate model listing mode. The shipping entry is equally dormant:
+/// no worker-side caller identity or credential-bearing route is actionable.
+pub fn run_catalog_stdio(input: impl std::io::Read, output: impl std::io::Write) -> bool {
+    catalog::serve(input, output, catalog::Authority::Missing).is_ok()
 }
 
 fn hex_id(s: &str) -> bool {

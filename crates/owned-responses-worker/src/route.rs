@@ -6,7 +6,20 @@ use ureq::http::{header, HeaderMap, HeaderValue, Uri};
 use ureq::unversioned::{resolver::{Resolver, ResolvedSocketAddrs}, transport::{DefaultConnector, NextTimeout}};
 use zeroize::Zeroizing;
 
-const PATH: &str = "/v1/responses";
+#[derive(Clone, Copy)]
+enum Resource {
+    Responses,
+    Models,
+}
+
+impl Resource {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Responses => "/v1/responses",
+            Self::Models => "/v1/models",
+        }
+    }
+}
 
 pub(crate) struct Secret(Zeroizing<Vec<u8>>);
 
@@ -146,10 +159,9 @@ impl Route {
             && self.addresses[0].ip().is_loopback()
     }
 
-    pub(crate) fn post(&self, secret: &Secret, body: &[u8], budget: Duration) -> Result<Zeroizing<Vec<u8>>> {
-        if body.is_empty() || body.len() > MAX_BODY || secret.contains(body) {
-            return Err(Failure::Limit);
-        }
+    // One private Agent per request, bound to one closed resource. Never
+    // share a connection/redirect/ambient proxy with another lease/purpose.
+    fn agent(&self, resource: Resource, budget: Duration) -> Result<Agent> {
         if budget.is_zero() {
             return Err(Failure::Deadline);
         }
@@ -175,9 +187,16 @@ impl Route {
             .timeout_per_write(phase)
             .build();
         let resolver = PinnedResolver { host: self.host.clone(), port: self.port,
-            addresses: self.addresses.clone(), https: self.https };
-        let agent = Agent::with_parts(cfg, DefaultConnector::new(), resolver);
-        let mut response = agent.post(format!("{}{}", self.origin, PATH))
+            addresses: self.addresses.clone(), https: self.https, resource };
+        Ok(Agent::with_parts(cfg, DefaultConnector::new(), resolver))
+    }
+
+    pub(crate) fn post(&self, secret: &Secret, body: &[u8], budget: Duration) -> Result<Zeroizing<Vec<u8>>> {
+        if body.is_empty() || body.len() > MAX_BODY || secret.contains(body) {
+            return Err(Failure::Limit);
+        }
+        let agent = self.agent(Resource::Responses, budget)?;
+        let response = agent.post(format!("{}{}", self.origin, Resource::Responses.path()))
             .header(header::AUTHORIZATION, secret.auth()?)
             .header(header::ACCEPT, "application/json")
             .header(header::CONTENT_TYPE, "application/json")
@@ -185,24 +204,53 @@ impl Route {
             .header(header::CONNECTION, "close")
             .send(body)
             .map_err(network_error)?;
-        match response.status().as_u16() {
-            200 => (),
-            401 | 403 => return Err(Failure::Unauthorized),
-            429 => return Err(Failure::RateLimited),
-            _ => return Err(Failure::HttpStatus),
-        }
-        let length = framing(response.headers())?;
-        let bytes = Zeroizing::new(response.body_mut().with_config()
-            .limit((MAX_BODY + 1) as u64).read_to_vec().map_err(network_error)?);
-        if bytes.len() > MAX_BODY || length.is_some_and(|n| n != bytes.len()) || bytes.is_empty() {
-            return Err(Failure::Framing);
-        }
-        if secret.contains(&bytes) {
+        read_response(response, secret)
+    }
+
+    // Fixed catalog-only GET. No request body, model, prompt, tool or
+    // fallback POST; this does not accept an arbitrary path or method.
+    pub(crate) fn get_models(&self, secret: &Secret, budget: Duration) -> Result<Zeroizing<Vec<u8>>> {
+        let agent = self.agent(Resource::Models, budget)?;
+        let response = agent.get(format!("{}{}", self.origin, Resource::Models.path()))
+            .header(header::AUTHORIZATION, secret.auth()?)
+            .header(header::ACCEPT, "application/json")
+            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::CONNECTION, "close")
+            .call()
+            .map_err(network_error)?;
+        // A successful list must not advertise continuation or a partial
+        // range in HTTP metadata. Reject any occurrence without parsing or
+        // following links; status precedence and Responses POST stay exact.
+        if response.status().as_u16() == 200
+            && (response.headers().contains_key(header::LINK)
+                || response.headers().contains_key(header::CONTENT_RANGE)) {
             return Err(Failure::Response);
         }
-        Ok(bytes)
+        read_response(response, secret)
     }
 }
+
+fn read_response(mut response: ureq::http::Response<ureq::Body>, secret: &Secret)
+    -> Result<Zeroizing<Vec<u8>>>
+{
+    match response.status().as_u16() {
+        200 => (),
+        401 | 403 => return Err(Failure::Unauthorized),
+        429 => return Err(Failure::RateLimited),
+        _ => return Err(Failure::HttpStatus),
+    }
+    let length = framing(response.headers())?;
+    let bytes = Zeroizing::new(response.body_mut().with_config()
+        .limit((MAX_BODY + 1) as u64).read_to_vec().map_err(network_error)?);
+    if bytes.len() > MAX_BODY || length.is_some_and(|n| n != bytes.len()) || bytes.is_empty() {
+        return Err(Failure::Framing);
+    }
+    if secret.contains(&bytes) {
+        return Err(Failure::Response);
+    }
+    Ok(bytes)
+}
+
 
 fn network_error(error: Error) -> Failure {
     match error {
@@ -248,6 +296,7 @@ struct PinnedResolver {
     port: u16,
     addresses: Vec<SocketAddr>,
     https: bool,
+    resource: Resource,
 }
 
 impl fmt::Debug for PinnedResolver {
@@ -260,7 +309,7 @@ impl Resolver for PinnedResolver {
         let scheme = if self.https { "https" } else { "http" };
         let default_port = if self.https { 443 } else { 80 };
         if uri.scheme_str() != Some(scheme) || uri.host() != Some(self.host.as_str())
-            || uri.port_u16().unwrap_or(default_port) != self.port || uri.path_and_query().map(|x| x.as_str()) != Some(PATH)
+            || uri.port_u16().unwrap_or(default_port) != self.port || uri.path_and_query().map(|x| x.as_str()) != Some(self.resource.path())
         { return Err(Error::HostNotFound); }
         let mut result = self.empty();
         for &address in &self.addresses { result.push(address); }
