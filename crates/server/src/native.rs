@@ -1086,10 +1086,11 @@ fn observe(
         .position(|t| t.turn_id == turn_id)
         .ok_or("Stale native turn.")?;
     let t = &mut data.threads[index];
-    // Only the ordinary unlinked local read-only Codex lane is checked here.
+    // Check ordinary unlinked local read-only Direct Codex and Claude here.
     // The History lock hides tentative terminal values until the Store result.
     // Retain the existing transcript without cloning it; terminal notes append.
-    let rollback_to = (checked_direct_terminal && t.provider == Provider::Codex
+    let rollback_to = (checked_direct_terminal
+        && matches!(t.provider, Provider::Codex | Provider::Claude)
         && t.mode == Mode::ReadOnly && !t.archived && t.profile.is_none()
         && t.supervisor_for.is_none() && t.cockpit_pin.is_none())
         .then_some(t.messages.len());
@@ -1974,6 +1975,220 @@ mod terminal_report_tests {
                 "Host restarted during delivery. The turn was not replayed. Start a new conversation.");
             let durable: Value = service.store.chat_read().unwrap();
             assert_eq!(durable, disk_before);
+        }
+    }
+
+    // The same ordinary Direct terminal commit boundary applies to Claude,
+    // which resumes by its confirmed UUID rather than a Codex tip. No real
+    // CLI, tool call, compaction report or other provider witness is invented.
+    #[cfg(unix)]
+    fn claude_terminal_fixture() -> (tempfile::TempDir, Host, mpsc::Receiver<NativeControl>, Reports) {
+        use dreaming_providers::process::LocalImage;
+        use std::os::unix::fs::PermissionsExt;
+        assert!([
+            "DREAMING_COCKPIT_GRANT", "DREAMING_CODEX_BIN",
+            "DREAMING_CLAUDE_BIN", "DREAMING_PEER_BIN",
+        ].iter().all(|name| std::env::var_os(name).is_none()));
+        let (temp, mut host, receiver, _) = fixture();
+        // The inert image proves availability so the continuation assertion
+        // reaches the actual admission policy. Its committer always refuses
+        // before launch; an executable comment is never run.
+        let executable = temp.path().canonicalize().unwrap().join("inert-terminal-claude");
+        std::fs::write(&executable, b"# Inert fixture; no executable commands.\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let image = LocalImage::inspect(&executable).unwrap();
+        host.native.runtime = NativeRuntime::from_env().with_image(Provider::Claude, Some(image));
+        assert!(host.native.runtime.available(Provider::Claude));
+        let mut thread: Thread = serde_json::from_value(json!({
+            "id": THREAD, "provider":"claude", "title":"Synthetic Direct Claude terminal",
+            "turnId":"previous-turn", "status":"completed", "stopping":false,
+            "session":"7d582a89-86e2-43fd-a214-4088c34bcc42",
+            "messages":[{"role":"user","text":"Prior Claude question","at_ms":1},
+                        {"role":"assistant","text":"Prior Claude answer","at_ms":2}]
+        })).unwrap();
+        let reports = Reports::direct(&thread);
+        assert!(matches!(&reports, Reports::Direct(None)));
+        thread.turn_id = TURN.into();
+        thread.status = "running".into();
+        thread.message("user", "Current Claude question".into());
+        thread.message("assistant", "Current Claude answer".into());
+        {
+            let mut data = host.native.state.lock().unwrap();
+            data.threads[0] = thread;
+            persist(&host, &data).unwrap();
+        }
+        (temp, host, receiver, reports)
+    }
+
+    #[cfg(unix)]
+    fn claude_followup(host: &Host, id: &str, prompt: &str) -> SendRequest {
+        serde_json::from_value(json!({
+            "requestId":id,"projectId":host.native.project,"threadId":THREAD,
+            "provider":"claude","prompt":prompt
+        })).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_claude_ordinary_terminal_commits_before_drain_and_preserves_continuation() {
+        use std::cell::Cell;
+        for interrupted in [false, true] {
+            let (_temp, host, mut receiver, reports) = claude_terminal_fixture();
+            {
+                let mut data = host.native.state.lock().unwrap();
+                inert_unlinked_exchange(&mut data);
+                persist(&host, &data).unwrap();
+            }
+            if interrupted {
+                let mut data = host.native.state.lock().unwrap();
+                control(&host, &mut data, Interrupt {
+                    project_id: host.native.project.clone(),
+                    thread_id: THREAD.into(), turn_id: TURN.into(),
+                }, None).unwrap();
+                assert!(matches!(receiver.try_recv(), Ok(NativeControl::Interrupt)));
+            }
+            let before = memory(&host);
+            assert_eq!(before, stored(&host));
+            let changes = host.native.changes();
+            let mut staged = TerminalReports::default();
+            let event = if interrupted { NativeEvent::Interrupted } else { NativeEvent::Completed };
+            observe(&host, TURN, event, &reports, &mut staged).unwrap();
+            let live = memory(&host);
+            assert_eq!(live, stored(&host));
+            let row = &live["threads"][0];
+            assert_eq!(row["status"], if interrupted { "interrupted" } else { "completed" });
+            assert_eq!(row["messages"], before["threads"][0]["messages"]);
+            assert_eq!(row["session"], before["threads"][0]["session"]);
+            assert!(row["usage"].is_null() && row["startModel"].is_null()
+                && row["directTip"].is_null() && row["approval"].is_null());
+            assert_eq!(row["stopping"], false);
+            assert_eq!(live["relay"]["exchanges"][0]["done"], true);
+            assert!(host.native.state.lock().unwrap().active.is_empty());
+            assert!(changes.has_changed().unwrap() && !staged.durability_failed);
+
+            // Positive completed Claude remains eligible to reach its normal
+            // committer; that synthetic committer refuses before any launch.
+            let request = claude_followup(&host, "fixture-claude-positive-followup", "Unsent probe");
+            let digest = dreaming_slp::sha256(&serde_json::to_vec(&request).unwrap());
+            let calls = Cell::new(0usize);
+            let result = {
+                let mut data = host.native.state.lock().unwrap();
+                start_bound(&host, &mut data, request, digest, None, |_| {
+                    calls.set(calls.get() + 1);
+                    Err(Error::Rejected("Fixture committer refused before launch."))
+                })
+            };
+            assert!(result.is_err());
+            assert_eq!(calls.get(), if interrupted { 0 } else { 1 });
+            assert_eq!(memory(&host), live);
+            assert_eq!(stored(&host), live);
+            assert!(host.native.state.lock().unwrap().active.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_claude_ordinary_terminal_failure_withholds_terminal_and_continuation() {
+        use std::cell::Cell;
+        for interrupted in [false, true] {
+            let (_temp, host, mut receiver, reports) = claude_terminal_fixture();
+            let replay = claude_followup(&host, "fixture-claude-accepted", "Current Claude question");
+            let replay_digest = dreaming_slp::sha256(&serde_json::to_vec(&replay).unwrap());
+            let (sibling_sender, _sibling_receiver) = mpsc::channel(4);
+            {
+                let mut data = host.native.state.lock().unwrap();
+                let mut sibling = data.threads[0].clone();
+                sibling.id = "sibling-thread".into();
+                sibling.turn_id = "sibling-turn".into();
+                sibling.session = Some("8d582a89-86e2-43fd-a214-4088c34bcc43".into());
+                sibling.message("assistant", "Sibling observation".into());
+                data.threads.push(sibling);
+                data.active.insert("sibling-turn".into(), sibling_sender.clone());
+                data.receipts.insert(replay.request_id.clone(), replay_digest.clone());
+                data.selections.insert(replay.request_id.clone(), THREAD.into());
+                inert_unlinked_exchange(&mut data);
+                persist(&host, &data).unwrap();
+            }
+            if interrupted {
+                let mut data = host.native.state.lock().unwrap();
+                control(&host, &mut data, Interrupt {
+                    project_id: host.native.project.clone(),
+                    thread_id: THREAD.into(), turn_id: TURN.into(),
+                }, None).unwrap();
+                assert!(matches!(receiver.try_recv(), Ok(NativeControl::Interrupt)));
+            }
+            let prev = memory(&host);
+            let disk_before = stored(&host);
+            assert_eq!(disk_before, prev);
+            let mut changes = host.native.changes();
+            // Actual fixture Host/Store boundary fails closed. Never clear
+            // its poison, retry a write, or touch another project's Store.
+            let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _owned = host.service.lock().unwrap();
+                panic!("synthetic Claude terminal fixture service mutex unavailable");
+            }));
+            assert!(poisoned.is_err() && host.service.is_poisoned());
+            let event = if interrupted { NativeEvent::Interrupted } else { NativeEvent::Completed };
+            let mut staged = TerminalReports::default();
+            let outcome = observe(&host, TURN, event, &reports, &mut staged);
+            assert_eq!(outcome, Err(TERMINAL_PERSIST_UNCERTAIN.into()));
+            assert!(staged.durability_failed);
+            let after = memory(&host);
+            let row = &after["threads"][0];
+            assert_eq!(row["status"], "failed");
+            assert_eq!(public(&host)["status"], "failed");
+            assert_eq!(row["session"], prev["threads"][0]["session"]);
+            assert!(row["directTip"].is_null() && row["usage"].is_null()
+                && row["startModel"].is_null() && row["approval"].is_null());
+            assert_eq!(row["stopping"], false);
+            let old_messages = prev["threads"][0]["messages"].as_array().unwrap();
+            let current_messages = row["messages"].as_array().unwrap();
+            assert_eq!(&current_messages[..old_messages.len()], old_messages.as_slice());
+            assert_eq!(current_messages.len(), old_messages.len() + 1);
+            assert_eq!(current_messages.last().unwrap()["role"], "system");
+            assert_eq!(current_messages.last().unwrap()["text"], TERMINAL_PERSIST_UNCERTAIN);
+            assert_eq!(after["threads"][1], prev["threads"][1]);
+            assert_eq!(after["receipts"], prev["receipts"]);
+            assert_eq!(after["selections"], prev["selections"]);
+            assert_eq!(after["relay"], prev["relay"]);
+            {
+                let data = host.native.state.lock().unwrap();
+                assert_eq!(data.active.len(), 1);
+                assert!(!data.active.contains_key(TURN));
+                assert!(data.active["sibling-turn"].same_channel(&sibling_sender));
+            }
+            assert!(changes.has_changed().unwrap());
+            let _ = changes.borrow_and_update();
+            finish_worker_result(&host, TURN, &reports, true, outcome, &staged);
+            assert_eq!(observe(&host, TURN, NativeEvent::Completed, &reports, &mut staged),
+                Err(TERMINAL_PERSIST_UNCERTAIN.into()));
+            assert_eq!(memory(&host), after);
+            assert!(!changes.has_changed().unwrap());
+
+            let request = claude_followup(&host, "fixture-claude-failed-followup", "Unsent probe");
+            let digest = dreaming_slp::sha256(&serde_json::to_vec(&request).unwrap());
+            let calls = Cell::new(0usize);
+            {
+                let mut data = host.native.state.lock().unwrap();
+                let result = start_bound(&host, &mut data, request, digest, None, |_| {
+                    calls.set(calls.get() + 1);
+                    Err(Error::Rejected("Fixture committer refused before launch."))
+                });
+                assert!(result.is_err());
+                assert_eq!(calls.get(), 0);
+                let selected = start_bound(&host, &mut data, replay, replay_digest, None, |_| {
+                    panic!("historical accepted receipt must never reach new commit")
+                }).unwrap();
+                assert_eq!(selected.as_deref(), Some(THREAD));
+            }
+            assert_eq!(memory(&host), after);
+            assert!(!changes.has_changed().unwrap());
+            let disk: Value = match host.service.lock() {
+                Err(poison) => poison.into_inner().store.chat_read().unwrap(),
+                Ok(_) => panic!("fixture fault was cleared unexpectedly"),
+            };
+            assert_eq!(disk, disk_before);
+            assert!(host.service.is_poisoned());
         }
     }
 
