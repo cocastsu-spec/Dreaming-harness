@@ -230,6 +230,74 @@ fn dependency_pin_requires_accepted_candidate() {
     assert_eq!(&m.task("y").unwrap().pins["x"], &artifact(1));
 }
 #[test]
+fn restored_resume_requires_complete_prerequisite_pin_roster() {
+    let mut m = start();
+    run(&mut m, LEAD, plan(vec![task("x", &[]), task("y", &["x"])]));
+    run(&mut m, LEAD, assign("x", "codex%3A:1", "one"));
+    submit(&mut m, 1);
+    run(&mut m, LEAD, review(1, "reviewer"));
+    let pass = decision(&m, 1, passed(1));
+    run(&mut m, "reviewer", pass);
+    run(
+        &mut m,
+        LEAD,
+        Accept {
+            task: "x".into(),
+            artifact: artifact(1),
+        },
+    );
+    run(&mut m, LEAD, assign("y", "b", "two"));
+    let attempt = attempt(&m, "y");
+    let assignment = m.task("y").unwrap().assignment_id.clone();
+    let pins = m.task("y").unwrap().pins.clone();
+    assert_eq!(pins, BTreeMap::from([("x".into(), artifact(1))]));
+    run(
+        &mut m,
+        "b",
+        Wait {
+            task: "y".into(),
+            attempt_id: attempt.clone(),
+            reason: "waiting for input".into(),
+        },
+    );
+    let persisted = serde_json::to_value(&m).unwrap();
+    // A syntactically valid restored task can lose a map entry while the
+    // immutable graph, accepted artifact and assignment remain intact.
+    let mut incomplete = persisted.clone();
+    assert_eq!(
+        incomplete["tasks"]["y"]["pins"].as_object_mut().unwrap().remove("x"),
+        Some(serde_json::to_value(artifact(1)).unwrap())
+    );
+    let mut restored: Mission = serde_json::from_value(incomplete).unwrap();
+    assert_eq!(restored.task("y").unwrap().status, TaskStatus::Waiting);
+    fail(
+        &mut restored,
+        LEAD,
+        Resume { task: "y".into() },
+        Error::Dependency,
+    );
+
+    let mut intact: Mission = serde_json::from_value(persisted).unwrap();
+    let previous_intent = intact.pending().get("y").unwrap().clone();
+    let next = run(&mut intact, LEAD, Resume { task: "y".into() });
+    assert_eq!(next.len(), 1);
+    let intent = &next[0];
+    assert_eq!(intent.kind, "engineer.continue");
+    assert_eq!(intent.payload["attempt_id"], attempt);
+    assert_eq!(intent.payload["assignment_id"], assignment);
+    assert_eq!(intent.payload["actor"], "b");
+    assert_eq!(intent.payload["worktree"], "two");
+    assert_eq!(intent.payload["dependencies"], serde_json::to_value(&pins).unwrap());
+    assert_eq!(intact.task("y").unwrap().pins, pins);
+    assert_eq!(intact.task("y").unwrap().status, TaskStatus::Running);
+    assert_eq!(intact.pending().get("y"), Some(&intent.id));
+    assert_ne!(intent.id, previous_intent);
+    assert!(intact.task("y").unwrap().wait_reason.is_none());
+    assert_eq!(intact.task("y").unwrap().attempt_id, attempt);
+    assert_eq!(intact.task("y").unwrap().assignment_id, assignment);
+}
+
+#[test]
 fn finding_returns_to_same_owner_and_six_rounds_survive_restarts() {
     let mut m = single();
     let assignment = m.task("x").unwrap().assignment_id.clone();
