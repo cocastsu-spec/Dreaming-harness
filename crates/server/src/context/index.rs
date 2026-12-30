@@ -44,8 +44,39 @@ fn words(s: &str) -> impl Iterator<Item = &str> {
         .filter(|word| !word.is_empty())
 }
 
+// Raw Rust identifiers have a lexical marker, not a declaration name.
+// Keep the existing word tokenizer for postings and queries. Only promote a
+// recognizably spelled name in a Rust declaration; this is not a Rust parser.
+fn declaration_name(token: &str, rust: bool) -> Option<&str> {
+    if rust {
+        if let Some(raw) = token.strip_prefix("r#") {
+            let first = raw.chars().next()?;
+            if first != '_' && !first.is_alphabetic() {
+                return None;
+            }
+            let name = words(raw).next()?;
+            if matches!(name, "_" | "crate" | "self" | "Self" | "super") {
+                return None;
+            }
+            // Do not promote a partial raw word when our lexical tokenizer
+            // cannot represent the complete spelling (e.g. a combining mark).
+            // Common declaration punctuation may immediately follow a name.
+            let tail = raw.strip_prefix(name)?;
+            if !tail
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, '(' | '<' | '{' | ':' | '=' | ';'))
+            {
+                return None;
+            }
+            return Some(name);
+        }
+    }
+    words(token).next()
+}
+
 // Only classify a leading declaration, never an arbitrary occurrence of "fn".
-fn hints(line: &str) -> (Option<&str>, bool) {
+fn hints(line: &str, rust: bool) -> (Option<&str>, bool) {
     let mut parts = line.split_whitespace().skip_while(|part| {
         matches!(
             *part,
@@ -79,20 +110,28 @@ fn hints(line: &str) -> (Option<&str>, bool) {
             | "interface"
     ) {
         let name = parts.find(|p| !matches!(*p, "fn" | "mut"));
-        return (name.and_then(|s| words(s).next()), false);
+        // This index also recognizes foreign-language declaration keywords
+        // in code-shaped text. Preserve their old heuristic even in .rs;
+        // the raw identifier enhancement belongs only to Rust keywords.
+        let raw_rust = rust && matches!(
+            keyword,
+            "fn" | "struct" | "enum" | "trait" | "type" | "mod" | "const" | "static" | "macro_rules!"
+        );
+        return (name.and_then(|s| declaration_name(s, raw_rust)), false);
     }
     (None, false)
 }
 
 impl Shard {
     fn new(path: &str, text: &str) -> Self {
+        let rust = path.ends_with(".rs");
         let code = matches!(
             path.rsplit('.').next(),
             Some("rs" | "py" | "js" | "ts" | "jsx" | "tsx" | "go" | "c" | "cpp" | "h")
         );
         let mut postings: BTreeMap<String, Vec<(usize, Kind)>> = BTreeMap::new();
         for (n, line) in text.lines().enumerate() {
-            let (name, dependency) = if code { hints(line) } else { (None, false) };
+            let (name, dependency) = if code { hints(line, rust) } else { (None, false) };
             for term in words(line) {
                 let rows = postings.entry(term.to_owned()).or_default();
                 if rows.last().is_some_and(|&(last, _)| last == n + 1) {
@@ -433,5 +472,94 @@ mod tests {
         assert!(!index.upsert("extra.rs", "text"));
         assert!(index.upsert("a.rs", "updated"));
         assert_eq!(index.body("a.rs"), Some("updated"));
+    }
+
+    #[test]
+    fn rust_raw_name_promotes_payload_not_sigil() {
+        let mut index = Index::default();
+        let raw = "// 🙂\r\nfn r#type() {}\r\nfn r() {}\nfn r#r() {}";
+        assert!(index.upsert("a.rs", "// type"));
+        assert!(index.upsert("z.rs", raw));
+        assert_eq!(
+            index.query("type", 1),
+            vec![Hit { path: "z.rs".into(), line: 2, end_line: 2, kind: Kind::Symbol }]
+        );
+        assert_eq!(index.query("r#type", 1), index.query("type", 1));
+        let sigil: Vec<_> = index.query("r", 32).into_iter()
+            .map(|hit| (hit.path, hit.line, hit.end_line, hit.kind))
+            .collect();
+        assert_eq!(sigil, vec![
+            (String::from("z.rs"), 3, 3, Kind::Symbol),
+            (String::from("z.rs"), 4, 4, Kind::Symbol),
+            (String::from("z.rs"), 2, 2, Kind::Text),
+        ]);
+        for query in ["type", "r#type", "r", "#type", "r type"] {
+            assert_eq!(index.query(query, 32), map_reference(&index, query, 32));
+        }
+        assert_eq!(index.body("z.rs"), Some(raw));
+    }
+
+    #[test]
+    fn rust_raw_declaration_only_preserves_other_lexical_kinds() {
+        let mut index = Index::default();
+        let raw = concat!(
+            "fn r##type() {}\n",
+            "fn r#123() {}\n",
+            "fn r# type() {}\n",
+            "fn r#\"type\"#() {}\n",
+            "// fn r#type() {}\n",
+            "let literal = r#\"fn r#type()\"#;\n",
+            "r#type();\n",
+            "macro_rules! r#match { () => {} }\n",
+            "r#match!();\n",
+            "pub(crate) async fn r#β() {}\n",
+            "use crate::r#type;\n",
+            "fn r#_() {}\n",
+            "fn r#self() {}\n",
+            "fn r#e\u{301}() {}\n",
+        );
+        assert!(index.upsert("syntax.rs", raw));
+        assert!(index.upsert("legacy.py", "def r#type():"));
+        assert!(index.upsert("plain.txt", "fn r#type() {}"));
+        // The generic lexical keyword list is shared. Non-Rust declaration
+        // keywords in a Rust path must not acquire the new raw-name hint.
+        assert!(index.upsert("foreign.rs", "def r#type():\nclass r#type {}"));
+
+        // A malformed raw-looking declaration, comment, raw string, body
+        // call or non-Rust name must not elevate the payload to a symbol.
+        let typed = index.query("type", 32);
+        assert!(typed.iter().all(|hit| hit.kind != Kind::Symbol));
+        assert_eq!(typed[0], Hit {
+            path: "syntax.rs".into(), line: 11, end_line: 11, kind: Kind::Dependency,
+        });
+        assert!(typed.iter().any(|hit| hit.path == "legacy.py" && hit.kind == Kind::Text));
+        assert!(typed.iter().any(|hit| hit.path == "plain.txt" && hit.kind == Kind::Text));
+        assert_eq!(typed.iter().filter(|hit| hit.path == "foreign.rs")
+            .map(|hit| (hit.line, hit.kind)).collect::<Vec<_>>(),
+            vec![(1, Kind::Text), (2, Kind::Text)]);
+        let sigil = index.query("r", 32);
+        assert!(sigil.iter().any(|hit| hit.path == "legacy.py" && hit.kind == Kind::Symbol));
+        assert!(sigil.iter().all(|hit| hit.path != "syntax.rs" || hit.kind != Kind::Symbol));
+        assert_eq!(sigil.iter().filter(|hit| hit.path == "foreign.rs")
+            .map(|hit| (hit.line, hit.kind)).collect::<Vec<_>>(),
+            vec![(1, Kind::Symbol), (2, Kind::Symbol)]);
+
+        assert_eq!(index.query("match", 32), vec![
+            Hit { path: "syntax.rs".into(), line: 8, end_line: 8, kind: Kind::Symbol },
+            Hit { path: "syntax.rs".into(), line: 9, end_line: 9, kind: Kind::Text },
+        ]);
+        assert_eq!(index.query("β", 1), vec![
+            Hit { path: "syntax.rs".into(), line: 10, end_line: 10, kind: Kind::Symbol },
+        ]);
+        for (term, line) in [("123", 2), ("_", 12), ("self", 13)] {
+            assert_eq!(index.query(term, 1), vec![
+                Hit { path: "syntax.rs".into(), line, end_line: line, kind: Kind::Text },
+            ]);
+        }
+        assert!(index.query("e", 32).iter().all(|hit| hit.kind != Kind::Symbol));
+        for query in ["type", "r#type", "r", "match", "β", "123", "=>", "e"] {
+            assert_eq!(index.query(query, 32), map_reference(&index, query, 32));
+        }
+        assert_eq!(index.body("syntax.rs"), Some(raw));
     }
 }
