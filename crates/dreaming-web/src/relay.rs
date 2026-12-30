@@ -25,10 +25,11 @@ pub(crate) fn attachment(s: &Session) -> Option<&Value> {
 }
 pub(crate) fn private(s: &Session) -> Option<&chat::Thread> {
     let a = attachment(s)?;
+    let source = source(s);
     s.chat
         .threads()
         .iter()
-        .find(|t| t.supervisor_for.as_deref() == source(s) && a["supervisorThreadId"] == t.id)
+        .find(|t| t.supervisor_for.as_deref() == source && a["supervisorThreadId"] == t.id)
 }
 pub(crate) fn actors(m: &MissionRow) -> Vec<&str> {
     let mut roles = vec![m.lead.as_str()];
@@ -171,10 +172,26 @@ pub(crate) fn exchange_receipts(s: &Session, sender: &chat::Thread, supervisor: 
 const RECIPIENT_PLACEHOLDER: &str = "Select a recipient";
 const EXTERNAL_RECIPIENT: &str = "Connected external harness";
 
-// Conservatively collapse whitespace for comparison, but leave ordinary unique
-// titles exactly as received. Only the native peer chooser uses these display keys.
+// Collapse whitespace and ignore only zero-width space and word joiner for
+// comparison. Keep visible titles exactly as received (including shaping marks).
+// Only the native peer chooser uses these display keys, not thread identity.
 fn caption_key(title: &str) -> String {
-    title.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut key = String::with_capacity(title.len());
+    let mut pending_space = false;
+    for c in title.chars() {
+        match c {
+            '\u{200b}' | '\u{2060}' => {}
+            c if c.is_whitespace() => pending_space = !key.is_empty(),
+            c => {
+                if pending_space {
+                    key.push(' ');
+                    pending_space = false;
+                }
+                key.push(c);
+            }
+        }
+    }
+    key
 }
 
 fn peer_recipient_options<'a>(
@@ -185,12 +202,13 @@ fn peer_recipient_options<'a>(
 
     let rows: Vec<_> = peers
         .map(|t| {
-            let title = if t.title.trim().is_empty() {
-                "Untitled conversation"
+            let key = caption_key(&t.title);
+            if key.is_empty() {
+                let title = "Untitled conversation";
+                (t, title, caption_key(title))
             } else {
-                t.title.as_str()
-            };
-            (t, title, caption_key(title))
+                (t, t.title.as_str(), key)
+            }
         })
         .collect();
 
@@ -1502,6 +1520,84 @@ mod tests {
     }
 
     #[test]
+    fn peer_invisible_caption_collisions_keep_raw_values_and_reserve_visible_ordinals() {
+        let s = picker_session(
+            vec![
+                picker_thread("sender", "Sender", "codex", "completed"),
+                picker_thread("first", "Review", "codex", "completed"),
+                picker_thread("literal", "Review · codex · 1\u{2060}", "codex", "completed"),
+                picker_thread("second", "Review\u{200b}", "codex", "completed"),
+                picker_thread("third", "Re\u{2060}view", "codex", "running"),
+            ],
+            false,
+        );
+        let markup = exchange(&s, &s.chat.threads()[0], false).into_string();
+        let options = rendered_options(&markup);
+        assert_eq!(
+            &options[1..],
+            &[
+                "<option value=\"first\">Review · codex · 2</option>",
+                "<option value=\"literal\">Review · codex · 1\u{2060}</option>",
+                "<option value=\"second\">Review\u{200b} · codex · 3</option>",
+                "<option value=\"third\">Re\u{2060}view · codex · 4</option>",
+            ]
+        );
+        assert_eq!(exchange(&s, &s.chat.threads()[0], false).into_string(), markup);
+    }
+
+    #[test]
+    fn peer_invisible_only_caption_and_reserved_aliases_remain_distinct() {
+        let s = picker_session(
+            vec![
+                picker_thread("sender", "Sender", "codex", "completed"),
+                picker_thread("blank", "\u{200b} \t\u{2060}", "codex", "completed"),
+                picker_thread("untitled", "Untitled conversation", "codex", "completed"),
+                picker_thread("choose", "Select a\u{200b} recipient", "codex", "completed"),
+                picker_thread("connected", "Connected external\u{2060} harness", "codex", "completed"),
+            ],
+            true,
+        );
+        let markup = exchange(&s, &s.chat.threads()[0], false).into_string();
+        let options = rendered_options(&markup);
+        assert!(options[0].ends_with(">Select a recipient</option>"));
+        assert_eq!(
+            &options[1..],
+            &[
+                "<option value=\"blank\">Untitled conversation · codex · 1</option>",
+                "<option value=\"untitled\">Untitled conversation · codex · 2</option>",
+                "<option value=\"choose\">Select a\u{200b} recipient · codex · 1</option>",
+                "<option value=\"connected\">Connected external\u{2060} harness · codex · 1</option>",
+                "<option value=\"external\">Connected external harness</option>",
+            ]
+        );
+        let peer_only = peer_recipient_options(s.chat.threads().iter().skip(1), false);
+        assert_eq!(peer_only.last().unwrap().1, "Connected external\u{2060} harness");
+    }
+
+    #[test]
+    fn peer_comparison_only_preserves_vietnamese_emoji_and_shaping_marks() {
+        let s = picker_session(
+            vec![
+                picker_thread("vn", "  Kiểm\u{200b} thử  ", "codex", "completed"),
+                picker_thread("emoji", "👩\u{200d}💻", "codex", "completed"),
+                picker_thread("plain-emoji", "👩💻", "codex", "completed"),
+            ],
+            false,
+        );
+        assert_eq!(
+            peer_recipient_options(s.chat.threads().iter(), false),
+            [
+                ("vn", "  Kiểm\u{200b} thử  ".to_owned()),
+                ("emoji", "👩\u{200d}💻".to_owned()),
+                ("plain-emoji", "👩💻".to_owned()),
+            ]
+        );
+        assert_eq!(caption_key("\u{200b} A \u{2060}\u{2003} B \u{200b}"), "A B");
+        assert_eq!(caption_key("A\u{200c}B A\u{00ad}B"), "A\u{200c}B A\u{00ad}B");
+        assert_eq!(caption_key("👩\u{200d}💻"), "👩\u{200d}💻");
+    }
+
+    #[test]
     fn supervisor_advice_keeps_its_existing_caption() {
         let mut s = picker_session(
             vec![
@@ -1763,5 +1859,189 @@ mod tests {
         assert_eq!(source(&s), Some("mission:exact"));
         s.desktop = true;
         assert_eq!(source(&s), None);
+    }
+
+
+    // Exact previous implementation, kept only as the borrowed-identity oracle.
+    fn private_before_source_hoist(s: &Session) -> Option<&chat::Thread> {
+        let a = attachment(s)?;
+        s.chat
+            .threads()
+            .iter()
+            .find(|t| t.supervisor_for.as_deref() == source(s) && a["supervisorThreadId"] == t.id)
+    }
+
+    fn same_private_identity(left: Option<&chat::Thread>, right: Option<&chat::Thread>) -> bool {
+        match (left, right) {
+            (Some(left), Some(right)) => std::ptr::eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn assert_private_source_hoist(s: &Session, index: Option<usize>) {
+        let expected = index.map(|i| &s.chat.threads()[i]);
+        assert!(same_private_identity(private_before_source_hoist(s), expected));
+        assert!(same_private_identity(private(s), expected));
+    }
+
+    fn private_hoist_thread(id: &str, title: &str, parent: &str) -> Value {
+        let mut t = picker_thread(id, title, "codex", "completed");
+        t["supervisorFor"] = json!(parent);
+        t
+    }
+
+    #[test]
+    fn private_source_hoist_keeps_chat_first_match_and_attachment_refusals() {
+        for variant in 0..15 {
+            let mut s = picker_session(vec![
+                private_hoist_thread("source", "Private shadow", "unrelated"),
+                picker_thread("source", "First ordinary", "codex", "completed"),
+                picker_thread("source", "Duplicate ordinary", "claude", "completed"),
+                private_hoist_thread("private", "Wrong parent", "unrelated"),
+                private_hoist_thread("private", "First private", "source"),
+                private_hoist_thread("private", "Duplicate private", "source"),
+            ], false);
+            s.chat.open = true;
+            s.chat.selected = Some("source".into());
+            s.chat.snapshot.as_mut().unwrap().supervisors = vec![
+                json!({"threadId":7,"supervisorThreadId":"private"}),
+                json!({"threadId":"source","missionId":"other","supervisorThreadId":"private"}),
+                json!({"threadId":"source","supervisorThreadId":"private"}),
+                json!({"threadId":"source","supervisorThreadId":"private"}),
+            ];
+            let expected = match variant {
+                0 => Some(4),
+                1 => { s.chat.selected = None; None },
+                2 => { s.chat.selected = Some("absent".into()); None },
+                3 => { s.desktop = true; None },
+                // The selected ordinary first match is archived; do not fall
+                // through to the later same-ID unarchived source.
+                4 => { s.chat.snapshot.as_mut().unwrap().threads[1].archived = true; None },
+                5 => { s.chat.snapshot.as_mut().unwrap().threads[1].id = "other".into(); Some(4) },
+                6 => {
+                    s.chat.snapshot.as_mut().unwrap().supervisors[2]["supervisorThreadId"] = json!(7);
+                    None // the first selected attachment still wins, with no fallback
+                },
+                7 => {
+                    let a = &mut s.chat.snapshot.as_mut().unwrap().supervisors;
+                    a[2]["missionId"] = json!("wrong");
+                    a[3]["missionId"] = json!("wrong");
+                    None
+                },
+                8 => {
+                    s.chat.snapshot.as_mut().unwrap().threads[4].supervisor_for = Some("wrong".into());
+                    Some(5)
+                },
+                9 => {
+                    let rows = &mut s.chat.snapshot.as_mut().unwrap().threads;
+                    rows[4].supervisor_for = Some("wrong".into());
+                    rows[5].supervisor_for = Some("wrong".into());
+                    None
+                },
+                10 => { s.chat.snapshot = None; None },
+                11 => { s.chat.snapshot.as_mut().unwrap().supervisors.clear(); None },
+                12 => { s.chat.snapshot.as_mut().unwrap().supervisors[2]["threadId"] = json!(7); Some(4) },
+                // Retain historical Option-as_str semantics, not a new
+                // validation/authentication rule for this presentation lookup.
+                13 => { s.chat.snapshot.as_mut().unwrap().supervisors[2]["missionId"] = json!(7); Some(4) },
+                14 => { s.chat.snapshot.as_mut().unwrap().threads[1].supervisor_for = Some("other".into()); Some(4) },
+                _ => unreachable!(),
+            };
+            assert_private_source_hoist(&s, expected);
+        }
+    }
+
+    #[test]
+    fn private_source_hoist_keeps_native_mission_identity_and_missing_paths() {
+        for variant in 0..10 {
+            let mut s = role_session();
+            let expected = match variant {
+                0 => Some(0),
+                1 => { s.data.as_mut().unwrap().missions[0].execution = None; None },
+                2 => { s.selected = Some("missing".into()); None },
+                3 => { s.data.as_mut().unwrap().missions[0].supervisor = Some(json!({"threadId":7})); None },
+                4 => { s.chat.snapshot.as_mut().unwrap().supervisors[0]["missionId"] = json!("other"); None },
+                5 => {
+                    let a = &mut s.chat.snapshot.as_mut().unwrap().supervisors;
+                    let valid = a[0].clone();
+                    a.push(valid);
+                    a[0]["supervisorThreadId"] = json!("missing");
+                    None
+                },
+                6 => { s.desktop = true; None },
+                7 => { s.chat.snapshot.as_mut().unwrap().threads.clear(); None },
+                // Mission lookup historically uses its first matching ID.
+                8 => {
+                    let m = &mut s.data.as_mut().unwrap().missions;
+                    let mut first = m[0].clone();
+                    first.execution = None;
+                    m.insert(0, first);
+                    None
+                },
+                9 => { s.data = None; None },
+                _ => unreachable!(),
+            };
+            assert_private_source_hoist(&s, expected);
+        }
+    }
+
+    #[test]
+    fn private_source_hoist_modeled_lookup_visits_are_linear_and_ordered() {
+        for distractors in [0usize, 1, 32, 1000] {
+            for target_present in [true, false] {
+                let mut rows: Vec<_> = (0..distractors).map(|n| {
+                    picker_thread(&format!("other-{n}"), "Other", "codex", "completed")
+                }).collect();
+                rows.push(picker_thread("source", "Source", "codex", "completed"));
+                rows.push(private_hoist_thread("private", "Private", if target_present {"source"} else {"wrong"}));
+                let mut s = picker_session(rows, false);
+                s.chat.open = true;
+                s.chat.selected = Some("source".into());
+                s.chat.snapshot.as_mut().unwrap().supervisors.push(json!({
+                    "threadId":"source", "supervisorThreadId":"private"
+                }));
+                assert_private_source_hoist(&s, target_present.then_some(distractors + 1));
+                let a = attachment(&s).unwrap();
+                // Deterministic operation census for the exact before/after
+                // predicate structures, excluding the common attachment lookup.
+                // This is a structural model, not timed or allocator telemetry.
+                let mut before_rows = 0;
+                let mut before_source_calls = 0;
+                let before = s.chat.threads().iter().find(|t| {
+                    before_rows += 1;
+                    before_source_calls += 1;
+                    t.supervisor_for.as_deref() == source(&s) && a["supervisorThreadId"] == t.id
+                });
+                let mut after_rows = 0;
+                let mut after_source_calls = 0;
+                let source = { after_source_calls += 1; source(&s) };
+                let after = s.chat.threads().iter().find(|t| {
+                    after_rows += 1;
+                    t.supervisor_for.as_deref() == source && a["supervisorThreadId"] == t.id
+                });
+                assert!(same_private_identity(before, after));
+                assert!(same_private_identity(private(&s), after));
+                let selected_ordinal = s.chat.threads().iter().position(|t|
+                    t.supervisor_for.is_none() && Some(&t.id) == s.chat.selected.as_ref()
+                ).unwrap() + 1;
+                assert_eq!(selected_ordinal, distractors + 1);
+                assert_eq!(before_rows, distractors + 2);
+                assert_eq!(after_rows, before_rows);
+                assert_eq!(before_source_calls, before_rows);
+                assert_eq!(after_source_calls, 1);
+                let before_nested_visits = before_source_calls * selected_ordinal;
+                let after_nested_visits = after_source_calls * selected_ordinal;
+                assert_eq!(before_nested_visits, (distractors + 2) * (distractors + 1));
+                assert_eq!(after_nested_visits, distractors + 1);
+            }
+        }
+        // A mission can have a matching attachment but no thread rows. The
+        // old predicate has no inner calls here; hoisting adds at most one
+        // immutable lookup and still returns None. No universal speed claim.
+        let mut s = role_session();
+        s.chat.snapshot.as_mut().unwrap().threads.clear();
+        assert!(attachment(&s).is_some());
+        assert_private_source_hoist(&s, None);
     }
 }
