@@ -1021,23 +1021,39 @@ pub fn history(chat: &Chat) -> Html {
 /// Every message is exactly one root element so a stream can replace only
 /// its changed suffix, retaining focus, open disclosures and code scroll.
 pub(crate) fn history_from(chat: &Chat, skip: usize) -> Html {
+    history_from_with_context(chat, skip, ordinary_read_only_codex_history_context)
+}
+
+fn ordinary_read_only_codex_history_context(chat: &Chat, t: &Thread) -> bool {
+    // Same typed compatibility context as before. Older readback can omit
+    // mode (historical decoder defaults to read-only); neither this context
+    // nor text shape proves execution or grants. Duplicate IDs still deny.
+    t.provider == "codex" && t.mode == "read-only"
+        && t.profile.is_none() && t.supervisor_for.is_none() && t.cockpit_pin.is_none()
+        && !t.id.is_empty() && !t.turn_id.is_empty()
+        && chat.threads().iter().filter(|row| row.id == t.id).take(2).count() == 1
+}
+
+fn history_from_with_context(
+    chat: &Chat,
+    skip: usize,
+    mut context: impl FnMut(&Chat, &Thread) -> bool,
+) -> Html {
+    // Only tool rows use the presentation context. A text-only changed
+    // suffix must not scan the whole thread inventory just to ignore its
+    // result. At most one evaluation per render, never cached across views.
+    let mut ordinary_read_only_codex = None;
     html! {
         @if let Some(t)=chat.thread() {
-            // The typed compatibility read-only history context gates
-            // the new presentation only. Older readback can omit mode
-            // (the historical decoder defaults to read-only); neither
-            // this context nor the text shape proves execution or grants.
-            @let ordinary_read_only_codex = t.provider == "codex" && t.mode == "read-only"
-                && t.profile.is_none() && t.supervisor_for.is_none() && t.cockpit_pin.is_none()
-                && !t.id.is_empty() && !t.turn_id.is_empty()
-                && chat.threads().iter().filter(|row| row.id == t.id).take(2).count() == 1;
             @for m in t.messages.iter().skip(skip) {
                 @match m.role.as_str() {
                     "user" => { p.objective dir="auto" { (m.text) } }
                     "assistant" => { div.answer { strong { (name(&t.provider)) } p dir="auto" { (m.text) } } }
                     "context" => { small.context-note role="note" dir="auto" { (m.text) } }
                     "peer" => { (relay::peer_message(chat,&m.text)) }
-                    "tool" => { (activity_in_context(&m.text, ordinary_read_only_codex)) }
+                    "tool" => {
+                        (activity_in_context(&m.text, *ordinary_read_only_codex.get_or_insert_with(|| context(chat, t))))
+                    }
                     "system" => { (approval::decision(&m.text)) }
                     _ => { p.warning dir="auto" { (m.text) } }
                 }
@@ -1045,6 +1061,172 @@ pub(crate) fn history_from(chat: &Chat, skip: usize) -> Html {
         } @else if chat.selected.is_some() {
             p.warning { "This conversation is unavailable. Refresh chat history or start a new chat." }
         }
+    }
+}
+
+#[cfg(test)]
+mod history_context_tests {
+    use super::*;
+
+    const RAW: &str = r#"item/completed {"type":"commandExecution","command":"fixture","aggregatedOutput":"one\ntwo"}"#;
+
+    fn fixture(extra_threads: usize) -> Chat {
+        let row = |id: &str, turn: &str, messages: Value| json!({
+            "id":id, "turnId":turn, "title":"Synthetic history",
+            "provider":"codex", "mode":"read-only", "status":"completed",
+            "stopping":false, "messages":messages
+        });
+        let mut threads = vec![row("selected", "selected-turn", json!([
+            {"role":"tool","text":RAW},
+            {"role":"user","text":"<user> β &"},
+            {"role":"assistant","text":"answer 🧪"},
+            {"role":"context","text":"context"},
+            {"role":"peer","text":"synthetic peer text"},
+            {"role":"system","text":"synthetic system text"},
+            {"role":"unknown","text":"unknown <row>"},
+            {"role":"tool","text":RAW},
+            {"role":"tool","text":"Output\nraw <output>"},
+            {"role":"tool","text":"item/completed malformed <raw>&"},
+            {"role":"assistant","text":"text-only tail β"}
+        ]))];
+        for i in 0..extra_threads {
+            let id = format!("other-{i}");
+            threads.push(row(&id, &id, json!([])));
+        }
+        Chat {
+            selected: Some("selected".into()),
+            snapshot: Some(serde_json::from_value(json!({
+                "projectId":"fixture","providers":[],"threads":threads
+            })).unwrap()),
+            ..Default::default()
+        }
+    }
+
+    fn eager_history_from(chat: &Chat, skip: usize) -> Html {
+        html! {
+            @if let Some(t)=chat.thread() {
+                // The typed compatibility read-only history context gates
+                // the new presentation only. Older readback can omit mode
+                // (the historical decoder defaults to read-only); neither
+                // this context nor the text shape proves execution or grants.
+                @let ordinary_read_only_codex = t.provider == "codex" && t.mode == "read-only"
+                    && t.profile.is_none() && t.supervisor_for.is_none() && t.cockpit_pin.is_none()
+                    && !t.id.is_empty() && !t.turn_id.is_empty()
+                    && chat.threads().iter().filter(|row| row.id == t.id).take(2).count() == 1;
+                @for m in t.messages.iter().skip(skip) {
+                    @match m.role.as_str() {
+                        "user" => { p.objective dir="auto" { (m.text) } }
+                        "assistant" => { div.answer { strong { (name(&t.provider)) } p dir="auto" { (m.text) } } }
+                        "context" => { small.context-note role="note" dir="auto" { (m.text) } }
+                        "peer" => { (relay::peer_message(chat,&m.text)) }
+                        "tool" => { (activity_in_context(&m.text, ordinary_read_only_codex)) }
+                        "system" => { (approval::decision(&m.text)) }
+                        _ => { p.warning dir="auto" { (m.text) } }
+                    }
+                }
+            } @else if chat.selected.is_some() {
+                p.warning { "This conversation is unavailable. Refresh chat history or start a new chat." }
+            }
+        }
+    }
+
+    fn checked_render(chat: &Chat, skip: usize, expected_calls: usize) {
+        let mut calls = 0;
+        let actual = history_from_with_context(chat, skip, |c, t| {
+            calls += 1;
+            ordinary_read_only_codex_history_context(c, t)
+        }).into_string();
+        assert_eq!(calls, expected_calls);
+        assert_eq!(actual, eager_history_from(chat, skip).into_string());
+        assert_eq!(actual, history_from(chat, skip).into_string());
+    }
+
+    #[test]
+    fn lazy_history_context_is_only_evaluated_for_rendered_tool_rows() {
+        let mut chat = fixture(255);
+        for (skip, calls) in [(0, 1), (1, 1), (7, 1), (8, 1), (9, 1), (10, 0), (11, 0), (usize::MAX, 0)] {
+            checked_render(&chat, skip, calls);
+        }
+        chat.snapshot.as_mut().unwrap().threads[0].messages.retain(|m| m.role != "tool");
+        checked_render(&chat, 0, 0);
+        checked_render(&chat, 1, 0);
+        chat.selected = Some("missing".into());
+        checked_render(&chat, 0, 0);
+        chat.selected = None;
+        checked_render(&chat, 0, 0);
+    }
+
+    #[test]
+    fn lazy_history_context_matches_eager_bytes_for_scope_and_ambiguity() {
+        for case in 0..12 {
+            let mut chat = fixture(3);
+            let threads = &mut chat.snapshot.as_mut().unwrap().threads;
+            match case {
+                1 => threads[0].provider = "claude".into(),
+                2 => threads[0].mode = "workspace-write".into(),
+                3 => threads[0].mode = "unknown".into(),
+                4 => threads[0].profile = Some(json!(false)),
+                5 => threads[0].cockpit_pin = Some(json!("not-a-pin")),
+                6 => threads[0].turn_id.clear(),
+                7 => threads[1].id = "selected".into(),
+                8 => {
+                    threads[1].id = "selected".into();
+                    threads[1].supervisor_for = Some("mission".into());
+                }
+                9 => threads[0].supervisor_for = Some("mission".into()),
+                10 => {
+                    threads[1].id = "selected".into();
+                    threads[1].supervisor_for = Some("mission".into());
+                    threads.swap(0, 1);
+                }
+                11 => {
+                    threads[1].id = "selected".into();
+                    threads[1].messages = serde_json::from_value(json!([
+                        {"role":"tool","text":RAW},
+                        {"role":"assistant","text":"first ordinary duplicate"}
+                    ])).unwrap();
+                    threads.swap(0, 1);
+                }
+                _ => {}
+            }
+            for skip in [0, 1, 7, 8, 9, 10, 11, usize::MAX] {
+                let actual = history_from(&chat, skip).into_string();
+                assert_eq!(actual, eager_history_from(&chat, skip).into_string());
+                assert_eq!(actual.contains("reported-command-output"), case == 0 && skip <= 7);
+            }
+        }
+        let mut empty_id = fixture(0);
+        empty_id.snapshot.as_mut().unwrap().threads[0].id.clear();
+        empty_id.selected = Some(String::new());
+        let actual = history_from(&empty_id, 0).into_string();
+        assert_eq!(actual, eager_history_from(&empty_id, 0).into_string());
+        assert!(!actual.contains("reported-command-output"));
+
+        // The historical decoder's omitted mode remains read-only. The
+        // presentation gate is the old predicate, not a new policy.
+        let mut legacy = fixture(0);
+        legacy.snapshot.as_mut().unwrap().threads[0] = serde_json::from_value(json!({
+            "id":"selected","turnId":"legacy-turn","title":"Legacy",
+            "provider":"codex","status":"completed","stopping":false,
+            "messages":[{"role":"tool","text":RAW}]
+        })).unwrap();
+        let actual = history_from(&legacy, 0).into_string();
+        assert_eq!(actual, eager_history_from(&legacy, 0).into_string());
+        assert!(actual.contains("reported-command-output"));
+    }
+
+    #[test]
+    fn lazy_history_context_is_not_reused_after_snapshot_identity_changes() {
+        let mut chat = fixture(2);
+        let original = history_from(&chat, 7).into_string();
+        assert!(original.contains("reported-command-output"));
+        checked_render(&chat, 7, 1);
+        chat.snapshot.as_mut().unwrap().threads[1].id = "selected".into();
+        checked_render(&chat, 7, 1);
+        assert!(!history_from(&chat, 7).into_string().contains("reported-command-output"));
+        chat.snapshot.as_mut().unwrap().threads[1].id = "other-0".into();
+        checked_render(&chat, 7, 1);
+        assert_eq!(history_from(&chat, 7).into_string(), original);
     }
 }
 

@@ -142,6 +142,9 @@ pub(super) fn action(button: &Element, name: &str, trusted: bool) {
         ("settings.reset", "settings-reset") => reset(),
         ("settings.appearance", "settings-appearance-tab") => switch_pane(false),
         ("settings.shortcuts", "settings-shortcuts-tab") => switch_pane(true),
+        ("settings.find.clear", "settings-find-clear")
+            if element("settings-find-clear").as_ref() == Some(button) => clear_settings_finder(),
+        ("settings.find.goto", _) => go_to_setting(button),
         ("settings.shortcuts.reset", "reset-quick-switch") if writable() => {
             let mut prefs = CURRENT.get();
             prefs.quick_switch_key = QuickSwitchShortcut::Default;
@@ -185,7 +188,111 @@ fn switch_pane(shortcuts: bool) {
     }
 }
 
+// The finder shares the existing modal and its trusted click boundary.
+// It only changes local visibility and focus; never a setting value.
+fn settings_find_field() -> Option<HtmlInputElement> {
+    element("settings-find-input")?.dyn_into().ok()
+}
+
+fn filter_settings_finder(query: &str) {
+    let bounded: String = query.chars().take(128).collect();
+    let show = !bounded.trim().is_empty();
+    let choices = view::settings::matching_settings(
+        &bounded, SESSION.with_borrow(|s| s.desktop),
+    );
+    let Some(results) = element("settings-find-results") else { return; };
+    let Ok(rows) = results.query_selector_all("[data-setting-result]") else { return; };
+    for row in (0..rows.length()).filter_map(|i| rows.item(i))
+        .filter_map(|n| n.dyn_into::<Element>().ok())
+    {
+        let visible = row.get_attribute("data-setting-result")
+            .as_deref().and_then(view::settings::SettingTarget::from_id)
+            .is_some_and(|target| choices.contains(&target));
+        let _ = if visible { row.remove_attribute("hidden") }
+            else { row.set_attribute("hidden", "") };
+    }
+    set_visible("settings-find-results", show);
+    set_visible("settings-find-clear", show);
+    set_visible("settings-find-empty", show && choices.is_empty());
+    if let Some(count) = element("settings-find-count") {
+        let label = match choices.len() {
+            1 => "1 matching setting".into(),
+            n => format!("{n} matching settings"),
+        };
+        count.set_text_content(show.then_some(label.as_str()));
+    }
+}
+
+fn clear_settings_finder() {
+    if let Some(field) = settings_find_field() {
+        field.set_value("");
+        filter_settings_finder("");
+        let _ = field.focus();
+    }
+}
+
+fn focus_setting(target: view::settings::SettingTarget) {
+    use view::settings::SettingTarget::*;
+    let Some(modal) = dialog().filter(|d| d.open() && d.is_connected()) else { return; };
+    let (selector, disclosure) = match target {
+        Theme => ("#settings-theme-target", None),
+        Motion => ("#settings-motion-target", None),
+        ChatText => ("#settings-chat-text-target", None),
+        ResetAppearance => ("#settings-reset", None),
+        QuickSwitch => ("#quick-switch-remap > summary", Some("quick-switch-remap")),
+        ShortcutReference => ("#settings-shortcut-search", None),
+        Environment => ("#settings-ui-environment > summary", Some("settings-ui-environment")),
+        BugReport => ("#bug-report-guide-summary", Some("bug-report-guide")),
+    };
+    if let Some(id) = disclosure {
+        let Some(details) = element(id).filter(|d| d.is_connected() && modal.contains(Some(d))) else { return; };
+        if details.set_attribute("open", "").is_err() { return; }
+    }
+    if let Ok(Some(control)) = modal.query_selector(selector) {
+        if control.is_connected() && matches!(control.closest("[inert], [hidden]"), Ok(None)) {
+            if let Ok(control) = control.dyn_into::<HtmlElement>() {
+                // When a preference is temporarily disabled the existing
+                // pane tab remains the focus fallback; no forced selection.
+                let _ = control.focus();
+            }
+        }
+    }
+}
+
+fn go_to_setting(button: &Element) {
+    use view::settings::SettingTarget;
+    let Some(target) = SettingTarget::from_id(&button.id()) else { return; };
+    let Some(modal) = dialog().filter(|d| d.open() && d.is_connected()) else { return; };
+    let (Some(field), Some(results)) = (settings_find_field(), element("settings-find-results"))
+        else { return; };
+    let (allowed, desktop) = SESSION.with_borrow(|s| (
+        s.paired && s.ready && s.data.is_some(), s.desktop,
+    ));
+    // Re-resolve only a current, visible fixed result from this very
+    // dialog and query. Do not act on a stale/hidden/foreign result.
+    if !allowed || rebind::preparing() || !button.is_connected()
+        || !field.is_connected() || !results.is_connected()
+        || !modal.contains(Some(&field)) || !modal.contains(Some(&results))
+        || element(target.id()).as_ref() != Some(button)
+        || !results.contains(Some(button)) || results.has_attribute("hidden")
+        || !matches!(button.closest("[inert], [hidden]"), Ok(None))
+        || !view::settings::matching_settings(&field.value(), desktop).contains(&target)
+    { return; }
+    field.set_value("");
+    filter_settings_finder("");
+    switch_pane(target.shortcuts());
+    focus_setting(target);
+}
+
 pub(super) fn search_input(target: &Element) -> bool {
+    if target.id() == "settings-find-input" && active()
+        && element("settings-find-input").as_ref() == Some(target)
+    {
+        if let Some(field) = target.dyn_ref::<HtmlInputElement>() {
+            filter_settings_finder(&field.value());
+        }
+        return true;
+    }
     if target.id() != "settings-shortcut-search" || !active() {
         return false;
     }
