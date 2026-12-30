@@ -144,6 +144,17 @@ fn writer(m: &Mission, task: &str) -> String {
     }
 }
 
+// A persisted duplicate must not release two copies of the same role turn.
+// Leave all other admission, approval and observation checks authoritative.
+pub(super) fn validate_independent_batch(jobs: &[Job]) -> Result<()> {
+    if let [one, two] = jobs {
+        if one.intent.id == two.intent.id {
+            return Err(STALE);
+        }
+    }
+    Ok(())
+}
+
 fn task_for<'a>(m: &'a Mission, job: &Job) -> Result<&'a str> {
     m.pending()
         .iter()
@@ -816,6 +827,7 @@ impl Host<'_> {
         {
             return Err(STALE);
         }
+        validate_independent_batch(&plan.jobs)?;
         let head = self.repo.head().map_err(|_| GIT)?;
         if plan.base.is_empty() {
             plan.base = head;
@@ -830,8 +842,8 @@ impl Host<'_> {
             let results = match jobs.as_slice() {
                 [one] => vec![self.work(&m, &plan, one, true).await?],
                 [one, two] => {
-                    // Always join both children, including failure and cancellation.
-                    // A duplicate job only suppresses additional observation metadata.
+                    // Always join both admitted children, including failure and cancellation.
+                    // Keep the observation witness's uniqueness check as defense in depth.
                     let unique_jobs = one.intent.id != two.intent.id;
                     let (left, right) = tokio::join!(
                         self.work(&m, &plan, one, unique_jobs),

@@ -467,6 +467,47 @@ fn review_setup_model(mode: Mode) -> (ProfileService, Mission, Plan, Artifact) {
 }
 
 #[test]
+fn restored_duplicate_role_turn_batch_is_rejected_before_dispatch() {
+    // The existing modeled Ask-mode review setup uses real ledger and
+    // profile admission, but no checkout, subprocess or provider.
+    let (profiles, mission, plan, _) = review_setup_model(Mode::Ask);
+    assert_eq!(plan.jobs.len(), 1);
+    assert_eq!(workflow::validate_independent_batch(&[]), Ok(()));
+    assert_eq!(workflow::validate_independent_batch(&plan.jobs), Ok(()));
+
+    let mut persisted = serde_json::to_value(&plan).unwrap();
+    let jobs = persisted["jobs"].as_array_mut().unwrap();
+    let exact_job = jobs[0].clone();
+    jobs.push(exact_job);
+    let restored: Plan = serde_json::from_value(persisted).unwrap();
+    assert_eq!(restored.jobs.len(), 2);
+    assert!(restored.current(&profiles));
+    assert_eq!(restored.require_approval(&mission), Ok(()));
+    assert_eq!(restored.jobs[0].manifest.snapshot().mode, Mode::Ask);
+    assert_eq!(mission.status(), Status::Running);
+    let id = &restored.jobs[0].intent.id;
+    assert_eq!(mission.pending().get("one"), Some(id));
+    assert_eq!(restored.jobs[0].intent.id, restored.jobs[1].intent.id);
+    assert_eq!(
+        serde_json::to_vec(&restored.jobs[0]).unwrap(),
+        serde_json::to_vec(&restored.jobs[1]).unwrap()
+    );
+
+    let before_plan = serde_json::to_vec(&restored).unwrap();
+    let before_mission = serde_json::to_vec(&mission).unwrap();
+    assert_eq!(workflow::validate_independent_batch(&restored.jobs), Err(STALE));
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), before_plan);
+    assert_eq!(serde_json::to_vec(&mission).unwrap(), before_mission);
+
+    // This is only a positive witness for the duplicate-ID predicate;
+    // other admission checks still validate any actual distinct dispatch.
+    let mut distinct = restored.jobs.clone();
+    distinct[1].intent.id = sha256(b"distinct-batch-predicate-fixture");
+    assert_ne!(distinct[0].intent.id, distinct[1].intent.id);
+    assert_eq!(workflow::validate_independent_batch(&distinct), Ok(()));
+}
+
+#[test]
 fn task_review_setup_proof_preserves_gate_hash_summary_reload_and_decisions() {
     let (svc, m, plan, artifact) = review_setup_model(Mode::Supervised);
     let gate = plan.approval(&m).unwrap();
