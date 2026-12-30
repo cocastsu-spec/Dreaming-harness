@@ -55,6 +55,11 @@ pub enum Resolution {
     Suspended,
 }
 const EARLY_RESOLUTION_LIMIT: usize = 128;
+// A separate cap for projected requests, including resolved and answered
+// rows. Keep their exact IDs until quiescence: eviction would let a delayed
+// duplicate reopen an old action. At capacity, only new distinct admissions
+// are refused; existing decisions and resolution witnesses stay valid.
+const PROJECTED_APPROVAL_LIMIT: usize = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Approval {
@@ -328,6 +333,12 @@ impl ProviderSession {
                 Err(Error::DuplicateConflict)
             };
         }
+        // Check this only after the existing exact duplicate/conflict
+        // lookup. Do not evict a resolved row to make room, or suspend a
+        // known pending decision merely because history is full.
+        if self.approvals.len() >= PROJECTED_APPROVAL_LIMIT {
+            return Err(Error::Backpressure);
+        }
         self.approvals.push(Pending {
             approval,
             answered: None,
@@ -430,5 +441,218 @@ impl ProviderSession {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod approval_capacity_tests {
+    use super::*;
+
+    fn active() -> (ProviderSession, SendPermit) {
+        let permit = SendPermit {
+            intent_id: "intent".into(),
+            generation: 1,
+            mission_id: "mission".into(),
+            actor: "agent".into(),
+            manifest_digest: "a".repeat(64),
+            binding: Binding {
+                provider: Provider::Codex,
+                instance_id: "instance".into(),
+                session_id: "session".into(),
+                thread_id: "thread".into(),
+            },
+            model: "fixture-model".into(),
+        };
+        let mut session = ProviderSession::starting(&permit);
+        session.observe_start(turn(&permit)).unwrap();
+        (session, permit)
+    }
+
+    fn turn(permit: &SendPermit) -> NativeTurn<'_> {
+        NativeTurn {
+            binding: &permit.binding,
+            intent_id: &permit.intent_id,
+            run_id: Some("run"),
+            turn_id: "turn",
+        }
+    }
+
+    fn approval(request: RequestId) -> Approval {
+        Approval {
+            request,
+            action_digest: "1".repeat(64),
+            turn_id: "turn".into(),
+        }
+    }
+
+    fn saved(session: &ProviderSession) -> Vec<u8> {
+        serde_json::to_vec(session).unwrap()
+    }
+
+    fn fill_resolved_prefix(session: &mut ProviderSession, permit: &SendPermit) {
+        for n in 0..PROJECTED_APPROVAL_LIMIT - 1 {
+            let a = approval(RequestId::Number(n as i64));
+            session.observe_approval(&permit.binding, a.clone()).unwrap();
+            assert_eq!(
+                session.resolve_codex(turn(permit), permit.generation, &a.request),
+                Ok(Resolution::Recorded)
+            );
+        }
+        assert_eq!(session.approvals.len(), PROJECTED_APPROVAL_LIMIT - 1);
+    }
+
+    #[test]
+    fn projected_capacity_preserves_exact_duplicates_and_known_decisions() {
+        let (mut session, permit) = active();
+        fill_resolved_prefix(&mut session, &permit);
+        // The numeric ID 0 already exists. Text "0" is a distinct ID.
+        let last = approval(RequestId::Text("0".into()));
+        session.observe_approval(&permit.binding, last.clone()).unwrap();
+        assert_eq!(session.approvals.len(), PROJECTED_APPROVAL_LIMIT);
+        assert_eq!(session.pending_approvals().collect::<Vec<_>>(), vec![&last]);
+
+        let before = saved(&session);
+        let fresh = approval(RequestId::Number(PROJECTED_APPROVAL_LIMIT as i64));
+        assert_eq!(
+            session.observe_approval(&permit.binding, fresh.clone()),
+            Err(Error::Backpressure)
+        );
+        let old = approval(RequestId::Number(0));
+        session.observe_approval(&permit.binding, old.clone()).unwrap();
+        assert_eq!(session.pending_approvals().count(), 1);
+        let mut changed = old.clone();
+        changed.action_digest = "2".repeat(64);
+        assert_eq!(
+            session.observe_approval(&permit.binding, changed),
+            Err(Error::DuplicateConflict)
+        );
+        assert_eq!(
+            session.observe_approval(
+                &permit.binding,
+                approval(RequestId::Text(String::new())),
+            ),
+            Err(Error::Invalid)
+        );
+        let mut foreign = permit.binding.clone();
+        foreign.session_id = "foreign".into();
+        assert_eq!(
+            session.observe_approval(&foreign, fresh.clone()),
+            Err(Error::Stale)
+        );
+        assert_eq!(saved(&session), before);
+
+        assert_eq!(
+            session.decide_codex(&permit.binding, permit.generation, &last, true),
+            Ok(serde_json::json!({"id":"0","result":{"decision":"accept"}}))
+        );
+        assert_eq!(
+            session.decide_codex(&permit.binding, permit.generation, &last, false),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            session.resolve_codex(turn(&permit), permit.generation, &last.request),
+            Ok(Resolution::Recorded)
+        );
+        let settled = saved(&session);
+        let mut restored: ProviderSession = serde_json::from_slice(&settled).unwrap();
+        restored.observe_approval(&permit.binding, last.clone()).unwrap();
+        assert_eq!(restored.pending_approvals().count(), 0);
+        assert_eq!(
+            restored.observe_approval(&permit.binding, fresh),
+            Err(Error::Backpressure)
+        );
+        assert_eq!(
+            restored.decide_codex(&permit.binding, permit.generation, &last, true),
+            Err(Error::Stale)
+        );
+        assert_eq!(saved(&restored), settled);
+        restored.observe_terminal(turn(&permit), TerminalStatus::Completed).unwrap();
+        assert_eq!(restored.settle_run(turn(&permit), false), Err(Error::Unknown));
+        assert_eq!(restored.approvals.len(), PROJECTED_APPROVAL_LIMIT);
+        restored.settle_run(turn(&permit), true).unwrap();
+        assert_eq!(restored.phase(), &Phase::Idle);
+        assert!(restored.approvals.is_empty());
+    }
+
+    #[test]
+    fn oversized_legacy_history_is_not_truncated_or_reopened() {
+        let (mut session, permit) = active();
+        // Model a persisted history from the prior unbounded implementation.
+        // The new bound is on admission, not a destructive serde migration.
+        for n in 0..=PROJECTED_APPROVAL_LIMIT {
+            session.approvals.push(Pending {
+                approval: approval(RequestId::Number(n as i64)),
+                answered: (n == 0).then_some(true),
+                resolved: n != PROJECTED_APPROVAL_LIMIT,
+            });
+        }
+        let historical = saved(&session);
+        let mut restored: ProviderSession = serde_json::from_slice(&historical).unwrap();
+        assert_eq!(restored.approvals.len(), PROJECTED_APPROVAL_LIMIT + 1);
+        let old = approval(RequestId::Number(0));
+        restored.observe_approval(&permit.binding, old.clone()).unwrap();
+        assert_eq!(
+            restored.decide_codex(&permit.binding, permit.generation, &old, false),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            restored.observe_approval(
+                &permit.binding,
+                approval(RequestId::Number(PROJECTED_APPROVAL_LIMIT as i64 + 1)),
+            ),
+            Err(Error::Backpressure)
+        );
+        assert_eq!(saved(&restored), historical);
+        let pending = approval(RequestId::Number(PROJECTED_APPROVAL_LIMIT as i64));
+        assert_eq!(restored.pending_approvals().collect::<Vec<_>>(), vec![&pending]);
+        restored.decide_codex(&permit.binding, permit.generation, &pending, false).unwrap();
+        assert_eq!(
+            restored.resolve_codex(turn(&permit), permit.generation, &pending.request),
+            Ok(Resolution::Recorded)
+        );
+        assert_eq!(restored.approvals.len(), PROJECTED_APPROVAL_LIMIT + 1);
+        assert_eq!(restored.pending_approvals().count(), 0);
+        restored.observe_terminal(turn(&permit), TerminalStatus::Completed).unwrap();
+        restored.settle_run(turn(&permit), true).unwrap();
+        assert!(restored.approvals.is_empty());
+    }
+
+    #[test]
+    fn projected_capacity_keeps_early_resolution_pressure_separate() {
+        let (mut session, permit) = active();
+        fill_resolved_prefix(&mut session, &permit);
+        let last = approval(RequestId::Number((PROJECTED_APPROVAL_LIMIT - 1) as i64));
+        session.observe_approval(&permit.binding, last.clone()).unwrap();
+        for n in 0..EARLY_RESOLUTION_LIMIT - 1 {
+            assert_eq!(
+                session.resolve_codex(
+                    turn(&permit), permit.generation, &RequestId::Number(1000 + n as i64),
+                ),
+                Ok(Resolution::Recorded)
+            );
+        }
+        assert!(!session.approvals_suspended());
+        assert_eq!(session.pending_approvals().count(), 1);
+        session.decide_codex(&permit.binding, permit.generation, &last, false).unwrap();
+        assert_eq!(
+            session.resolve_codex(turn(&permit), permit.generation, &last.request),
+            Ok(Resolution::Recorded)
+        );
+        assert_eq!(
+            session.resolve_codex(
+                turn(&permit), permit.generation,
+                &RequestId::Number(1000 + (EARLY_RESOLUTION_LIMIT - 1) as i64),
+            ),
+            Ok(Resolution::Suspended)
+        );
+        assert!(session.approvals_suspended());
+        assert_eq!(session.early_resolutions.len(), EARLY_RESOLUTION_LIMIT);
+        assert_eq!(session.approvals.len(), PROJECTED_APPROVAL_LIMIT);
+        let before = saved(&session);
+        assert_eq!(
+            session.observe_approval(&permit.binding, last),
+            Err(Error::Backpressure)
+        );
+        assert_eq!(saved(&session), before);
     }
 }
