@@ -309,6 +309,55 @@ impl LocalDiagnostic {
     }
 }
 
+/// Display-only metadata for the fixed built-in MCP fixture. This is not an
+/// external catalog, provider readiness, consent, an inspection, or a run token.
+/// Fingerprints hash the deterministic JSON encoding of the verified descriptor
+/// and its two schemas, not the raw wire envelope.
+pub struct FixtureCatalogDisplay {
+    descriptor_sha:String,input_schema_sha:String,output_schema_sha:String,
+    discovered:u8,listed:u8,invoked:u8,
+}
+impl FixtureCatalogDisplay {
+    pub fn protocol(&self)->&'static str { PROTOCOL }
+    pub fn transport(&self)->&'static str { TRANSPORT }
+    pub fn tool_name(&self)->&'static str { TOOL }
+    pub fn descriptor_sha256(&self)->&str { &self.descriptor_sha }
+    pub fn input_schema_sha256(&self)->&str { &self.input_schema_sha }
+    pub fn output_schema_sha256(&self)->&str { &self.output_schema_sha }
+    pub fn discoveries(&self)->u8 { self.discovered }
+    pub fn lists(&self)->u8 { self.listed }
+    pub fn invocations(&self)->u8 { self.invoked }
+}
+
+fn fixture_display_projection(raw:&[u8],id:i64,counts:(u8,u8,u8))->Result<FixtureCatalogDisplay> {
+    // Existing closed, bounded, duplicate-aware validation precedes any Value
+    // projection. This private helper accepts only the one fixed list result.
+    verify(raw,&list_result(id)?)?;
+    if counts!=(1,1,0) { return Err(Fault::UnexpectedResponse); }
+    let list:Value=serde_json::from_slice(raw).map_err(|_|Fault::Wire)?;
+    let actual=list.get("result").and_then(|v|v.get("tools"))
+        .and_then(Value::as_array).and_then(|v|v.first()).ok_or(Fault::UnexpectedResponse)?;
+    if actual.get("name").and_then(Value::as_str)!=Some(TOOL) { return Err(Fault::UnexpectedResponse); }
+    let input=actual.get("inputSchema").ok_or(Fault::UnexpectedResponse)?;
+    let output=actual.get("outputSchema").ok_or(Fault::UnexpectedResponse)?;
+    Ok(FixtureCatalogDisplay{
+        descriptor_sha:sha(&encode(actual)?),
+        input_schema_sha:sha(&encode(input)?),
+        output_schema_sha:sha(&encode(output)?),
+        discovered:counts.0,listed:counts.1,invoked:counts.2,
+    })
+}
+
+/// Observe a fresh private fixed-fixture discover and list. No existing
+/// LocalDiagnostic state is consulted or altered, and no tool is invoked.
+/// The returned display type cannot be used to run the fixture.
+pub fn inspect_fixture_catalog_for_display()->Result<FixtureCatalogDisplay> {
+    let mut s=FixtureServer::default();
+    roundtrip(&mut s,&request(1,"server/discover",false),&discover_result(1))?;
+    let raw=s.dispatch(&encode(&request(2,"tools/list",false))?)?;
+    fixture_display_projection(&raw,2,(s.discovered,s.listed,s.invoked))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,5 +550,83 @@ mod tests {
         assert_eq!((s.discovered,s.listed,s.invoked),(0,0,1));
         assert!(matches!(s.dispatch(&encode(&request(5,"tools/call",true)).unwrap()),Err(Fault::Busy)));
         assert_eq!(s.invoked,1);
+    }
+}
+
+#[cfg(test)]
+mod fixture_catalog_display_tests {
+    use super::*;
+
+    #[test]
+    fn fixture_catalog_display_reports_exact_builtin_metadata_without_invocation() {
+        let display=inspect_fixture_catalog_for_display().unwrap();
+        assert_eq!(display.protocol(),"2026-07-28");
+        assert_eq!(display.transport(),"built-in in-memory MCP protocol self-test");
+        assert_eq!(display.tool_name(),"fixture_digest");
+        assert_eq!((display.discoveries(),display.lists(),display.invocations()),(1,1,0));
+        // Independent golden compact, recursively key-sorted JSON fingerprints
+        // from the fixed descriptor and schemas, not derived from this response.
+        assert_eq!(display.descriptor_sha256(),"e4a609c7a338cae03095005933ae5eea2245f40452b39180c739b9c320be7d4f");
+        assert_eq!(display.input_schema_sha256(),"99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa");
+        assert_eq!(display.output_schema_sha256(),"dd5f7d17d9276cc6ec1d26c551759843636188cabffbad53e6a2c85f552bf6d0");
+    }
+
+    #[test]
+    fn fixture_catalog_display_refuses_closed_malformed_wires_or_invoked_count() {
+        let want=list_result(2).unwrap();
+        let good=encode(&want).unwrap();
+        let text=String::from_utf8(good.clone()).unwrap();
+        for malformed in [
+            text.replacen(r#""id":2"#,r#""id":2,"id":2"#,1),
+            text.replacen(r#""additionalProperties":false"#,
+                r#""additionalProperties":false,"additional\u0050roperties":false"#,1),
+            format!("{text}{{}}"),
+        ] {
+            assert_ne!(malformed,text);
+            assert!(matches!(fixture_display_projection(malformed.as_bytes(),2,(1,1,0)),Err(Fault::Wire)));
+        }
+        assert!(matches!(fixture_display_projection(&[0xff],2,(1,1,0)),Err(Fault::Wire)));
+        assert!(matches!(fixture_display_projection(&vec![b'x';MAX_FRAME+1],2,(1,1,0)),Err(Fault::Limit)));
+        for variant in 0..8 {
+            let mut bad=want.clone();
+            match variant {
+                0=>bad["id"]=json!(3),
+                1=>bad["result"]["tools"].as_array_mut().unwrap().push(descriptor().unwrap()),
+                2=>bad["result"]["tools"][0]["inputSchema"]["additionalProperties"]=json!(true),
+                3=>bad["result"]["tools"][0]["outputSchema"]["required"]=json!([]),
+                4=>bad["result"]["resultType"]=json!("partial"),
+                5=>bad["result"]["nextCursor"]=json!("other"),
+                6=>bad["result"]["cacheScope"]=json!("public"),
+                _=>bad["result"]["tools"][0]["name"]=json!("unexpected"),
+            }
+            assert!(matches!(fixture_display_projection(&encode(&bad).unwrap(),2,(1,1,0)),Err(Fault::UnexpectedResponse)));
+        }
+        for counts in [(1,1,1),(0,1,0),(1,0,0),(2,1,0),(1,2,0)] {
+            assert!(matches!(fixture_display_projection(&good,2,counts),Err(Fault::UnexpectedResponse)));
+        }
+        let rejected=error(2,-32602,"Invalid params",None).unwrap();
+        assert!(matches!(fixture_display_projection(&rejected,2,(1,1,0)),Err(Fault::Rejected)));
+        assert!(fixture_display_projection(&good,2,(1,1,0)).is_ok());
+    }
+
+    #[test]
+    fn fixture_catalog_display_never_touches_existing_pending_inspection() {
+        let mut existing=LocalDiagnostic::new();
+        let original=existing.inspect().unwrap();
+        let generation=existing.last_generation;
+        let display=inspect_fixture_catalog_for_display().unwrap();
+        assert_eq!((display.discoveries(),display.lists(),display.invocations()),(1,1,0));
+        assert_eq!(original.invocations(),0);
+        assert_eq!(display.descriptor_sha256(),original.descriptor_sha256());
+        assert_eq!(existing.last_generation,generation);
+        assert!(existing.matches(&original));
+        assert!(matches!(existing.inspect(),Err(Fault::Busy)));
+        assert_eq!(inspect_fixture_catalog_for_display().unwrap().invocations(),0);
+        assert!(existing.matches(&original));
+        existing.cancel(original).unwrap();
+        let next=existing.inspect().unwrap();
+        assert_eq!(existing.last_generation,generation+1);
+        assert_eq!(next.invocations(),0);
+        existing.cancel(next).unwrap();
     }
 }
