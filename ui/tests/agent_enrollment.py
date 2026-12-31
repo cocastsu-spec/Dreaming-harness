@@ -90,7 +90,7 @@ PRODUCT_PINS = {
     "crates/server/src/native/agent_memory.rs": "e4568f0f5447d31cfa7ce2fd993a162c4c4539a315df588fa5df384a9fa5005f",
     "crates/server/src/native/archive.rs": "314d228a1f11ce5a1bf55b551400e1b120dc84029e9701c20b3d655e05e98bc9",
     "crates/server/src/native/fork_draft.rs": "994db0cc5ef87c496138dc3afcad6c698d7c1f0691e3499d695f416dda4168cb",
-    "crates/server/src/native/project_knowledge.rs": "708bd1abe58d0385b1ee0d20fd305dedbb513601bf3b7c4be47aead30da3fd35",
+    "crates/server/src/native/project_knowledge.rs": "80a30b991575163fbf11db2845318543f9ae0c8bc5bd388986ba3df00d08dd0f",
     "crates/server/src/native/project_notes.rs": "7f3dbae2db94da9b3d725ce233ae7ad0a5fa2d1c80e27b577675b3fa2967bfac",
     "crates/server/src/service.rs": "81eae16dec03d2882b9d8bd90b3f19f99a3d0136a5666dd30ecd2780bc2d08c8",
     "crates/server/src/service/worker.rs": "97954a9d788b51050e7d95da39148fe77254b15adcf917f935ec65e8ba0a5576",

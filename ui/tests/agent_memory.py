@@ -90,7 +90,7 @@ PRODUCT_PINS = {
     "crates/server/src/native/agent_memory.rs": "e4568f0f5447d31cfa7ce2fd993a162c4c4539a315df588fa5df384a9fa5005f",
     "crates/server/src/native/archive.rs": "314d228a1f11ce5a1bf55b551400e1b120dc84029e9701c20b3d655e05e98bc9",
     "crates/server/src/native/fork_draft.rs": "994db0cc5ef87c496138dc3afcad6c698d7c1f0691e3499d695f416dda4168cb",
-    "crates/server/src/native/project_knowledge.rs": "708bd1abe58d0385b1ee0d20fd305dedbb513601bf3b7c4be47aead30da3fd35",
+    "crates/server/src/native/project_knowledge.rs": "80a30b991575163fbf11db2845318543f9ae0c8bc5bd388986ba3df00d08dd0f",
     "crates/server/src/native/project_notes.rs": "7f3dbae2db94da9b3d725ce233ae7ad0a5fa2d1c80e27b577675b3fa2967bfac",
     "crates/server/src/service.rs": "81eae16dec03d2882b9d8bd90b3f19f99a3d0136a5666dd30ecd2780bc2d08c8",
     "crates/server/src/service/worker.rs": "97954a9d788b51050e7d95da39148fe77254b15adcf917f935ec65e8ba0a5576",
@@ -112,7 +112,7 @@ PRODUCT_PINS = {
     "ui/conversations.css": "ab8f484774868875f6037f839cd6a2658b11898edffc2a0c865f12f953c9cb55",
 }
 QA_REFS = {
-    "ui/tests/agent_enrollment.py": "54ea5c0fa0a641ddfb97912b9eca7009df8fd45b9c39868f4636434950a3df88",
+    "ui/tests/agent_enrollment.py": "6c46f92a9d23c4d33e142dfc6fda20d48cb443435a26f2ff95d631482ad7557f",
     "ui/tests/browser.py": "7295a7bf7c7c6520dc2c81a9a231ae801119aaf9ba8beda4be4201cfb9279ada",
     "tools/qualification/browser_kit_preflight.py": "d11dbd12f12f1615c4f7ff158299363c9f1f575412007f45f5027bfe149626d6",
     "ui/tests/project_notes.py": "40782c888d8c5e5e5bd58a3cc50fb848a037cb233d38388827fe9e874b2e2da7",
