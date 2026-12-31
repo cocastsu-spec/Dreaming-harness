@@ -74,7 +74,7 @@ PRODUCT_PINS = {
     "crates/dreaming-web/src/browser/workspace/project_notes.rs": "62246ccf66923f2dae4fc939a52ba2f5fc5ba16ffcddac587a39567cba9b2c70",
     "crates/dreaming-web/src/chat.rs": "4ebf52aaeada8dfdb11f51b90a4d89addb4f0aae374302a249b7080ccf4e2036",
     "crates/dreaming-web/src/palette_query.rs": "423e9e266f86739900458bd4a523788cf47c04be0641dbcc61fe623280b0d5d5",
-    "crates/dreaming-web/src/view.rs": "2a03893521b4aeac98af4b94e9ef20b85f971d7da75370fb0a89ec116f5165ff",
+    "crates/dreaming-web/src/view.rs": "87facc8092a7c80126533e6551e381ef87a9f484adf606a31035a60072503934",
     "crates/dreaming-web/src/view/mission_handoff.rs": "339fb7b8e19e640d057906798675a0fed38542bd64beed7a9e151407829f751c",
     "crates/dreaming-web/src/view/runtime_activity.rs": "2c7a916463e9456fcf6f37972d327e4f5cd56c4dcb52e07957db9b0d3ebc9bbe",
     "crates/dreaming-web/src/view/workspace.rs": "0dca575e56fac905ef59053dc59872b0e1082466ddf1f310a54b495460c55412",
@@ -111,7 +111,7 @@ PRODUCT_PINS = {
 QA_REFS = {
     "ui/tests/browser.py": "7295a7bf7c7c6520dc2c81a9a231ae801119aaf9ba8beda4be4201cfb9279ada",
     "tools/qualification/browser_kit_preflight.py": "d11dbd12f12f1615c4f7ff158299363c9f1f575412007f45f5027bfe149626d6",
-    "ui/tests/project_notes.py": "c6d15cd67fd1f96c7c4d9516b74f1a84b98505c0d8d844e1cfa5d36d26ccf0e2",
+    "ui/tests/project_notes.py": "40782c888d8c5e5e5bd58a3cc50fb848a037cb233d38388827fe9e874b2e2da7",
     "crates/server/examples/project_notes_preview.rs": "d3049cba4b19ed4f4f1cddd1999691314dc909b4219b327edc174340ff756b7f",
     "ui/tests/project_knowledge.py": "1970c20886aabdd84b37136b48723d7857e97707eee4163baf5219f9a7c6fbf1",
     "crates/server/examples/project_knowledge_preview.rs": "e9f1e31e8e4e850bb18869b95b937b14a9afc039e7f506fc5ef14604577587b7",

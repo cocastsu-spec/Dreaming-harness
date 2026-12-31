@@ -1450,7 +1450,57 @@ pub(crate) fn conversation(s: &Session, w: &Workspace) -> Html {
     }
 }
 
+// These are read-only explanations already returned by the server. The
+// inspector is an accepted owner snapshot, not a live runtime/model check.
+// Never echo an arbitrary reason string (including paths or transport errors)
+// or carry a stale/foreign snapshot into a new panel.
+fn profile_blockers_visible(s: &Session, w: &Workspace) -> bool {
+    s.ready && s.paired && s.inspect && s.panel == Panel::Profiles
+        && !s.start_stale && s.pending_revision.is_none()
+        && s.data.as_ref().is_some_and(|current| std::ptr::eq(current, w))
+        && s.allowed("profile.detail")
+}
+
+fn profile_start_blocker(p: &ProfileRow) -> Option<&'static str> {
+    let e = p.eligibility.as_ref()?;
+    if e.can_start || !p.role.eq_ignore_ascii_case("lead") || e.runtime.is_empty() {
+        return None;
+    }
+    match e.reason.as_str() {
+        "native_unbound" if e.runtime != "planning" => {
+            return Some("No native runtime is connected. Choose a local planning Lead.");
+        }
+        "unsupported_planning" if e.runtime == "planning" => {
+            return Some("This configuration cannot run in local planning. Choose a compatible Lead.");
+        }
+        _ => {}
+    }
+    if e.runtime == "planning" {
+        return None;
+    }
+    // Exact static messages from native mission policy/eligibility only.
+    // A new or unsupported backend reason leaves the generic status intact.
+    const KNOWN: &[&str] = &[
+        "SLP requires a native mission profile with explicit tracked file permissions.",
+        "Choose a native model ID with exact whitespace and at most 256 UTF-8 bytes.",
+        "Choose a supported native reasoning effort, or leave it unset.",
+        "Claude cannot bind its SLP session before delivery. Choose Codex.",
+        "Choose an approved native CLI instance for this runtime.",
+        "Create one mission Engineer and one mission Reviewer profile.",
+        "Choose a single mission profile per worker role.",
+        "Give every role matching tracked file reads and the Engineer a matching write grant.",
+        "Configure the approved native CLI executable before starting this mission.",
+        "Pinned skill unavailable. For a matching file you trust, use Project → Install Markdown skill… in the desktop app.",
+        "Invalid skill pin.",
+        "Pinned skill unreadable.",
+        "Skill contents do not match the pinned SHA-256 or size limit.",
+        "Pinned skill is blank or contains invalid text.",
+    ];
+    KNOWN.iter().copied().find(|reason| *reason == e.reason.as_str())
+}
+
 fn profiles(s: &Session, w: &Workspace) -> Html {
+    let show_blockers = profile_blockers_visible(s, w);
     html! {
         section.profiles aria-labelledby="profiles-title" {
             div.title {
@@ -1487,7 +1537,14 @@ fn profiles(s: &Session, w: &Workspace) -> Html {
                     @if p.role.eq_ignore_ascii_case("lead") {
                         @if eligible(p) && p.eligibility.as_ref().is_some_and(|e| e.runtime=="codex") { small.status data-state="accepted" { "Ready for native execution" } }
                         @else if eligible(p) { small.status { "Local planning only" } }
-                        @else { small.status data-state="blocked" { "Start unavailable" } }
+                        @else {
+                            small.status data-state="blocked" { "Start unavailable" }
+                            @if show_blockers {
+                                @if let Some(reason) = profile_start_blocker(p) {
+                                    p.meta.profile-start-blocker { "Last accepted start blocker: " (reason) }
+                                }
+                            }
+                        }
                     }
                     @if s.allowed("profile.preflight") {
                         (preflight::receipt(p,w.revision))
@@ -3054,5 +3111,94 @@ mod palette_tests {
         assert_eq!(html.matches("role=\"option\"").count(), 1);
         s.chat.snapshot.as_mut().unwrap().project_id = "other".into();
         assert!(palette_rows(&s, &w).into_string().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod profile_start_blocker_tests {
+    use super::*;
+    use dreaming_ui_contract::Eligibility;
+
+    const TEAM: &str = "Create one mission Engineer and one mission Reviewer profile.";
+    const GRANTS: &str = "Give every role matching tracked file reads and the Engineer a matching write grant.";
+    const MODEL: &str = "Choose a native model ID with exact whitespace and at most 256 UTF-8 bytes.";
+    const MARKER: &str = "Last accepted start blocker: ";
+    fn profile(id: &str, role: &str, runtime: &str, reason: &str, can_start: bool) -> ProfileRow {
+        ProfileRow {
+            id: id.into(), name: id.into(), version: 1, role: role.into(),
+            provider: "fixture".into(), model: "fixture".into(), permission_mode: "supervised".into(),
+            eligibility: Some(Eligibility {
+                can_start, reason: reason.into(), runtime: runtime.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+    fn session(profiles: Vec<ProfileRow>) -> Session {
+        Session {
+            paired: true, ready: true, inspect: true, panel: Panel::Profiles,
+            data: Some(Workspace {
+                project_id: "owned-fixture".into(), revision: 7,
+                capabilities: vec!["profile.detail".into()], profiles, ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+    fn render(s: &Session) -> String {
+        profiles(s, s.data.as_ref().unwrap()).into_string()
+    }
+
+    #[test]
+    fn current_profile_rows_explain_known_last_accepted_blockers_without_changing_status() {
+        let s = session(vec![
+            profile("team", "lead", "codex", TEAM, false),
+            profile("grants", "lead", "codex", GRANTS, false),
+            profile("model", "lead", "codex", MODEL, false),
+            profile("native", "lead", "codex", "native_unbound", false),
+            profile("planning", "lead", "planning", "unsupported_planning", false),
+            profile("ready", "lead", "codex", "native_ready", true),
+            profile("engineer", "engineer", "codex", TEAM, false),
+            profile("inconsistent", "lead", "planning", TEAM, false),
+        ]);
+        let html = render(&s);
+        for hint in [TEAM, GRANTS, MODEL,
+            "No native runtime is connected. Choose a local planning Lead.",
+            "This configuration cannot run in local planning. Choose a compatible Lead."] {
+            assert!(html.contains(&format!("{MARKER}{hint}")));
+        }
+        assert_eq!(html.matches(MARKER).count(), 5);
+        assert_eq!(html.matches("Start unavailable").count(), 6);
+        assert_eq!(html.matches("Ready for native execution").count(), 1);
+        assert_eq!(html.matches("Check desktop chat").count(), 8);
+    }
+
+    #[test]
+    fn profile_blocker_hides_unknown_noncurrent_stale_or_unauthorized_reason() {
+        let fresh = || session(vec![
+            profile("known", "lead", "codex", TEAM, false),
+            profile("unknown", "lead", "codex", "private /home/fixture/unknown diagnostic", false),
+            profile("incomplete", "lead", "", TEAM, false),
+            profile("contradiction", "lead", "codex", TEAM, true),
+        ]);
+        let s = fresh();
+        let html = render(&s);
+        assert_eq!(html.matches(MARKER).count(), 1);
+        assert!(!html.contains("private /home/fixture/unknown diagnostic"));
+        assert!(!profiles(&s, &s.data.as_ref().unwrap().clone()).into_string().contains(MARKER));
+        for lose in [
+            (|s: &mut Session| s.start_stale = true) as fn(&mut Session),
+            |s| s.pending_revision = Some(8),
+            |s| s.paired = false,
+            |s| s.ready = false,
+            |s| s.inspect = false,
+            |s| s.panel = Panel::Tasks,
+            |s| s.data.as_mut().unwrap().capabilities.clear(),
+        ] {
+            let mut s = fresh();
+            lose(&mut s);
+            let html = render(&s);
+            assert!(!html.contains(MARKER));
+            assert!(html.contains("Start unavailable"));
+        }
     }
 }
