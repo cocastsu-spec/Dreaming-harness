@@ -54,7 +54,7 @@ PRODUCT_PINS = {
     "Cargo.lock": "da4779f087b15c1916ccfc6a0706c2d0630f3cefbd694f159f4e8fce5da1cc32",
     "crates/server/src/native.rs": "67c0bbef52387def56f27ea9f8336c6e13a490699abce7f30df6ecd15ba148b0",
     "crates/server/src/events.rs": "8db559abeaae02be842dfbdf3810a36694ea8222a31980f23da7d55dd160081a",
-    "crates/server/src/native/prefix.rs": "2d6b446d51b9232cb45b52f0b76283b0a0980107ce18fb75eb0d72b67ae037e4",
+    "crates/server/src/native/prefix.rs": "e94f192ddbbfed470deb2dab6565eb5ba317f16fa8558236cea5499cdfc8d61c",
     "crates/dreaming-web/src/browser.rs": "ad01129bb3e7ff72560b3b95c1e41f9defdae388ec463e05f5f88cc16f10e078",
     "crates/dreaming-web/src/browser/workspace.rs": "24db1baebb67021f7d2bc725d535f6fa75756801d35c243bb8041f5be6ac8202",
     "crates/dreaming-web/src/browser/workspace/agent_enrollment.rs": "37564796d372edad0e98a17a2e3d3f8fdc335c0d1a92f29b0094a7827e28d568",
