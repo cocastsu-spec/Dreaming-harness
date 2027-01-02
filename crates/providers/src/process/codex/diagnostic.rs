@@ -103,4 +103,17 @@ mod tests {
         )
         .contains("local sandbox"));
     }
+
+    #[test]
+    fn unknown_http_status_does_not_promote_provider_text_to_diagnosis() {
+        let error = json!({
+            "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 418}},
+            "message": "PRIVATE-FIXTURE-401: HTTP 401 authentication failed",
+            "additionalDetails": "PRIVATE-FIXTURE-429: HTTP 429 usage limit"
+        });
+        assert_eq!(
+            failure(&error),
+            "Codex reported a connection problem. Review any changes before sending again."
+        );
+    }
 }
