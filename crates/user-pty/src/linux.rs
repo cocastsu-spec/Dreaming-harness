@@ -4,7 +4,7 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
         unix::process::{CommandExt, ExitStatusExt},
     },
     path::Path,
@@ -37,9 +37,39 @@ impl PtyProcess {
         size: PtySize,
         env: &[(OsString, OsString)],
     ) -> io::Result<Self> {
+        if !cwd.is_absolute() {
+            return Err(invalid("absolute working directory required"));
+        }
+        Self::spawn_inner(program, args, Some(cwd), None, size, env)
+    }
+
+    pub(super) fn spawn_at(
+        program: &Path,
+        args: &[OsString],
+        cwd: BorrowedFd<'_>,
+        size: PtySize,
+    ) -> io::Result<Self> {
+        Self::spawn_inner(
+            program,
+            args,
+            None,
+            Some(cwd.try_clone_to_owned()?),
+            size,
+            &[],
+        )
+    }
+
+    fn spawn_inner(
+        program: &Path,
+        args: &[OsString],
+        cwd_path: Option<&Path>,
+        cwd_fd: Option<OwnedFd>,
+        size: PtySize,
+        env: &[(OsString, OsString)],
+    ) -> io::Result<Self> {
         checked_size(size)?;
-        if !program.is_absolute() || !cwd.is_absolute() {
-            return Err(invalid("absolute program and working directory required"));
+        if !program.is_absolute() {
+            return Err(invalid("absolute program required"));
         }
         // SAFETY: these syscalls return new owned descriptors. Opening the
         // slave from the master avoids a path-based slave lookup.
@@ -58,9 +88,11 @@ impl PtyProcess {
         };
         set_size(&master, size)?;
         let mut command = Command::new(program);
+        if let Some(path) = cwd_path {
+            command.current_dir(path);
+        }
         command
             .args(args)
-            .current_dir(cwd)
             .env_clear()
             .env("TERM", "xterm-256color")
             .env("LANG", "C.UTF-8")
@@ -71,7 +103,12 @@ impl PtyProcess {
         // SAFETY: stdio is installed before this hook; it does only narrow
         // post-fork syscall setup. Do not call process_group before setsid.
         unsafe {
-            command.pre_exec(child_setup);
+            command.pre_exec(move || {
+                if let Some(fd) = cwd_fd.as_ref() {
+                    cvt(libc::fchdir(fd.as_raw_fd()))?;
+                }
+                child_setup()
+            });
         }
         let child = command.spawn()?;
         drop(command); // Command retained its slave descriptor setup.
@@ -120,7 +157,8 @@ impl PtyProcess {
             return Ok(PtyRead::Eof);
         }
         let Some(master) = self.master.as_mut() else {
-            return Ok(PtyRead::Eof);
+            // Local close is not an observed kernel EOF.
+            return Err(closed());
         };
         let mut data = vec![0; max];
         while ready(master, libc::POLLIN, deadline)? {
@@ -181,9 +219,11 @@ impl PtyProcess {
         finish(accepted, InputEnd::Complete)
     }
 
-    /// Drain until both kernel EOF and actual child status, or the deadline.
-    /// Surplus data is counted precisely; the caller must not report an
-    /// untruncated transcript when discarded > 0.
+    /// Drain until actual child status and either kernel EOF or an already
+    /// closed local master, or the deadline. A locally closed master without
+    /// observed EOF returns a partial receipt, even when exit is confirmed.
+    /// Surplus data is counted precisely; a complete transcript still
+    /// requires observed EOF, actual exit and zero discarded bytes.
     pub fn drain_until_exit(
         &mut self,
         retain: usize,
@@ -196,7 +236,9 @@ impl PtyProcess {
         let mut discarded = 0u64;
         loop {
             self.collect_exit()?;
-            if (self.eof && self.exit.is_some()) || Instant::now() >= deadline {
+            if drain_can_return(self.eof, self.master.is_none(), self.exit.is_some())
+                || Instant::now() >= deadline
+            {
                 break;
             }
             let tick = (Instant::now() + TICK).min(deadline);
@@ -403,6 +445,12 @@ fn set_size(fd: &impl AsRawFd, size: PtySize) -> io::Result<()> {
     cvt(unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &raw) }).map(|_| ())
 }
 
+// Once exit is observed, no more data can arrive through an absent master.
+// This is a return condition, not proof of transcript completeness.
+fn drain_can_return(eof: bool, master_closed: bool, exit_observed: bool) -> bool {
+    (eof || master_closed) && exit_observed
+}
+
 fn retryable(e: &io::Error) -> bool {
     matches!(
         e.kind(),
@@ -427,4 +475,105 @@ unsafe fn own(v: libc::c_int) -> io::Result<OwnedFd> {
         // SAFETY: caller supplies a successful newly-owned fd or negative failure.
         unsafe { OwnedFd::from_raw_fd(fd) }
     })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_master_without_observed_eof_is_not_kernel_eof() {
+        // Pure modeled post-close state. No fd, child, process launch,
+        // signaling, waiting for a child or host integration in this test.
+        for observed_eof in [false, true] {
+            let mut p = PtyProcess {
+                master: None,
+                child: None,
+                group: 0,
+                exit: None,
+                eof: observed_eof,
+            };
+            let expired = Instant::now();
+            for invalid_size in [0, MAX_READ_BYTES + 1] {
+                assert_eq!(
+                    p.read_chunk(invalid_size, expired).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+            }
+            if observed_eof {
+                assert_eq!(p.read_chunk(1, expired).unwrap(), PtyRead::Eof);
+            } else {
+                assert_eq!(
+                    p.read_chunk(1, expired).unwrap_err().kind(),
+                    io::ErrorKind::BrokenPipe
+                );
+            }
+            assert_eq!(p.eof, observed_eof);
+            assert_eq!(
+                p.write_input(b"x", expired).unwrap(),
+                InputReceipt {
+                    accepted: 0,
+                    end: InputEnd::Closed,
+                }
+            );
+            // Already expired, no child or master: no wait/IO, and no
+            // fabricated EOF or exit in the existing drain receipt.
+            let receipt = p.drain_until_exit(0, expired).unwrap();
+            assert!(receipt.output.is_empty());
+            assert_eq!(receipt.discarded, 0);
+            assert_eq!(receipt.eof, observed_eof);
+            assert_eq!(receipt.exit, None);
+        }
+    }
+
+    #[test]
+    fn drain_can_return_after_local_close_and_confirmed_exit_only() {
+        // Explicit state table for the actual loop predicate. An open master
+        // without EOF must still be drained; unknown exit must still wait
+        // (subject to the existing deadline) even if output is unavailable.
+        for (eof, closed, exit, expected) in [
+            (false, false, false, false),
+            (false, false, true, false),
+            (false, true, false, false),
+            (false, true, true, true),
+            (true, false, false, false),
+            (true, false, true, true),
+            (true, true, false, false),
+            (true, true, true, true),
+        ] {
+            assert_eq!(drain_can_return(eof, closed, exit), expected);
+        }
+    }
+
+    #[test]
+    fn drain_closed_master_receipt_keeps_actual_exit_and_eof_distinct() {
+        let status = PtyExit { code: Some(7), signal: None };
+        for eof in [false, true] {
+            for exit in [None, Some(status)] {
+                // Modeled private state, no actual fd/child or process work.
+                let mut p = PtyProcess {
+                    master: None,
+                    child: None,
+                    group: 0,
+                    exit,
+                    eof,
+                };
+                assert_eq!(
+                    drain_can_return(p.eof, p.master.is_none(), p.exit.is_some()),
+                    exit.is_some()
+                );
+                // Use an expired deadline to exercise receipt construction
+                // without sleeps/time measurements, even for unknown exit.
+                let receipt = p.drain_until_exit(0, Instant::now()).unwrap();
+                assert!(receipt.output.is_empty());
+                assert_eq!(receipt.discarded, 0);
+                assert_eq!(receipt.eof, eof);
+                assert_eq!(receipt.exit, exit);
+                assert_eq!(p.eof, eof);
+                assert_eq!(p.exit, exit);
+            }
+        }
+    }
+
 }

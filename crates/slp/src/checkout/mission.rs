@@ -161,6 +161,10 @@ impl Repository<'_> {
                 return Err(ReadError::Changed);
             }
             let target = git_worktree_arg(&path)?;
+            // Admission checked the configuration before this work was
+            // planned. Checkout must not use prohibited configuration that
+            // was added since then, even if registration would reject it.
+            Self::check_config(&repo)?;
             repo.run(
                 &[
                     "-c",

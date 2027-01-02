@@ -57,6 +57,7 @@ fn watch(project: String) -> Option<Watch> {
             return;
         }
         if SESSION.with_borrow_mut(|s| s.hint(&id, &event.last_event_id(), &text)) {
+            chatting::session_info::retire();
             worktrees::workspace_changed();
             render_status();
             update_start_info();
@@ -84,8 +85,11 @@ fn watch(project: String) -> Option<Watch> {
             // Covers a start/finish between the initial GET and subscribe,
             // including an idle tab that missed the entire turn offline.
             chatting::invalidated();
-        } else if conn.ready_state() == EventSource::CLOSED {
-            spawn_local(check_access(conn.clone()));
+        } else {
+            chatting::session_info::retire();
+            if conn.ready_state() == EventSource::CLOSED {
+                spawn_local(check_access(conn.clone()));
+            }
         }
     }) as Box<dyn FnMut(Event)>);
     source.set_onmessage(Some(message.as_ref().unchecked_ref()));

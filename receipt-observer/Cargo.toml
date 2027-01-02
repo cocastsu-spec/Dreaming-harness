@@ -1,0 +1,15 @@
+[package]
+name = "team08-denial-receipt-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+[workspace]
+[dependencies]
+axum = { version="0.8", default-features=false }
+dreaming-server = { path="../crates/server" }
+serde_json = "1"
+tempfile = "3"
+tokio = { version="1", features=["macros", "rt", "time"] }
+tower = { version="0.5", features=["util"] }
+
+rusqlite = "=0.37.0"

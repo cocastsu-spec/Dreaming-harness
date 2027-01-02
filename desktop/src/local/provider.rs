@@ -213,7 +213,7 @@ impl Desktop {
                 return Err(invalid());
             }
         }
-        let original = same_file::Handle::from_path(&p.path)?;
+        verify_project(&p.path, &p.approved)?;
         if !owner.can_rebind() {
             return Err(invalid());
         }
@@ -229,7 +229,6 @@ impl Desktop {
         next.persist(path)?;
         // Nothing from the previous instance (in particular, an edit grant)
         // may cross the next native page load.
-        p.reconnect = Some(original);
         p.host = None;
         Ok(())
     }

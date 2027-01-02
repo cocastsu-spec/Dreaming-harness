@@ -23,6 +23,9 @@ fn item(slug: &str) -> Value {
         "supportedReasoningEfforts":[{"reasoningEffort":"high"},{"reasoningEffort":"medium"},
             {"reasoningEffort":"high"},{"reasoningEffort":"unrecognized"}],"defaultReasoningEffort":"medium"})
 }
+#[path = "catalog_cases/empty_pages.rs"]
+mod empty_pages;
+
 fn fixture() {
     let cwd = env::current_dir().unwrap();
     assert!(cwd
@@ -89,6 +92,9 @@ fn fixture() {
     hidden["defaultReasoningEffort"] = json!(false);
     if case == "empty" {
         reply(&req["id"], json!({"data":[hidden],"nextCursor":null}));
+        return;
+    }
+    if empty_pages::serve(case, &req, &hidden, &home) {
         return;
     }
     if case == "malformed" {
@@ -197,6 +203,7 @@ async fn main() {
         fs::remove_dir(home).unwrap();
         println!("PASS catalog_loopback/{case}");
     }
+    empty_pages::check(&runtime, &root, &project, &data).await;
     fs::remove_dir(data).unwrap();
     fs::remove_dir(project).unwrap();
     fs::remove_dir(root).unwrap();

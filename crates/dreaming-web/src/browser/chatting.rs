@@ -2,24 +2,33 @@
 //! newer approval or draft and chat traffic must not serialize Mission Stop.
 use super::*;
 mod archive;
+mod model_finder;
 pub(super) mod fork_draft;
 mod pin;
+pub(super) mod session_info;
 mod title;
 mod turns;
+mod reading_place;
+pub(super) mod reading_place_dom;
 pub(super) use title::{closed as close_title_dialog, key as title_key};
 pub(super) use turns::sync as sync_reader;
 
 thread_local! {
     static DISCOVERY: Cell<u32> = const { Cell::new(0) };
+    static DIRECT_CHOICE: Cell<u32> = const { Cell::new(0) };
     static REQUEST: Cell<u32> = const { Cell::new(0) };
     static LOADING: Cell<bool> = const { Cell::new(false) };
     static DIRTY: Cell<bool> = const { Cell::new(false) };
     static TIMER: Cell<bool> = const { Cell::new(false) };
+    static ROLE_TRANSPORT: Cell<Option<(relay::RoleAttempt, u32, u32)>> = const { Cell::new(None) };
 }
 
 pub(super) fn sync() {
+    model_finder::sync();
+    patch::retire_detached_result_browse();
     pin::sync();
     archive::sync();
+    session_info::sync();
     if !SESSION.with_borrow(|s| s.paired) {
         REQUEST.set(REQUEST.get().wrapping_add(1));
         LOADING.set(false);
@@ -34,6 +43,13 @@ pub(super) fn sync() {
 // Collapse hints during a command or snapshot into one trailing read.
 // Never replay a command or clear its error.
 pub(super) fn invalidated() {
+    invalidated_inner(false);
+}
+
+fn invalidated_inner(trailing: bool) {
+    model_finder::retire();
+    palette::retire_loaded_read();
+    session_info::retire();
     insert::clear();
     fork_draft::invalidate();
     if SESSION.with_borrow(|s| s.desktop) {
@@ -46,7 +62,7 @@ pub(super) fn invalidated() {
     if LOADING.get() {
         DIRTY.set(true);
     } else {
-        request("chat.refresh");
+        request_inner("chat.refresh", false, trailing, false);
     }
 }
 
@@ -70,6 +86,11 @@ fn schedule() {
 }
 
 pub(super) fn action(name: &str, id: Option<String>) {
+    perform_chat_action(name, id);
+    mission_approval_sync();
+}
+
+fn perform_chat_action(name: &str, id: Option<String>) {
     if !SESSION.with_borrow(|s| s.paired) {
         return;
     }
@@ -98,8 +119,27 @@ pub(super) fn action(name: &str, id: Option<String>) {
             insert::undo();
         }
         "chat.discover" => discover(),
+        "chat.effort-next" => {
+            if id.as_deref().is_some_and(|rendered| {
+                SESSION.with_borrow_mut(|s| {
+                    !s.start_stale
+                        && s.pending_revision.is_none()
+                        && s.data
+                            .as_ref()
+                            .is_some_and(|w| s.chat.cycle_local_effort(w, rendered))
+                })
+            }) {
+                render_controls();
+            }
+        }
         "chat.archive" => {
-            let _ = archive::action(id.as_deref());
+            if archive::action(id.as_deref()).is_some() {
+                if let Some(id) = id.as_deref() {
+                    SESSION.with_borrow(|s| {
+                        if let Some(w) = &s.data { reading_place_dom::archive_launched(&w.project_id, id); }
+                    });
+                }
+            }
         }
         "chat.archive-list" => {
             let _ = archive::toggle();
@@ -112,7 +152,9 @@ pub(super) fn action(name: &str, id: Option<String>) {
         }
         "chat.latest" => tail::jump(),
         "chat.jump" => {
-            let _ = turns::jump(id.as_deref());
+            if turns::jump(id.as_deref()).is_some() {
+                reading_place_dom::explicit_position();
+            }
         }
         "chat.find" | "chat.before" | "chat.after" | "chat.close-find" => find_text::action(name),
         "chat.awaiting" => awaiting::jump(id.as_deref()),
@@ -132,6 +174,8 @@ pub(super) fn action(name: &str, id: Option<String>) {
         "chat.next-failure" => patch::step(id.as_deref(), false),
         "chat.failure" => patch::toggle(patch::Destination::Failure, id.as_deref()),
         "chat.command-result" => patch::toggle(patch::Destination::CommandResult, id.as_deref()),
+        "chat.previous-result" => patch::step_result(id.as_deref(), true),
+        "chat.next-result" => patch::step_result(id.as_deref(), false),
         "chat.confirm-settings" => {
             if SESSION.with_borrow_mut(|s| {
                 !s.start_stale
@@ -193,6 +237,9 @@ pub(super) fn action(name: &str, id: Option<String>) {
             }
         }
         "chat.new" | "chat.open" => {
+            model_finder::detach();
+            reading_place_dom::before_leave();
+            patch::retire_result_browse();
             record_navigation();
             insert::clear();
             let reuse = name == "chat.open" && SESSION.with_borrow(switch::retain_chat_shell);
@@ -219,24 +266,33 @@ pub(super) fn action(name: &str, id: Option<String>) {
             }
             if !reuse || switch::change_chat().is_none() {
                 draw();
+            } else {
+                reading_place_dom::mounted();
             }
             pin::sync();
             archive::sync();
-            bottom();
+            let remembered_anchor = reading_place_dom::has_mount_anchor();
+            if !remembered_anchor { bottom(); }
             focus(if element("message").is_some() {
                 "message"
             } else {
                 "feed"
             });
             restore_selection();
+            if remembered_anchor { reading_place_dom::restore_mount(true); }
+            if name == "chat.open" && LOADING.get() {
+                // A coalesced read for the previous chat cannot qualify this view.
+                DIRTY.set(true);
+            }
             request("chat.refresh");
         }
-        "chat.refresh" => request_inner(name, true),
+        "chat.refresh" => request_inner(name, true, false, false),
         _ => request(name),
     }
 }
 
 pub(super) fn reveal_receipt(event: Event) {
+    reading_place_dom::cancel_input();
     let Some(row) = event
         .target()
         .and_then(|e| e.dyn_into::<Element>().ok())
@@ -263,14 +319,45 @@ pub(super) fn reveal_receipt(event: Event) {
 }
 
 fn bottom() {
+    reading_place_dom::cancel_input();
     tail::clear();
     if let Some(feed) = element("feed") {
         feed.set_scroll_top(feed.scroll_height());
     }
 }
 
+/// Patch one mounted, already-known rail row when its own local draft crosses
+/// the blank/nonblank boundary. Never replace the composer or navigation.
+fn sync_draft_marker(chat: &chat::Chat, id: &str) {
+    let Some((index, thread)) = chat
+        .threads()
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.id == id && !t.archived && t.supervisor_for.is_none())
+    else {
+        return;
+    };
+    let Some(row) = element(&format!("chat-row-{index}")).filter(|el| {
+        el.get_attribute("data-id").as_deref() == Some(id) && !el.has_attribute("data-archived")
+    }) else {
+        return;
+    };
+    let draft = chat::rail_draft(chat, thread);
+    if row.has_attribute("data-draft") == draft {
+        return;
+    }
+    let _ = row.toggle_attribute_with_force("data-draft", draft);
+    let _ = row.set_attribute("aria-description", &chat::rail_description(thread, draft));
+    if draft {
+        let _ = row.set_attribute("aria-label", &thread.title);
+    } else {
+        let _ = row.remove_attribute("aria-label");
+    }
+}
+
 pub(super) fn input(target: &Element) {
     if matches!(target.id().as_str(), "message" | "chat-model") {
+        send_budget_note(None);
         insert::clear();
     }
     if target.id() == "message" {
@@ -279,7 +366,19 @@ pub(super) fn input(target: &Element) {
         };
         SESSION.with_borrow_mut(|s| {
             s.chat.draft_positions.remove(&s.chat.selected);
-            s.chat.drafts.insert(s.chat.selected.clone(), e.value());
+            let had_draft = s
+                .chat
+                .drafts
+                .get(&s.chat.selected)
+                .is_some_and(|d| !d.trim().is_empty());
+            let value = e.value();
+            let has_draft = !value.trim().is_empty();
+            s.chat.drafts.insert(s.chat.selected.clone(), value);
+            if had_draft != has_draft {
+                if let Some(id) = s.chat.selected.as_deref() {
+                    sync_draft_marker(&s.chat, id);
+                }
+            }
             if let Some(button) = element("copy-draft") {
                 let enabled = s.data.as_ref().is_some_and(|w| s.chat.can_recover(w));
                 let _ = button.toggle_attribute_with_force("disabled", !enabled);
@@ -299,14 +398,78 @@ pub(super) fn input(target: &Element) {
     }
 }
 pub(super) fn change(target: &Element) {
+    change_chat_choice(target);
+    mission_approval_sync();
+}
+
+fn direct_choice_scope(s: &Session, value: &str, serial: u32) -> Option<chat::DirectChoiceStamp> {
+    if rebind::preparing() || !s.paired || s.start_stale || s.pending_revision.is_some() { return None; }
+    s.chat.direct_choice_stamp(s.data.as_ref()?, value, chat::DirectChoiceEpochs {
+        pairing: PAIRING.get(), navigation: NAVIGATION.get(), workspace_sequence: SEQUENCE.get(),
+        chat_sequence: REQUEST.get(), choice_sequence: serial,
+    })
+}
+
+fn current_provider_control(target: &Element) -> bool {
+    target.is_connected() && element("chat-provider").as_ref() == Some(target)
+}
+
+pub(super) fn direct_provider_change(target: &Element, trusted: bool) -> bool {
+    let Some(el) = target.dyn_ref::<HtmlSelectElement>() else { return false; };
+    if el.id() != "chat-provider" { return false; }
+    let value = el.value();
+    if value == "cockpit" { return false; } // Keep the existing Cockpit event path.
+    if !current_provider_control(target) { return true; }
+    let serial = DIRECT_CHOICE.get().wrapping_add(1);
+    let stamp = if trusted && !el.disabled() {
+        SESSION.with_borrow(|s| direct_choice_scope(s, &value, serial))
+    } else { None };
+    let Some(stamp) = stamp else {
+        // Restoring a select value does not dispatch a change. Never clear
+        // settings or repaint a draft for a synthetic or unavailable choice.
+        SESSION.with_borrow(|s| el.set_value(s.chat.displayed_provider()));
+        mission_approval_sync();
+        return true;
+    };
+    model_finder::retire();
+    DIRECT_CHOICE.set(serial);
+    let field = el.clone();
+    let control = target.clone();
+    let active = document().active_element();
+    // Commit and paint in one microtask after the mutable DOM listener
+    // returns. No irreversible clearing before this exact ownership check.
+    spawn_local(async move {
+        if DIRECT_CHOICE.get() != serial || !current_provider_control(&control) { return; }
+        let accepted = !field.disabled() && field.value() == value && SESSION.with_borrow_mut(|s| {
+            if direct_choice_scope(s, &value, serial).as_ref() != Some(&stamp) { return false; }
+            s.data.as_ref().is_some_and(|w| s.chat.choose_direct_provider(w, &value))
+        });
+        if !accepted {
+            SESSION.with_borrow(|s| field.set_value(s.chat.displayed_provider()));
+            return;
+        }
+        // Commit the explicit direct choice before checking the Cockpit
+        // display deadline, which may remove its old select option.
+        insert::clear();
+        cockpit::check();
+        let restore = document().active_element() == active;
+        render_controls();
+        if restore { focus(&control.id()); }
+    });
+    mission_approval_sync();
+    true
+}
+
+fn change_chat_choice(target: &Element) {
     let Some(el) = target.dyn_ref::<HtmlSelectElement>() else {
         return;
     };
-    // A change event may span the display deadline. Accept explicit
-    // direct choices even then. Never remove a just-selected Cockpit
-    // option before reading it: a native select would silently fall back
-    // to the first direct provider. Commit the choice before retiring it.
-    if !el.is_connected() || el.disabled() {
+    // Never remove a just-selected Cockpit option before reading it: a
+    // native select would silently fall back to the first direct provider.
+    // Direct choices use the trusted, separately scoped delegated event.
+    if !el.is_connected() || el.disabled()
+        || (el.id() == "chat-provider" && el.value() != "cockpit")
+    {
         return;
     }
     if el.id() == "chat-provider"
@@ -321,6 +484,9 @@ pub(super) fn change(target: &Element) {
         if el.disabled() {
             return;
         }
+    }
+    if matches!(el.id().as_str(),"chat-mode"|"chat-profile"|"chat-provider"|"chat-model"|"chat-effort") {
+        model_finder::retire();
     }
     if el.id().starts_with("chat-") {
         insert::clear();
@@ -341,20 +507,14 @@ pub(super) fn change(target: &Element) {
                 s.chat.confirm_provider = false;
                 s.chat.reset_access();
                 s.chat.local = chat::Local::default();
-                s.chat.route = if el.value() == "cockpit" {
-                    s.data
-                        .as_ref()
-                        .and_then(|w| w.router.as_ref())
-                        .and_then(|r| r["instanceId"].as_str())
-                        .map(str::to_owned)
-                } else {
-                    None
-                };
-                s.chat.provider = if el.value() == "cockpit" {
-                    "codex".into()
-                } else {
-                    el.value()
-                };
+                // Direct provider changes were handled above; the existing
+                // Cockpit confirmation and expiry path remains separate.
+                s.chat.route = s.data
+                    .as_ref()
+                    .and_then(|w| w.router.as_ref())
+                    .and_then(|r| r["instanceId"].as_str())
+                    .map(str::to_owned);
+                s.chat.provider = "codex".into();
                 s.chat.model.clear();
                 s.chat.effort.clear();
             });
@@ -412,6 +572,7 @@ fn render_recent() {
     }
     let next = SESSION.with_borrow(|s| chat::recent::recent(s).into_string());
     if !next.is_empty() || node.first_element_child().is_some() {
+        reading_place_dom::cancel_input();
         node.set_inner_html(&next);
     }
 }
@@ -446,7 +607,70 @@ fn refresh_plan() {
     }
 }
 
+// A corrected user body can change the offered message list without
+// changing the settled conversation's role sequence. Keep the mounted
+// feedback/status node (and every unrelated control) rather than repainting.
+fn refresh_fork_opener(visible: bool) -> Option<()> {
+    let controls = element("chat-controls")?;
+    let feedbacks = document().query_selector_all("#fork-draft-feedback").ok()?;
+    if feedbacks.length() != 1 {
+        return None;
+    }
+    let feedback = feedbacks.item(0)?.dyn_into::<Element>().ok()?;
+    let parent = feedback.parent_element()?;
+    if !feedback.matches("small[role='status']").ok()?
+        || !parent.matches("div.chat-state").ok()?
+        || parent.parent_element().as_ref() != Some(&controls)
+    {
+        return None;
+    }
+    let openers = document().query_selector_all("#thread-fork-draft").ok()?;
+    if visible {
+        if openers.length() != 0 {
+            return None;
+        }
+        feedback
+            .insert_adjacent_html(
+                "beforebegin",
+                &chat::fork_draft::opener_markup().into_string(),
+            )
+            .ok()?;
+    } else {
+        if openers.length() != 1 {
+            return None;
+        }
+        let opener = openers.item(0)?.dyn_into::<Element>().ok()?;
+        if !opener
+            .matches("button[type='button'][data-action='fork-draft.open'][aria-haspopup='dialog']")
+            .ok()?
+            || feedback.previous_element_sibling().as_ref() != Some(&opener)
+        {
+            return None;
+        }
+        let focused = document().active_element().as_ref() == Some(&opener);
+        opener.remove();
+        // Only the removed, focused opener needs a fallback. Do not move
+        // focus from a draft/modal or reset the reader's scroll position.
+        if focused && document().active_element().is_some_and(|el| el.tag_name() == "BODY") {
+            if let Some(feed) = element("feed")
+                .filter(|el| el.closest("[inert], [hidden]").is_ok_and(|v| v.is_none()))
+                .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+                .filter(|el| el.offset_width() > 0 && el.offset_height() > 0)
+            {
+                let options = web_sys::FocusOptions::new();
+                options.set_prevent_scroll(true);
+                let _ = feed.focus_with_options(&options);
+            }
+        }
+    }
+    Some(())
+}
+
 pub(super) fn render_controls() {
+    model_finder::detach();
+    // Async control/choice/discovery replies can move layout or focus without
+    // replacing the chat snapshot. Do not attribute that to pending input.
+    reading_place_dom::cancel_input();
     insert::clear();
     patch::clear_origin();
     render_recent();
@@ -468,9 +692,16 @@ pub(super) fn render_controls() {
             focus(&id);
         }
         restore_selection();
+        SESSION.with_borrow(|s| {
+            if let Some(id) = s.chat.selected.as_deref() {
+                sync_draft_marker(&s.chat, id);
+            }
+        });
         pin::sync();
         archive::sync();
     }
+    model_finder::sync();
+    mission_approval_sync();
 }
 
 pub(super) fn remember_selection() {
@@ -508,6 +739,21 @@ pub(super) fn restore_selection() {
     }
 }
 
+// A local composer rejection must not set Chat.error: that field controls
+// authoritative readbacks, retry fences and unrelated chat controls.
+fn send_budget_note(reason: Option<chat::SendBudgetError>) {
+    if let Some(note) = element("chat-send-budget-note") {
+        if let Some(reason) = reason {
+            let _ = note.remove_attribute("hidden");
+            note.set_text_content(Some(reason.message()));
+        } else if !note.has_attribute("hidden") {
+            // Normal keystrokes do not mutate an already-empty alert.
+            note.set_text_content(None);
+            let _ = note.set_attribute("hidden", "");
+        }
+    }
+}
+
 fn error(message: Option<&str>) {
     if let Some(node) = element("chat-error") {
         // Leave the focused Refresh control in place during unchanged reads.
@@ -540,13 +786,12 @@ pub(super) async fn exchange(
     path: &str,
     body: Option<String>,
 ) -> Result<chat::Snapshot, (u16, String)> {
-    let unconfirmed = || {
-        (
-            0,
-            "No confirmation. Refresh chats before resending. The same draft keeps its request ID."
-                .into(),
-        )
+    let message = if path == "/api/v1/chat" && body.is_none() {
+        "Chat history could not be refreshed. Refresh chats to check the current session."
+    } else {
+        "No confirmation. Refresh chats before resending. The same draft keeps its request ID."
     };
+    let unconfirmed = || (0, message.into());
     let deadline = ReadbackDeadline::arm().map_err(|_| unconfirmed())?;
     let r = send(path, body, Some(&deadline))
         .await
@@ -573,6 +818,42 @@ pub(super) async fn exchange(
         return Err((status, message));
     }
     serde_json::from_str(&text).map_err(|_| unconfirmed())
+}
+
+// A role request starts from the live book only when this opaque ticket still
+// owns the exact authenticated epoch. No raw body/identity was captured in the
+// queued callback. A later denial can abort the client wait, never assert that
+// the host did not commit. Reject old responses before reading their text.
+async fn exchange_role(attempt: relay::RoleAttempt) -> Result<chat::Snapshot, (u16, String)> {
+    let unconfirmed = || (0, "No role confirmation. Refresh activity before an explicit exact retry.".into());
+    let deadline = ReadbackDeadline::arm().map_err(|_| unconfirmed())?;
+    let _lease = relay_dom::role_abort_lease(attempt, deadline.controller.clone())
+        .ok_or_else(unconfirmed)?;
+    let body = relay_dom::role_request_body(attempt).ok_or_else(unconfirmed)?;
+    let response = send("/api/v1/messages/role", Some(body), Some(&deadline)).await
+        .map_err(|_| unconfirmed())?;
+    if !relay_dom::role_attempt_live(attempt) { return Err(unconfirmed()); }
+    let status = response.status();
+    if matches!(status, 401 | 403) {
+        relay_dom::retire_role_access(PAIRING.get());
+        return Err((status, "Workspace access denied.".into()));
+    }
+    if response.ok() && status != 200 { return Err(unconfirmed()); }
+    let text = JsFuture::from(response.text().map_err(|_| unconfirmed())?).await
+        .map_err(|_| unconfirmed())?;
+    if !relay_dom::role_attempt_live(attempt) { return Err(unconfirmed()); }
+    let text = text.as_string().ok_or_else(unconfirmed)?;
+    if status == 200 {
+        return serde_json::from_str(&text).map_err(|_| unconfirmed());
+    }
+    let message = match status {
+        409 => "The turn changed. Refresh chats to see the current role.".to_owned(),
+        422 => serde_json::from_str::<Value>(&text).ok()
+            .and_then(|v| v["error"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "The role question was rejected.".into()),
+        _ => format!("Chat unavailable (HTTP {status})."),
+    };
+    Err((status,message))
 }
 
 // The host remains the authority. This is a final local veto against
@@ -608,20 +889,168 @@ fn require_destination() {
 }
 
 pub(super) fn request(action: &str) {
-    request_inner(action, false);
+    request_inner(action, false, false, false);
+}
+
+// Only relay_dom::role_click reaches this entry after trusted activation.
+pub(super) fn request_role() {
+    request_inner(relay::ROLE_DIRECT_ACTION, false, false, true);
+}
+
+pub(super) fn role_transport_busy() -> bool { LOADING.get() || DIRTY.get() }
+
+// Existing metadata commands reserve independently of the Chat transport.
+// Do not offer loaded results while a pin/archive reservation can change the
+// selected row; the raw structural search cap is checked before this scan.
+pub(super) fn loaded_metadata_pending(s: &Session) -> bool {
+    let Some(project) = s.data.as_ref().map(|w| w.project_id.as_str()) else { return true; };
+    let threads = s.chat.threads();
+    if threads.len() > crate::palette_query::content::THREAD_LIMIT {
+        return false; // the pure loaded projection rejects this budget
+    }
+    threads.iter().any(|row| archive::pending_for(PAIRING.get(), project, &row.id)
+        || pin::pending_for(PAIRING.get(), project, &row.id))
+}
+
+// A denial can leave the old Session paired. Release only the exact owned
+// role request, never another chat or a later connection's pending state.
+pub(super) fn retire_role_transport() {
+    if let Some((_, sequence, pairing)) = ROLE_TRANSPORT.take() {
+        if REQUEST.get() == sequence && PAIRING.get() == pairing {
+            REQUEST.set(sequence.wrapping_add(1));
+            LOADING.set(false);
+            DIRTY.set(false);
+            SESSION.with_borrow_mut(|s| s.chat.pending = false);
+        }
+    }
 }
 
 fn stop_view() -> (u32, u32) {
     (PAIRING.get(), NAVIGATION.get())
 }
 
+// A retired idle Embedded host is reopened only by its existing authorized
+// Workspace GET. A Chat GET cannot reopen it by itself. Keep that recovery
+// separate from transport retries and from all command/Stop receipts.
+struct LocalChatReconnect<'a> {
+    request: u32,
+    root_sequence: u32,
+    view: (u32, u32),
+    project: &'a str,
+    revision: u64,
+    selection: Option<&'a str>,
+    conversation: Option<&'a Element>,
+}
+
+impl LocalChatReconnect<'_> {
+    fn session_current(&self, s: &Session) -> bool {
+        if !s.desktop || !s.ready || !s.paired || s.start_stale
+            || s.pending_revision.is_some() || s.notice.is_some()
+            // A retained unsent Mission budget is independently bound to
+            // Workspace/profile evidence. Do not observe a different
+            // Workspace without its ordinary Refresh/reapply lifecycle.
+            || s.mission_budget.dirty()
+            || !s.chat.open || s.menu || s.nav || s.chat.pending
+            || s.chat.error.is_some() || s.chat.retry.is_some() || s.chat.relay_retry.is_some()
+            || s.chat.local.pending.is_some() || !s.chat.held.empty()
+            || s.chat.stop_uncertain() || s.chat.pending_feedback().is_some()
+            || s.chat.route.is_some() || s.chat.selected.as_deref() != self.selection
+            || self.project.is_empty() || self.project.len() > 512
+            || s.data.as_ref().is_none_or(|w| {
+                w.project_id != self.project || w.revision != self.revision
+            })
+        {
+            return false;
+        }
+        // HTTP 503 alone is not evidence of an idle retired host. Only the
+        // last accepted, bounded native snapshot with known terminal states
+        // qualifies this conservative read-only reconnect. A missing snapshot
+        // cannot qualify even an otherwise ordinary new draft.
+        let Some(snapshot) = s.chat.snapshot.as_ref() else { return false; };
+        if !snapshot.local || snapshot.project_id != self.project
+            || snapshot.threads.len() > crate::palette_query::content::THREAD_LIMIT
+        {
+            return false;
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut turns = std::collections::BTreeSet::new();
+        if !snapshot.threads.iter().all(|row| {
+            row.id.len() <= 512 && !row.id.trim().is_empty() && !row.id.chars().any(char::is_control)
+                && row.turn_id.len() <= 512 && !row.turn_id.trim().is_empty()
+                && !row.turn_id.chars().any(char::is_control)
+                && ids.insert(row.id.as_str()) && turns.insert(row.turn_id.as_str())
+                && row.supervisor_for.is_none() && row.cockpit_pin.is_none()
+                && matches!(row.provider.as_str(), "codex" | "claude")
+                && (row.mode == "read-only" || row.provider == "codex" && row.mode == "workspace-write")
+                && matches!(row.status.as_str(), "completed" | "failed" | "interrupted")
+                && !row.stopping && row.approval.is_none()
+        }) {
+            return false;
+        }
+        let Some(selected) = self.selection else { return true; };
+        snapshot.threads.iter().any(|row| row.id == selected && !row.archived)
+    }
+
+    fn current(&self) -> bool {
+        REQUEST.get() == self.request && SEQUENCE.get() == self.root_sequence
+            && stop_view() == self.view && LOADING.get() && !DIRTY.get()
+            && !BUSY.get() && !rebind::preparing() && ROLE_TRANSPORT.get().is_none()
+            && !insert::pending() && !patch::reviewing() && !settings::active()
+            && document().query_selector("dialog[open]").is_ok_and(|dialog| dialog.is_none())
+            && self.conversation.is_some_and(|node| {
+                node.is_connected() && element("conversation").as_ref() == Some(node)
+            })
+            && SESSION.with_borrow(|s| self.session_current(s) && !loaded_metadata_pending(s))
+    }
+
+    fn accepts(&self, workspace: &Workspace) -> bool {
+        self.current() && SESSION.with_borrow(|s| s.unchanged_refresh(workspace))
+    }
+}
+
+// An unrelated or uncertain earlier operation is not a reconnect permit.
+// Keep the existing warning and retry fence; add a finite, honest route to
+// the ordinary Workspace refresh without replacing its delivery information.
+fn local_reconnect_unavailable(s: &Session) -> String {
+    const GUIDANCE: &str = "Refresh workspace before trying again.";
+    if let Some(prior) = s.chat.error.as_deref() {
+        if prior.ends_with(GUIDANCE) { return prior.to_owned(); }
+        return format!("{prior} {GUIDANCE}");
+    }
+    if s.chat.retry.is_some() || s.chat.relay_retry.is_some() {
+        return format!("Earlier request remains unconfirmed. {GUIDANCE}");
+    }
+    format!("Local chat unavailable. {GUIDANCE}")
+}
+
+// A navigation or another action can supersede the bounded reconnect without
+// changing REQUEST. Release only the exact owned read; do not paint its old
+// result or error in the new view. Honor only work that was already coalesced
+// (or an explicit Stop read), using the pre-existing ordinary trailing path.
+fn abandon_local_reconnect(sequence: u32, pairing: u32) {
+    if REQUEST.get() != sequence || PAIRING.get() != pairing { return; }
+    LOADING.set(false);
+    let dirty = DIRTY.replace(false);
+    if !BUSY.get() && !rebind::preparing() {
+        if stop_refresh_waiting() {
+            request("chat.refresh");
+        } else if dirty {
+            invalidated_inner(true);
+        }
+    }
+    relay_dom::sync_role_controls();
+    mission_approval_sync();
+}
+
 fn render_pending() {
     if let Some(node) = element("chat-pending") {
         let next = SESSION.with_borrow(|s| s.chat.pending_feedback());
         if node.text_content().as_deref().unwrap_or_default() != next.unwrap_or_default() {
+            reading_place_dom::cancel_input();
             node.set_text_content(next);
         }
     }
+    mission_approval_sync();
 }
 
 fn stop_refresh_waiting() -> bool {
@@ -634,8 +1063,8 @@ fn stop_refresh_waiting() -> bool {
         })
 }
 
-fn request_inner(action: &str, explicit_refresh: bool) {
-    if rebind::preparing() {
+fn request_inner(action: &str, explicit_refresh: bool, trailing: bool, direct_role: bool) {
+    if rebind::preparing() || direct_role != (action == relay::ROLE_DIRECT_ACTION) {
         return;
     }
     // A draft set aside for review is not a sendable form.
@@ -657,9 +1086,12 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         }
     }
     let refresh = action == "chat.refresh";
+    if !refresh { model_finder::retire(); }
     let relay_action = action.starts_with("relay.");
     let configure = matches!(action, "relay.configure" | "relay.disable");
-    let relay_scope = element("relay").and_then(|el| el.get_attribute("data-source"));
+    // Do not capture a private role source in the queued future. Its opaque
+    // token can recover a matching scope only after a live response.
+    let relay_scope = (!direct_role).then(|| element("relay").and_then(|el| el.get_attribute("data-source"))).flatten();
     let read_view = stop_view();
     if explicit_refresh
         && SESSION.with_borrow_mut(|s| {
@@ -674,8 +1106,10 @@ fn request_inner(action: &str, explicit_refresh: bool) {
     if refresh && LOADING.get() {
         return;
     }
-    let prompt = input_text("message").map(|e| e.value()).unwrap_or_default();
-    let Some((project, selection, body, stop, stop_refresh)) = SESSION.with_borrow_mut(|s| {
+    let reading_origin = refresh.then(reading_place_dom::read_origin).flatten();
+    let prompt = if direct_role { String::new() } else { input_text("message").map(|e| e.value()).unwrap_or_default() };
+    let mut budget_error = None;
+    let prepared = SESSION.with_borrow_mut(|s| {
         let w = s.data.as_ref()?;
         if action == "chat.send" && !chat::route_valid(&s.chat, w) {
             return None;
@@ -685,11 +1119,23 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             return None;
         }
         let mut stop = None;
+        let mut role_attempt = None;
         let body = if refresh {
             None
         } else {
             let uuid = web_sys::window()?.crypto().ok()?.random_uuid();
-            let body = if relay_action {
+            let body = if action == "chat.send" {
+                Some(match s.chat.prepare_send(w, &prompt, &uuid) {
+                    Ok(body) => body?,
+                    Err(reason) => {
+                        budget_error = Some(reason);
+                        return None;
+                    }
+                })
+            } else if direct_role {
+                role_attempt = Some(relay_dom::role_command(s, &uuid)?);
+                None // opaque ticket only; exchange_role fetches its exact body when live
+            } else if relay_action {
                 let mut body = relay_dom::command(s, action)?;
                 let mut prior = s.chat.relay_retry.clone().unwrap_or_default();
                 let old_id = prior.as_object_mut().and_then(|obj| {
@@ -702,9 +1148,9 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                     body["expectedArchiveV1"] = archive;
                 }
                 s.chat.relay_retry = Some(body.clone());
-                body
+                Some(body.to_string())
             } else {
-                s.chat.command(w, action, &prompt, &uuid)?
+                Some(s.chat.command(w, action, &prompt, &uuid)?.to_string())
             };
             if action == "chat.interrupt" {
                 stop = Some(s.chat.begin_stop()?);
@@ -714,21 +1160,30 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             s.chat.clear_stop_refresh();
             s.chat.pending = true;
             s.chat.error = None;
-            Some(body.to_string())
+            body
         };
         let stop_refresh = refresh
             .then(|| s.chat.start_stop_refresh(project, read_view))
             .flatten();
         Some((
-            project.clone(),
-            s.chat.selected.clone(),
+            if direct_role { String::new() } else { project.clone() },
+            if direct_role { None } else { s.chat.selected.clone() },
             body,
             stop,
             stop_refresh,
+            role_attempt,
         ))
-    }) else {
+    });
+    if let Some(reason) = budget_error {
+        send_budget_note(Some(reason));
+        return;
+    }
+    let Some((project, selection, body, stop, stop_refresh, role_attempt)) = prepared else {
         return;
     };
+    if action == "chat.send" {
+        send_budget_note(None);
+    }
     if SESSION.with_borrow(|s| s.desktop) {
         changes::clear();
     }
@@ -736,12 +1191,16 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         "relay.configure" | "relay.disable" => "/api/v1/supervisor/configure",
         "relay.ask" => "/api/v1/supervisor/send",
         "relay.peer" | "relay.advice" => "/api/v1/messages/send",
+        relay::ROLE_DIRECT_ACTION => "/api/v1/messages/role",
         "chat.send" => "/api/v1/chat/send",
         "chat.allow" | "chat.decline" => "/api/v1/chat/approval",
         "chat.interrupt" => "/api/v1/chat/interrupt",
         _ => "/api/v1/chat",
     };
     if !refresh {
+        reading_place_dom::cancel_input();
+        archive::sync_count();
+        session_info::retire();
         insert::clear();
         palette::decisions_changed();
         tail::clear();
@@ -791,16 +1250,120 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         }
     }
     let action = action.to_owned();
+    // Only a successful current full Chat GET can restore this presentation.
+    // An admitted command or a failed/superseded read leaves it retired.
+    let mut loaded_read = palette::begin_loaded_read(refresh);
     let sequence = REQUEST.get().wrapping_add(1);
     REQUEST.set(sequence);
     LOADING.set(true);
     let pairing = PAIRING.get();
+    // Capture the Workspace sequence/revision before the first Chat await.
+    let reconnect_root = SEQUENCE.get();
+    let reconnect_revision = SESSION.with_borrow(|s| s.data.as_ref().map(|w| w.revision));
+    let reconnect_conversation = (refresh && SESSION.with_borrow(|s| s.desktop))
+        .then(|| element("conversation")).flatten();
+    if let Some(attempt) = role_attempt { ROLE_TRANSPORT.set(Some((attempt,sequence,pairing))); }
+    relay_dom::sync_role_controls();
+    mission_approval_sync();
+    let role_read_stamp = relay_dom::role_access_stamp();
+    let mut info_read = refresh.then(session_info::begin).flatten();
     spawn_local(async move {
-        let mut reply = exchange(path, body).await;
+        let mut reply = if let Some(attempt) = role_attempt { exchange_role(attempt).await }
+            else { exchange(path, body).await };
+        // A current role denial has already retired its opaque transport and
+        // latches this pairing. Preserve the normal authorized denial path;
+        // exchange_role never emits a denial result for an old token.
+        if direct_role {
+            if let Err((status @ (401 | 403), _)) = &reply {
+                return editor_dom::denied(pairing, *status);
+            }
+        }
+        let (project, relay_scope) = if let Some(attempt) = role_attempt {
+            let Some((project, source)) = relay_dom::role_reply_scope(attempt) else { return; };
+            (project, Some(source))
+        } else { (project, relay_scope) };
+        let mut local_reconnect_attempted = false;
+        // Only an actual local Chat GET 503 can take this path. A lost
+        // command is never resent, a denial is never retried, and a recovery
+        // GET cannot recursively enter another recovery chain.
+        if refresh && !trailing && !direct_role && stop_refresh.is_none()
+            && !stop_refresh_waiting() && matches!(&reply, Err((503, _)))
+        {
+            if let Some(revision) = reconnect_revision {
+                let reconnect = LocalChatReconnect {
+                    request: sequence, root_sequence: reconnect_root, view: read_view,
+                    project: &project, revision, selection: selection.as_deref(),
+                    conversation: reconnect_conversation.as_ref(),
+                };
+                if reconnect.current() {
+                    local_reconnect_attempted = true;
+                    // This failed accepted-scope read retires dependent
+                    // presentation immediately, even if Workspace recovery is
+                    // denied, mismatched, or superseded before it returns.
+                    session_info::retire();
+                    info_read = None;
+                    palette::retire_loaded_read();
+                    loaded_read = None;
+                    if !reconnect.current() {
+                        abandon_local_reconnect(sequence, pairing);
+                        return;
+                    }
+                    // Use the already authorized private Workspace read; do
+                    // not invoke the ordinary retry/write recovery loop.
+                    let workspace = readback("refresh", None).await;
+                    if let Err(Failure::Denied(status)) = &workspace {
+                        return editor_dom::denied(pairing, *status);
+                    }
+                    if !reconnect.current() {
+                        abandon_local_reconnect(sequence, pairing);
+                        return;
+                    }
+                    match workspace {
+                        Ok(workspace) if reconnect.accepts(&workspace) => {
+                            // Exact unchanged Workspace only. The next Chat
+                            // GET must be full and cannot mint prior proofs.
+                            SESSION.with_borrow_mut(|s| {
+                                if let Some(prior) = s.chat.snapshot.as_mut() {
+                                    prior.forget_prefix();
+                                }
+                            });
+                            if !reconnect.accepts(&workspace) {
+                                abandon_local_reconnect(sequence, pairing);
+                                return;
+                            }
+                            let retry = exchange(path, None).await;
+                            if let Err((status @ (401 | 403), _)) = &retry {
+                                return editor_dom::denied(pairing, *status);
+                            }
+                            if !reconnect.accepts(&workspace) {
+                                abandon_local_reconnect(sequence, pairing);
+                                return;
+                            }
+                            reply = match retry {
+                                Ok(data) => Ok(data),
+                                Err((status, _)) => Err((status,
+                                    "Chat connection not confirmed. Refresh workspace before trying again.".into())),
+                            };
+                        }
+                        Ok(_) => reply = Err((503,
+                            "Workspace changed during reconnect. Refresh workspace before trying again.".into())),
+                        Err(_) => reply = Err((503,
+                            "Chat connection not confirmed. Refresh workspace before trying again.".into())),
+                    }
+                }
+            }
+        }
+        if !local_reconnect_attempted && refresh && matches!(&reply, Err((503, _)))
+            && REQUEST.get() == sequence && PAIRING.get() == pairing
+            && SEQUENCE.get() == reconnect_root && stop_view() == read_view
+            && SESSION.with_borrow(|s| s.desktop)
+        {
+            reply = Err((503, SESSION.with_borrow(local_reconnect_unavailable)));
+        }
         // A timer can fire while this GET is in flight. If the response is
         // lost, an error would then swallow every later activity hint. Allow
         // one fresh read of the current scope, never a command or HTTP denial.
-        if refresh
+        if !local_reconnect_attempted && refresh
             && stop_refresh.is_none()
             && !stop_refresh_waiting()
             && matches!(reply, Err((0, _)))
@@ -820,6 +1383,11 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                 true
             })
         {
+            info_read = session_info::retry(info_read);
+            // This existing recovery GET did not own a fresh search read
+            // witness. A subsequent normal Refresh can qualify one.
+            palette::retire_loaded_read();
+            loaded_read = None;
             reply = exchange(path, None).await;
         }
         if let Err((status @ (401 | 403), _)) = reply {
@@ -828,12 +1396,19 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         if REQUEST.get() != sequence || PAIRING.get() != pairing {
             return;
         }
+        if let Some(attempt) = role_attempt {
+            if ROLE_TRANSPORT.get() != Some((attempt,sequence,pairing)) { return; }
+            ROLE_TRANSPORT.take();
+        }
         if routed && matches!(reply, Err((409 | 422, _))) {
             // A rejected routed turn cannot reconfirm the displayed route.
             // Keep the host's exact error and all draft text. No auto-retry.
             cockpit::expire();
         }
         LOADING.set(false);
+        let role_current = role_attempt.is_some_and(|attempt|
+            read_view == stop_view() && SESSION.with_borrow(|s| relay_dom::role_attempt_current(s, attempt)));
+        let role_rejected = direct_role && matches!(&reply, Err((409 | 422, _)));
         let mut changed = false;
         let mut plan_changed = false;
         let mut retry_changed = false;
@@ -841,11 +1416,17 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         let mut retained = 0;
         let mut new_content = false;
         let mut relay_changed = relay_action;
+        let mut explicit_relay_read = false;
         let mut controls = !refresh && !relay_action;
         let mut rail = false;
         let mut selected_title_changed = false;
         let mut groups_changed = false;
         let mut decisions = !refresh;
+        let mut accepted = false;
+        let mut fork_opener_update = None;
+        let mut result_opener_update = false;
+        let mut reading_plan = reading_place_dom::ReadPlan::default();
+        let reading_unobscured = SESSION.with_borrow(reading_place_dom::unobscured);
         SESSION.with_borrow_mut(|s| {
             let view_project = s
                 .data
@@ -853,6 +1434,17 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                 .filter(|_| s.paired)
                 .map(|w| w.project_id.as_str());
             let c = &mut s.chat;
+            let fork_before = if refresh
+                && read_view == stop_view()
+                && view_project == Some(project.as_str())
+                && c.selected == selection
+            {
+                s.data
+                    .as_ref()
+                    .and_then(|w| chat::fork_draft::opener_state(c, w))
+            } else {
+                None
+            };
             decisions |= c.error.is_some();
             plan_changed = c.error.is_some();
             retry_changed = c.error.is_some();
@@ -925,8 +1517,10 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                 c.choice = chat::Choice::Confirm;
                 controls = true;
             }
+            explicit_relay_read = explicit_refresh && refresh && read_view == stop_view()
+                && view_project == Some(project.as_str());
             c.error = None;
-            if relay_action {
+            if relay_action && !direct_role {
                 c.relay_retry = None;
             }
             if sending {
@@ -935,8 +1529,21 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                     return;
                 }
             }
+            if sending {
+                if let Some(id) = snapshot.selected_thread_id.as_deref() {
+                    reading_place_dom::retire_target(&project, id);
+                }
+            }
+            let origin = (refresh && read_view == stop_view()
+                && c.selected == selection && view_project == Some(project.as_str()))
+                .then_some(reading_origin).flatten();
+            reading_plan = reading_place_dom::replacing(
+                s.paired, s.start_stale || s.pending_revision.is_some(),
+                reading_unobscured, s.data.as_ref(), c, &snapshot, origin,
+            );
             relay_changed |= c.snapshot.as_ref() != Some(&snapshot);
             let old = c.replace_snapshot(snapshot);
+            accepted = view_project == Some(project.as_str());
             let prev = old.as_ref().and_then(|v| {
                 v.threads
                     .iter()
@@ -962,6 +1569,8 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             controls |= (decisions && refresh)
                 || prev.map(signature) != now.map(signature)
                 || prev.map(|t| &t.turn_id) != now.map(|t| &t.turn_id)
+                || prev.map(|t| t.continuation_unavailable_v1) != now.map(|t| t.continuation_unavailable_v1)
+                || prev.map(|t| t.owner_request_draft_v1) != now.map(|t| t.owner_request_draft_v1)
                 || prev.map(|t| (t.archived, t.archive_blocked))
                     != now.map(|t| (t.archived, t.archive_blocked))
                 || prev.and_then(|t| t.usage.as_ref()) != now.and_then(|t| t.usage.as_ref())
@@ -1007,19 +1616,62 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                     }
                 }
             }
+            if accepted && refresh && read_view == stop_view()
+                && !replace && !controls && c.open && c.selected == selection && changed
+            {
+                if let (Some(previous), Some(current)) = (prev, now) {
+                    // No extra scan on unchanged reads or metadata-only
+                    // changes. Keep the report's latest marker in step
+                    // with an accepted changed suffix in this exact turn.
+                    result_opener_update = (retained < previous.messages.len()
+                        || retained < current.messages.len())
+                        && current.latest_result_changed(previous);
+                }
+            }
+            if accepted
+                && !replace
+                && !controls
+                && c.selected == selection
+                && (changed || trailing)
+            {
+                if let (Some(previous), Some(w)) = (prev, s.data.as_ref()) {
+                    // The current-view trailing read can repair an opener
+                    // skipped by a late coalesced read, even when a different
+                    // message body changed without changing the offer.
+                    fork_opener_update = chat::fork_draft::opener_reconcile(
+                        changed, trailing, fork_before, previous, c, w,
+                    );
+                }
+            }
             rail = old.as_ref().is_none_or(|d| {
-                groups_changed = d.threads.iter().zip(c.threads()).any(|(a, b)| {
-                    a.id == b.id && (a.pinned != b.pinned || a.archived != b.archived)
-                });
-                !d.threads
-                    .iter()
-                    .map(|t| (signature(t), &t.title, metadata(t)))
-                    .eq(c
-                        .threads()
+                let archive_changed = d.thread_archive_v1
+                    != c.snapshot.as_ref().is_some_and(|s| s.thread_archive_v1);
+                groups_changed = archive_changed
+                    || d.threads.iter().zip(c.threads()).any(|(a, b)| {
+                        a.id == b.id
+                            && (a.pinned != b.pinned
+                                || a.archived != b.archived
+                                || a.supervisor_for.is_none() != b.supervisor_for.is_none())
+                    });
+                archive_changed
+                    || !d.threads
                         .iter()
-                        .map(|t| (signature(t), &t.title, metadata(t))))
+                        .map(|t| (signature(t), &t.title, metadata(t), t.supervisor_for.is_none()))
+                        .eq(c.threads().iter().map(|t| {
+                            (signature(t), &t.title, metadata(t), t.supervisor_for.is_none())
+                        }))
             });
         });
+        if refresh && accepted && read_view == stop_view() { relay_dom::role_chat_read(role_read_stamp); }
+        if let Some(attempt) = role_attempt {
+            relay_dom::role_finish(attempt, role_current, accepted, role_rejected);
+        }
+        if !accepted {
+            reading_place_dom::clear();
+            session_info::retire();
+        } else if refresh {
+            session_info::accepted(info_read);
+        }
         render_pending();
         if selected_title_changed {
             if let Some(title) = element("mission-title") {
@@ -1043,12 +1695,18 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                 let rail_focus = groups_changed
                     .then(|| active?.get_attribute("data-id"))
                     .flatten();
+                let previous_sort = accepted.then(previous_other_chat_sort_focus).flatten();
                 SESSION.with_borrow(|s| node.set_inner_html(&chat::rail(&s.chat).into_string()));
                 if toggle_focused
                     || rail_focus.is_some_and(|id| !pin::restore_rail_focus(&node, &id))
                 {
-                    focus("chat-archive-toggle");
+                    focus(if element("chat-archive-toggle").is_some() {
+                        "chat-archive-toggle"
+                    } else {
+                        "project-actions"
+                    });
                 }
+                restore_other_chat_sort_focus(previous_sort);
             }
         }
         if changed || controls || SESSION.with_borrow(|s| s.chat.error.is_some()) {
@@ -1091,13 +1749,19 @@ fn request_inner(action: &str, explicit_refresh: bool) {
                             }
                         }
                     });
-                    follow_tail = follow
+                    follow_tail = (follow && !(refresh && reading_plan.protect_reader))
                         || (sending && SESSION.with_borrow(|s| s.chat.selected == selection));
                 }
             }
             if controls {
                 render_controls();
             } else {
+                if result_opener_update {
+                    patch::reconcile_latest_result();
+                }
+                if let Some(visible) = fork_opener_update {
+                    let _ = refresh_fork_opener(visible);
+                }
                 let failed = SESSION.with_borrow(|s| s.chat.error.is_some());
                 if changed || plan_changed || failed {
                     awaiting::refresh();
@@ -1115,14 +1779,39 @@ fn request_inner(action: &str, explicit_refresh: bool) {
         if !refresh || changed || controls || SESSION.with_borrow(|s| s.chat.error.is_some()) {
             turns::sync();
         }
+        // A confirmed send may consume a draft even when its chat's rail
+        // signature (including status and title) does not change.
+        if sending {
+            SESSION.with_borrow(|s| {
+                if let Some(id) = selection.as_deref() {
+                    sync_draft_marker(&s.chat, id);
+                }
+            });
+        }
+        session_info::sync();
         pin::sync();
         archive::sync();
         if relay_changed || replace || SESSION.with_borrow(|s| s.chat.error.is_some()) {
             relay_dom::update(&action, relay_scope.as_deref(), configure);
+        } else if explicit_relay_read {
+            relay_dom::recover_receipts(relay_scope.as_deref());
         }
         // Completing a turn restores the composer and shrinks the feed.
         // Follow only after that resize, and only if already near the tail
         // or sending into the thread that remains in view.
+        if accepted {
+            if replace {
+                reading_place_dom::mounted();
+            } else {
+                let current_read = refresh && read_view == stop_view()
+                    && SESSION.with_borrow(|s| s.chat.open && s.chat.selected == selection
+                        && s.data.as_ref().is_some_and(|w| w.project_id == project));
+                reading_place_dom::painted(current_read);
+                if current_read && !follow_tail {
+                    reading_place_dom::restore_read(reading_plan.restore);
+                }
+            }
+        }
         if follow_tail {
             bottom();
         } else if changed || SESSION.with_borrow(|s| s.chat.error.is_some()) {
@@ -1135,19 +1824,32 @@ fn request_inner(action: &str, explicit_refresh: bool) {
             request("chat.refresh");
         } else if SESSION.with_borrow(|s| s.chat.error.is_none()) {
             if dirty {
-                invalidated();
+                invalidated_inner(true);
             }
             schedule();
         }
         if SESSION.with_borrow(|s| s.desktop) && !dirty && !LOADING.get() {
             changes::sync();
         }
+        // At this point the exact matching reply passed full prefix restore
+        // and replaced the snapshot. Never qualify a dirty/trailing read,
+        // command response, failed GET, old pairing or old selection.
+        if accepted && refresh && !dirty && read_view == stop_view()
+            && REQUEST.get() == sequence && PAIRING.get() == pairing
+        {
+            palette::accept_loaded_read(loaded_read);
+        }
+        model_finder::sync();
         runtime_activity::sync();
+        relay_dom::sync_role_controls();
+        mission_approval_sync();
+        patch::retire_detached_result_browse();
         mark("dreaming:chat-readback");
     });
 }
 
 fn discover() {
+    model_finder::retire();
     if BUSY.get() {
         return;
     }
@@ -1227,6 +1929,7 @@ pub(super) fn refresh_router() {
     if let Ok(Some(button)) = document().query_selector("[data-action='cockpit.refresh']") {
         let _ = button.set_attribute("disabled", "");
     }
+    reading_place_dom::cancel_input();
     note.set_text_content(Some("Refreshing Cockpit…"));
     let pairing = PAIRING.get();
     spawn_local(async move {
@@ -1259,6 +1962,7 @@ pub(super) fn refresh_router() {
             }
         });
         if let Some(content) = element("detail-content") {
+            reading_place_dom::cancel_input();
             SESSION.with_borrow(|s| {
                 if let Some(w) = &s.data {
                     content.set_inner_html(&view::router(s, w).into_string());
@@ -1274,4 +1978,161 @@ pub(super) fn refresh_router() {
             render_controls();
         }
     });
+}
+
+#[cfg(test)]
+mod local_reconnect_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scope<'a>(selection: Option<&'a str>) -> LocalChatReconnect<'a> {
+        LocalChatReconnect { request: 3, root_sequence: 4, view: (2, 5),
+            project: "fixture", revision: 7, selection, conversation: None }
+    }
+
+    fn fixture() -> Session {
+        let mut s = Session::default();
+        s.desktop = true;
+        s.ready = true;
+        s.paired = true;
+        s.data = Some(Workspace { project_id: "fixture".into(), revision: 7,
+            router: Some(json!({"source":"cockpit-tools","schemaVersion":1,"pin":null,"status":"unconfigured"})),
+            ..Default::default() });
+        s.chat.open = true;
+        s.chat.selected = Some("selected".into());
+        s.chat.snapshot = Some(serde_json::from_value(json!({
+            "projectId":"fixture", "providers":[], "threads":[{
+                "id":"selected", "title":"Fixture", "provider":"codex", "status":"completed",
+                "turnId":"turn", "stopping":false, "messages":[]
+            }]
+        })).unwrap());
+        s.chat.snapshot.as_mut().unwrap().local = true;
+        s
+    }
+
+    #[test]
+    fn local_reconnect_only_matches_current_ordinary_native_view() {
+        let s = fixture();
+        assert!(scope(Some("selected")).session_current(&s));
+        assert!(!scope(Some("other")).session_current(&s));
+        assert!(!scope(None).session_current(&s));
+        // Switching to Chat may retain an independently armed Mission budget.
+        // Both Pending and Applied veto reconnect; Off leaves the old path.
+        for mode in [MissionBudgetMode::Pending, MissionBudgetMode::Applied(MissionBudgetBinding {
+            project: "fixture".into(), revision: 7, profile: "lead".into(), profile_version: 1,
+        })] {
+            let mut s = fixture();
+            s.mission_budget.mode = mode;
+            assert!(s.mission_budget.dirty());
+            assert!(!scope(Some("selected")).session_current(&s));
+            s.mission_budget = MissionBudgetDraft::default();
+            assert!(!s.mission_budget.dirty());
+            assert!(scope(Some("selected")).session_current(&s));
+        }
+        let changes: [fn(&mut Session); 19] = [
+            |s| s.desktop = false,
+            |s| s.ready = false,
+            |s| s.paired = false,
+            |s| s.start_stale = true,
+            |s| s.pending_revision = Some(8),
+            |s| s.notice = Some("unconfirmed".into()),
+            |s| s.chat.pending = true,
+            |s| s.chat.error = Some("Earlier action unconfirmed".into()),
+            |s| s.chat.retry = Some(json!({"requestId":"earlier"})),
+            |s| s.chat.relay_retry = Some(json!({"requestId":"earlier-role"})),
+            |s| s.chat.route = Some("foreign".into()),
+            |s| s.data.as_mut().unwrap().revision = 8,
+            |s| s.data.as_mut().unwrap().project_id = "other".into(),
+            |s| s.chat.snapshot.as_mut().unwrap().local = false,
+            |s| s.chat.snapshot.as_mut().unwrap().threads[0].stopping = true,
+            |s| s.chat.snapshot.as_mut().unwrap().threads[0].status = "running".into(),
+            |s| s.chat.snapshot.as_mut().unwrap().threads[0].status = "approval".into(),
+            |s| s.chat.snapshot.as_mut().unwrap().threads[0].status = "unknown".into(),
+            |s| s.chat.snapshot.as_mut().unwrap().threads[0].turn_id = "x".repeat(513),
+        ];
+        for change in changes {
+            let mut s = fixture();
+            change(&mut s);
+            assert!(!scope(Some("selected")).session_current(&s));
+        }
+        let mut s = fixture();
+        s.chat.error = Some("Earlier delivery unconfirmed.".into());
+        assert!(!scope(Some("selected")).session_current(&s));
+        let advice = local_reconnect_unavailable(&s);
+        assert!(advice.starts_with("Earlier delivery unconfirmed."));
+        assert_eq!(s.chat.error.as_deref(), Some("Earlier delivery unconfirmed."));
+        s.chat.error = Some(advice.clone());
+        assert_eq!(local_reconnect_unavailable(&s), advice); // no repeated guidance
+        s = fixture();
+        s.chat.retry = Some(json!({"requestId":"unknown"}));
+        assert!(local_reconnect_unavailable(&s).contains("Earlier request remains unconfirmed."));
+        assert_eq!(s.chat.retry, Some(json!({"requestId":"unknown"})));
+        s = fixture();
+        s.chat.snapshot.as_mut().unwrap().threads[0].supervisor_for = Some("role".into());
+        assert!(!scope(Some("selected")).session_current(&s));
+        s = fixture();
+        let duplicate = fixture().chat.snapshot.unwrap().threads.pop().unwrap();
+        s.chat.snapshot.as_mut().unwrap().threads.push(duplicate);
+        assert!(!scope(Some("selected")).session_current(&s));
+        s = fixture();
+        s.chat.snapshot.as_mut().unwrap().threads[0].cockpit_pin = Some(json!({}));
+        assert!(!scope(Some("selected")).session_current(&s));
+        for status in ["completed", "failed", "interrupted"] {
+            let mut s = fixture();
+            s.chat.snapshot.as_mut().unwrap().threads[0].status = status.into();
+            assert!(scope(Some("selected")).session_current(&s));
+        }
+        for status in ["running", "approval", "future-status"] {
+            let mut s = fixture();
+            let mut other = fixture().chat.snapshot.unwrap().threads.pop().unwrap();
+            other.id = "other".into();
+            other.turn_id = "other-turn".into();
+            other.status = status.into();
+            s.chat.snapshot.as_mut().unwrap().threads.push(other);
+            assert!(!scope(Some("selected")).session_current(&s));
+        }
+        s = fixture();
+        let accepted = s.data.as_ref().unwrap().clone();
+        assert!(s.unchanged_refresh(&accepted));
+        let mut changed = accepted;
+        changed.capabilities.push("changed".into());
+        assert!(!s.unchanged_refresh(&changed)); // same revision is not sufficient
+        s.chat.selected = None;
+        assert!(scope(None).session_current(&s)); // prior positive idle scope
+        s.chat.snapshot.as_mut().unwrap().threads.clear();
+        assert!(scope(None).session_current(&s)); // accepted empty scope
+        s.chat.snapshot = None;
+        assert!(!scope(None).session_current(&s));
+    }
+
+    #[test]
+    fn local_reconnect_source_has_one_owned_read_chain_and_no_command_retry() {
+        let source = include_str!("chatting.rs");
+        let chain = source.split_once("let mut local_reconnect_attempted = false;").unwrap().1
+            .split_once("// A timer can fire while this GET is in flight.").unwrap().0;
+        assert!(chain.contains("refresh && !trailing && !direct_role && stop_refresh.is_none()"));
+        assert!(chain.contains("matches!(&reply, Err((503, _)))"));
+        assert_eq!(chain.matches("readback(\"refresh\", None).await").count(), 1);
+        assert_eq!(chain.matches("exchange(path, None).await").count(), 1);
+        assert!(!chain.contains("submit(") && !chain.contains("exchange(path, body)"));
+        let (before_workspace, after_workspace) = chain
+            .split_once("let workspace = readback(\"refresh\", None).await;").unwrap();
+        for retirement in ["session_info::retire();", "info_read = None;",
+                           "palette::retire_loaded_read();", "loaded_read = None;"] {
+            assert!(before_workspace.contains(retirement));
+            assert!(!after_workspace.contains(retirement));
+        }
+        assert!(after_workspace.find("Failure::Denied(status)").unwrap()
+            < after_workspace.find("if !reconnect.current()").unwrap());
+        let after_retry = chain.split_once("let retry = exchange(path, None).await;").unwrap().1;
+        assert!(after_retry.find("Err((status @ (401 | 403), _))").unwrap()
+            < after_retry.find("if !reconnect.accepts(&workspace)").unwrap());
+        assert_eq!(chain.matches("reconnect.accepts(&workspace)").count(), 3);
+        let current = source.split_once("fn current(&self) -> bool {").unwrap().1
+            .split_once("fn accepts(&self,").unwrap().0;
+        assert!(current.contains("SEQUENCE.get() == self.root_sequence"));
+        assert!(current.contains("stop_view() == self.view"));
+        assert!(current.contains("element(\"conversation\").as_ref() == Some(node)"));
+        assert!(source.contains("if !local_reconnect_attempted && refresh\n            && stop_refresh.is_none()"));
+    }
 }

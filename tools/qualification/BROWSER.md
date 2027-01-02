@@ -9,7 +9,9 @@ performance, or native coding claim follows from this recording.
 Start in a clean trusted checkout on Linux. Install the [build dependencies](../../README.md#linux),
 Python 3.11+, Playwright for Python with its FFmpeg dependency, and a
 sandbox-capable Chromium. Use a private, new output directory for each run.
-Do not point the fixture variable at a live CLI.
+Do not point the fixture variable at a live CLI. A build example alone does not
+qualify its inputs; complete the reviewed prelaunch byte check below before
+importing or launching an approved driver.
 
 ```sh
 set -eu
@@ -55,6 +57,118 @@ different fresh `--out` folder. This records profile authoring, not provider use
 The last case is an API assertion, indexed in JSON rather than a visual
 transition: the paired browser requests a desktop editing turn, which must
 be denied by the host before any thread exists. Never use a live CLI here.
+
+
+## Verify a newly reviewed direct-journey receipt offline
+
+Use the separate validator for the **direct** `core_journey.py` entry point,
+not its catalog/other driver variants or the historical packet below. After
+independent review of the run and its already qualified source/build inputs,
+retain a private JSON manifest with these exact fields:
+
+- `schema`: 1; `kind`: `dreaming-core-journey-receipt`;
+  `candidate` and `tree`: the full independently expected product Git IDs.
+- `profile`: `release`; `platform` and `browser`: the reviewed Linux and
+  Chromium version strings, exactly as recorded.
+- `caseIds`: the seven direct cases, in order: `chat-approve`,
+  `chat-decline`, `chat-continue`, `chat-interrupt`, `chat-loss`,
+  `chat-reopen`, `chat-revoked`.
+- `server`, `fixture`, `driver` (core_journey.py), `helper` (browser.py),
+  `report` (cases.json), `video` (journey.webm): an object containing the
+  independently reviewed positive integer `bytes` and lowercase `sha256`.
+- `assets`: exactly `index.html`, `app.css`, `boot.js`,
+  `dreaming_web.js`, `dreaming_web_bg.wasm`, each with the same pin object.
+
+The reviewer supplies the exact manifest SHA-256 and expected candidate/tree
+separately. Do not create or replace pins from an unreviewed receipt to make
+it pass. The command reads only explicit local regular files and the fixed
+names under these directories; symlinks, hardlinks, traversal, missing/empty
+or oversized files, duplicate JSON keys, stale pins, unsupported case plans,
+incomplete cases and digest mismatches are rejected. Use stable private
+copies with canonical paths; size ceilings are 64 KiB manifest, 2 MiB report
+or source, 64 MiB per UI asset, and 256 MiB per binary or film.
+
+```sh
+python3 -B tools/qualification/browser_receipt.py "$REVIEWED_MANIFEST" \
+  --manifest-sha256 "$REVIEWED_MANIFEST_SHA256" \
+  --candidate "$REVIEWED_PRODUCT_COMMIT" --tree "$REVIEWED_PRODUCT_TREE" \
+  --packet "$OUTPUT_DIR" --server "$REVIEWED_SERVER" --dist "$REVIEWED_DIST" \
+  --fixture "$REVIEWED_PROCESS_FIXTURE" --drivers "$REVIEWED_DRIVER_DIR"
+python3 -B tools/qualification/test_browser_receipt.py
+```
+
+This checks exact reviewed bytes and receipt structure; it does not build,
+launch, play, inspect or attest to a browser, media validity, the correctness
+of the original observations, source-to-build provenance, Windows or
+performance. The tests use synthetic bytes, not actual product recordings.
+
+## Qualify reviewed browser kit bytes before a driver import
+
+Run this separate read-only check **before** importing or launching the selected
+driver. Use a trusted, separately reviewed copy of the verifier, a trusted
+Python on Linux, and stable private **clean source exports** (full tracked
+source tree bytes, no .git, ignored files, build output, extra modules or empty
+directories). A regular working checkout containing .git is not an input to
+this check. Put build outputs and recordings outside the exports. This tool
+does not make exports, run Git, build, launch a fixture or import any QA module.
+
+A reviewer prepares a private manifest from the independently approved complete
+product and QA source inventories and artifact pins, not from an unreviewed
+folder or a failed receipt. Exact fields:
+
+- `schema` = 1, `kind` = `dreaming-browser-kit-preflight`, `profile` = `release`.
+- `product` and `qa`: each an object with `tree` (full expected Git tree SHA-1)
+  and `files` (the complete list of tracked regular-file pin objects: `path` is
+  the canonical relative ASCII path, `mode` is `100644` or `100755`, `bytes`
+  is the exact length including zero, `blob` is the Git blob SHA-1, and
+  `sha256` is the separately reviewed SHA-256 of those bytes). QA may be the
+  same exact product export/tree or a separately reviewed full QA overlay tree.
+- `driver`: the approved single `ui/tests/<name>.py` path. It and
+  `ui/tests/browser.py` must be tracked in the QA tree; the complete QA tree
+  also covers tracked transitive helpers. A matching driver pin is not permission
+  to run an unapproved scenario.
+- `server`, `fixture`: pins with exact positive integer `bytes` and lowercase
+  SHA-256 `sha256`; `fixture` is null only if the approved driver needs no
+  fixture, in which case omit the fixture argument. Executable inputs must be
+  regular owner-executable files. No executable format or provider attestation.
+- `assets`: exactly the five generated DIST names listed above, with the same
+  positive `bytes`/`sha256` pin objects. The brand source image is already
+  covered by the full Git source tree; the server digest binds bytes separately.
+
+The reviewer supplies the manifest digest and both independently expected tree
+IDs separately. Do not regenerate the trust anchor from the inputs being
+checked. Example invocation (trusted verifier outside the unverified exports):
+
+```sh
+python3 -I -B "$TRUSTED_BROWSER_KIT_PREFLIGHT" "$REVIEWED_KIT_MANIFEST" \
+  --manifest-sha256 "$REVIEWED_KIT_SHA256" \
+  --product-tree "$REVIEWED_PRODUCT_TREE" --qa-tree "$REVIEWED_QA_TREE" \
+  --product-root "$PRIVATE_PRODUCT_EXPORT" --qa-root "$PRIVATE_QA_EXPORT" \
+  --server "$REVIEWED_SERVER" --fixture "$REVIEWED_FIXTURE" --dist "$REVIEWED_DIST"
+```
+
+The verifier requires an exact inventory, including executable mode, actual
+byte hashes and recomputed Git tree IDs. Missing or extra source/dist entries,
+unsafe paths, file/directory collisions, duplicate JSON keys, symlinks,
+hardlinks and digest mismatches fail closed. Bounds: 2 MiB manifest, up to 4,096
+files and directories per export, depth 32, 16 MiB per source and 256 MiB total
+source bytes per export, 32 MiB per asset and 256 MiB per binary. It does not
+read unexpected file contents. It compares metadata while reading but is not
+race-proof; keep the exact reviewed private inputs stable between the check and
+any separately authorized execution. Establish the actual build provenance,
+candidate commit and qualified browser/recorder/toolchain and isolated Python
+environment separately. A successful prelaunch check attests reviewed byte
+identities only, not source-to-build causality, import resolution, runtime,
+Windows, provider behavior or performance. For any actual run retain the
+separate execution and post-run receipt evidence.
+
+The preflight's own tests use only small disposable synthetic source and
+artifact bytes, no Git, browser, build, fixture or driver execution:
+
+```sh
+python3 -B tools/qualification/test_browser_kit_preflight.py
+```
+
 
 ## Record local model discovery
 

@@ -5,7 +5,25 @@ use super::*;
 const STALE: &str = "Workspace changed. Refresh before checking this profile.";
 const FAILED: &str = "Couldn’t check this profile. Try again.";
 
+// New profile-row hints are last accepted owner snapshot metadata. A
+// revision hint or the exact owned check reporting conflict retires only
+// these markers; the existing desktop check notice and Session stay intact.
+fn retire_profile_start_blockers() {
+    if let Ok(rows) = document().query_selector_all("#detail-content .profile-start-blocker") {
+        for i in 0..rows.length() {
+            if let Some(row) = rows.item(i).and_then(|node| node.dyn_into::<Element>().ok()) {
+                row.remove();
+            }
+        }
+    }
+}
+
+fn retire_blocker_for_check(current: bool, status: Option<u16>) -> bool {
+    current && status == Some(409)
+}
+
 pub(super) fn invalidate() {
+    retire_profile_start_blockers();
     invalidate_draft();
     if let Ok(rows) = document().query_selector_all(".desktop-check [role=status]:not(:empty)") {
         for i in 0..rows.length() {
@@ -77,7 +95,11 @@ pub(super) fn start(button: Element) {
             return;
         }
         let _ = button.remove_attribute("aria-disabled");
-        let message = if scope().as_ref() != Some(&query) || matches!(reply, Err(409)) {
+        let current_scope = scope().as_ref() == Some(&query);
+        if retire_blocker_for_check(current_scope, reply.as_ref().err().copied()) {
+            retire_profile_start_blockers();
+        }
+        let message = if !current_scope || matches!(reply, Err(409)) {
             STALE.into()
         } else {
             match reply {
@@ -122,5 +144,19 @@ fn reveal_result(panel: &Element, top: i32, button: &Element, note: &Element) {
         .min(trigger.top() - viewport.top());
     if overflow > 0.0 {
         panel.set_scroll_top(top + overflow.ceil() as i32);
+    }
+}
+
+#[cfg(test)]
+mod start_blocker_retirement_tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_current_saved_check_conflict_retires_the_new_hint() {
+        assert!(retire_blocker_for_check(true, Some(409)));
+        for status in [None, Some(0), Some(401), Some(403), Some(429), Some(500)] {
+            assert!(!retire_blocker_for_check(true, status));
+        }
+        assert!(!retire_blocker_for_check(false, Some(409)));
     }
 }

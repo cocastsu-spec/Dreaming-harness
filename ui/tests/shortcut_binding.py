@@ -65,6 +65,111 @@ def exercise(page, origin, token, out):
     draft.fill("Bản nháp Quick switch β")
     draft.evaluate("e => e.setSelectionRange(2, 8, 'backward')")
 
+    # Use the existing default binding on the qualified paired fixture.
+    # Negative chords must not open or close a palette, replace its query,
+    # or move focus. Observe the actual delivered key before asserting.
+    page.evaluate("""() => {
+        window.defaultQuickSwitchKeys = [];
+        window.defaultQuickSwitchWitness = e => {
+            if (e.key.toLowerCase() === 'k') window.defaultQuickSwitchKeys.push({
+                key: e.key, ctrl: e.ctrlKey, meta: e.metaKey,
+                alt: e.altKey, shift: e.shiftKey, trusted: e.isTrusted,
+                composing: e.isComposing, repeat: e.repeat, code: e.keyCode,
+                altGraph: e.getModifierState('AltGraph'), prevented: e.defaultPrevented,
+            });
+        };
+        document.addEventListener('keydown', window.defaultQuickSwitchWitness, true);
+    }""")
+
+    def seen(expected, emit):
+        start = page.evaluate("window.defaultQuickSwitchKeys.length")
+        emit()
+        events = page.evaluate("i => window.defaultQuickSwitchKeys.slice(i)", start)
+        assert len(events) == 1, events
+        event = events[0]
+        assert all(event[name] == value for name, value in expected.items()), event
+
+    def negative_chords():
+        for chord, ctrl, meta, alt, shift in (
+            ("Control+Shift+k", True, False, False, True),
+            ("Meta+Shift+k", False, True, False, True),
+            ("Control+Alt+k", True, False, True, False),
+            ("Meta+Alt+k", False, True, True, False),
+            ("Control+Meta+k", True, True, False, False),
+        ):
+            yield lambda chord=chord: keyboard.press(chord), dict(
+                ctrl=ctrl, meta=meta, alt=alt, shift=shift, trusted=True,
+            )
+        # Explicitly synthetic event-state tests, not native IME or a
+        # physical AltGraph/CapsLock test. Require each reported flag.
+        for init, expected, cancel in (
+            ({"isComposing": True}, {"composing": True}, False),
+            ({"keyCode": 229}, {"code": 229}, False),
+            ({"modifierAltGraph": True}, {"altGraph": True}, False),
+            ({"repeat": True}, {"repeat": True}, False),
+            ({}, {"prevented": True}, True),
+        ):
+            def emit(init=init, cancel=cancel):
+                page.evaluate("""([init, cancel]) => {
+                    const e = new KeyboardEvent('keydown', {
+                        key: 'k', ctrlKey: true, bubbles: true, cancelable: true, ...init,
+                    });
+                    if (cancel) e.preventDefault();
+                    document.activeElement.dispatchEvent(e);
+                }""", [init, cancel])
+            yield emit, dict(trusted=False, ctrl=True, meta=False, **expected)
+
+    def original_draft():
+        expect(draft).to_have_value("Bản nháp Quick switch β")
+        assert old.evaluate("""e => e.isConnected && e === document.querySelector('#objective')
+            && e.selectionStart === 2 && e.selectionEnd === 8 && e.selectionDirection === 'backward'""")
+
+    rail.focus()
+    for emit, expected in negative_chords():
+        seen(expected, emit)
+        expect(overlay).to_have_count(0)
+        expect(rail).to_be_focused()
+        original_draft()
+
+    seen(dict(trusted=True, ctrl=False, meta=True, alt=False, shift=False),
+         lambda: keyboard.press("Meta+k"))
+    expect(query).to_be_focused()
+    query.fill("Keep this query β")
+    query.evaluate("e => e.setSelectionRange(1, 6, 'backward')")
+    old_query = query.element_handle()
+    for emit, expected in negative_chords():
+        seen(expected, emit)
+        expect(overlay).to_be_visible()
+        expect(query).to_be_focused()
+        expect(query).to_have_value("Keep this query β")
+        assert old_query.evaluate("""e => e.isConnected && e === document.querySelector('#search')
+            && e.selectionStart === 1 && e.selectionEnd === 6 && e.selectionDirection === 'backward'""")
+        original_draft()
+    seen(dict(trusted=True, ctrl=False, meta=True, alt=False, shift=False),
+         lambda: keyboard.press("Meta+k"))
+    expect(overlay).to_have_count(0)
+    expect(rail).to_be_focused()
+    original_draft()
+
+    # Synthetic uppercase K with Shift false checks the event matcher;
+    # it is not proof of physical CapsLock or native keyboard behavior.
+    def uppercase():
+        page.evaluate("""() => document.activeElement.dispatchEvent(
+            new KeyboardEvent('keydown', {
+                key: 'K', ctrlKey: true, bubbles: true, cancelable: true,
+            }))""")
+    seen(dict(trusted=False, key="K", ctrl=True, meta=False, shift=False, alt=False), uppercase)
+    expect(query).to_be_focused()
+    keyboard.press("Control+k")
+    expect(overlay).to_have_count(0)
+    expect(rail).to_be_focused()
+    original_draft()
+    page.evaluate("""() => {
+        document.removeEventListener('keydown', window.defaultQuickSwitchWitness, true);
+        delete window.defaultQuickSwitchWitness;
+        delete window.defaultQuickSwitchKeys;
+    }""")
+
     open_editor()
     f8 = group.get_by_role("radio", name="F8", exact=True)
     off = group.get_by_role("radio", name="Off", exact=True)
@@ -201,6 +306,8 @@ def exercise(page, origin, token, out):
     return [
         "unpaired browser cannot use remapped command",
         "legacy preferences and default Ctrl+K behavior unchanged",
+        "default Ctrl or Cmd alone toggles Quick switch; extra modifiers and dual Ctrl+Meta are ignored on delivered trusted keys",
+        "synthetic composition, legacy229, AltGraph, repeat, and canceled events preserve query, focus, and draft; synthetic uppercase K remains accepted (not a native IME or CapsLock test)",
         "F8 is explicit, updates both launchers and searchable key reference",
         "F8 excluded from actual text/contenteditable fields, modifiers, a trusted repeat and synthetic IME events",
         "F8 opens only focused workspace and never captures inside palette input",

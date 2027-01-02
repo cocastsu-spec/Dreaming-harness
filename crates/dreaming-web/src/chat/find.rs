@@ -27,6 +27,40 @@ pub(crate) fn fold(value: &str) -> String {
     }
 }
 
+// A Find pass visits every visible paragraph, even when the text is already
+// folded. Borrow unchanged bytes (including uncased or lowercase Unicode),
+// and report whether folded match offsets are also original byte offsets.
+// Only allocate a folded buffer when a scalar actually changes.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn folded_for_match(text: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    use std::borrow::Cow;
+
+    let Some(first_special) = text
+        .bytes()
+        .position(|byte| byte.is_ascii_uppercase() || !byte.is_ascii())
+    else {
+        return (Cow::Borrowed(text), true);
+    };
+    // All earlier bytes are plain ASCII, so the first special byte is a
+    // UTF-8 boundary. ASCII case conversion keeps all byte offsets intact.
+    if text[first_special..].is_ascii() {
+        return (Cow::Owned(text.to_ascii_lowercase()), true);
+    }
+    let Some((relative, _)) = text[first_special..].char_indices().find(|&(_, c)| {
+        let mut lower = c.to_lowercase();
+        lower.next() != Some(c) || lower.next().is_some()
+    }) else {
+        return (Cow::Borrowed(text), true);
+    };
+    // The prefix before the first changed scalar is already folded. Keep
+    // its exact bytes; the Unicode suffix can expand or shrink.
+    let start = first_special + relative;
+    let mut folded = String::with_capacity(text.len());
+    folded.push_str(&text[..start]);
+    folded.extend(text[start..].chars().flat_map(char::to_lowercase));
+    (Cow::Owned(folded), false)
+}
+
 // Locate one hit without retaining all matches. Work in source UTF-8 bytes,
 // not lowered byte offsets (İ expands, ẞ shrinks), to keep text exact.
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -34,7 +68,7 @@ pub(crate) fn locate(text: &str, needle: &str, hit: usize) -> (usize, Option<(us
     if needle.is_empty() {
         return (0, None);
     }
-    let folded = fold(text);
+    let (folded, direct_offsets) = folded_for_match(text);
     let mut hits = folded.match_indices(needle);
     let mut total = 0;
     let mut found = None;
@@ -48,7 +82,7 @@ pub(crate) fn locate(text: &str, needle: &str, hit: usize) -> (usize, Option<(us
     }
     let range = found.and_then(|start| {
         let end = start + needle.len();
-        if text.is_ascii() {
+        if direct_offsets {
             return Some((start, end));
         }
         let mut lower = 0;
@@ -70,6 +104,97 @@ pub(crate) fn locate(text: &str, needle: &str, hit: usize) -> (usize, Option<(us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folded_match_borrows_unchanged_text_and_preserves_offsets() {
+        use std::borrow::Cow;
+
+        let long = "tiếng việt 💡 <&> ".repeat(8192);
+        let ascii = "a".repeat(1_048_576);
+        for text in [
+            "",
+            "lowercase + 123",
+            "β \u{0301}💡",
+            long.as_str(),
+            ascii.as_str(),
+        ] {
+            let (folded, direct) = folded_for_match(text);
+            assert!(matches!(&folded, Cow::Borrowed(_)));
+            assert!(direct);
+            assert_eq!(folded.as_ref(), text);
+            assert_eq!(folded.as_ptr(), text.as_ptr());
+        }
+
+        let late_change = format!("{}İ ẞ", "unchanged prefix ".repeat(4096));
+        for text in [
+            "already Folded",
+            "Σ ς σ",
+            "prefix β İ",
+            "A 💡",
+            late_change.as_str(),
+        ] {
+            let (folded, direct) = folded_for_match(text);
+            assert!(matches!(&folded, Cow::Owned(_)));
+            let expected = fold(text);
+            assert_eq!(folded.as_ref(), expected.as_str());
+            assert_eq!(direct, text.is_ascii());
+        }
+        let last = long.rfind('💡').unwrap();
+        assert_eq!(
+            locate(&long, "💡", 8191),
+            (8192, Some((last, last + '💡'.len_utf8())))
+        );
+    }
+
+    // Reference retained for the optimization test: fully allocate the
+    // original fold, collect nonoverlapping match starts, and map each hit
+    // back by the original scalar whose lowered bytes overlap the hit.
+    fn previous_locate(text: &str, needle: &str, hit: usize) -> (usize, Option<(usize, usize)>) {
+        if needle.is_empty() {
+            return (0, None);
+        }
+        let folded = fold(text);
+        let starts: Vec<_> = folded.match_indices(needle).map(|(index, _)| index).collect();
+        let range = starts.get(hit).and_then(|&start| {
+            let end = start + needle.len();
+            let mut offset = 0;
+            let mut first = None;
+            let mut last = None;
+            for (index, c) in text.char_indices() {
+                let next = offset + c.to_lowercase().map(char::len_utf8).sum::<usize>();
+                if offset < end && next > start {
+                    first.get_or_insert(index);
+                    last = Some(index + c.len_utf8());
+                }
+                offset = next;
+            }
+            first.zip(last)
+        });
+        (starts.len(), range)
+    }
+
+    #[test]
+    fn borrowed_and_changed_folds_match_previous_literal_find_behavior() {
+        for text in [
+            "", "aaaaa", "AaAaA", "lowercase ββ 💡", "İ i\u{0307} I",
+            "ẞß ςΣσ", "a\u{0301}í Í", "PhIÊN Bản", "💡<x>&\0", "\u{2028}\u{2029}β",
+        ] {
+            for needle in [
+                "", "a", "aa", "A", "β", "ββ", "i", "\u{0307}", "i\u{0307}",
+                "İ", "ß", "Σ", "σ", "ς", "💡", "\u{0301}", "phiên bản", ".",
+                "<x>", "\0", "\u{2028}", "\u{2029}",
+            ] {
+                let count = previous_locate(text, needle, 0).0;
+                for hit in (0..=count).chain([usize::MAX]) {
+                    assert_eq!(
+                        locate(text, needle, hit),
+                        previous_locate(text, needle, hit),
+                        "text={text:?}, needle={needle:?}, hit={hit}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn literal_unicode_offsets_match_original_bytes() {

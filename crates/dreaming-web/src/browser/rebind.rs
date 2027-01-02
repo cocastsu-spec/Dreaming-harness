@@ -25,6 +25,7 @@ fn modal_editor_open() -> bool {
 
 fn capture() -> Option<Held> {
     if BUSY.get()
+        || SESSION.with_borrow(|s| s.mission_budget.dirty())
         || insert::pending()
         || modal_editor_open()
         || (input_text("objective").is_none() && mission_draft::unsent())
@@ -50,6 +51,12 @@ fn capture() -> Option<Held> {
 }
 
 fn prepare() {
+    if workspace::notes_rebind_blocked() {
+        if let Some(root) = element("app") {
+            let _ = root.set_attribute("data-provider-change", "blocked");
+        }
+        return;
+    }
     // A native picker supersedes navigation. A modal escapes an inert root.
     settings::close();
     workspace::close();
@@ -58,7 +65,11 @@ fn prepare() {
         None => "blocked",
         Some(held) => {
             PREPARING.set(Some(PAIRING.get()));
+            palette::loaded_rebind();
+            mission_handoff::retire();
+            task_review_setup_retire();
             let _ = root.set_attribute("inert", "");
+            task_prerequisites::retire();
             if held.empty() {
                 "eligible"
             } else {
@@ -76,6 +87,7 @@ fn release() {
     if let Some(root) = element("app") {
         let _ = root.remove_attribute("data-provider-change");
         let _ = root.remove_attribute("inert");
+        mission_handoff::enable_closed();
     }
 }
 
@@ -114,6 +126,9 @@ fn committed() {
                 SESSION.with_borrow_mut(|s| s.deny_access("refresh", 403));
             }
             draw();
+            if restored {
+                chatting::session_info::rebound();
+            }
         }
         release();
     });
@@ -142,6 +157,12 @@ thread_local! {
     static SWITCHING: Cell<bool> = const { Cell::new(false) };
 }
 fn before_switch() {
+    if workspace::notes_rebind_blocked() {
+        if let Some(root) = element("app") {
+            let _ = root.set_attribute("data-project-change", "blocked");
+        }
+        return;
+    }
     // A native picker supersedes navigation. A modal escapes an inert root.
     settings::close();
     workspace::close();
@@ -175,13 +196,18 @@ fn before_switch() {
     let unsent = visible
         || (input_text("objective").is_none() && mission_draft::unsent())
         || SESSION.with_borrow(|s| {
-            !s.chat.held.empty()
+            s.mission_budget.dirty()
+                || !s.chat.held.empty()
                 || s.chat.drafts.values().any(|draft| !draft.is_empty())
                 || s.chat.retry.is_some()
                 || s.chat.relay_retry.is_some()
         });
+    palette::loaded_rebind();
     if root.set_attribute("inert", "").is_ok() {
         SWITCHING.set(true);
+        mission_handoff::retire();
+        task_review_setup_retire();
+        task_prerequisites::retire();
         let _ = root.set_attribute(
             "data-project-change",
             if unsent { "draft" } else { "eligible" },
@@ -194,5 +220,6 @@ fn cancel_switch() {
     let _ = root.remove_attribute("data-project-change");
     if SWITCHING.take() {
         let _ = root.remove_attribute("inert");
+        mission_handoff::enable_closed();
     }
 }

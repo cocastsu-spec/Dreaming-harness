@@ -22,6 +22,8 @@ mod fixture {
     const SOURCE: &str = "source-fork-fixture";
     const SELECTED: &str = "Rewrite this second request 🦀";
     const PROOF: &str = "controlled-run-proof.json";
+    const CURRENT_REUSE_QA: &str = "current-reuse-pending-fixture";
+    const UNEXPECTED_PROVIDER: &str = "unexpected-provider-entry";
     const MAX_FRAME: u64 = 160 * 1024;
 
     fn seeded() -> Value {
@@ -80,6 +82,7 @@ mod fixture {
         },
         Restart,
         DenyNext,
+        InspectArchived,
     }
 
     fn frame() -> Value {
@@ -104,6 +107,12 @@ mod fixture {
     fn provider() {
         let cwd = env::current_dir().unwrap();
         let temp = cwd.parent().unwrap();
+        if temp.join(CURRENT_REUSE_QA).is_file() {
+            // This separate qualification mode must never start even the
+            // controlled provider. Witness entry before any protocol step.
+            fs::write(temp.join(UNEXPECTED_PROVIDER), b"unexpected provider entry").unwrap();
+            panic!("provider forbidden in current-reuse-pending fixture");
+        }
         assert_eq!(
             fs::read(cwd.join("canary.txt")).unwrap(),
             b"owner fixture only"
@@ -213,9 +222,13 @@ mod fixture {
             provider();
             return Ok(());
         }
-        if env::args_os().len() != 1
-            || env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("DREAMING_"))
-        {
+        let arguments: Vec<_> = env::args_os().skip(1).collect();
+        let current_reuse_qa = match arguments.as_slice() {
+            [] => false,
+            [arg] if arg == "--current-reuse-pending" => true,
+            _ => return Err("this fixture accepts only a clean isolated invocation".into()),
+        };
+        if env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("DREAMING_")) {
             return Err("this fixture accepts only a clean isolated invocation".into());
         }
         let tmp = tempfile::tempdir()?;
@@ -223,6 +236,9 @@ mod fixture {
         let data = tmp.path().join("data");
         fs::create_dir(&project)?;
         fs::write(project.join("canary.txt"), b"owner fixture only")?;
+        if current_reuse_qa {
+            fs::write(tmp.path().join(CURRENT_REUSE_QA), b"no provider entry")?;
+        }
         // The only configured provider is this same compiled fixture. Neither
         // a caller-supplied executable nor a real provider credential is used.
         env::set_var("DREAMING_CODEX_BIN", env::current_exe()?);
@@ -233,6 +249,8 @@ mod fixture {
         let mut app = embedded(&data, &project)?;
         let mut before_draft = database_image(&data)?;
         let mut deny = false;
+        let mut archive_attempted = false;
+        let mut archive_accepted = false;
         let mut input = io::stdin().lock();
         loop {
             let mut raw = Vec::new();
@@ -248,13 +266,13 @@ mod fixture {
             }
             let msg = serde_json::from_slice::<Input>(&raw)?;
             let out = match msg {
-                Input::Restart => {
+                Input::Restart if !current_reuse_qa => {
                     drop(app);
                     app = embedded(&data, &project)?;
                     before_draft = database_image(&data)?;
                     json!({"restarted":true})
                 }
-                Input::DenyNext => {
+                Input::DenyNext if !current_reuse_qa => {
                     deny = true;
                     json!({"armed":true})
                 }
@@ -309,19 +327,78 @@ mod fixture {
                         "unchangedSourceAndProject":true,"databaseBytesUnchanged":unchanged,
                         "providerWitness":run})
                 }
+                Input::InspectArchived if current_reuse_qa && archive_accepted => {
+                    // Independent durable proof, not the archived browser row.
+                    // Original Inspect deliberately retains its old epoch-2
+                    // assertions and is not loosened for this new journey.
+                    let changed = database_image(&data)? != before_draft;
+                    drop(app);
+                    let saved = Store::open(&data, &project_id, "local-owner")?.chat_read::<Value>()?;
+                    app = embedded(&data, &project)?;
+                    let expected = seeded();
+                    let rows = saved["threads"].as_array().ok_or("missing archived fixture history")?;
+                    let original = expected["threads"].as_array().ok_or("missing seed rows")?;
+                    assert_eq!(rows.len(), 3);
+                    for seed in original {
+                        let mut matches = rows.iter().filter(|row| row["id"] == seed["id"]);
+                        let row = matches.next().ok_or("missing exact archived fixture row")?;
+                        assert!(matches.next().is_none());
+                        let archived = seed["id"] == SOURCE;
+                        assert_eq!(normalized_messages(row)?, normalized_messages(seed)?);
+                        for field in ["id", "provider", "title", "turnId", "status", "stopping", "session"] {
+                            assert_eq!(row[field], seed[field]);
+                        }
+                        assert_eq!(row["archiveRevision"], if archived { 3 } else { 0 });
+                        assert_eq!(row["archived"], archived);
+                        assert_eq!(row["titleRevision"], 0);
+                        assert_eq!(row["pinRevision"], 0);
+                        assert_eq!(row["pinned"], false);
+                        assert_eq!(row["mode"], "read-only");
+                        for field in ["profile", "approval", "cockpitPin", "supervisorFor", "model", "effort"] {
+                            assert!(row[field].is_null());
+                        }
+                    }
+                    assert_eq!(saved["receipts"], expected["receipts"]);
+                    assert_eq!(saved["selections"], expected["selections"]);
+                    assert!(changed);
+                    assert_eq!(fs::read(project.join("canary.txt"))?, b"owner fixture only");
+                    assert!(matches!(fs::symlink_metadata(tmp.path().join(PROOF)),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound));
+                    assert!(matches!(fs::symlink_metadata(tmp.path().join(UNEXPECTED_PROVIDER)),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound));
+                    json!({"threads":3,"archiveRevision":3,"archived":true,
+                        "persistedReadback":true,"originalThreadsAndProjectUnchangedExceptArchive":true,
+                        "databaseBytesChanged":true,"providerWitness":Value::Null,
+                        "controlledProviderEntry":false})
+                }
                 Input::Request {
                     method,
                     path,
                     headers,
                     body,
-                } if matches!(
-                    (method.as_str(), path.as_str()),
-                    (
-                        "GET",
-                        "/api/v1/chat" | "/api/v1/workspace" | "/api/v1/local-appearance"
-                    ) | ("POST", ROUTE | "/api/v1/chat/send")
-                ) =>
+                } if (
+                    matches!(
+                        (method.as_str(), path.as_str()),
+                        (
+                            "GET",
+                            "/api/v1/chat" | "/api/v1/workspace" | "/api/v1/local-appearance"
+                        ) | ("POST", ROUTE | "/api/v1/chat/send")
+                    ) && (!current_reuse_qa || path != "/api/v1/chat/send")
+                ) || (current_reuse_qa && method == "POST" && path == "/api/v1/chat/archive") =>
                 {
+                    let archive = current_reuse_qa && path == "/api/v1/chat/archive";
+                    if archive {
+                        // At most one real archive admission on this disposable
+                        // seeded source. Do not synthesize a status or expose
+                        // an arbitrary additional route in the original mode.
+                        if archive_attempted || serde_json::from_str::<Value>(&body)? != json!({
+                            "projectId": &project_id, "threadId": SOURCE, "turnId": "old-turn",
+                            "titleRevision": 0, "pinRevision": 0, "archiveRevision": 2, "archived": true
+                        }) {
+                            return Err("unexpected current-reuse archive request".into());
+                        }
+                        archive_attempted = true;
+                    }
                     let mut req = Request::builder()
                         .method(method.as_str())
                         .uri(format!("dreaming://localhost{path}"));
@@ -334,11 +411,14 @@ mod fixture {
                         WINDOW
                     };
                     let r = app.handle(label, req.body(body.into_bytes())?).await;
+                    if archive {
+                        archive_accepted = r.status().as_u16() == 200;
+                    }
                     assert!(!r.headers().contains_key(header::SET_COOKIE));
                     json!({"status":r.status().as_u16(),"body":std::str::from_utf8(r.body())?,
                         "type":r.headers().get(header::CONTENT_TYPE).and_then(|h|h.to_str().ok())})
                 }
-                Input::Request { .. } => return Err("unsupported fixture request".into()),
+                _ => return Err("unsupported fixture request".into()),
             };
             emit(out);
         }

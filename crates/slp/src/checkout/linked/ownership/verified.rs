@@ -23,7 +23,7 @@ mod linux {
 
     // Keep references to the directories as we walk; no symlink may redirect
     // lookup, and O_PATH never opens a non-ordinary entry to read from it.
-    fn path_handle(path: &Path, directory: bool) -> Result<fs::File> {
+    pub(super) fn path_handle(path: &Path, directory: bool) -> Result<fs::File> {
         let relative = path.strip_prefix("/").map_err(|_| ReadError::Scope)?;
         let mut components = relative.components().peekable();
         let path_flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -63,6 +63,14 @@ mod linux {
         let handle = path_handle(path, dir)?;
         let m = handle.metadata().map_err(|_| ReadError::Scope)?;
         from_meta(&m, dir)
+    }
+
+    pub(super) fn directory_matches(handle: &fs::File, expected: &Identity) -> bool {
+        handle
+            .metadata()
+            .map_err(|_| ReadError::Scope)
+            .and_then(|metadata| from_meta(&metadata, true))
+            .is_ok_and(|actual| actual == *expected)
     }
 
     pub(super) fn bounded_metadata(
@@ -135,6 +143,17 @@ mod linux {
             m.ctime_nsec(),
         )
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn directory_handle(path: &Path) -> Result<fs::File> {
+    linux::path_handle(path, true)
+}
+
+// Compare the descriptor itself, not a fresh independent pathname capture.
+#[cfg(target_os = "linux")]
+pub(super) fn directory_matches(handle: &fs::File, expected: &Identity) -> bool {
+    linux::directory_matches(handle, expected)
 }
 
 pub(super) fn identity(path: &Path, directory: bool) -> Result<Identity> {

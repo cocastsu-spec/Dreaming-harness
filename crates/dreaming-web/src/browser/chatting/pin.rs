@@ -13,8 +13,41 @@ enum Phase {
     Sending,
     Readback(Option<u32>),
 }
+struct Pending {
+    phase: Phase,
+    turn: String,
+    archive: u32,
+    pinned: bool,
+}
+
+impl Pending {
+    fn feedback(&self) -> &'static str {
+        match &self.phase {
+            Phase::Sending => sending_feedback(self.pinned),
+            Phase::Readback(_) => "Checking the current chat list…",
+        }
+    }
+}
+
+fn sending_feedback(pinned: bool) -> &'static str {
+    if pinned {
+        "Pinning chat…"
+    } else {
+        "Unpinning chat…"
+    }
+}
+
 thread_local! {
-    static PENDING: RefCell<BTreeMap<Key, Phase>> = const { RefCell::new(BTreeMap::new()) };
+    static PENDING: RefCell<BTreeMap<Key, Pending>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+// This reservation is authoritative even before a chat readback is dirty.
+// A same-chat local reuse must not adopt into a destination under mutation.
+pub(super) fn pending_for(pairing: u32, project: &str, thread: &str) -> bool {
+    PENDING.with_borrow(|items| {
+        items.keys().any(|key| key.pairing == pairing
+            && key.project == project && key.thread == thread)
+    })
 }
 
 fn viewed(s: &Session) -> Option<(Key, &chat::Thread)> {
@@ -36,26 +69,73 @@ fn viewed(s: &Session) -> Option<(Key, &chat::Thread)> {
     ))
 }
 
-fn show(text: &str) {
-    if let Some(status) = element("thread-pin-status") {
+// Only transient feedback belongs to sync(). A receipt or error on the
+// current node is not pending text and must survive readback reconciliation.
+const PENDING_TEXT: &str = "data-pin-pending";
+
+fn write_feedback(status: &Element, text: &str, pending: bool) {
+    if pending {
+        if status.get_attribute(PENDING_TEXT).as_deref() != Some(text)
+            && status.set_attribute(PENDING_TEXT, text).is_err()
+        {
+            return;
+        }
+    } else if status.has_attribute(PENDING_TEXT) {
+        let _ = status.remove_attribute(PENDING_TEXT);
+    }
+    if status.text_content().as_deref() != Some(text) {
         status.set_text_content(Some(text));
+    }
+}
+
+fn show(text: &str, pending: bool) {
+    if let Some(status) = element("thread-pin-status") {
+        write_feedback(&status, text, pending);
+    }
+}
+
+fn sync_feedback(feedback: Option<&str>) {
+    let Some(status) = element("thread-pin-status") else {
+        return;
+    };
+    let current = status.text_content().unwrap_or_default();
+    let marker = status.get_attribute(PENDING_TEXT);
+    let own = marker.as_deref() == Some(current.as_str());
+    if let Some(text) = feedback.filter(|_| own || current.is_empty()) {
+        write_feedback(&status, text, true);
+    } else {
+        if marker.is_some() {
+            let _ = status.remove_attribute(PENDING_TEXT);
+        }
+        if own {
+            status.set_text_content(None);
+        }
     }
 }
 
 pub(super) fn sync() {
     PENDING.with_borrow_mut(|items| items.retain(|k, _| k.pairing == PAIRING.get()));
     let Some(node) = element("thread-pin") else {
+        sync_feedback(None);
         return;
     };
-    if let Some((busy, pinned, id)) = SESSION.with_borrow(|s| {
+    if let Some((busy, feedback, pinned, id)) = SESSION.with_borrow(|s| {
         let (key, t) = viewed(s)?;
-        Some((
-            PENDING.with_borrow(|items| items.contains_key(&key)),
-            t.pinned,
-            key.thread,
-        ))
+        let (busy, feedback) = PENDING.with_borrow(|items| {
+            let pending = items.get(&key);
+            // Keep the existing reservation authoritative for the chat, but
+            // display its intent only for the same turn and archive revision.
+            (
+                pending.is_some(),
+                pending
+                    .filter(|p| p.turn == t.turn_id && p.archive == t.archive_revision)
+                    .map(Pending::feedback),
+            )
+        });
+        Some((busy, feedback, t.pinned, key.thread))
     }) {
         if node.get_attribute("data-id").as_deref() != Some(&id) {
+            sync_feedback(None);
             return;
         }
         // Keep the existing node and focus. No geometry reads on refresh.
@@ -69,8 +149,10 @@ pub(super) fn sync() {
         } else {
             let _ = node.remove_attribute("aria-disabled");
         }
+        sync_feedback(feedback);
     } else {
         let _ = node.set_attribute("aria-disabled", "true");
+        sync_feedback(None);
     }
 }
 
@@ -79,14 +161,14 @@ pub(super) fn sync() {
 pub(super) fn reconcile(c: &chat::Chat, pairing: u32) {
     let Some(scope) = &c.snapshot else { return };
     PENDING.with_borrow_mut(|items| {
-        items.retain(|key, phase| {
+        items.retain(|key, pending| {
             if key.pairing != pairing {
                 return false;
             }
             if scope.project_id != key.project {
                 return true;
             }
-            match phase {
+            match &pending.phase {
                 Phase::Sending => true,
                 Phase::Readback(None) => false,
                 Phase::Readback(Some(min)) => scope
@@ -153,7 +235,12 @@ pub(super) fn action(id: Option<&str>) -> Option<()> {
         use std::collections::btree_map::Entry;
         match items.entry(key.clone()) {
             Entry::Vacant(slot) => {
-                slot.insert(Phase::Sending);
+                slot.insert(Pending {
+                    phase: Phase::Sending,
+                    turn: turn.clone(),
+                    archive,
+                    pinned,
+                });
                 true
             }
             Entry::Occupied(_) => false,
@@ -161,11 +248,10 @@ pub(super) fn action(id: Option<&str>) -> Option<()> {
     }) {
         return None;
     }
-    show(if pinned {
-        "Pinning chat…"
-    } else {
-        "Unpinning chat…"
-    });
+    let mut reuse_fence = super::fork_draft::track_metadata(
+        &key.project, &key.thread, chat::fork_draft::MetadataKind::Pin, previous,
+    );
+    show(sending_feedback(pinned), true);
     sync();
     let mut body = json!({"projectId":key.project,"threadId":key.thread,"turnId":turn,
         "pinRevision":previous,"pinned":pinned});
@@ -174,7 +260,11 @@ pub(super) fn action(id: Option<&str>) -> Option<()> {
     }
     let body = body.to_string();
     spawn_local(async move {
-        let (confirmed, notice) = match send("/api/v1/chat/pin", Some(body), Some(&deadline)).await
+        let reply = send("/api/v1/chat/pin", Some(body), Some(&deadline)).await;
+        if let Ok(response) = &reply {
+            reuse_fence.actual_status(response.status());
+        }
+        let (confirmed, notice) = match reply
         {
             Ok(r) if matches!(r.status(), 401 | 403) => {
                 PENDING.with_borrow_mut(|items| items.remove(&key));
@@ -222,14 +312,14 @@ pub(super) fn action(id: Option<&str>) -> Option<()> {
             return;
         }
         PENDING.with_borrow_mut(|items| {
-            if let Some(phase) = items.get_mut(&key) {
-                *phase = Phase::Readback(confirmed);
+            if let Some(pending) = items.get_mut(&key) {
+                pending.phase = Phase::Readback(confirmed);
             }
         });
         if SESSION.with_borrow(|s| {
             viewed(s).is_some_and(|(active, t)| active == key && t.turn_id == turn)
         }) {
-            show(notice);
+            show(notice, false);
         }
         let same_project =
             SESSION.with_borrow(|s| s.data.as_ref().is_some_and(|w| w.project_id == key.project));

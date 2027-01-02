@@ -66,8 +66,7 @@ fn fingerprint(scope: &str, project: &str, h: &History, counts: &[usize]) -> Opt
             )
         })
         .collect();
-    let bytes = serde_json::to_vec(&("chat-prefix-v1", scope, project, stable)).ok()?;
-    Some(dreaming_slp::sha256(&bytes))
+    dreaming_slp::sha256_json(&("chat-prefix-v1", scope, project, stable))
 }
 
 impl Prefix {
@@ -267,5 +266,119 @@ mod tests {
         replaced.threads[1].messages.last_mut().unwrap().text = "b".repeat(1024 * 128).into();
         assert!(!view(&replaced, &key).reused);
         assert!(view(&h, &key).reused);
+    }
+
+    // Old buffered implementation as an independent parity oracle. The
+    // production fingerprint still serializes exactly this tuple and sequence.
+    fn buffered_fingerprint(scope: &str, project: &str, h: &History, counts: &[usize]) -> String {
+        let stable: Vec<_> = h
+            .threads
+            .iter()
+            .zip(counts)
+            .map(|(t, &count)| {
+                (
+                    &t.id,
+                    &t.turn_id,
+                    t.provider,
+                    &t.supervisor_for,
+                    Stable(&t.messages[..count]),
+                )
+            })
+            .collect();
+        dreaming_slp::sha256(
+            &serde_json::to_vec(&("chat-prefix-v1", scope, project, stable)).unwrap(),
+        )
+    }
+
+    #[test]
+    fn streamed_fingerprint_preserves_exact_json_digest_for_unicode_cutoffs_and_mutations() {
+        let empty = History::default();
+        assert_eq!(
+            fingerprint("scope", "project", &empty, &[]),
+            Some(buffered_fingerprint("scope", "project", &empty, &[]))
+        );
+        let mut h = history();
+        h.threads[0].id = "thread\n\"β🦀".into();
+        h.threads[1].message("tool", "\"".repeat(4095));
+        h.threads[1].message("tool", "x".repeat(4096));
+        h.threads[1].message("tool", "\u{0000}\nβ\\🦀".into());
+        let parity = |state: &History| {
+            let counts: Vec<_> = state.threads.iter().map(settled).collect();
+            for (scope, project) in [("scope", "project"), ("scope\nβ", "project\\"), ("", "")] {
+                assert_eq!(
+                    fingerprint(scope, project, state, &counts),
+                    Some(buffered_fingerprint(scope, project, state, &counts))
+                );
+            }
+            counts
+        };
+        let counts = parity(&h);
+        let original = fingerprint("scope", "project", &h, &counts).unwrap();
+        // The 4096-byte body uses the existing cached digest; mutations must
+        // invalidate it exactly as before. Include the short boundary too.
+        let mut mutated = h.clone();
+        mutated.threads[1].messages[3].text.push_str("!");
+        parity(&mutated);
+        assert_ne!(fingerprint("scope", "project", &mutated, &counts).unwrap(), original);
+        let mut reordered = h.clone();
+        reordered.threads.swap(0, 1);
+        parity(&reordered);
+        assert_eq!(fingerprint("scope", "project", &h, &counts).unwrap(), original);
+
+        // A bounded representative of many literal short settled rows.
+        // Check digest parity, not allocator/RSS or elapsed time.
+        let mut many = History::default();
+        for i in 0..32 {
+            let mut t = h.threads[1].clone();
+            t.id = format!("fixture-{i}");
+            t.turn_id = format!("fixture-turn-{i}");
+            t.messages.clear();
+            for _ in 0..8 {
+                t.message("tool", "\"".repeat(4095));
+            }
+            many.threads.push(t);
+        }
+        parity(&many);
+    }
+
+    #[test]
+    fn streamed_prefix_preserves_full_reuse_and_single_tail_wire_shape() {
+        let mut h = history();
+        let prior = buffered_fingerprint("host", "project", &h, &[1, 2]);
+        let initial = Prefix::for_view("host", "project", &h, "v1").unwrap();
+        assert_eq!(
+            serde_json::to_value(&initial).unwrap(),
+            json!({"id":prior,"counts":[1,2],"reused":false})
+        );
+        assert_eq!((initial.skip(0), initial.skip(1)), (0, 0));
+        let hint = format!("v2:0:{prior}");
+        h.threads[0].message("assistant", " β🦀".into());
+        let during = Prefix::for_view("host", "project", &h, &hint).unwrap();
+        assert_eq!(
+            serde_json::to_value(&during).unwrap(),
+            json!({"id":prior,"counts":[1,2],"reused":true})
+        );
+        assert_eq!((during.skip(0), during.skip(1)), (1, 2));
+        h.threads[0].status = "completed".into();
+        let current = buffered_fingerprint("host", "project", &h, &[2, 2]);
+        assert_ne!(current, prior);
+        let complete = Prefix::for_view("host", "project", &h, &hint).unwrap();
+        assert_eq!(
+            serde_json::to_value(&complete).unwrap(),
+            json!({"id":current,"counts":[2,2],"reused":true,"advance":{"from":prior,"slot":0}})
+        );
+        assert_eq!((complete.skip(0), complete.skip(1)), (1, 2));
+        let fallback = Prefix::for_view("host", "project", &h, &prior).unwrap();
+        assert_eq!(
+            serde_json::to_value(&fallback).unwrap(),
+            json!({"id":current,"counts":[2,2],"reused":false})
+        );
+        assert_eq!((fallback.skip(0), fallback.skip(1)), (0, 0));
+        let reused = Prefix::for_view("host", "project", &h, &current).unwrap();
+        assert_eq!(
+            serde_json::to_value(&reused).unwrap(),
+            json!({"id":current,"counts":[2,2],"reused":true})
+        );
+        assert_eq!((reused.skip(0), reused.skip(1)), (2, 2));
     }
 }

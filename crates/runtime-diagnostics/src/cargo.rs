@@ -206,8 +206,19 @@ impl<'a> Collector<'a> {
     }
 
     pub fn finish(mut self, status: WaitStatus) -> RunReceipt {
-        if self.build == BuildOutcome::NotObserved && self.buffer.starts_with(b"{") {
-            self.quality.unterminated_record = true;
+        if self.buffer.starts_with(b"{") {
+            if self.build == BuildOutcome::NotObserved {
+                // EOF cannot establish a first build marker without its frame.
+                self.quality.unterminated_record = true;
+            } else if matches!(
+                serde_json::from_slice::<Wire>(&self.buffer),
+                Ok(Wire::BuildFinished { .. })
+            ) {
+                // A complete second marker is ambiguous even without LF.
+                // Do not project any other post-build stdout tail as a record.
+                self.build = BuildOutcome::Inconsistent;
+                self.quality.unterminated_record = true;
+            }
         }
         let complete = !self.quality.stream_limited
             && !self.quality.unterminated_record

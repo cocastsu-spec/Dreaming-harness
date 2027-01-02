@@ -102,10 +102,10 @@ impl Advisor {
             thread_id: thread_id.to_string(),
         };
         // Private metadata lookup only; never return this internal projection to clients.
-        let prior = self.registry.panel(&key);
+        let prior = self.registry.attachment_metadata(&key);
         let approved_profile = prior.as_ref().and_then(|p| {
             pin(profiles, &p.profile.profile_id, p.profile.profile_version)
-                .filter(|current| current == &p.profile)
+                .filter(|current| current == p.profile)
         });
         // A matching active profile does not, on its own, grant observation.
         // Retain only an existing owner opt-in to this one canonical source.
@@ -147,6 +147,21 @@ impl Advisor {
             .map(|row| row.id)
             .collect();
         move |mission| self.panel_view(owner, project, profiles, mission, &available)
+    }
+
+    /// Validate the same latest owner panel for an omitted Mission without
+    /// copying its transcript or serializing a panel. No authorization or
+    /// mutation is conferred by this presentation preflight.
+    pub(crate) fn validate_mission_read(
+        &self,
+        owner: &str,
+        project: &str,
+        profiles: &ProfileService,
+        mission: &Mission,
+    ) -> Result<(), Error> {
+        let thread_id = thread(Some(mission));
+        let ctx = self.context(owner, project, profiles, &thread_id, Some(mission));
+        self.registry.validate_latest_workspace(authorized(&ctx, &thread_id)).map_err(reject)
     }
 
     fn panel_view(
@@ -770,6 +785,62 @@ mod tests {
             assert_eq!(revoked[field], json!([]));
         }
         assert_eq!(revoked["enabled"], true);
+    }
+
+    #[test]
+    fn context_metadata_matches_full_panel_before_and_after_profile_revocation() {
+        let mut profiles = ProfileService::default();
+        let mut a = Advisor::default();
+        let m = mission("metadata");
+        a.execute(
+            "o",
+            "p",
+            &profiles,
+            Some(&m),
+            &scoped(&m, "supervisor.attach", 0),
+        )
+        .unwrap();
+        a.execute("o", "p", &profiles, Some(&m), &observe_cmd(&m, 1, true))
+            .unwrap();
+        let thread_id = thread(Some(&m));
+        let key = ChatKey {
+            owner_id: "o".into(),
+            project_id: "p".into(),
+            thread_id: thread_id.clone(),
+        };
+        let panel = a.registry.panel(&key).unwrap();
+        assert_eq!(panel.observations.len(), 1);
+        let ctx = a.context("o", "p", &profiles, &thread_id, Some(&m));
+        assert_eq!(ctx.generation, panel.generation);
+        assert_eq!(ctx.approved_profile.as_ref(), Some(&panel.profile));
+        assert_eq!(ctx.grant_ceiling, panel.grants);
+        assert_eq!(ctx.owner_id, "o");
+        assert_eq!(ctx.project_id, "p");
+        assert_eq!(ctx.at_ms, 0);
+        assert!(ctx.request_id.is_empty());
+        for (owner, project) in [("other", "p"), ("o", "other")] {
+            let absent = a.context(owner, project, &profiles, &thread_id, Some(&m));
+            assert_eq!(absent.generation, 0);
+            assert!(absent.approved_profile.is_none() && absent.grant_ceiling.is_empty());
+        }
+
+        profiles
+            .apply(
+                "profile.archive",
+                json!({"id": LOCAL_SUPERVISOR, "profileVersion": 1}),
+            )
+            .unwrap();
+        let revoked = a.context("o", "p", &profiles, &thread_id, Some(&m));
+        assert_eq!(revoked.generation, panel.generation);
+        assert!(revoked.approved_profile.is_none() && revoked.grant_ceiling.is_empty());
+        a.narrow("o", "p", &profiles, Some(&m)).unwrap();
+        let fenced = a.registry.panel(&key).unwrap();
+        assert_eq!(fenced.profile, panel.profile);
+        assert_eq!(fenced.generation, panel.generation + 1);
+        assert!(!fenced.enabled && fenced.grants.is_empty() && fenced.observations.is_empty());
+        let after = a.context("o", "p", &profiles, &thread_id, Some(&m));
+        assert_eq!(after.generation, fenced.generation);
+        assert!(after.approved_profile.is_none() && after.grant_ceiling.is_empty());
     }
 
     #[test]

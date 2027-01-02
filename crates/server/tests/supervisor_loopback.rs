@@ -590,27 +590,32 @@ async fn main() {
     // Peer turns intentionally retire the direct tip. A later visible
     // completion from the relay must not grant direct continuation.
     assert_eq!(find(&state, &a)["status"], "completed");
+    let before_thread = find(&state, &a).clone();
     let before = fs::read(home.join(STARTS)).unwrap();
-    client
-        .post(
+    let completed_before = fs::read(home.join(TURNS)).unwrap();
+    let (rejected, _) = client
+        .call(
             "chat/send",
-            json!({"projectId":project,"threadId":a,"requestId":"after-relay",
-            "provider":"codex","prompt":"Do not send without a direct tip."}),
+            Some(json!({"projectId":project,"threadId":a,"requestId":"after-relay",
+            "provider":"codex","prompt":"Do not send without a direct tip."})),
+            422,
         )
         .await;
+    assert_eq!(
+        rejected["error"],
+        "This follow-up was not sent. The previous Codex turn is not verified for continuation. Your chat is unchanged. Keep the draft or copy it into a separate new Codex chat."
+    );
     let after = client.settled().await;
     let thread = find(&after, &a);
-    assert_eq!(thread["status"], "failed");
+    assert_eq!(thread, &before_thread);
+    assert_eq!(thread["status"], "completed");
+    assert_eq!(after["inbox"], state["inbox"]);
     let messages = thread["messages"].as_array().unwrap();
-    let reason = messages.last().unwrap()["text"].as_str().unwrap();
-    assert!(
-        reason.contains("previous Codex turn can’t be verified")
-            && reason.contains("Nothing was sent")
-    );
     assert!(messages
         .iter()
         .any(|m| m["role"] == "assistant" && m["text"] == BUSY));
     assert_eq!(fs::read(home.join(STARTS)).unwrap(), before);
+    assert_eq!(fs::read(home.join(TURNS)).unwrap(), completed_before);
     drop(client);
     let client = Client::open(path).await;
     let reopened = client.view().await;
@@ -634,7 +639,11 @@ async fn main() {
     println!(
         "PASS scoped alias, private escalation, paired auth, dedup, generation, revoke and reopen"
     );
-    assert_eq!(find(&reopened, &a)["status"], "failed");
+    assert_eq!(find(&reopened, &a)["status"], "completed");
+    assert_eq!(find(&reopened, &a), &before_thread);
+    assert_eq!(reopened["inbox"], after["inbox"]);
+    assert_eq!(fs::read(home.join(STARTS)).unwrap(), before);
+    assert_eq!(fs::read(home.join(TURNS)).unwrap(), completed_before);
     assert!(path.join("project").read_dir().unwrap().next().is_none());
     println!(
         "PASS direct resume reached controlled busy turn; post-relay direct retry sent no turn"

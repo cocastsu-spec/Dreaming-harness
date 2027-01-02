@@ -23,6 +23,7 @@ mod fixture {
     const TWO: &str = "Inventory fixture: revision changed";
     const MAX_FRAME: u64 = 16 * 1024;
     const PAGING_TAIL: &str = "Pagination fixture paging-tail-39: Kết quả cuối";
+    const MIDDLE_TAIL: &str = "Pagination fixture paging-tail-65: Kết quả cuối";
     const OVERSIZE_TAIL: &str = "Pagination fixture oversize-fixture-marker";
 
     fn seed_numbered(
@@ -153,6 +154,8 @@ mod fixture {
         let numbered = match args.as_slice() {
             [] => None,
             [mode] if mode == "--paging" => Some((33, PAGING_TAIL)),
+            [mode] if mode == "--middle-page" => Some((65, MIDDLE_TAIL)),
+            [mode] if mode == "--empty" => Some((0, "")),
             [mode] if mode == "--oversized" => Some((129, OVERSIZE_TAIL)),
             _ => return Err("unrecognized qualification scenario".into()),
         };

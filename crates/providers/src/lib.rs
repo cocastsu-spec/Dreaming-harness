@@ -4,10 +4,19 @@
 //! transaction. Grants and permits below are assembled from server-owned state,
 //! never deserialized from a peer. A queue receipt is not a provider receipt.
 mod mailbox;
+pub mod mcp_catalog_policy;
+#[cfg(test)]
+mod mcp_registry;
+pub mod mcp_local_diagnostic;
+pub mod owned_responses_host;
 pub mod process;
 mod protocol;
 mod readiness;
 mod session;
+mod tool_batch;
+mod tool_batch_wire;
+#[cfg(test)]
+mod tool_batch_loop;
 pub use mailbox::*;
 pub use protocol::*;
 pub use readiness::*;

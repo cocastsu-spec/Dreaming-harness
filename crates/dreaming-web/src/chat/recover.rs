@@ -84,6 +84,7 @@ impl Chat {
             || t.approval.is_some()
             || !(matches!(t.status.as_str(), "interrupted" | "failed")
                 || withdrawn
+                || self.continuation_unavailable(w)
                 || self.profile_block(w) == Some(access::Block::Archived) && t.model.is_some())
             || !matches!(t.provider.as_str(), "codex" | "claude")
             || !matches!(t.mode.as_str(), "read-only" | "workspace-write")
@@ -131,7 +132,8 @@ impl Chat {
     pub(crate) fn can_recover(&self, w: &Workspace) -> bool {
         self.drafts
             .get(&self.selected)
-            .is_some_and(|d| !d.is_empty() && (!d.trim().is_empty() || !self.withdrawn_pin(w)))
+            .is_some_and(|d| !d.is_empty() && (!d.trim().is_empty()
+                || !self.withdrawn_pin(w) && !self.continuation_unavailable(w)))
             && self.destination(w).is_ok()
     }
 
@@ -159,10 +161,11 @@ impl Chat {
 
     #[cfg(any(target_arch = "wasm32", test))]
     fn copy_draft(&mut self, w: &Workspace, reselect: bool) -> bool {
+        let require_nonblank = reselect || self.continuation_unavailable(w);
         let Some(draft) = self
             .drafts
             .get(&self.selected)
-            .filter(|d| !d.is_empty() && (!reselect || !d.trim().is_empty()))
+            .filter(|d| !d.is_empty() && (!require_nonblank || !d.trim().is_empty()))
             .cloned()
         else {
             return false;
@@ -214,6 +217,7 @@ pub(super) fn followup(chat: &Chat, w: &Workspace, t: &Thread) -> Html {
 }
 
 pub(super) fn view(chat: &Chat, w: &Workspace) -> Html {
+    let can_copy = chat.can_recover(w);
     html! {
         div.title.run-controls {
             small #draft-recipient {
@@ -224,12 +228,20 @@ pub(super) fn view(chat: &Chat, w: &Workspace) -> Html {
                         bdi { (thread.model.as_deref().unwrap_or("CLI default")) }
                         @if let Some(effort)=&thread.effort { " · " (effort) }
                         ". Read-only draft. No history, profile or automatic send."
+                        @if can_copy && route.is_none() && thread.provider == "codex"
+                            && matches!(thread.status.as_str(), "failed" | "interrupted") {
+                            @if thread.mode == "workspace-write" {
+                                " Check changed files first."
+                            } @else if thread.mode == "read-only" {
+                                " If you individually approved any actions, they may have taken effect. Check prior results and changed files before sending again."
+                            }
+                        }
                     }
                     Err(why)=>{ (why) }
                 }
             }
             button #copy-draft type="button" data-action="chat.recover" data-id=(chat.selected.as_deref().unwrap_or_default())
-                aria-describedby="draft-recipient" disabled[!chat.can_recover(w)] { "Copy to new chat" }
+                aria-describedby="draft-recipient" disabled[!can_copy] { "Copy to new chat" }
         }
     }
 }
@@ -257,6 +269,62 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn continuation_unavailable_copies_only_current_unsent_draft_to_read_only_new_chat() {
+        for mode in ["read-only", "workspace-write"] {
+            let (mut c, w) = fixture();
+            let t = &mut c.snapshot.as_mut().unwrap().threads[0];
+            t.mode = mode.into();
+            t.status = "completed".into();
+            t.profile = None;
+            t.continuation_unavailable_v1 = true;
+            t.messages = serde_json::from_value(json!([{"role":"user","text":"old question"},
+                {"role":"assistant","text":"old answer"}])).unwrap();
+            c.drafts.insert(c.selected.clone(), "Unsent Việt β".into());
+            c.draft_positions.insert(c.selected.clone(), (2, 7, "backward".into()));
+            assert!(c.continuation_unavailable(&w));
+            assert!(c.can_recover(&w));
+            assert!(!c.can_send(&w));
+            assert!(c.command(&w,"chat.send","Unsent Việt β","fresh").is_none());
+            assert!(!c.copy_to_new(&w,Some("foreign")));
+            for case in ["occupied","retry","relay-retry","pending","error","white","foreign-project"] {
+                let mut current = Workspace { project_id:"p".into(), ..Default::default() };
+                match case {
+                    "occupied" => { c.drafts.insert(None, "Existing draft".into()); }
+                    "retry" => c.retry=Some(json!({"requestId":"unknown"})),
+                    "relay-retry" => c.relay_retry=Some(json!({})),
+                    "pending" => c.pending=true,
+                    "error" => c.error=Some("Delivery uncertain".into()),
+                    "white" => { c.drafts.insert(c.selected.clone()," \t".into()); }
+                    "foreign-project" => current.project_id="other".into(),
+                    _ => unreachable!(),
+                }
+                assert!(!c.can_recover(&current), "{case}");
+                assert!(!c.copy_to_new(&current,Some("t")), "{case}");
+                if case=="occupied" { assert_eq!(c.drafts[&None],"Existing draft"); }
+                else { assert!(!c.drafts.contains_key(&None)); }
+                c.drafts.remove(&None);
+                c.retry=None; c.relay_retry=None; c.pending=false; c.error=None;
+                c.drafts.insert(c.selected.clone(),"Unsent Việt β".into());
+            }
+            assert!(c.copy_to_new(&w,Some("t")));
+            assert_eq!(c.drafts[&c.selected], "Unsent Việt β");
+            assert_eq!(c.drafts[&None], "Unsent Việt β");
+            assert_eq!(c.draft_positions[&None], (2,7,"backward".to_owned()));
+            assert_eq!(c.thread().unwrap().messages[0].text.as_str(),"old question");
+            assert_eq!(c.thread().unwrap().messages[1].text.as_str(),"old answer");
+            assert!(c.route.is_none() && c.profile.is_none() && c.choice==Choice::Read);
+            assert!(c.retry.is_none());
+            c.selected=None; // browser's explicit New chat action, no send
+            let new=controls(&c,&w).into_string();
+            assert!(!new.contains("old question") && !new.contains("old answer"));
+            assert!(new.contains("Unsent Việt β"));
+            let request=c.command(&w,"chat.send","Unsent Việt β","explicit").unwrap();
+            assert_eq!(request,json!({"projectId":"p","provider":"codex","prompt":"Unsent Việt β",
+                "model":"selected","effort":"high","requestId":"explicit"}));
+        }
     }
 
     #[test]
@@ -505,5 +573,78 @@ mod tests {
         assert_eq!(send["routerInstanceId"], "verified");
         assert_eq!(send["model"], "selected");
         assert_eq!(send["effort"], "high");
+    }
+    #[test]
+    fn eligible_unsent_followup_recovery_warns_about_previous_direct_codex_effects() {
+        let read_only = "If you individually approved any actions, they may have taken effect. Check prior results and changed files before sending again.";
+        let write = "Check changed files first.";
+        for status in ["failed", "interrupted"] {
+            for mode in ["read-only", "workspace-write"] {
+                let (mut c, w) = fixture();
+                let t = &mut c.snapshot.as_mut().unwrap().threads[0];
+                t.status = status.into();
+                t.mode = mode.into();
+                if mode == "read-only" {
+                    t.profile = None;
+                }
+                assert!(c.can_recover(&w));
+                let html = controls(&c, &w).into_string();
+                assert!(html.contains("data-action=\"chat.recover\""));
+                assert!(html.contains("Read-only draft. No history, profile or automatic send."));
+                assert_eq!(html.contains(read_only), mode == "read-only");
+                assert_eq!(html.contains(write), mode == "workspace-write");
+                assert_eq!(c.drafts[&c.selected], "unsent");
+                assert!(!c.drafts.contains_key(&None) && c.retry.is_none());
+            }
+        }
+
+        // Only the eligible direct terminal recovery is annotated. Even an
+        // otherwise eligible different provider/route or completed archived
+        // profile is not evidence of these previous direct terminal effects.
+        for case in ["claude", "cockpit", "archived-profile", "pending",
+                     "error", "retry", "relay-retry", "new-draft", "wrong-project",
+                     "provider-unavailable", "running", "archived", "no-draft"] {
+            let (mut c, mut w) = fixture();
+            let s = c.snapshot.as_mut().unwrap();
+            let t = &mut s.threads[0];
+            match case {
+                "claude" => {
+                    t.provider = "claude".into();
+                    t.mode = "read-only".into();
+                    t.profile = None;
+                    s.providers[0].provider = "claude".into();
+                }
+                "cockpit" => {
+                    t.mode = "read-only".into();
+                    t.profile = None;
+                    t.cockpit_pin = Some(json!({"instanceId":"verified","requested":"selected",
+                        "effective":"selected","execution":"native_codex","reasoning":"high"}));
+                    w.router = Some(json!({"execution":"native_codex","quota":{"stale":false},
+                        "instanceId":"verified","catalog":{"stale":false,"data":[{
+                        "id":"selected","capabilities":["completion","tools"],"reasoningEfforts":["high"]}]}}));
+                }
+                "archived-profile" => {
+                    t.status = "completed".into();
+                    s.local = true;
+                    s.archived_profile_turns.insert(t.turn_id.clone());
+                }
+                "pending" => c.pending = true,
+                "error" => c.error = Some("Delivery uncertain".into()),
+                "retry" => c.retry = Some(json!({"requestId":"unknown"})),
+                "relay-retry" => c.relay_retry = Some(json!({})),
+                "new-draft" => { c.drafts.insert(None, " ".into()); }
+                "wrong-project" => w.project_id = "another".into(),
+                "provider-unavailable" => s.providers[0].available = false,
+                "running" => t.status = "running".into(),
+                "archived" => t.archived = true,
+                "no-draft" => c.drafts.clear(),
+                _ => unreachable!(),
+            }
+            if matches!(case, "claude" | "cockpit" | "archived-profile") {
+                assert!(c.can_recover(&w), "{case}");
+            }
+            let html = controls(&c, &w).into_string();
+            assert!(!html.contains(read_only) && !html.contains(write), "{case}");
+        }
     }
 }

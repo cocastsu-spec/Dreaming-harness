@@ -15,6 +15,10 @@ pub mod peer;
 mod scratch;
 pub use scratch::with_inspection_directory;
 mod tree;
+#[cfg(test)]
+mod mcp_fixture;
+#[cfg(all(test, target_os = "linux"))]
+mod model_stdio_fixture;
 use crate::{
     readiness::{executable, ExecutableStamp},
     valid, Provider,
@@ -250,9 +254,21 @@ impl NativeRuntime {
         {
             return Err("Unsupported native turn or permissions.".into());
         }
-        let binary = self
-            .launch_path(turn.provider)
-            .await
+        // Stop may have been committed after the host accepted a turn but
+        // before this worker first ran. No native child exists yet, so
+        // honour the same initial-control fence without starting a CLI.
+        let early_stop = early_prelaunch_stop_eligible(&turn, route);
+        if early_stop && prelaunch_interrupted(&mut controls) {
+            return emit(NativeEvent::Interrupted);
+        }
+        let binary = self.launch_path(turn.provider).await;
+        // A Stop queued during image verification also precedes any
+        // native launch. Do not turn that local cancellation into a
+        // provider launch or an unavailable-image failure.
+        if early_stop && prelaunch_interrupted(&mut controls) {
+            return emit(NativeEvent::Interrupted);
+        }
+        let binary = binary
             .ok_or("Native executable unavailable or changed. Check the host configuration.")?;
         let canonical = turn
             .cwd
@@ -308,6 +324,11 @@ impl NativeRuntime {
             None
         };
         tree::configure(&mut command);
+        // This is a point-in-time check, not an atomic spawn fence. A Stop
+        // racing after it still uses the adapter and owned-child reap.
+        if prelaunch_interrupted(&mut controls) {
+            return emit(NativeEvent::Interrupted);
+        }
         let mut child = command
             .spawn()
             .map_err(|_| "Native executable could not be started.")?;
@@ -396,9 +417,39 @@ fn owned_command(binary: &Path, cwd: &Path, provider: Provider) -> Command {
     command
 }
 
+// The routed and writable adapters perform additional owner-controlled
+// configuration checks before spawn. Do not replace those existing outcomes
+// with an earlier resource-cancellation result. For ordinary Claude also
+// retain malformed-resume errors: this reuses its exact pure binding check
+// ONLY to decide when a Stop may be consumed, not to accept/reject a turn.
+fn early_prelaunch_stop_eligible(turn: &NativeTurn, route: Option<&CodexRoute>) -> bool {
+    route.is_none()
+        && !turn.writable
+        && (turn.provider != Provider::Claude
+            || turn.resume.as_ref().is_none_or(|id| {
+                crate::protocol::continuable(&crate::Binding {
+                    provider: Provider::Claude,
+                    instance_id: String::new(),
+                    session_id: id.clone(),
+                    thread_id: String::new(),
+                })
+            }))
+}
+
+// Mirror the adapters' initial pre-dispatch rule: any queued control
+// (including an unexpected decision) or disconnected receiver stops setup.
+// There is no child, approval, prompt delivery or provider receipt here.
+fn prelaunch_interrupted(controls: &mut Receiver<NativeControl>) -> bool {
+    !matches!(
+        controls.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    )
+}
+
 // The owner can commit Stop while the Session or Sending callback holds its
 // lock. Consume that fence before writing a byte, even if authorization failed.
-// Only the post-reap path emits Interrupted. A partial write stays uncertain.
+// After a child starts, only the post-reap path emits Interrupted.
+// A partial write stays uncertain.
 fn ready_to_send(controls: &mut Receiver<NativeControl>, emit: &mut Emit<'_>) -> Result<bool> {
     let decision = emit(NativeEvent::Sending);
     match controls.try_recv() {
@@ -487,5 +538,226 @@ struct PromptFile(PathBuf);
 impl Drop for PromptFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod prelaunch_stop_tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+    };
+
+    #[tokio::test]
+    async fn queued_control_interrupts_before_native_launch_or_image_failure() {
+        // The approved inert file is inside the first canonical working
+        // directory, so even without the early gate the existing location
+        // fence prevents launch. The bytes are only an ASCII comment, not
+        // executable commands even if interpreted as shell text.
+        struct FixtureDir(PathBuf);
+        impl Drop for FixtureDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0.join("fixture-image"));
+                let _ = fs::remove_dir(self.0.join("validation-cwd"));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!(".dreaming-prelaunch-stop-{}", random_id().unwrap()));
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(&root).unwrap();
+        let guard = FixtureDir(root);
+        let image = guard.0.join("fixture-image");
+        let raw = b"# Inert fixture; no executable commands.\n";
+        fs::write(&image, raw).unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(image.canonicalize().unwrap(), image);
+        let empty = || NativeRuntime { pins: [None, None] };
+        for provider in [Provider::Codex, Provider::Claude] {
+            let approved =
+                empty().with_image(provider, Some(LocalImage::inspect(&image).unwrap()));
+            assert!(approved.available(provider));
+            let no_pin = empty();
+            assert!(!no_pin.available(provider));
+            let turn = || NativeTurn {
+                provider,
+                cwd: guard.0.clone(),
+                resume: None,
+                prompt: "Never dispatched fixture prompt.".into(),
+                model: None,
+                effort: None,
+                writable: false,
+                no_tools: false,
+            };
+            for runtime in [&approved, &no_pin] {
+                // Before any Session or approval, even an unexpected queued
+                // decision follows the existing initial adapter stop rule.
+                for control in [
+                    Some(NativeControl::Interrupt),
+                    None,
+                    Some(NativeControl::Decide {
+                        id: "no-approval".into(),
+                        allow: false,
+                    }),
+                ] {
+                    let (tx, rx) = tokio::sync::mpsc::channel(1);
+                    let keep_sender = match control {
+                        Some(control) => {
+                            assert!(tx.try_send(control).is_ok());
+                            Some(tx)
+                        }
+                        None => {
+                            drop(tx);
+                            None
+                        }
+                    };
+                    let mut events = Vec::new();
+                    let outcome = runtime
+                        .run(turn(), rx, |event| {
+                            events.push(event);
+                            Ok(())
+                        })
+                        .await;
+                    drop(keep_sender);
+                    assert_eq!(outcome, Ok(()));
+                    assert_eq!(events, [NativeEvent::Interrupted]);
+                }
+            }
+            // Empty, still-open control channel: the exact existing
+            // prelaunch errors remain, with no fabricated provider event.
+            for (runtime, expected) in [
+                (&approved, "Native executable must be outside the working directory."),
+                (&no_pin, "Native executable unavailable or changed. Check the host configuration."),
+            ] {
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                let mut events = Vec::new();
+                let outcome = runtime
+                    .run(turn(), rx, |event| {
+                        events.push(event);
+                        Ok(())
+                    })
+                    .await;
+                drop(tx);
+                assert_eq!(outcome, Err(expected.to_owned()));
+                assert!(events.is_empty());
+            }
+            // Generic request validation remains before the control gate.
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            assert!(tx.try_send(NativeControl::Interrupt).is_ok());
+            let mut invalid = turn();
+            invalid.prompt.clear();
+            let mut events = Vec::new();
+            let outcome = approved
+                .run(invalid, rx, |event| {
+                    events.push(event);
+                    Ok(())
+                })
+                .await;
+            drop(tx);
+            assert_eq!(outcome, Err("Unsupported native turn or permissions.".into()));
+            assert!(events.is_empty());
+        }
+
+        // The separate canonical cwd permits the existing provider-specific
+        // configure checks to be reached; exact malformed inputs still fail
+        // before spawn. If a shape check alone regresses, the queued control
+        // remains for the final gate. These are not child-ownership tests.
+        let validation_cwd = guard.0.join("validation-cwd");
+        fs::create_dir(&validation_cwd).unwrap();
+        assert_eq!(validation_cwd.canonicalize().unwrap(), validation_cwd);
+        assert!(!image.starts_with(&validation_cwd));
+        let make = |provider| NativeTurn {
+            provider,
+            cwd: validation_cwd.clone(),
+            resume: None,
+            prompt: "Never dispatched fixture prompt.".into(),
+            model: Some("fixture-model".into()),
+            effort: None,
+            writable: false,
+            no_tools: false,
+        };
+        let claude =
+            empty().with_image(Provider::Claude, Some(LocalImage::inspect(&image).unwrap()));
+        let mut valid_resume = make(Provider::Claude);
+        valid_resume.resume = Some("123e4567-e89b-12d3-a456-426614174000".into());
+        assert!(early_prelaunch_stop_eligible(&valid_resume, None));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        assert!(tx.try_send(NativeControl::Interrupt).is_ok());
+        let mut events = Vec::new();
+        let outcome = empty()
+            .run(valid_resume, rx, |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await;
+        drop(tx);
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(events, [NativeEvent::Interrupted]);
+
+        let mut malformed = make(Provider::Claude);
+        malformed.resume = Some("not-a-uuid".into());
+        assert!(!early_prelaunch_stop_eligible(&malformed, None));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        assert!(tx.try_send(NativeControl::Interrupt).is_ok());
+        let mut events = Vec::new();
+        let outcome = claude
+            .run(malformed, rx, |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await;
+        drop(tx);
+        assert_eq!(outcome, Err("Claude requires a verified session UUID.".into()));
+        assert!(events.is_empty());
+
+        let codex =
+            empty().with_image(Provider::Codex, Some(LocalImage::inspect(&image).unwrap()));
+        for (data_root, instance_hex) in [
+            (PathBuf::from("relative-invalid"), "a".repeat(64)),
+            (guard.0.join("missing-private-data"), "not-a-digest".into()),
+        ] {
+            let route = CodexRoute {
+                data_root,
+                instance_hex,
+                base_url: "http://127.0.0.1:9".into(),
+                bearer: "inert-fixture-value".into(),
+            };
+            let turn = make(Provider::Codex);
+            assert!(!early_prelaunch_stop_eligible(&turn, Some(&route)));
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            assert!(tx.try_send(NativeControl::Interrupt).is_ok());
+            let mut events = Vec::new();
+            let outcome = codex
+                .run_routed(
+                    turn,
+                    rx,
+                    |event| {
+                        events.push(event);
+                        Ok(())
+                    },
+                    None,
+                    Some(&route),
+                )
+                .await;
+            drop(tx);
+            assert_eq!(
+                outcome,
+                Err("Cockpit session folder unavailable. Check the private data location or start a new chat.".into())
+            );
+            assert!(events.is_empty());
+        }
+        // Writable work still reaches its existing owner-controlled setup.
+        // Check eligibility only; do not inspect real login directories.
+        let mut writable = make(Provider::Codex);
+        writable.writable = true;
+        assert!(!early_prelaunch_stop_eligible(&writable, None));
+        assert_eq!(fs::read(&image).unwrap().as_slice(), raw);
+        assert_eq!(fs::read_dir(&validation_cwd).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&guard.0).unwrap().count(), 2);
+        assert!(!guard.0.join("missing-private-data").exists());
     }
 }

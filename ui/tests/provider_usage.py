@@ -5,6 +5,9 @@ from core_journey import main, require, visible
 
 
 def check(page, origin, case):
+    posts = []
+    page.on("request", lambda req: posts.append(True)
+            if req.method == "POST" and req.url.startswith(origin + "/") else None)
     page.goto(origin, wait_until="domcontentloaded")
     expect(page.locator("nav")).to_be_visible()
     page.keyboard.press("Alt+c")
@@ -24,6 +27,27 @@ def check(page, origin, case):
         require(len(threads) == 1 and threads[0]["mode"] == "read-only", "Wrong scope")
         return threads[0]
 
+    def unknown_execution():
+        expect(usage.get_by_text("Actual model and provider used: Unknown.", exact=True)).to_be_visible()
+        expect(usage.get_by_text(
+            "Usage by actual model: Unknown. Codex does not report a per-model breakdown here.",
+            exact=True,
+        )).to_be_visible()
+
+    def open_without_post(key=None):
+        summary = usage.locator("summary")
+        expect(usage).to_have_js_property("open", False)
+        before = len(posts)
+        if key is None:
+            summary.click()
+        else:
+            summary.focus()
+            expect(summary).to_be_focused()
+            summary.press(key)
+        expect(usage).to_have_js_property("open", True)
+        page.wait_for_timeout(180)
+        require(len(posts) == before, "Opening Model & usage posted a command")
+
     def pending(prompt):
         message.fill(prompt)
         message.press("Control+Enter")
@@ -38,7 +62,8 @@ def check(page, origin, case):
     page.locator('[data-action="chat.allow"]').click()
     expect(status).to_have_text("completed")
     expect(usage.locator("summary")).to_have_text("Model & usage · 127 tokens last call")
-    usage.locator("summary").click()
+    open_without_post()
+    unknown_execution()
     visible(usage.get_by_role("table"))
     rows = [[c.strip() for c in row.locator("th, td").all_text_contents()]
             for row in usage.locator("tbody tr").all()]
@@ -55,7 +80,8 @@ def check(page, origin, case):
     require(first["usage"]["last"]["totalTokens"] == 127, "Wrong latest report")
     page.wait_for_timeout(850)
     case("usage-reported", "Open the reported usage disclosure after approval",
-         "CLI default reported without pinning; latest not summed, absent cache writes unknown", rows=rows)
+         "Pointer opens without POST; actual target and per-model usage unknown; "
+         "CLI default not pinned, latest not summed, absent cache writes unknown", rows=rows)
 
     page.set_viewport_size({"width": 375, "height": 667})
     expect(usage.locator(".model-receipt")).to_be_in_viewport(ratio=1)
@@ -70,8 +96,13 @@ def check(page, origin, case):
     restored = snapshot()
     require(restored["usage"] == first["usage"] and restored["startModel"] == first["startModel"],
             "Turn evidence changed after reload")
+    open_without_post("Enter")
+    unknown_execution()
+    visible(usage.get_by_role("table"))
     page.wait_for_timeout(650)
-    case("usage-reload", "Reload and revisit the thread", "Identical provider counts without replay")
+    case("usage-reload", "Reload, revisit the thread, and press Enter on Model & usage",
+         "Identical provider counts without replay; keyboard opens without POST; "
+         "actual target and per-model usage remain unknown")
 
     pending("deny")
     page.locator('[data-action="chat.decline"]').click()
@@ -79,6 +110,7 @@ def check(page, origin, case):
     expect(usage.locator("summary")).to_have_text("Model & usage · tokens unknown")
     usage.locator("summary").click()
     expect(usage).to_contain_text("Unknown does not mean zero")
+    unknown_execution()
     expect(usage.get_by_role("table")).to_have_count(0)
     latest = snapshot()
     require(latest["usage"] is None, "Malformed latest report retained older numbers")
@@ -111,15 +143,18 @@ def check(page, origin, case):
     pending("no-ack")
     page.locator('[data-action="chat.decline"]').click()
     expect(status).to_have_text("completed")
-    usage.locator("summary").click()
+    expect(usage.locator("summary")).to_have_text("Model & usage · 127 tokens last call")
+    open_without_post()
     expect(usage.locator(".model-receipt")).to_have_text("Requested: CLI default · At turn start: Unknown")
+    unknown_execution()
     current = snapshot()
     require(current["model"] is None and current["startModel"] is None
-            and current["usage"]["last"]["totalTokens"] == 127, "Assumed model despite absent acknowledgement")
+            and current["usage"]["last"]["totalTokens"] == 127,
+            "Lost independent usage or invented a startup model without acknowledgement")
     expect(notes).to_have_text([change])
     page.wait_for_timeout(700)
-    case("model-unconfirmed", "Review a turn with notifications but no start reply",
-         "Unknown launch model, independent matching token report still visible")
+    case("model-unconfirmed", "Review a completed fixture with matching notifications but no start reply",
+         "Startup and actual model stay unknown; separate matching token report is retained")
 
     page.reload(wait_until="domcontentloaded")
     page.locator("#chat-list .row").click()
@@ -127,9 +162,10 @@ def check(page, origin, case):
     notes.scroll_into_view_if_needed()
     visible(notes)
     require(snapshot() == current, "Model change receipt drifted on reopen")
+    expect(usage.locator("summary")).to_have_text("Model & usage · 127 tokens last call")
     page.wait_for_timeout(550)
     case("default-reopen", "Revisit the conversation after a missing acknowledgment",
-         "One historical change survives. The most recent turn still has no reported startup model.")
+         "One historical change survives; startup is still unknown and independent counts are unchanged.")
 
 
 if __name__ == "__main__":

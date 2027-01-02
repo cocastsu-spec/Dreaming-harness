@@ -1,0 +1,11 @@
+[package]
+name = "team08-authz-extensions"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Offline qualification leaf for scoped extension inventory projection"
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"

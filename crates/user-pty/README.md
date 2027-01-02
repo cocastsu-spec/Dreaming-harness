@@ -24,6 +24,26 @@ group, not detached jobs; supporting arbitrary detached descendants would
 need a separately verified isolation mechanism. The worker must not share
 its child with a competing SIGCHLD reaper. This PTY is not an OS sandbox.
 
+## Host-owned worktree sessions (Linux prerequisite only)
+
+A native host may hold one `OwnerTerminals` per authorized window. It supplies
+one fixed executable and argv from immutable, host-owned installation data
+outside all checkouts. Path canonicalization alone is not provenance. The host is
+responsible for checking current local-user authority and each real UI action.
+Preview pins a Git registration without starting anything; only the latest
+choice for that window is admissible. Explicit start consumes its one-use preview and uses its physical directory
+descriptor. Switch, typing and readback require the exact active session.
+Window teardown, explicit revoke and project rebind close the owned processes;
+the close result distinguishes confirmed exits from requested cleanup.
+
+No Dreaming entry point currently calls this API, and it adds neither a
+command endpoint nor terminal UI. Do not supply shell or agent programs.
+Each I/O admission does a live Git check, so it is not a latency benchmark.
+Windows needs a separate ConPTY and Job Object implementation, local gesture
+and revocation wiring, and native testing. Linux fixture results do not
+qualify Windows, detached jobs, or process isolation outside the original
+PTY child process group.
+
 ## Design references, no copied implementation
 
 - WezTerm portable-pty (MIT), 5046fc225992db6ba2ef8812743fadfdfe4b184a,

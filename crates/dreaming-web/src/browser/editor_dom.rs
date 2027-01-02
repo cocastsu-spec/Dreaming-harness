@@ -144,6 +144,18 @@ pub(super) fn save(action: &str) {
     let Some((id, fields)) = collect(action) else {
         return;
     };
+    // Validate the exact collected string, including untouched server CRLF.
+    // Keep the open draft in place; never rewrite or truncate instructions.
+    if matches!(action, "profile.create" | "profile.edit") {
+        if let Some(problem) = fields["profile"]["system_prompt"]
+            .as_str()
+            .and_then(editor::profile_prompt_error)
+        {
+            report(&problem);
+            focus("profile-prompt");
+            return;
+        }
+    }
     let Ok(crypto) = web_sys::window().unwrap_throw().crypto() else {
         return;
     };
@@ -170,6 +182,7 @@ pub(super) fn close() {
         }
         dialog.remove();
     }
+    mission_approval_sync();
 }
 pub(super) fn show(action: &str, row: &ProfileRow, details: &Value) {
     close();
@@ -190,6 +203,7 @@ pub(super) fn show(action: &str, row: &ProfileRow, details: &Value) {
             }
         }
     }
+    mission_approval_sync();
 }
 
 // Denials invalidate the pairing even if this dialog has been closed or
@@ -235,6 +249,7 @@ pub(super) fn open(action: &str, id: &str) {
         return;
     };
     BUSY.set(true);
+    mission_approval_sync();
     if let Some(el) = element("busy") {
         el.set_text_content(Some("Reading profile…"));
     }
@@ -273,9 +288,13 @@ pub(super) fn open(action: &str, id: &str) {
                     s.notice =
                         Some("Could not open the current profile. Refresh and try again.".into());
                 });
+                if status == 409 {
+                    chatting::session_info::retire();
+                }
                 draw();
             }
         }
+        mission_approval_sync();
     });
 }
 

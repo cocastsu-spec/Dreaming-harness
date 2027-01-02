@@ -185,6 +185,130 @@ fn mixed_output_and_bounds_never_promote_failure_to_success() {
     assert!(col.finish(WaitStatus::Exited(0)).quality.stream_limited);
 }
 
+// Pure synthetic byte-stream regression; no child, Cargo or provider is run.
+fn assert_eof_receipt(
+    stdout: &[u8],
+    status: WaitStatus,
+    build: BuildOutcome,
+    outcome: RunOutcome,
+    quality: StreamQuality,
+) {
+    let expected = binding(1, 2, CargoCommand::Test, b"eof-fixture");
+    let make = || {
+        Collector::new(
+            expected,
+            SourceManifest::new(Path::new(HOST_ROOT), &[]).unwrap(),
+        )
+        .unwrap()
+    };
+    let check = |receipt: RunReceipt| {
+        assert_eq!(receipt.build, build);
+        assert_eq!(receipt.outcome, outcome);
+        assert_eq!(receipt.status, status);
+        assert_eq!(receipt.quality, quality);
+        assert!(receipt.diagnostics.is_empty());
+        assert_eq!(receipt.verify_binding(expected), Ok(()));
+        assert_eq!(receipt.schema_version, 1);
+    };
+    // Every two-chunk partition, including empty chunks and the frame
+    // boundary, followed by a fully byte-at-a-time partition.
+    for split in 0..=stdout.len() {
+        let mut collector = make();
+        collector.ingest_stdout(&stdout[..split]);
+        collector.ingest_stdout(&stdout[split..]);
+        check(collector.finish(status));
+    }
+    let mut collector = make();
+    for byte in stdout {
+        collector.ingest_stdout(std::slice::from_ref(byte));
+    }
+    check(collector.finish(status));
+}
+
+#[test]
+fn complete_duplicate_build_marker_at_eof_is_inconsistent_without_lf() {
+    for first in [BUILD_RED, BUILD_GREEN] {
+        for second in [BUILD_RED, BUILD_GREEN] {
+            // Compare both conflicting and identical duplicate markers.
+            // CR is part of the EOF tail here, not a complete CRLF frame.
+            for ending in [b"".as_slice(), b"\r", b"\n", b"\r\n"] {
+                let stdout = [first, &second[..second.len() - 1], ending].concat();
+                let quality = StreamQuality {
+                    unterminated_record: !ending.ends_with(b"\n"),
+                    ..StreamQuality::default()
+                };
+                for status in [
+                    WaitStatus::Exited(0),
+                    WaitStatus::Exited(101),
+                    WaitStatus::TimedOut,
+                    WaitStatus::Cancelled,
+                ] {
+                    let outcome = match status {
+                        WaitStatus::TimedOut | WaitStatus::Cancelled => RunOutcome::Interrupted,
+                        _ => RunOutcome::Incomplete,
+                    };
+                    assert_eof_receipt(
+                        &stdout,
+                        status,
+                        BuildOutcome::Inconsistent,
+                        outcome,
+                        quality,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn first_unterminated_marker_and_other_post_build_tails_keep_existing_semantics() {
+    for marker in [BUILD_RED, BUILD_GREEN] {
+        for ending in [b"".as_slice(), b"\r"] {
+            let stdout = [&marker[..marker.len() - 1], ending].concat();
+            for status in [WaitStatus::Exited(0), WaitStatus::Exited(101)] {
+                assert_eof_receipt(
+                    &stdout,
+                    status,
+                    BuildOutcome::NotObserved,
+                    RunOutcome::Incomplete,
+                    StreamQuality {
+                        unterminated_record: true,
+                        ..StreamQuality::default()
+                    },
+                );
+            }
+        }
+    }
+
+    let compiler = wire(&[], HOST_ROOT, "E0308");
+    let compiler = compiler.strip_suffix(b"\r\n").unwrap();
+    // A complete typed compiler/unknown record, ordinary output, a malformed
+    // marker-looking record, a truncated marker and a prefixed non-record
+    // have their prior post-build treatment. Never use substring matching.
+    let tails: &[&[u8]] = &[
+        b"",
+        b"test result: ok. ordinary output",
+        b"{\"reason\":\"compiler-artifact\"}",
+        compiler,
+        b"{broken wire",
+        b"{\"reason\":\"build-finished\",\"success\":",
+        b"{\"reason\":\"build-finished\",\"success\":\"false\"}",
+        b"{\"reason\":\"build-finished\",\"success\":false} trailing text",
+        b" {\"reason\":\"build-finished\",\"success\":false}",
+    ];
+    for (first, build, status, outcome) in [
+        (BUILD_GREEN, BuildOutcome::Passed, WaitStatus::Exited(0), RunOutcome::Succeeded),
+        (BUILD_GREEN, BuildOutcome::Passed, WaitStatus::Exited(101), RunOutcome::PostBuildFailure),
+        (BUILD_RED, BuildOutcome::Failed, WaitStatus::Exited(101), RunOutcome::CompileFailure),
+        (BUILD_RED, BuildOutcome::Failed, WaitStatus::Exited(0), RunOutcome::Incomplete),
+    ] {
+        for &tail in tails {
+            let stdout = [first, tail].concat();
+            assert_eof_receipt(&stdout, status, build, outcome, StreamQuality::default());
+        }
+    }
+}
+
 #[test]
 fn direct_runtime_requires_exact_host_artifact_and_wait_status() {
     let expected_artifact = BuildDigest::of(b"expected candidate bytes");

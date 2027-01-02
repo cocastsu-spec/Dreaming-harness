@@ -4,6 +4,23 @@ use maud::html;
 use web_sys::HtmlDialogElement;
 
 const DIALOG: &str = "thread-name-dialog";
+const TITLE_RULE: &str = "Use 1–80 printable characters on one line.";
+
+fn valid_title(raw: &str) -> bool {
+    let title = raw.trim();
+    // Match the host's native/title.rs rule: count Unicode scalar values
+    // after trimming, but inspect the original value for forbidden text.
+    !title.is_empty()
+        && title.chars().take(81).count() <= 80
+        && !raw.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' |
+                        '\u{2066}'..='\u{2069}' | '\u{feff}'
+                )
+        })
+}
 
 fn dialog() -> Option<HtmlDialogElement> {
     element(DIALOG)?.dyn_into().ok()
@@ -38,9 +55,12 @@ fn open(id: Option<&str>) -> Option<()> {
             dialog #thread-name-dialog aria-labelledby="thread-name-heading" aria-describedby="thread-name-description"
                 data-project=(project) data-thread=(t.id) data-turn=(t.turn_id) data-title-revision=(t.title_revision) data-archive-revision=(t.archive_revision) {
                 h2.title #thread-name-heading { "Rename chat" }
-                p #thread-name-description { "Change this name in your project without changing the conversation." }
+                p #thread-name-description {
+                    "Change this name in your project without changing the conversation. "
+                    (TITLE_RULE) " Count Unicode code points after trimming surrounding whitespace."
+                }
                 label for="thread-name" { "Chat name" }
-                input #thread-name value=(t.title) maxlength="160" autocomplete="off" dir="auto" autofocus;
+                input #thread-name value=(t.title) autocomplete="off" dir="auto" autofocus aria-describedby="thread-name-description";
                 p #thread-name-status role="status" {}
                 div.thread-name-actions {
                     button #thread-name-cancel type="button" data-action="chat.rename-cancel" { "Cancel" }
@@ -127,6 +147,11 @@ fn save() -> Option<()> {
         focus("thread-name-cancel");
         return None;
     };
+    if !valid_title(&title) {
+        status(TITLE_RULE);
+        let _ = input.focus();
+        return None;
+    }
     if title.trim() == old_title {
         dismiss(&d);
         return Some(());
@@ -137,17 +162,23 @@ fn save() -> Option<()> {
         payload["archiveRevision"] = json!(archive);
     }
     let deadline = ReadbackDeadline::arm().ok()?;
+    let mut reuse_fence = super::fork_draft::track_metadata(
+        &project, &thread, chat::fork_draft::MetadataKind::Title, revision,
+    );
     let _ = d.set_attribute("aria-busy", "true");
     status("Saving name…");
     interactive(true, false);
     let pairing = PAIRING.get();
     spawn_local(async move {
-        let (success, message, uncertain) = match send(
+        let reply = send(
             "/api/v1/chat/title",
             Some(payload.to_string()),
             Some(&deadline),
-        )
-        .await
+        ).await;
+        if let Ok(response) = &reply {
+            reuse_fence.actual_status(response.status());
+        }
+        let (success, message, uncertain) = match reply
         {
             Ok(r) if matches!(r.status(), 401 | 403) => {
                 return editor_dom::denied(pairing, r.status());
@@ -158,7 +189,7 @@ fn save() -> Option<()> {
                 true,
             ),
             Ok(r) if r.status() == 422 => {
-                (false, "Use 1–80 printable characters on one line.", false)
+                (false, TITLE_RULE, false)
             }
             Ok(r) if r.ok() => {
                 let receipt = match r.json() {
@@ -259,6 +290,32 @@ pub(in crate::browser) fn closed(event: &Event) {
             // another session. An already submitted request is not canceled.
             d.remove();
             focus("thread-rename");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_limit_counts_trimmed_unicode_scalars_and_rejects_raw_controls() {
+        let padded = format!(" {} ", "💡".repeat(80));
+        assert_eq!(padded.encode_utf16().count(), 162);
+        assert!(valid_title(&padded));
+        assert!(valid_title(&"e\u{0301}".repeat(40)));
+        assert!(valid_title("  Đối chiếu 👩‍💻 <ok>  "));
+        assert!(valid_title("\u{00a0}x\u{2003}"));
+        assert!(!valid_title(&format!(" {} ", "💡".repeat(81))));
+        assert!(!valid_title(&"e\u{0301}".repeat(41)));
+        assert!(!valid_title(""));
+        assert!(!valid_title("  "));
+        for c in [
+            '\0', '\t', '\n', '\r', '\u{0085}', '\u{061c}', '\u{200e}', '\u{200f}',
+            '\u{2028}', '\u{2029}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{feff}',
+        ] {
+            assert!(!valid_title(&format!("a{c}")));
+            assert!(!valid_title(&format!("{c}a")));
         }
     }
 }

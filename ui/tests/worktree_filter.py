@@ -160,11 +160,27 @@ def exercise(page, origin, root):
     panel.get_by_role("button", name="Close", exact=True).click()
     expect(panel).to_have_count(0)
     expect(launcher).to_be_focused()
+    # An ordinary detached primary remains in the Primary group but must also
+    # match the user-facing Detached HEAD selector, just as text search does.
+    git("switch", "--detach", "-q", "HEAD")
+    assert "detached" in git("worktree", "list", "--porcelain").split("\n\n", 1)[0].splitlines()
+    before = snapshot()
     open_manager()
     expect(search).to_have_value("")
     expect(category).to_have_value("all")
     expect(match_count).to_have_text("Showing 6 of 6 checkouts")
     checks.append("Close and reopen forget local filter, preserving launcher focus")
+    reads_before = tuple(reads)
+    search.fill("Detached HEAD")
+    expect(match_count).to_have_text("Showing 2 of 6 checkouts")
+    search.fill("")
+    category.select_option("detached")
+    expect(match_count).to_have_text("Showing 2 of 6 checkouts")
+    expect(panel.locator('section[aria-labelledby="worktree-primary"] .worktree-row bdi')).to_have_text("Detached HEAD")
+    expect(panel.locator('section[aria-labelledby="worktree-linked"] .worktree-row bdi')).to_have_text("Detached HEAD")
+    clear.click()
+    assert tuple(reads) == reads_before and writes == [] and snapshot() == before
+    checks.append("Detached HEAD status includes detached primary and linked rows without a Git operation")
 
     # The independent peer changes a real workspace revision (not Git). Test
     # both a delayed read and a spontaneous retirement while search owns focus.

@@ -64,6 +64,8 @@ pub(crate) struct Report {
 }
 
 impl Thread {
+    pub(crate) const LATEST_RESULT_CAPTION: &'static str = "Show latest result";
+
     pub(super) fn settled_workspace(&self) -> bool {
         self.provider == "codex"
             && self.mode == "workspace-write"
@@ -75,6 +77,16 @@ impl Thread {
     }
 
     pub(crate) fn commands(&self) -> Option<Report> {
+        self.commands_with(None)
+    }
+
+    // The ordinary control render retains only failure positions and the
+    // newest complete target, as before. Collect additional Rc witnesses
+    // only after an explicit result-reading action.
+    fn commands_with(
+        &self,
+        mut complete: Option<&mut Vec<(usize, usize, Rc<String>)>>,
+    ) -> Option<Report> {
         if !self.settled_workspace() {
             return None;
         }
@@ -100,12 +112,22 @@ impl Thread {
                 return None;
             }
             *slot |= bit;
-            if result.succeeded == 0 && result.unknown == 0 && result.failures.is_empty() {
-                // Never replace an incomplete newest record with an older one.
+            let newest = result.succeeded == 0 && result.unknown == 0 && result.failures.is_empty();
+            if newest || complete.is_some() {
+                // Complete means the retained record passed the existing
+                // byte/truncation check, not that the command succeeded.
                 let raw = message.text.as_str();
-                result.latest_result = (raw.len() <= 32_768 + "Result\n".len()
-                    && !raw.ends_with("\n[truncated]"))
-                .then_some(index);
+                let retained = raw.len() <= 32_768 + "Result\n".len()
+                    && !raw.ends_with("\n[truncated]");
+                if newest {
+                    // Never substitute an older record for the newest.
+                    result.latest_result = retained.then_some(index);
+                }
+                if retained {
+                    if let Some(rows) = complete.as_deref_mut() {
+                        rows.push((index, id, Rc::clone(&message.text)));
+                    }
+                }
             }
             match outcome {
                 Outcome::Succeeded => result.succeeded += 1,
@@ -115,6 +137,114 @@ impl Thread {
         }
         None
     }
+    // Only the accepted same-turn, suffix-only readback needs this extra
+    // comparison. An unchanged ordinary render retains the old bounded scan.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn latest_result_changed(&self, previous: &Self) -> bool {
+        if self.id != previous.id || self.turn_id != previous.turn_id {
+            return false;
+        }
+        fn witness(t: &Thread) -> Option<(usize, &Rc<String>)> {
+            if t.approval.is_some() {
+                return None;
+            }
+            let index = t.commands()?.latest_result?;
+            Some((index, &t.messages.get(index)?.text))
+        }
+        match (witness(previous), witness(self)) {
+            (None, None) => false,
+            (Some((a, old)), Some((b, new))) => a != b || !Rc::ptr_eq(old, new),
+            _ => true,
+        }
+    }
+
+    // The normal report and a narrowly reconciled readback use identical
+    // markup. The inert marker retains the scope needed for a later
+    // complete correction; it is not an alternative receipt selector.
+    pub(crate) fn latest_result_opener(&self, report: Option<&Report>) -> Html {
+        html! {
+            @if self.approval.is_none() {
+                @if report.is_some_and(|r| r.latest_result.is_some()) {
+                    button #chat-command-result type="button" data-action="chat.command-result"
+                        data-id=(self.turn_id) data-result-thread=(self.id)
+                        aria-controls="feed" { (Self::LATEST_RESULT_CAPTION) }
+                } @else {
+                    span #chat-command-result-unavailable data-id=(self.turn_id)
+                        data-result-thread=(self.id) {
+                        "Latest result could not be confirmed as complete. The latest-result link is unavailable."
+                    }
+                }
+            }
+        }
+    }
+
+    /// One transient browse set for the exact last ordinary settled turn.
+    /// Retain pointers, not another copy of command output. The newest
+    /// result must itself be complete: the existing latest-link exclusion
+    /// must never become an implicit fallback to an older record.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn complete_results(&self) -> Option<(Vec<(usize, usize, Rc<String>)>, usize)> {
+        if self.id.is_empty() || self.approval.is_some() {
+            return None;
+        }
+        let mut rows = Vec::new();
+        let report = self.commands_with(Some(&mut rows))?;
+        if rows.first().map(|row| row.0) != Some(report.latest_result?) {
+            return None;
+        }
+        let omitted = (report.succeeded + report.failures.len() + report.unknown)
+            .checked_sub(rows.len())?;
+        Some((rows, omitted))
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn complete_results_match(
+        &self,
+        thread: &str,
+        turn: &str,
+        rows: &[(usize, usize, Rc<String>)],
+        omitted: usize,
+    ) -> bool {
+        self.id == thread && self.turn_id == turn
+            && self.complete_results().is_some_and(|(now, skipped)| {
+                skipped == omitted && now.len() == rows.len()
+                    && now.iter().zip(rows).all(|(a,b)| {
+                        a.0 == b.0 && a.1 == b.1 && Rc::ptr_eq(&a.2,&b.2)
+                    })
+            })
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn complete_result_controls(
+        &self,
+        offset: usize,
+        rows: &[(usize, usize, Rc<String>)],
+        omitted: usize,
+    ) -> Option<Html> {
+        let (_, command, _) = rows.get(offset)?;
+        if rows.len() == 1 && omitted == 0 {
+            return None;
+        }
+        Some(html! {
+            div #command-result-nav role="group" aria-label="Browse retained complete results" {
+                span role="status" {
+                    "Complete result " (rows.len()-offset) " of " (rows.len())
+                    " · command #" (command)
+                }
+                " "
+                button #command-result-previous type="button" aria-label="Previous complete result"
+                    data-action="chat.previous-result" data-id=(self.turn_id)
+                    disabled[offset+1==rows.len()] { "Previous" }
+                " "
+                button #command-result-next type="button" aria-label="Next complete result"
+                    data-action="chat.next-result" data-id=(self.turn_id) disabled[offset==0] { "Next" }
+                @if omitted != 0 {
+                    small { " · " (omitted) " incomplete result record(s) excluded from browsing; see the transcript." }
+                }
+            }
+        })
+    }
+
     /// Build the reading controls for one explicit jump, never for live
     /// updates. Offsets count actual failures only, not raw tool events.
     #[cfg(any(target_arch = "wasm32", test))]
@@ -211,11 +341,7 @@ impl Report {
                 @if self.succeeded != 0 { span { (self.succeeded) " succeeded" } }
                 @if !self.failures.is_empty() { span.failure { (self.failures.len()) " failed" } }
                 @if self.unknown != 0 { span { (self.unknown) " uncertain" } }
-                @if self.latest_result.is_some() && thread.approval.is_none() {
-                    button #chat-command-result type="button" data-action="chat.command-result"
-                        data-id=(thread.turn_id) data-result-thread=(thread.id)
-                        aria-controls="feed" { "Show latest result" }
-                }
+                (thread.latest_result_opener(Some(self)))
                 @if !self.failures.is_empty() {
                     button #chat-failure type="button" data-action="chat.failure" data-id=(thread.turn_id) { "Show last failure" }
                 }
@@ -411,6 +537,177 @@ mod tests {
         assert!(!r.view(&t).into_string().contains("Show latest result"));
         t.messages.last_mut().unwrap().text = result("#1 · failed · exit 1 · 10 ms").into();
         assert!(t.commands().is_none(), "duplicate number fails closed");
+    }
+
+    #[test]
+    fn latest_result_link_explains_incomplete_receipt_without_falling_back() {
+        let mut t = thread();
+        let complete = result("#1024 · completed · exit 0 · 4 ms");
+        let notice = "Latest result could not be confirmed as complete.";
+        let original = t.commands().unwrap();
+        assert_eq!(original.latest_result, Some(10));
+        let html = original.view(&t).into_string();
+        assert!(html.contains("Show latest result"));
+        assert!(!html.contains(notice));
+
+        for raw in [
+            format!("{complete}\n[truncated]"),
+            format!("{complete}\n{}", "x".repeat(32_769)),
+        ] {
+            // An older complete result is still present in this turn.
+            t.messages.last_mut().unwrap().text = raw.into();
+            let report = t.commands().unwrap();
+            assert!(report.latest_result.is_none());
+            assert_eq!(
+                (report.succeeded, &report.failures, report.unknown),
+                (original.succeeded, &original.failures, original.unknown)
+            );
+            let html = report.view(&t).into_string();
+            assert!(html.contains(notice));
+            assert!(html.contains("The latest-result link is unavailable."));
+            assert!(!html.contains("Show latest result"));
+            assert!(!html.contains("chat.command-result"));
+            assert!(html.contains("Show last failure"));
+
+            t.approval = Some(Approval {
+                id: "pending".into(),
+                description: "fixture".into(),
+            });
+            let gated = report.view(&t).into_string();
+            assert!(!gated.contains(notice));
+            assert!(!gated.contains("chat.command-result"));
+            t.approval = None;
+        }
+
+        t.messages.last_mut().unwrap().text = complete.into();
+        t.approval = Some(Approval {
+            id: "pending".into(),
+            description: "fixture".into(),
+        });
+        let report = t.commands().unwrap();
+        assert_eq!(report.latest_result, Some(10));
+        let gated = report.view(&t).into_string();
+        assert!(!gated.contains(notice));
+        assert!(!gated.contains("chat.command-result"));
+    }
+
+    #[test]
+    fn browse_complete_results_keeps_actual_last_turn_order_and_borrowed_receipts() {
+        let t = thread();
+        let (rows, omitted) = t.complete_results().unwrap();
+        assert_eq!(omitted, 0);
+        assert_eq!(rows.iter().map(|r| (r.0,r.1)).collect::<Vec<_>>(),
+            [(10,1024),(9,8),(8,4),(7,1),(6,10)]);
+        for (index,_,raw) in &rows {
+            assert!(Rc::ptr_eq(raw,&t.messages[*index].text));
+        }
+        let first=t.complete_result_controls(0,&rows,omitted).unwrap().into_string();
+        assert!(first.contains("Complete result 5 of 5 · command #1024"));
+        assert!(first.contains("Next complete result") && first.contains("disabled"));
+        let uncertain=t.complete_result_controls(2,&rows,omitted).unwrap().into_string();
+        assert!(uncertain.contains("Complete result 3 of 5 · command #4"));
+        let oldest=t.complete_result_controls(4,&rows,omitted).unwrap().into_string();
+        assert!(oldest.contains("Complete result 1 of 5 · command #10"));
+        for html in [first,uncertain,oldest] {
+            assert!(!html.contains("Response body") && !html.contains("cwd:"));
+        }
+        assert!(t.complete_result_controls(rows.len(),&rows,omitted).is_none());
+        assert!(t.complete_result_controls(usize::MAX,&rows,omitted).is_none());
+        assert_eq!(t.commands().unwrap().latest_result,Some(10));
+    }
+
+    #[test]
+    fn browse_complete_results_excludes_older_incomplete_without_newest_fallback() {
+        let mut t=thread();
+        let original=t.commands().unwrap();
+        t.messages[7].text=format!("{}\n[truncated]",t.messages[7].text).into();
+        t.messages[8].text=format!("{}\n{}",t.messages[8].text,"x".repeat(32_769)).into();
+        let (rows, omitted)=t.complete_results().unwrap();
+        assert_eq!(omitted,2);
+        assert_eq!(rows.iter().map(|r|r.1).collect::<Vec<_>>(),[1024,8,10]);
+        let html=t.complete_result_controls(1,&rows,omitted).unwrap().into_string();
+        assert!(html.contains("Complete result 2 of 3 · command #8"));
+        assert!(html.contains("2 incomplete result record(s) excluded from browsing"));
+        let observed=t.commands().unwrap();
+        assert_eq!((observed.succeeded,observed.failures,observed.unknown),
+            (original.succeeded,original.failures,original.unknown));
+        t.messages[10].text=format!("{}\n[truncated]",t.messages[10].text).into();
+        assert!(t.complete_results().is_none());
+        assert!(t.commands().unwrap().latest_result.is_none());
+        assert!(t.commands().unwrap().view(&t).into_string()
+            .contains("The latest-result link is unavailable."));
+    }
+
+    #[test]
+    fn browse_complete_result_witness_rejects_stale_context_and_duplicate_receipt() {
+        let mut t=thread();
+        let (rows,omitted)=t.complete_results().unwrap();
+        assert!(t.complete_results_match("a","two",&rows,omitted));
+        assert!(!t.complete_results_match("other","two",&rows,omitted));
+        assert!(!t.complete_results_match("a","old-turn",&rows,omitted));
+        t.id="other".into();
+        assert!(!t.complete_results_match("a","two",&rows,omitted));
+        t.id="a".into();
+        t.turn_id="new-turn".into();
+        assert!(!t.complete_results_match("a","two",&rows,omitted));
+        t.turn_id="two".into();
+        // An equal-looking replacement is not the original local witness.
+        t.messages[8].text=t.messages[8].text.as_str().to_owned().into();
+        assert!(!t.complete_results_match("a","two",&rows,omitted));
+        let (fresh,omitted)=t.complete_results().unwrap();
+        assert!(t.complete_results_match("a","two",&fresh,omitted));
+        t.messages.push(t.messages[8].clone());
+        assert!(t.complete_results().is_none());
+        assert!(!t.complete_results_match("a","two",&fresh,omitted));
+        t.messages.pop();
+        t.approval=Some(Approval{id:"pending".into(),description:"fixture".into()});
+        assert!(t.complete_results().is_none());
+    }
+
+    #[test]
+    fn browse_complete_result_readback_reconciles_same_roles_without_fallback() {
+        let before = thread();
+        let mut now = thread();
+        now.messages = before.messages.clone();
+        assert!(!now.latest_result_changed(&before));
+        let opener = |t: &Thread| t.latest_result_opener(t.commands().as_ref()).into_string();
+        let available = opener(&before);
+        assert!(available.contains("id=\"chat-command-result\""));
+        assert!(available.contains("data-action=\"chat.command-result\""));
+        let (old_rows, omitted) = before.complete_results().unwrap();
+
+        for corrected in [
+            format!("{}\n[truncated]", before.messages[10].text),
+            format!("{}\n{}", before.messages[10].text, "x".repeat(32_769)),
+            result("#10 · completed · exit 0 · 4 ms"),
+            "Result\nmalformed header\ncwd: .".to_owned(),
+        ] {
+            now.messages[10].text = corrected.into();
+            assert!(now.messages.iter().map(|m| &m.role)
+                .eq(before.messages.iter().map(|m| &m.role)));
+            assert!(now.latest_result_changed(&before));
+            assert!(now.complete_results().is_none());
+            assert!(!now.complete_results_match("a", "two", &old_rows, omitted));
+            let unavailable = opener(&now);
+            assert!(unavailable.contains("id=\"chat-command-result-unavailable\""));
+            assert!(unavailable.contains("data-id=\"two\""));
+            assert!(unavailable.contains("data-result-thread=\"a\""));
+            assert!(unavailable.contains("The latest-result link is unavailable."));
+            assert!(!unavailable.contains("data-action=") && !unavailable.contains("<button"));
+            assert!(before.latest_result_changed(&now));
+            assert_eq!(opener(&before), available);
+        }
+        now.messages[10].text = result("#1024 · completed · exit 0 · 5 ms").into();
+        assert!(now.latest_result_changed(&before));
+        assert!(!now.complete_results_match("a", "two", &old_rows, omitted));
+        assert_eq!(now.commands().unwrap().latest_result, Some(10));
+        assert_eq!(opener(&now), available);
+        assert_eq!(now.commands().unwrap().failures, before.commands().unwrap().failures);
+        now.turn_id = "other".into();
+        assert!(!now.latest_result_changed(&before));
+        now.turn_id = before.turn_id.clone();
+        now.id = "foreign".into();
+        assert!(!now.latest_result_changed(&before));
     }
 
     #[test]

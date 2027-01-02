@@ -39,6 +39,48 @@ struct State {
     bytes: usize,
 }
 
+enum EntryVerification {
+    Fresh(Assets),
+    Expired,
+}
+
+impl EntryVerification {
+    // Only reached after the entry's files and pins have been verified.
+    // An exhausted operation budget still takes precedence over expiry.
+    fn finish(
+        values: [Vec<u8>; 3],
+        operation_elapsed: Duration,
+        entry_age: Duration,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        if operation_elapsed >= limits.operation_budget {
+            return Err(Error::Deadline);
+        }
+        if entry_age >= limits.ttl {
+            return Ok(Self::Expired);
+        }
+        Assets::from_array(values).map(Self::Fresh)
+    }
+
+    fn lookup_result(result: Result<Self, Error>) -> Lookup {
+        match result {
+            Ok(Self::Fresh(assets)) => Lookup::Hit(assets),
+            Ok(Self::Expired) => Lookup::Miss(Miss::Expired),
+            Err(Error::Deadline) => Lookup::Miss(Miss::Unavailable),
+            Err(_) => Lookup::Miss(Miss::Corrupt),
+        }
+    }
+
+    fn store_result(result: Result<Self, Error>) -> Result<Store, Error> {
+        match result {
+            Ok(Self::Fresh(_)) => Ok(Store::VerifiedExisting),
+            Ok(Self::Expired) => Ok(Store::Expired),
+            Err(Error::Deadline) => Err(Error::Deadline),
+            Err(_) => Ok(Store::Corrupt),
+        }
+    }
+}
+
 /// A process-scoped private cache. The trusted host selects the owner parent
 /// directory, approves the fixture, and revokes on loss of its live grant.
 /// Each instance has an independent root and memory attestation registry.
@@ -124,11 +166,7 @@ impl OwnerCache {
             return Lookup::Miss(Miss::Expired);
         }
         let start = Instant::now();
-        match self.verify_entry(prepared, entry, start) {
-            Ok(assets) => Lookup::Hit(assets),
-            Err(Error::Deadline) => Lookup::Miss(Miss::Unavailable),
-            Err(_) => Lookup::Miss(Miss::Corrupt),
-        }
+        EntryVerification::lookup_result(self.verify_entry(prepared, entry, start))
     }
 
     /// Publish only outputs matching the independent host pins. A published
@@ -144,11 +182,7 @@ impl OwnerCache {
             if prior.since.elapsed() >= self.limits.ttl {
                 return Ok(Store::Expired);
             }
-            return match self.verify_entry(prepared, prior, start) {
-                Ok(_) => Ok(Store::VerifiedExisting),
-                Err(Error::Deadline) => Err(Error::Deadline),
-                Err(_) => Ok(Store::Corrupt),
-            };
+            return EntryVerification::store_result(self.verify_entry(prepared, prior, start));
         }
         let sizes = assets.sizes();
         let manifest = Manifest {
@@ -234,7 +268,7 @@ impl OwnerCache {
         prepared: &PreparedFixture,
         entry: &Entry,
         start: Instant,
-    ) -> Result<Assets, Error> {
+    ) -> Result<EntryVerification, Error> {
         self.live_directory()?;
         self.check_deadline(start)?;
         let directory = open_at(
@@ -271,11 +305,7 @@ impl OwnerCache {
             }
             values[index] = bytes;
         }
-        self.check_deadline(start)?;
-        if entry.since.elapsed() >= self.limits.ttl {
-            return Err(Error::Deadline);
-        }
-        Assets::from_array(values)
+        EntryVerification::finish(values, start.elapsed(), entry.since.elapsed(), self.limits)
     }
 
     #[cfg(test)]
@@ -401,3 +431,56 @@ fn rename_absent(parent: &File, staging_name: &str, entry_name: &str) -> io::Res
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+
+    #[test]
+    fn verified_entry_expiry_is_distinct_from_operation_deadline() {
+        let limits = Limits {
+            ttl: Duration::from_nanos(100),
+            operation_budget: Duration::from_nanos(10),
+            ..Limits::default()
+        };
+        let assets = Assets::new(vec![1], vec![2], vec![3]).unwrap();
+
+        // Preflight saw age < TTL. At final verification the entry may have
+        // crossed the TTL boundary, independently of operation elapsed time.
+        // No clock, sleep, I/O, or real preview runner is needed here.
+        for age in [99, 100, 101] {
+            for elapsed in [9, 10, 11] {
+                let verify = || {
+                    EntryVerification::finish(
+                        assets.0.clone(),
+                        Duration::from_nanos(elapsed),
+                        Duration::from_nanos(age),
+                        limits,
+                    )
+                };
+                let (lookup, store) = if elapsed >= 10 {
+                    (Lookup::Miss(Miss::Unavailable), Err(Error::Deadline))
+                } else if age >= 100 {
+                    (Lookup::Miss(Miss::Expired), Ok(Store::Expired))
+                } else {
+                    (Lookup::Hit(assets.clone()), Ok(Store::VerifiedExisting))
+                };
+                assert_eq!(EntryVerification::lookup_result(verify()), lookup);
+                assert_eq!(EntryVerification::store_result(verify()), store);
+            }
+        }
+
+        // Earlier verification errors are still distinct from either timed
+        // outcome. They cannot produce a hit or a verified-existing store.
+        for error in [Error::Io, Error::OutputMismatch, Error::Limit] {
+            assert_eq!(
+                EntryVerification::lookup_result(Err(error)),
+                Lookup::Miss(Miss::Corrupt)
+            );
+            assert_eq!(
+                EntryVerification::store_result(Err(error)),
+                Ok(Store::Corrupt)
+            );
+        }
+    }
+}

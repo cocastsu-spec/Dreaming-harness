@@ -10,7 +10,7 @@ use axum::{
     response::Response,
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) const ROUTE: &str = "/api/v1/project-knowledge";
 const MAX_REQUEST: usize = 2048;
@@ -112,7 +112,14 @@ fn inventory_page(
     Ok(InventoryPage { offset, page })
 }
 
-fn checked(host: &Host, input: Query) -> Result<Vec<u8>, StatusCode> {
+struct Dispatch {
+    bytes: Vec<u8>,
+    // The admitted Service root, never a path from the request.
+    root: PathBuf,
+    revision: u64,
+}
+
+fn checked(host: &Host, input: Query) -> Result<Dispatch, StatusCode> {
     let pinned = host
         .knowledge_root
         .as_deref()
@@ -152,7 +159,46 @@ fn checked(host: &Host, input: Query) -> Result<Vec<u8>, StatusCode> {
     if !current_root(root, pinned) {
         return Err(StatusCode::CONFLICT);
     }
-    Ok(bytes)
+    Ok(Dispatch {
+        bytes,
+        root: root.to_owned(),
+        revision,
+    })
+}
+
+// checked() has released the Service guard. Keep the same physical-root
+// witness and revision through final publication, including credential
+// expiry after the potentially slow identity check. This is a final
+// observation, not an exclusive filesystem lease or delivery guarantee.
+fn publish(
+    host: &Host,
+    headers: &HeaderMap,
+    result: Result<Dispatch, StatusCode>,
+) -> Response {
+    let physical_current = match &result {
+        Ok(result) => host.knowledge_root.as_deref().is_some_and(|pinned| {
+            host.native.cwd.as_path() == result.root.as_path()
+                && current_root(&result.root, pinned)
+        }),
+        Err(_) => true,
+    };
+    if !host.pairing.lock().is_ok_and(|p| p.authorized(headers)) {
+        return crate::problem(StatusCode::UNAUTHORIZED);
+    }
+    match result {
+        Ok(result) => {
+            if !physical_current || *host.revisions.borrow() != result.revision {
+                return crate::problem(StatusCode::CONFLICT);
+            }
+            let mut response = Response::new(Body::from(result.bytes));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/json"),
+            );
+            response
+        }
+        Err(status) => crate::problem(status),
+    }
 }
 
 pub(crate) async fn read(State(host): State<Host>, headers: HeaderMap, body: Bytes) -> Response {
@@ -167,28 +213,22 @@ pub(crate) async fn read(State(host): State<Host>, headers: HeaderMap, body: Byt
     let Ok(slot) = ONE.try_acquire() else {
         return crate::problem(StatusCode::TOO_MANY_REQUESTS);
     };
-    let pairing = host.pairing.clone();
+    let worker_host = host.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        checked(&host, input)
+        let result = checked(&worker_host, input);
+        (result, slot)
     })
     .await;
-    // Embedded::handle holds its native credential lease over this response.
-    // Still fail closed if a long operation crosses the authorization deadline.
-    if !pairing.lock().is_ok_and(|p| p.authorized(&headers)) {
-        return crate::problem(StatusCode::UNAUTHORIZED);
-    }
+    // Embedded::handle retains its credential rotation lease. The same
+    // operation permit stays owned until the final guarded response exists,
+    // not merely until checked() releases the Service lock.
     match result {
-        Ok(Ok(bytes)) => {
-            let mut response = Response::new(Body::from(bytes));
-            response.headers_mut().insert(
-                header::CONTENT_TYPE,
-                header::HeaderValue::from_static("application/json"),
-            );
+        Ok((result, permit)) => {
+            let response = publish(&host, &headers, result);
+            drop(permit);
             response
         }
-        Ok(Err(status)) => crate::problem(status),
-        Err(_) => crate::problem(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(_) => publish(&host, &headers, Err(StatusCode::INTERNAL_SERVER_ERROR)),
     }
 }
 
@@ -326,5 +366,124 @@ mod tests {
         fs::remove_file(&root).unwrap();
         fs::create_dir(&root).unwrap();
         assert!(!current_root(&root, &identity));
+    }
+
+    // A private synthetic host and real checked() result, without a router,
+    // WebView, scheduler, external provider or actual worker invocation.
+    fn publication_fixture() -> (tempfile::TempDir, Host, HeaderMap) {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let service = crate::service::Service::open(&fixture.path().join("data"), &root).unwrap();
+        let held = std::sync::Arc::new(same_file::Handle::from_path(&service.path).unwrap());
+        let mut host = crate::host(
+            service,
+            "dreaming.localhost".into(),
+            crate::embedded::ORIGIN.into(),
+            None,
+            |_, _| Ok(Bytes::from_static(b"fixture")),
+        )
+        .unwrap();
+        host.knowledge_root = Some(held);
+        let key = crate::key().unwrap();
+        let mut headers = HeaderMap::new();
+        let mut cookie = header::HeaderValue::from_str(&format!("dreaming_session={key}")).unwrap();
+        cookie.set_sensitive(true);
+        headers.insert(header::COOKIE, cookie);
+        {
+            let mut pairing = host.pairing.lock().unwrap();
+            pairing.session = Some(key);
+            pairing.issued = std::time::Instant::now();
+        }
+        (fixture, host, headers)
+    }
+
+    fn ready_projection(host: &Host, query: Option<&str>) -> Dispatch {
+        checked(
+            host,
+            Query {
+                project_id: host.native.project.clone(),
+                expected_revision: *host.revisions.borrow(),
+                query: query.map(str::to_owned),
+                offset: None,
+            },
+        )
+        .unwrap()
+    }
+
+    async fn refused_publication(response: Response, status: StatusCode) {
+        assert_eq!(response.status(), status);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"error": status.canonical_reason().unwrap()})
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn project_knowledge_final_publication_refuses_replaced_root_after_checked() {
+        let (fixture, host, headers) = publication_fixture();
+        let root = host.native.cwd.clone();
+        let revision = *host.revisions.borrow();
+        let initial = ready_projection(&host, None);
+        let expected = initial.bytes.clone();
+        let unchanged = publish(&host, &headers, Ok(initial));
+        assert_eq!(unchanged.status(), StatusCode::OK);
+        assert_eq!(unchanged.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            axum::body::to_bytes(unchanged.into_body(), 4096).await.unwrap().as_ref(),
+            expected.as_slice()
+        );
+
+        // Both already-produced projections had a valid original root and
+        // revision. Change only the physical directory before publication.
+        let list = ready_projection(&host, None);
+        let search = ready_projection(&host, Some("needle"));
+        let expired = ready_projection(&host, None);
+        let held = host.knowledge_root.as_deref().unwrap();
+        assert!(current_root(&root, held));
+        std::fs::rename(&root, fixture.path().join("moved-original")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        assert!(!current_root(&root, held));
+        assert_eq!(*host.revisions.borrow(), revision);
+        assert!(host.pairing.lock().unwrap().authorized(&headers));
+        for ready in [list, search] {
+            refused_publication(publish(&host, &headers, Ok(ready)), StatusCode::CONFLICT).await;
+        }
+        host.pairing.lock().unwrap().issued = std::time::Instant::now() - crate::SESSION_TTL;
+        refused_publication(
+            publish(&host, &headers, Ok(expired)),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn project_knowledge_final_publication_refuses_revision_drift_and_expired_cookie() {
+        let (_fixture, mut host, headers) = publication_fixture();
+        let revision = *host.revisions.borrow();
+        // A synthetic watch producer models the observed workspace revision
+        // advancing after the real Store read; no command or worker is run.
+        let (updates, receiver) = tokio::sync::watch::channel(revision);
+        host.revisions = receiver;
+        let ready = ready_projection(&host, None);
+        let expired = ready_projection(&host, Some("needle"));
+        assert_eq!(ready.revision, revision);
+        assert!(current_root(&ready.root, host.knowledge_root.as_deref().unwrap()));
+        updates.send_replace(revision.checked_add(1).unwrap());
+        refused_publication(publish(&host, &headers, Ok(ready)), StatusCode::CONFLICT).await;
+
+        host.pairing.lock().unwrap().issued = std::time::Instant::now() - crate::SESSION_TTL;
+        refused_publication(
+            publish(&host, &headers, Ok(expired)),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
+        refused_publication(
+            publish(&host, &headers, Err(StatusCode::UNPROCESSABLE_ENTITY)),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await;
     }
 }

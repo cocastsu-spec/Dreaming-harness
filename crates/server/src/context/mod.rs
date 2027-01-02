@@ -142,6 +142,39 @@ impl SnapshotBuilder {
     }
 }
 
+// Measure the existing line-join representation without
+// allocating it. The budget admits bytes before an owned pack entry exists.
+struct MeasuredBody<'a> {
+    first: &'a str,
+    tail: std::iter::Take<std::str::Lines<'a>>,
+    bytes: usize,
+}
+
+impl<'a> MeasuredBody<'a> {
+    fn new(source: &'a str, start: usize, span: usize) -> Option<Self> {
+        let tail_len = span.checked_sub(1)?;
+        let mut lines = source.lines();
+        let first = lines.nth(start)?;
+        let tail = lines.take(tail_len);
+        let mut seen = 0;
+        let bytes = tail.clone().try_fold(first.len(), |bytes, line| {
+            seen += 1;
+            bytes.checked_add(1)?.checked_add(line.len())
+        })?;
+        (seen == tail_len).then_some(Self { first, tail, bytes })
+    }
+
+    fn into_string(self) -> String {
+        let mut body = String::with_capacity(self.bytes);
+        body.push_str(self.first);
+        for line in self.tail {
+            body.push('\n');
+            body.push_str(line);
+        }
+        body
+    }
+}
+
 impl Snapshot {
     fn pack(
         &self,
@@ -168,19 +201,9 @@ impl Snapshot {
             let (first_line, last_line) = (hit.line, hit.end_line);
             let span = last_line.checked_sub(first_line)?.checked_add(1)?;
             let start = first_line.checked_sub(1)?;
-            let body = self
-                .index
-                .body(&hit.path)?
-                .lines()
-                .skip(start)
-                .take(span)
-                .collect::<Vec<_>>();
-            if body.len() != span {
-                return None;
-            }
-            let body = body.join("\n");
+            let body = MeasuredBody::new(self.index.body(&hit.path)?, start, span)?;
             // Charge all path/body UTF-8 bytes. This is not a tokenizer/provider metric.
-            let charge = hit.path.len().checked_add(body.len())?;
+            let charge = hit.path.len().checked_add(body.bytes)?;
             if charge > remaining {
                 pack.omitted_for_budget += 1;
                 continue;
@@ -191,7 +214,7 @@ impl Snapshot {
                 first_line,
                 last_line,
                 reason: hit.kind,
-                body,
+                body: body.into_string(),
             });
         }
         Some(pack)
@@ -201,6 +224,127 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_body_matches_existing_line_join_for_all_visible_boundaries() {
+        for source in [
+            "",
+            "\n",
+            "\r\n",
+            "\n\n",
+            "a\n",
+            "a\r\n",
+            "a\r",
+            "a\r\r\n",
+            "α\r\n\r\nβ\n🚀  \r\n",
+            "  \tone\r two\nlast  ",
+            "é\n中\n",
+        ] {
+            let count = source.lines().count();
+            for start in 0..=count + 1 {
+                for span in 1..=count + 2 {
+                    let previous: Vec<_> = source.lines().skip(start).take(span).collect();
+                    let measured = MeasuredBody::new(source, start, span);
+                    if previous.len() != span {
+                        assert!(measured.is_none());
+                    } else {
+                        let expected = previous.join("\n");
+                        let measured = measured.unwrap();
+                        assert_eq!(measured.bytes, expected.len());
+                        assert_eq!(measured.into_string(), expected);
+                    }
+                }
+            }
+        }
+        assert!(MeasuredBody::new("one", usize::MAX, 1).is_none());
+        assert!(MeasuredBody::new("one\ntwo", 0, usize::MAX).is_none());
+        assert!(MeasuredBody::new("one", 0, 0).is_none());
+    }
+
+    #[test]
+    fn measured_budget_retains_later_fitting_hits_and_exact_old_projection() {
+        let grant = Scope::new("workspace-a", 1, &["a.rs", "b.rs", "c.rs"]).unwrap();
+        let mut builder = SnapshotBuilder::new(grant.clone(), 42);
+        let huge = format!("fn anchor() {{}}{}", " ".repeat(48 * 1024));
+        let middle = "fn anchor() { /* β */ }";
+        let last = "fn anchor() {}  ";
+        assert!(builder.upsert("a.rs", &huge));
+        assert!(builder.upsert("b.rs", &format!("{middle}\r\n")));
+        assert!(builder.upsert("c.rs", &format!("{last}\n")));
+        let snapshot = builder.freeze();
+
+        // Same ranked hits and original Vec + join + charge policy, retained
+        // as a differential oracle rather than another production packer.
+        let reference = |hit_limit, byte_limit: usize| {
+            let mut remaining = byte_limit.min(MAX_PACK_BYTES);
+            let mut entries = Vec::new();
+            let mut omitted = 0usize;
+            for hit in snapshot.index.query("anchor", hit_limit) {
+                let span = hit.end_line - hit.line + 1;
+                let body: Vec<_> = snapshot
+                    .index
+                    .body(&hit.path)
+                    .unwrap()
+                    .lines()
+                    .skip(hit.line - 1)
+                    .take(span)
+                    .collect();
+                assert_eq!(body.len(), span);
+                let body = body.join("\n");
+                let charge = hit.path.len() + body.len();
+                if charge > remaining {
+                    omitted += 1;
+                    continue;
+                }
+                remaining -= charge;
+                entries.push((hit.path, hit.line, hit.end_line, hit.kind, body));
+            }
+            (entries, omitted)
+        };
+        let middle_charge = "b.rs".len() + middle.len();
+        let last_charge = "c.rs".len() + last.len();
+        for hit_limit in [0, 1, 2, 3, 32] {
+            for budget in [
+                0,
+                1,
+                middle_charge - 1,
+                middle_charge,
+                middle_charge + last_charge - 1,
+                middle_charge + last_charge,
+                MAX_PACK_BYTES - 1,
+                MAX_PACK_BYTES,
+                usize::MAX,
+            ] {
+                let actual = snapshot
+                    .pack(&grant, 42, "anchor", hit_limit, budget)
+                    .unwrap();
+                let entries: Vec<_> = actual
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.path, e.first_line, e.last_line, e.reason, e.body))
+                    .collect();
+                assert_eq!(
+                    (entries, actual.omitted_for_budget),
+                    reference(hit_limit, budget),
+                    "hit limit {hit_limit}, budget {budget}"
+                );
+            }
+        }
+
+        let exact = snapshot
+            .pack(&grant, 42, "anchor", 3, middle_charge)
+            .unwrap();
+        assert_eq!(exact.omitted_for_budget, 2);
+        assert_eq!(exact.entries.len(), 1);
+        assert_eq!(exact.entries[0].path, "b.rs");
+        assert_eq!(exact.entries[0].body, middle);
+        let capped = snapshot
+            .pack(&grant, 42, "anchor", 3, usize::MAX)
+            .unwrap();
+        assert_eq!(capped.omitted_for_budget, 1);
+        assert_eq!(capped.entries.len(), 2);
+        assert_eq!(capped.entries[1].body, last);
+    }
 
     #[test]
     fn packs_only_admitted_paths_and_refuses_stale_revision_or_grant() {

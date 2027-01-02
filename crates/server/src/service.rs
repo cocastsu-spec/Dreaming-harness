@@ -1,18 +1,26 @@
 //! Shared domain host. The HTTP layer never deserializes an actor, grant,
 //! provider receipt, reviewer verdict or quiescence acknowledgement.
-use dreaming_slp::{sha256, Action, Mission, Principal, ProfileService, ReviewLine, Status};
+use dreaming_slp::{
+    sha256, Action, Mission, Principal, ProfileService, ReviewLine, Status, TaskStatus,
+};
 use dreaming_store::{Error, Snapshot, Store};
 use dreaming_ui_contract::{
-    Command, Eligibility, MissionRow, ProfileRow, ReviewRow, RunProfileView, TaskRow, Workspace,
+    Command, CriterionReceiptRow, Eligibility, MissionRow, ProfileRow, RequestedReasoning,
+    ReviewCriterionBudget, ReviewRow, RunProfileView, TaskRow, Workspace,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 
 pub(crate) mod options;
+// Revision-anchored owner readback; exposed only by the private Desktop route.
+#[allow(dead_code)]
+pub(crate) mod page;
 mod preflight;
 #[cfg(feature = "desktop")]
 mod project_knowledge;
+#[cfg(feature = "desktop")]
+pub(crate) mod project_notes;
 pub(crate) mod router;
 pub(crate) mod worker;
 pub use preflight::{DiagnosticBinding, DiagnosticCheckout};
@@ -67,6 +75,15 @@ pub struct Service {
     pub(crate) data: std::path::PathBuf,
 }
 
+fn native_budget_supported(profiles: &[ProfileRow]) -> bool {
+    profiles.iter().any(|row| {
+        row.role.eq_ignore_ascii_case("lead")
+            && row.eligibility.as_ref().is_some_and(|e| {
+                e.can_start && e.reason == "native_ready" && e.runtime == "codex"
+            })
+    })
+}
+
 fn decision(err: dreaming_slp::Error) -> Error {
     use dreaming_slp::Error::{Conflict, Duplicate, Stale};
     match err {
@@ -84,7 +101,15 @@ fn label(status: impl Serialize) -> Result<String, Error> {
 
 /// Project only the fields already authorized for the paired project owner.
 /// Verdict and acceptance come from different transitions in the domain.
-fn review_row(line: ReviewLine<'_>) -> Result<ReviewRow, Error> {
+fn review_row(line: ReviewLine<'_>, budget: &mut ReviewCriterionBudget) -> Result<ReviewRow, Error> {
+    // The domain accessor is intentionally absent from provider serialization.
+    // Reserve this complete owner's row before cloning any new metadata.
+    let criterion_receipts = line.criterion_receipts().filter(|pairs| {
+        budget.reserve(pairs.iter().map(|pair| (pair.criterion_id, pair.receipt_digest)))
+    }).map(|pairs| pairs.iter().map(|pair| CriterionReceiptRow {
+        criterion_id: pair.criterion_id.into(),
+        receipt_digest: pair.receipt_digest.into(),
+    }).collect());
     Ok(ReviewRow {
         round: line.round,
         reviewer: line.reviewer.into(),
@@ -95,8 +120,135 @@ fn review_row(line: ReviewLine<'_>) -> Result<ReviewRow, Error> {
         finding: line.finding.map(Into::into),
         reason: line.reason.map(label).transpose()?,
         receipt_digests: line.receipt_digests.into_iter().map(Into::into).collect(),
+        criterion_receipts,
         accepted: line.accepted,
     })
+}
+
+fn review_round_count(task: &dreaming_slp::Task) -> Result<u8, Error> {
+    task.review_rounds().try_into().map_err(|_| Error::Invalid)
+}
+
+// Read-only owner projection, using the same unfiltered mission task map for
+// both the visible rows and predecessor lookup. The new field includes
+// no hidden/missing ID or raw worker wait reason. It explains known unmet
+// prerequisites only; it does not authorize or predict assignment.
+fn task_rows(mission: &Mission, budget: &mut ReviewCriterionBudget) -> Result<Vec<TaskRow>, Error> {
+    let visible = mission.tasks();
+    visible
+        .iter()
+        .map(|(id, t)| {
+            let waiting_on_prerequisites =
+                if mission.status() == Status::Running && t.status == TaskStatus::Pending {
+                    t.spec
+                        .dependencies
+                        .iter()
+                        .filter(|dependency| {
+                            dependency.as_str() != id.as_str()
+                                && visible.get(dependency.as_str()).is_some_and(|parent| {
+                                    parent.status != TaskStatus::Accepted
+                                        || parent.artifact.is_none()
+                                })
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            Ok(TaskRow {
+                id: id.clone(),
+                title: t.spec.objective.clone(),
+                status: label(t.status)?,
+                owner: t.engineer().map(Into::into),
+                worktree: t.worktree().map(Into::into),
+                review_rounds: Some(review_round_count(t)?),
+                reviews: t
+                    .review_history()
+                    .into_iter()
+                    .map(|line| review_row(line, budget))
+                    .collect::<Result<_, _>>()?,
+                candidate: t.artifact.as_ref().map(|p| p.commit.clone()),
+                waiting_on_prerequisites,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod task_projection_tests {
+    use super::*;
+
+    fn fixture_task(id: &str, status: &str, dependencies: &[&str], artifact: bool) -> Value {
+        let artifact = if artifact {
+            json!({"commit":"a".repeat(40),"digest":sha256(b"tree")})
+        } else {
+            Value::Null
+        };
+        json!({
+            "spec": {"id":id,"objective":"Fixture task","dependencies":dependencies,
+                     "criteria":[{"id":"check","oracle":"fixture","expected":"ok"}]},
+            "status":status,"assignment_id":"assignment","attempt_id":"attempt",
+            "assignment":null,"wait_reason":null,"pins":{},"reviews":[],
+            "artifact": artifact
+        })
+    }
+
+    // Persisted-data fixture only: no host, provider, worker, grant, or
+    // domain action runs. Include an absent predecessor defensively.
+    fn fixture_mission(status: &str) -> Mission {
+        let mut state = serde_json::to_value(
+            Mission::new("m".into(), "Goal".into(), "lead".into(), 2).unwrap(),
+        )
+        .unwrap();
+        state["status"] = json!(status);
+        state["tasks"] = json!({
+            "accepted": fixture_task("accepted","accepted",&[],true),
+            "no-artifact": fixture_task("no-artifact","accepted",&[],false),
+            "reviewed": fixture_task("reviewed","reviewed",&[],true),
+            "blocked": fixture_task("blocked","pending",
+                &["reviewed","UNKNOWN_ID","accepted","no-artifact"],false),
+            "running": fixture_task("running","running",&["reviewed"],false),
+            "unblocked-by-known-prerequisites": fixture_task(
+                "unblocked-by-known-prerequisites","pending",&["accepted"],false),
+            "unknown-only": fixture_task("unknown-only","pending",&["UNKNOWN_ID"],false)
+        });
+        serde_json::from_value(state).unwrap()
+    }
+
+    #[test]
+    fn only_known_unmet_prerequisites_of_pending_tasks_are_projected() {
+        let mission = fixture_mission("running");
+        let before = serde_json::to_value(&mission).unwrap();
+        let rows = task_rows(&mission, &mut ReviewCriterionBudget::default()).unwrap();
+        let row = |id: &str| rows.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(row("blocked").status, "pending");
+        // The declaration order survives even though the task map is sorted.
+        assert_eq!(
+            row("blocked")
+                .waiting_on_prerequisites
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["reviewed", "no-artifact"]
+        );
+        assert!(rows.iter().all(|task| task.waiting_on_prerequisites.iter().all(|id| {
+            id != &task.id && rows.iter().any(|visible| &visible.id == id)
+        })));
+        assert!(row("running").waiting_on_prerequisites.is_empty());
+        assert!(row("unblocked-by-known-prerequisites")
+            .waiting_on_prerequisites
+            .is_empty());
+        assert!(row("unknown-only").waiting_on_prerequisites.is_empty());
+        let wire = serde_json::to_value(&rows).unwrap();
+        assert!(!wire.to_string().contains("UNKNOWN_ID"));
+        assert_eq!(serde_json::to_value(&mission).unwrap(), before);
+        for status in ["planning", "stopping", "stopped", "completed"] {
+            assert!(task_rows(&fixture_mission(status), &mut ReviewCriterionBudget::default())
+                .unwrap()
+                .iter()
+                .all(|row| row.waiting_on_prerequisites.is_empty()));
+        }
+    }
 }
 
 impl Service {
@@ -207,7 +359,17 @@ impl Service {
     }
 
     fn project_view(&self, snapshot: Snapshot<Project>) -> Result<Workspace, Error> {
-        let profiles = snapshot
+        let end = snapshot.state.missions.len();
+        self.project_view_range(snapshot, 0..end, ReviewCriterionBudget::default())
+    }
+
+    fn project_view_range(
+        &self,
+        snapshot: Snapshot<Project>,
+        mission_range: std::ops::Range<usize>,
+        mut criterion_budget: ReviewCriterionBudget,
+    ) -> Result<Workspace, Error> {
+        let profiles: Vec<ProfileRow> = snapshot
             .state
             .profiles
             .rows()
@@ -256,70 +418,96 @@ impl Service {
                 .state
                 .advisor
                 .projection(OWNER, &self.id, &snapshot.state.profiles);
-        let missions = snapshot
-            .state
-            .missions
-            .iter()
-            .rev()
-            .map(|mission| {
-                let tasks = mission
-                    .tasks()
-                    .iter()
-                    .map(|(id, t)| {
-                        Ok(TaskRow {
-                            id: id.clone(),
-                            title: t.spec.objective.clone(),
-                            status: label(t.status)?,
-                            owner: t.engineer().map(Into::into),
-                            worktree: t.worktree().map(Into::into),
-                            review_rounds: Some(
-                                t.review_rounds().try_into().map_err(|_| Error::Invalid)?,
-                            ),
-                            reviews: t
-                                .review_history()
-                                .into_iter()
-                                .map(review_row)
-                                .collect::<Result<_, _>>()?,
-                            candidate: t.artifact.as_ref().map(|p| p.commit.clone()),
-                        })
-                    })
-                    .collect::<Result<_, Error>>()?;
-                Ok(MissionRow {
-                    execution: self.execution_row(&snapshot.state, mission)?,
-                    supervisor: Some(supervisor(Some(mission))?),
-                    id: mission.id().to_owned(),
-                    objective: mission.objective().to_owned(),
-                    lead: mission.lead().to_owned(),
-                    // Resolve the actual stored pin, even when an owner archived
-                    // that profile. Missing metadata must not suppress Stop.
-                    lead_profile: snapshot.state.profiles.lead_view(mission).map(|pin| {
-                        RunProfileView {
-                            profile_id: pin.profile_id,
-                            profile_version: pin.profile_version,
-                            manifest_digest: pin.manifest_digest,
-                            runtime: pin.runtime,
-                            provider: pin.provider,
-                            model: pin.model,
-                            permission_mode: pin.permission_mode,
-                            current: pin.current,
-                        }
-                    }),
-                    status: label(mission.status())?,
-                    generation: mission.generation(),
-                    revision: mission.revision(),
-                    reviews: mission
-                        .integration_history()
-                        .into_iter()
-                        .map(review_row)
-                        .collect::<Result<_, _>>()?,
-                    tasks,
-                })
+        let mut lead_projection = snapshot.state.profiles.lead_projection();
+        let all_missions = &snapshot.state.missions;
+        let selected = all_missions.get(mission_range.clone()).ok_or(Error::Invalid)?;
+        let mut project_mission = |mission: &Mission| -> Result<MissionRow, Error> {
+            let tasks = task_rows(mission, &mut criterion_budget)?;
+            Ok(MissionRow {
+                execution: self.execution_row(&snapshot.state, mission, snapshot.revision)?,
+                supervisor: Some(supervisor(Some(mission))?),
+                id: mission.id().to_owned(),
+                objective: mission.objective().to_owned(),
+                lead: mission.lead().to_owned(),
+                // Resolve the actual stored pin, even when an owner archived
+                // that profile. Missing metadata must not suppress Stop.
+                lead_profile: lead_projection(mission).map(|pin| {
+                    let requested_reasoning = pin.requested_reasoning().map(|effort| match effort {
+                        Some(effort) => RequestedReasoning::Selected(effort.to_owned()),
+                        None => RequestedReasoning::Unset,
+                    });
+                    RunProfileView {
+                        profile_id: pin.profile_id,
+                        profile_version: pin.profile_version,
+                        manifest_digest: pin.manifest_digest,
+                        runtime: pin.runtime,
+                        provider: pin.provider,
+                        model: pin.model,
+                        requested_reasoning,
+                        permission_mode: pin.permission_mode,
+                        current: pin.current,
+                    }
+                }),
+                status: label(mission.status())?,
+                generation: mission.generation(),
+                revision: mission.revision(),
+                reviews: mission
+                    .integration_history()
+                    .into_iter()
+                    .map(|line| review_row(line, &mut criterion_budget))
+                    .collect::<Result<_, _>>()?,
+                tasks,
             })
-            .collect::<Result<_, Error>>()?;
+        };
+        let mut missions: Vec<MissionRow> = if selected.len() == all_missions.len() {
+            // The legacy full view uses the original newest-first projection.
+            selected.iter().rev().map(&mut project_mission).collect::<Result<_, _>>()?
+        } else {
+            let mut rows = Vec::with_capacity(selected.len());
+            for (index, mission) in all_missions.iter().enumerate().rev() {
+                if mission_range.contains(&index) {
+                    rows.push(project_mission(mission)?);
+                } else {
+                    // Omitting presentation must not omit a legacy read failure.
+                    // Same per-Mission order: tasks, execution, Supervisor.
+                    for task in mission.tasks().values() {
+                        review_round_count(task)?;
+                    }
+                    // A native execution can require a current SQLite claim
+                    // read even though its row will not be returned.
+                    self.execution_row(&snapshot.state, mission, snapshot.revision)?;
+                    snapshot.state.advisor.validate_mission_read(
+                        OWNER, &self.id, &snapshot.state.profiles, mission,
+                    )?;
+                }
+            }
+            rows
+        };
+        // No partial Workspace association on an overflow. The legacy
+        // rows, digest order and acceptance fields are not affected.
+        if criterion_budget.exceeded() {
+            for mission in &mut missions {
+                for row in mission.reviews.iter_mut().chain(
+                    mission.tasks.iter_mut().flat_map(|task| task.reviews.iter_mut())
+                ) {
+                    row.criterion_receipts = None;
+                }
+            }
+        }
         Ok(Workspace {
             project_id: self.id.clone(),
             project_path: self.path.clone(),
             revision: snapshot.revision,
+            // Only the private authenticated native transport can add this
+            // presentation marker to its actual external-project readback.
+            project_notes_v1: false,
+            agent_enrollment_v1: false,
+            agent_memory_v1: false,
+            // This is the existing Start budget option, not an additional
+            // action or grant. Reuse the actual projected eligibility.
+            mission_budget_v1: native_budget_supported(&profiles),
+            // The private authenticated transport alone advertises paging.
+            mission_page_v1: false,
             profiles,
             missions,
             capabilities: [
@@ -380,6 +568,7 @@ impl Service {
         let inspected = self.inspect_checkout(&cmd)?;
         let mut interrupts = Vec::new();
         let mut wake = false;
+        let mut appended_native = false;
         let committed = self.store.mutate(
             OWNER,
             &cmd.request_id,
@@ -519,6 +708,7 @@ impl Service {
                                 .with_limits(body.budget)?;
                             snap.state.executions.insert(mission.id().into(), execution);
                             snap.state.missions.push(mission);
+                            appended_native = true;
                             wake = true;
                             return Ok(());
                         }
@@ -563,6 +753,10 @@ impl Service {
                         let state = &mut snap.state;
                         state.checks.retain_current(&state.profiles);
                         interrupts = self.scheduler.revoked(state);
+                        // A permanently revoked, never-claimed exclusive
+                        // head may now be retired even with a live parallel
+                        // job. Wake only after the archive commits below.
+                        wake = action == "profile.archive";
                         state
                             .advisor
                             .narrow(OWNER, &self.id, &state.profiles, None)?;
@@ -586,8 +780,16 @@ impl Service {
             for id in interrupts {
                 self.scheduler.interrupt(&id);
             }
-            if wake {
+            if appended_native {
+                // Only the fresh native Start above enqueued a new stream at
+                // the tail. A request, duplicate or failed transaction cannot
+                // certify this transition.
+                self.scheduler.wake_append(revision);
+            } else if wake {
                 self.scheduler.wake();
+            } else {
+                // Preserve the original silent non-Start commit.
+                self.scheduler.invalidate_denial();
             }
             self.revisions.send_replace(revision);
         }
@@ -597,6 +799,36 @@ impl Service {
             self.view()
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn budget_marker_reuses_positive_native_lead_eligibility_only() {
+    let row = |role: &str, ready: bool, reason: &str, runtime: &str| ProfileRow {
+        role: role.into(),
+        eligibility: Some(Eligibility {
+            can_start: ready,
+            reason: reason.into(),
+            runtime: runtime.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(!native_budget_supported(&[]));
+    for profile in [
+        row("Lead", true, "planning_only", "planning"),
+        row("Lead", false, "native_ready", "codex"),
+        row("Lead", true, "native_unbound", "codex"),
+        row("Lead", true, "native_ready", "claude"),
+        row("Engineer", true, "native_ready", "codex"),
+        ProfileRow::default(),
+    ] {
+        assert!(!native_budget_supported(&[profile]));
+    }
+    assert!(native_budget_supported(&[
+        row("Lead", true, "planning_only", "planning"),
+        row("Lead", true, "native_ready", "codex"),
+    ]));
 }
 
 #[cfg(test)]

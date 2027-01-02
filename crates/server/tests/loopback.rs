@@ -286,8 +286,37 @@ async fn no_broker_binding_means_no_model_catalog_and_no_claim_of_native_executi
     assert!(ws["router"].get("credentials").is_none());
 }
 
-#[tokio::test]
-async fn editing_or_archiving_does_not_repin_a_mission_or_grant_native_start() {
+#[test]
+fn editing_or_archiving_does_not_repin_a_mission_or_grant_native_start() {
+    let first = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (dir, id, mission, pin) = first.block_on(archive_planning_profile_fixture());
+    // An archive wakes the scheduler after commit. Dropping its Router does
+    // not join an in-flight blocking queue read which still owns the Store.
+    // End the original runtime before testing restart and reacquire the
+    // unchanged exclusive lease exactly once; no retry or timing sleep.
+    first.shutdown_timeout(std::time::Duration::from_secs(5));
+
+    let restarted = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    restarted.block_on(async {
+        let service = Service::open(&dir.path().join("data"), &dir.path().join("project")).unwrap();
+        let (app, code) = application(service, dir.path(), 39123).unwrap();
+        let cookie = pair(&app, &code).await;
+        let stop = json!({"requestId":"stop","action":"stop","projectId":id,"missionId":mission["id"],
+            "expectedRevision":mission["revision"],"generation":mission["generation"],"payload":{}});
+        let ended = post(&app, &cookie, stop).await;
+        assert_eq!(ended.0, 200);
+        assert_eq!(ended.2["missions"][0]["status"], "stopped");
+        assert_eq!(ended.2["missions"][0]["leadProfile"], pin);
+    });
+}
+
+async fn archive_planning_profile_fixture() -> (tempfile::TempDir, Value, Value, Value) {
     let (dir, app, token) = fixture();
     let cookie = pair(&app, &token).await;
     let ws = request(&app, WS, None, &cookie, HOST, "").await.2;
@@ -354,15 +383,7 @@ async fn editing_or_archiving_does_not_repin_a_mission_or_grant_native_start() {
     assert_eq!(archived.2["missions"][0]["leadProfile"], pin);
     assert_eq!(archived.2["missions"].as_array().unwrap().len(), 1);
     drop(app);
-    let service = Service::open(&dir.path().join("data"), &dir.path().join("project")).unwrap();
-    let (app, code) = application(service, dir.path(), 39123).unwrap();
-    let cookie = pair(&app, &code).await;
-    let stop = json!({"requestId":"stop","action":"stop","projectId":id,"missionId":mission["id"],
-        "expectedRevision":mission["revision"],"generation":mission["generation"],"payload":{}});
-    let ended = post(&app, &cookie, stop).await;
-    assert_eq!(ended.0, 200);
-    assert_eq!(ended.2["missions"][0]["status"], "stopped");
-    assert_eq!(ended.2["missions"][0]["leadProfile"], pin);
+    (dir, (*id).clone(), (*mission).clone(), pin)
 }
 
 fn advisor_command(ws: &Value, id: &str, idx: Option<usize>, action: &str) -> Value {

@@ -1,10 +1,10 @@
 //! One private authority per OS user. Paths originate in the native shell,
 //! never in a URL, WebView command, environment project override or CWD.
-use dreaming_server::{embedded::Embedded, service::Service};
+use dreaming_server::{embedded::{owner_rules::saved_project_binding, Embedded}, service::Service};
 use http::{Request, Response, StatusCode};
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
@@ -56,25 +56,8 @@ fn directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn local(path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        if !matches!(path.components().next(), Some(Component::Prefix(p))
-            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-        {
-            return false;
-        }
-    }
-    path.is_absolute()
-        && path.parent().is_some()
-        && path
-            .to_str()
-            .is_some_and(|s| !s.chars().any(char::is_control))
-        && !path
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
-}
+mod selection;
+use selection::{local, Record};
 
 fn canonical(path: &Path) -> io::Result<PathBuf> {
     if !local(path) {
@@ -116,9 +99,61 @@ struct Project {
     // A failed in-process host drops its store and credential before the
     // next authorized read reopens this exact project, never a different one.
     host: Option<Arc<Embedded>>,
-    // An automatic in-place reconnect after a provider choice must bind to
-    // the actual directory the user approved, not merely its old pathname.
-    reconnect: Option<same_file::Handle>,
+    // Outlives a retired host, but never the native selection/process. The
+    // pathname (also the Store key) and the pinned object must both match.
+    approved: Arc<same_file::Handle>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SavedSelection {
+    raw: Option<Vec<u8>>,
+    record: Option<Record>,
+}
+impl SavedSelection {
+    fn same_path(&self, path: &Path) -> bool {
+        self.record.as_ref().is_some_and(|record| record.path() == path)
+    }
+
+    fn legacy_for(&self, path: &Path) -> bool {
+        matches!(&self.record, Some(Record::Legacy(old))
+            if old.as_os_str() == path.as_os_str())
+    }
+
+    fn admit(&self, path: &Path, binding: &str, remember: bool, migrate: bool) -> io::Result<()> {
+        if self.same_path(path) {
+            let record = self.record.as_ref().ok_or_else(invalid)?;
+            if record.path().as_os_str() != path.as_os_str() {
+                return Err(invalid());
+            }
+            match record {
+                Record::Bound { binding: expected, .. } if expected == binding && !migrate => Ok(()),
+                Record::Legacy(_) if remember && migrate => Ok(()),
+                _ => Err(invalid()),
+            }
+        } else if remember && !migrate {
+            // A legacy alias that resolves to this candidate is not a
+            // distinct new selection. Old records were canonical spellings;
+            // do not reopen their path-keyed Store by avoiding the warning.
+            if matches!(&self.record, Some(Record::Legacy(old))
+                if old.canonicalize().is_ok_and(|resolved| resolved == path)) {
+                return Err(invalid());
+            }
+            Ok(())
+        } else {
+            Err(invalid())
+        }
+    }
+}
+
+fn project_binding(path: &Path, approved: &same_file::Handle) -> io::Result<String> {
+    if canonical(path)?.as_os_str() != path.as_os_str() {
+        return Err(invalid());
+    }
+    saved_project_binding(path, approved).map_err(|_| invalid())
+}
+
+fn verify_project(path: &Path, approved: &same_file::Handle) -> io::Result<()> {
+    project_binding(path, approved).map(|_| ())
 }
 
 pub(crate) mod navigation;
@@ -129,6 +164,7 @@ pub struct Desktop {
     root: PathBuf,
     active: RwLock<Option<Project>>,
     _owner: File,
+    selection_owner: Arc<()>,
 }
 
 impl Desktop {
@@ -154,6 +190,7 @@ impl Desktop {
             root,
             active: RwLock::new(None),
             _owner: owner,
+            selection_owner: Arc::new(()),
         };
         // An unavailable saved project never falls back to an unrelated one.
         // The owner can retry or choose a different folder from the native menu.
@@ -161,59 +198,145 @@ impl Desktop {
         Ok(this)
     }
 
-    fn restore(&self) -> io::Result<()> {
-        let file = self.root.join("last-project");
-        match ordinary(&file, false) {
-            Ok(meta) if meta.len() <= 128 * 1024 => {
-                let path = PathBuf::from(fs::read_to_string(file)?);
-                if canonical(&path)? != path {
+    fn saved(&self) -> io::Result<SavedSelection> {
+        let path = self.root.join("last-project");
+        match ordinary(&path, false) {
+            Ok(meta) if meta.len() <= selection::LIMIT as u64 => {
+                let file = File::open(path)?;
+                if !file.metadata()?.is_file() {
                     return Err(invalid());
                 }
-                self.open(&path, false)
+                let mut raw = Vec::new();
+                file.take((selection::LIMIT + 1) as u64).read_to_end(&mut raw)?;
+                let record = selection::decode(&raw)?;
+                Ok(SavedSelection { raw: Some(raw), record: Some(record) })
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => self.home(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound =>
+                Ok(SavedSelection { raw: None, record: None }),
             _ => Err(invalid()),
         }
     }
 
+    fn restore(&self) -> io::Result<()> {
+        let saved = self.saved()?;
+        match &saved.record {
+            Some(Record::Bound { path, .. }) => {
+                // Unlike the legacy path-only pointer, this is evidence
+                // about the physical folder that the owner actually selected.
+                // Do not canonicalize a different spelling into a new pin.
+                if canonical(path)?.as_os_str() != path.as_os_str() {
+                    return Err(invalid());
+                }
+                self.open_bound(path, false, None, None, &saved, false)
+            }
+            Some(Record::Legacy(_)) => Err(invalid()),
+            None => self.home_from(&saved),
+        }
+    }
+
     pub fn home(&self) -> io::Result<()> {
+        self.home_from(&self.saved()?)
+    }
+
+    fn home_from(&self, saved: &SavedSelection) -> io::Result<()> {
         let path = self.root.join("Workspace");
-        directory(&path)?;
-        self.open(&path, true)
+        match ordinary(&path, true) {
+            Ok(_) => {
+                let resolved = canonical(&path)?;
+                self.open_bound(&resolved, true, None, None, saved, false)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.create_home(saved),
+            Err(e) => Err(e),
+        }
+    }
+
+    // An absent Home is only a new selection when no saved witness names it.
+    // A native confirmation of absence must not adopt a folder that appeared.
+    fn create_home(&self, saved: &SavedSelection) -> io::Result<()> {
+        let path = self.root.join("Workspace");
+        if &self.saved()? != saved || saved.same_path(&path) {
+            return Err(invalid());
+        }
+        fs::create_dir(&path)?;
+        let resolved = canonical(&path)?;
+        self.open_bound(&resolved, true, None, None, saved, false)
     }
 
     pub fn choose(&self, folder: &Path) -> io::Result<()> {
         self.open(folder, true)
     }
 
+    // Ordinary selection/recovery cannot migrate a path-only record. The
+    // native confirmation owns the alternate, held-destination entry below.
     fn open(&self, path: &Path, remember: bool) -> io::Result<()> {
         let path = canonical(path)?;
-        if (path.starts_with(&self.root) && path != self.root.join("Workspace"))
-            || self.root.starts_with(&path)
+        let saved = self.saved()?;
+        self.open_bound(&path, remember, None, None, &saved, false)
+    }
+
+    fn open_bound(
+        &self, path: &Path, remember: bool, held: Option<Arc<same_file::Handle>>,
+        expected_binding: Option<&str>, saved: &SavedSelection, migrate: bool,
+    ) -> io::Result<()> {
+        if canonical(path)?.as_os_str() != path.as_os_str()
+            || (path.starts_with(&self.root) && path != self.root.join("Workspace").as_path())
+            || self.root.starts_with(path)
+            || held.is_some() != expected_binding.is_some()
         {
             return Err(invalid());
         }
         let mut active = self.active.write().map_err(|_| invalid())?;
-        if active
-            .as_ref()
-            .is_some_and(|p| p.path == path && p.host.is_some())
-        {
-            return Ok(());
+        if &self.saved()? != saved || (migrate && (active.is_some() || held.is_none())) {
+            return Err(invalid());
         }
-        if active
-            .as_ref()
-            .and_then(|p| p.host.as_ref())
-            .is_some_and(|h| !h.chat_idle())
-        {
-            return Err(io::Error::from(io::ErrorKind::WouldBlock));
-        }
-        if !remember {
-            if let Some(original) = active.as_ref().and_then(|p| p.reconnect.as_ref()) {
-                if same_file::Handle::from_path(&path)? != *original {
-                    return Err(invalid());
+
+        let approved = match active.as_ref().filter(|p| p.path == path) {
+            Some(selected) => {
+                // A retired host still owns the old directory pin. An
+                // explicit same-spelling selection cannot re-pin a replacement.
+                let pinned = project_binding(path, &selected.approved)?;
+                if let Some(candidate) = &held {
+                    if project_binding(path, candidate)? != pinned {
+                        return Err(invalid());
+                    }
                 }
+                Arc::clone(&selected.approved)
+            }
+            None if !remember && active.is_some() => return Err(invalid()),
+            // Cold restore takes a pin, verifies it against the stored
+            // binding BEFORE touching Store, and carries it to publication.
+            None => match held {
+                Some(handle) => handle,
+                None => Arc::new(same_file::Handle::from_path(path)?),
+            },
+        };
+        let binding = project_binding(path, &approved)?;
+        if expected_binding.is_some_and(|expected| expected != binding) {
+            return Err(invalid());
+        }
+        saved.admit(path, &binding, remember, migrate)?;
+        if let Some(selected) = active.as_ref().filter(|p| p.path == path) {
+            if let Some(host) = &selected.host {
+                // A no-op is not a new selection or migration.
+                saved.admit(path, &binding, false, false)?;
+                return host.matches_saved_project(path, &approved, &binding)
+                    .then_some(()).ok_or_else(invalid);
             }
         }
+        if active.as_ref().and_then(|p| p.host.as_ref()).is_some_and(|h| !h.chat_idle()) {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        let next_record = remember.then(|| selection::encode(path,&binding)).transpose()?;
+        let verify = || -> io::Result<()> {
+            if &self.saved()? != saved || project_binding(path, &approved)? != binding {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+        // In the deterministic mismatch case no Store directory, provider
+        // configuration or database is touched. This is a point-in-time
+        // fence on ordinary paths, not an OS-level atomic path lease.
+        verify()?;
         let stores = self.root.join("Stores");
         directory(&stores)?;
         let name = path.to_str().ok_or_else(invalid)?;
@@ -232,28 +355,55 @@ impl Desktop {
                 }
             }
         }
-        let runtime = provider::runtime(&self.root, &path);
-        let service = Service::open_with_runtime(&data, &path, runtime).map_err(|_| invalid())?;
+        let runtime = provider::runtime(&self.root, path);
+        verify()?;
+        let service = Service::open_with_runtime(&data, path, runtime).map_err(|_| invalid())?;
         let host = Embedded::new(service, ASSETS).map_err(|_| invalid())?;
         let host = if path.starts_with(&self.root) {
             host
         } else {
-            host.with_local_status()
+            let host=host.with_local_status();
+            if provider::displayable(path) {
+                host.with_project_notes().with_agent_enrollment().with_agent_memory()
+            } else { host }
         };
-        if remember {
-            // Commit the selection only AFTER opening the matching database.
-            // One file replace, never truncate the last good selection in place.
+        // Verify both the original held selection and Embedded's independent
+        // full native identity. Do not publish a different physical object.
+        verify()?;
+        if !host.matches_saved_project(path, &approved, &binding) {
+            return Err(invalid());
+        }
+        if let Some(raw) = &next_record {
+            // Atomically replace the record only after opening the matching
+            // database. Legacy migration uses exactly the prior raw bytes
+            // approved by the native confirmation, not the currently guessed path.
             let dest = self.root.join("last-project");
             check_optional(&dest, false)?;
             let mut next = tempfile::NamedTempFile::new_in(&self.root)?;
-            next.write_all(name.as_bytes())?;
+            next.write_all(raw)?;
             next.as_file_mut().sync_all()?;
+            verify()?;
+            if !host.matches_saved_project(path, &approved, &binding) {
+                return Err(invalid());
+            }
             next.persist(dest)?;
+            if self.saved()?.raw.as_deref() != Some(raw.as_slice()) {
+                return Err(invalid());
+            }
+        }
+        // A race observed after opening/replacing the pointer never publishes
+        // this host. This is not a promise to roll back OS-level racing writes.
+        let expected_raw = next_record.as_deref().or(saved.raw.as_deref());
+        if project_binding(path, &approved)? != binding
+            || !host.matches_saved_project(path, &approved, &binding)
+            || self.saved()?.raw.as_deref() != expected_raw
+        {
+            return Err(invalid());
         }
         *active = Some(Project {
-            path,
+            path: path.to_owned(),
             host: Some(Arc::new(host)),
-            reconnect: None,
+            approved,
         });
         Ok(())
     }
@@ -410,6 +560,377 @@ mod tests {
         assert!(app.current().is_some());
     }
 
+    #[cfg(any(unix, windows))]
+    fn rename_recovery_fixture(from: &Path, to: &Path, phase: &str) {
+        #[cfg(unix)]
+        {
+            let _ = phase;
+            fs::rename(from, to).unwrap();
+        }
+        #[cfg(windows)]
+        if let Err(err) = fs::rename(from, to) {
+            // Real filesystem admission is required. These OS errors
+            // make the requested rename scenario untested, not passed.
+            // Never close the retained pin, retry with broader sharing
+            // or substitute a mock identity to get around the failure.
+            match err.raw_os_error() {
+                Some(code @ (1 | 5 | 32 | 33 | 50)) => {
+                    panic!("BLOCKED_WINDOWS_RENAME phase={phase} raw_os_error={code}: {err}");
+                }
+                code => {
+                    panic!("WINDOWS_RENAME_FIXTURE_ERROR phase={phase} raw_os_error={code:?}: {err}");
+                }
+            }
+        }
+    }
+
+    // A private temporary fixture only: no live provider or user directory.
+    // Exercise the actual native selection and recovery, without replacing
+    // the retained pin in test code.
+    #[cfg(any(unix, windows))]
+    async fn check_recovery_binding(replace_before_retire: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Desktop");
+        let path = tmp.path().join("chosen");
+        let moved = tmp.path().join("held-original");
+        let empty = tmp.path().join("held-empty");
+        fs::create_dir(&path).unwrap();
+        let app = Desktop::new(&root).unwrap();
+        app.choose(&path).unwrap();
+        let selection = fs::read(root.join("last-project")).unwrap();
+        let first = read(&app).await;
+        let command = |id: &str, revision: u64| {
+            Request::post("dreaming://localhost/api/v1/commands")
+                .header("x-dreaming-view", "workspace")
+                .header("content-type", "application/json")
+                .header("origin", ORIGIN)
+                .body(serde_json::to_vec(&json!({"action":"start","requestId":id,
+                    "projectId":first["projectId"],"expectedRevision":revision,
+                    "payload":{"objective":"Keep this mission","profileId":"local-planning","profileVersion":1}})).unwrap())
+                .unwrap()
+        };
+        assert_eq!(app.handle(WINDOW, command("first", 0)).await.status(), 200);
+        let saved = read(&app).await;
+        assert_eq!(saved["revision"], 1);
+        assert_eq!(saved["missions"].as_array().unwrap().len(), 1);
+        let stores = root.join("Stores");
+        let canonical_path = path.canonicalize().unwrap();
+        let data = store_path(&stores, canonical_path.to_str().unwrap()).unwrap();
+        let owner = app.current().unwrap();
+        let previous = Arc::downgrade(&owner);
+        let approved = app.active.read().unwrap().as_ref().unwrap().approved.clone();
+        assert!(owner.matches_project(&approved));
+        let old_scope = app.edit_target().unwrap();
+        assert!(app.allow_edits(&old_scope, true));
+        assert!(app.allow_status(app.status_target().unwrap(), true));
+
+        let replace = || {
+            let phase = if replace_before_retire {
+                "replace-before-retire"
+            } else {
+                "replace-after-retire"
+            };
+            rename_recovery_fixture(&path, &moved, phase);
+            fs::create_dir(&path).unwrap();
+            assert_eq!(path.canonicalize().unwrap(), canonical_path);
+            assert!(same_file::Handle::from_path(&moved).unwrap() == *approved);
+            assert!(same_file::Handle::from_path(&path).unwrap() != *approved);
+        };
+        if replace_before_retire {
+            replace();
+        }
+        app.retire(&owner);
+        drop(owner);
+        assert!(previous.upgrade().is_none(), "the old service really closed");
+        assert!(app.current().is_none());
+        if !replace_before_retire {
+            replace();
+        }
+        assert!(Arc::ptr_eq(
+            &app.active.read().unwrap().as_ref().unwrap().approved,
+            &approved
+        ));
+
+        // Observe Store files only after the retired owner has been dropped.
+        let store_files = || {
+            fs::read_dir(&data)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let bytes = entry
+                        .file_type()
+                        .unwrap()
+                        .is_file()
+                        .then(|| fs::read(entry.path()).unwrap());
+                    (entry.file_name(), bytes)
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let store_names = || {
+            fs::read_dir(&stores)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let original_files = store_files();
+        let original_names = store_names();
+        assert!(data.join("dreaming.sqlite3").is_file());
+        let request = |url| {
+            Request::get(url)
+                .header("x-dreaming-view", "workspace")
+                .body(vec![])
+                .unwrap()
+        };
+        assert_eq!(
+            app.handle(WINDOW, command("not-replayed", 1)).await.status(),
+            503
+        );
+        assert_eq!(
+            app.handle(WINDOW, request("dreaming://localhost/api/v1/workspace"))
+                .await
+                .status(),
+            503
+        );
+        assert!(app.current().is_none());
+        assert_eq!(store_files(), original_files);
+        assert_eq!(store_names(), original_names);
+        assert!(fs::read_dir(&path).unwrap().next().is_none());
+        assert_eq!(fs::read(root.join("last-project")).unwrap(), selection);
+
+        // Restore the same native directory object, not a new selection.
+        rename_recovery_fixture(&path, &empty, "move-empty-replacement-aside");
+        rename_recovery_fixture(&moved, &path, "restore-original-directory");
+        assert!(same_file::Handle::from_path(&path).unwrap() == *approved);
+        assert_eq!(
+            app.handle(WINDOW, command("also-not-replayed", 1)).await.status(),
+            503
+        );
+        assert!(app.current().is_none());
+        assert_eq!(store_files(), original_files);
+        for _ in 0..2 {
+            assert_eq!(read(&app).await, saved);
+            let state = app.active.read().unwrap();
+            assert!(Arc::ptr_eq(&state.as_ref().unwrap().approved, &approved));
+            drop(state);
+            let chat = app
+                .handle(WINDOW, request("dreaming://localhost/api/v1/chat"))
+                .await;
+            assert_eq!(chat.status(), 200);
+            let value: Value = serde_json::from_slice(chat.body()).unwrap();
+            assert_eq!(value["workspaceWriteAvailable"], false);
+            assert!(value["workspaceStatusScope"].is_null());
+            assert!(!app.allow_edits(&old_scope, true));
+            // A normal repeated loss must preserve the same object pin too.
+            app.retire(&app.current().unwrap());
+            assert!(app.current().is_none());
+        }
+        assert_eq!(read(&app).await, saved);
+        assert_eq!(fs::read(root.join("last-project")).unwrap(), selection);
+        assert!(fs::read_dir(&empty).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replace_before_retire_does_not_rebind_the_approved_directory() {
+        check_recovery_binding(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replace_after_retire_fails_closed_and_original_directory_recovers() {
+        check_recovery_binding(false).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_replace_before_retire_does_not_rebind_approved_directory() {
+        check_recovery_binding(true).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_replace_after_retire_fails_closed_and_original_directory_recovers() {
+        check_recovery_binding(false).await;
+    }
+
+    // Reopening the current path is a no-op, not authority to reuse a
+    // spelling that now names a different filesystem object.
+    #[cfg(any(unix, windows))]
+    fn check_live_same_path_noop_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Desktop");
+        let path = tmp.path().join("selected");
+        let moved = tmp.path().join("original");
+        let empty = tmp.path().join("replacement");
+        fs::create_dir(&path).unwrap();
+        let app = Desktop::new(&root).unwrap();
+        app.choose(&path).unwrap();
+        let owner = app.current().unwrap();
+        let approved = app.active.read().unwrap().as_ref().unwrap().approved.clone();
+        let origin = app.origin().unwrap();
+        let selected = fs::read(root.join("last-project")).unwrap();
+        let stores = root.join("Stores");
+        let names = || {
+            fs::read_dir(&stores)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = names();
+        assert!(origin.choose(Some(path.clone())).unwrap().is_none());
+        app.choose(&path).unwrap();
+        assert!(Arc::ptr_eq(&owner, &app.current().unwrap()));
+
+        rename_recovery_fixture(&path, &moved, "live-noop-replace");
+        fs::create_dir(&path).unwrap();
+        assert!(same_file::Handle::from_path(&moved).unwrap() == *approved);
+        assert!(same_file::Handle::from_path(&path).unwrap() != *approved);
+        // Both the normal native-menu preview and the underlying direct
+        // same-path open must reject, not report already open or rebind.
+        assert!(origin.choose(Some(path.clone())).is_err());
+        assert!(app.origin().unwrap().choose(Some(path.clone())).is_err());
+        assert!(app.choose(&path).is_err());
+        assert!(Arc::ptr_eq(&owner, &app.current().unwrap()));
+        assert!(Arc::ptr_eq(
+            &approved,
+            &app.active.read().unwrap().as_ref().unwrap().approved
+        ));
+        assert_eq!(fs::read(root.join("last-project")).unwrap(), selected);
+        assert_eq!(names(), before);
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+
+        rename_recovery_fixture(&path, &empty, "live-noop-move-replacement");
+        rename_recovery_fixture(&moved, &path, "live-noop-restore-original");
+        assert!(origin.choose(Some(path.clone())).unwrap().is_none());
+        app.choose(&path).unwrap();
+        assert!(Arc::ptr_eq(&owner, &app.current().unwrap()));
+        assert!(origin.same(&app.origin().unwrap()));
+        assert_eq!(fs::read(root.join("last-project")).unwrap(), selected);
+        assert_eq!(names(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_same_spelling_noop_rejects_replacement_and_accepts_original() {
+        check_live_same_path_noop_identity();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_live_same_spelling_noop_rejects_replacement_and_accepts_original() {
+        check_live_same_path_noop_identity();
+    }
+
+    #[test]
+    fn retired_same_path_origin_does_not_survive_a_new_native_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Desktop");
+        let path = tmp.path().join("selected");
+        let other = tmp.path().join("other");
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(&other).unwrap();
+        let app = Desktop::new(&root).unwrap();
+        app.choose(&path).unwrap();
+        let old = app.current().unwrap();
+        let previous = Arc::downgrade(&old);
+        app.retire(&old);
+        drop(old);
+        assert!(previous.upgrade().is_none());
+        let origin = app.origin().unwrap();
+        assert!(origin.unavailable());
+        let destination = origin.choose(Some(other.clone())).unwrap().unwrap();
+
+        // An explicit round trip creates a new selection even for this
+        // exact physical directory; a later retirement is not the old one.
+        let first = app.origin().unwrap();
+        assert!(origin.same(&first));
+        assert!(app.navigate(&first, &destination));
+        let there = app.origin().unwrap();
+        let back = there.choose(Some(path.clone())).unwrap().unwrap();
+        assert!(app.navigate(&there, &back));
+        let host = app.current().unwrap();
+        app.retire(&host);
+        drop(host);
+
+        let current = app.origin().unwrap();
+        let saved = fs::read(root.join("last-project")).unwrap();
+        assert!(current.unavailable());
+        assert!(!origin.same(&current));
+        assert!(current.same(&app.origin().unwrap()));
+        assert!(!app.navigate(&origin, &destination));
+        assert!(app.current().is_none());
+        assert_eq!(fs::read(root.join("last-project")).unwrap(), saved);
+
+        // A fresh confirmation from the current selection still works.
+        let fresh = current.choose(Some(other.clone())).unwrap().unwrap();
+        assert!(app.navigate(&current, &fresh));
+        assert!(app.current().is_some());
+        assert_eq!(
+            app.active.read().unwrap().as_ref().unwrap().path,
+            other.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_home_migrates_only_through_the_warned_native_home_destination() {
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().join("Desktop");
+        drop(Desktop::new(&root).unwrap());
+        let pointer=root.join("last-project");
+        let prior=fs::read(&pointer).unwrap();
+        let home=root.join("Workspace").canonicalize().unwrap();
+        let legacy=home.to_str().unwrap().as_bytes().to_vec();
+        fs::write(&pointer,&legacy).unwrap();
+        let desk=Desktop::new(&root).unwrap();
+        assert!(desk.current().is_none());
+        assert!(desk.home().is_err());
+        let origin=desk.origin().unwrap();
+        let pending=origin.choose(None).unwrap().unwrap();
+        assert!(pending.prompt(provider::Preflight::Clear).contains(home.to_str().unwrap()));
+        assert!(pending.prompt(provider::Preflight::Clear).contains("only the path"));
+        drop(pending);
+        assert_eq!(fs::read(&pointer).unwrap(),legacy);
+        let origin=desk.origin().unwrap();
+        let pending=origin.choose(None).unwrap().unwrap();
+        assert!(desk.navigate(&origin,&pending));
+        assert_eq!(fs::read(&pointer).unwrap(),prior);
+        assert!(desk.current().is_some());
+    }
+
+    #[test]
+    fn cold_replaced_built_in_home_is_not_recreated_or_adopted_by_home_action() {
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().join("Desktop");
+        drop(Desktop::new(&root).unwrap());
+        let home=root.join("Workspace");
+        let away=root.join("Original home");
+        let empty=root.join("Replacement home");
+        let pointer=root.join("last-project");
+        let prior=fs::read(&pointer).unwrap();
+        let canonical_home=home.canonicalize().unwrap();
+        let data=store_path(&root.join("Stores"),canonical_home.to_str().unwrap()).unwrap();
+        let db=data.join("dreaming.sqlite3");
+        let before=fs::read(&db).unwrap();
+        fs::rename(&home,&away).unwrap();
+        let desk=Desktop::new(&root).unwrap();
+        assert!(desk.current().is_none());
+        assert!(desk.home().is_err());
+        assert!(desk.origin().unwrap().choose(None).is_err());
+        assert!(!home.exists(),"missing saved Home must not be recreated");
+        fs::create_dir(&home).unwrap();
+        assert!(desk.home().is_err());
+        assert!(desk.origin().unwrap().choose(None).is_err());
+        assert!(desk.restore().is_err());
+        assert!(desk.current().is_none());
+        assert_eq!(fs::read(&db).unwrap(),before);
+        assert_eq!(fs::read(&pointer).unwrap(),prior);
+        fs::rename(&home,&empty).unwrap();
+        fs::rename(&away,&home).unwrap();
+        desk.restore().unwrap();
+        assert!(desk.current().is_some());
+        assert_eq!(fs::read(&pointer).unwrap(),prior);
+    }
+
     #[test]
     fn desktop_store_component_is_windows_safe_and_reopens_with_pinned_skills() {
         let tmp = tempfile::tempdir().unwrap();
@@ -455,5 +976,61 @@ mod tests {
         fs::create_dir(&other).unwrap();
         std::os::unix::fs::symlink(other, legacy.join("skills")).unwrap();
         assert!(Desktop::new(&root).unwrap().current().is_none());
+    }
+
+    #[tokio::test]
+    async fn project_notes_presentation_follows_only_native_external_project_selection() {
+        let tmp=tempfile::tempdir().unwrap();
+        let app=Desktop::new(&tmp.path().join("Desktop")).unwrap();
+        let home=read(&app).await;
+        assert!(home.get("projectNotesV1").is_none());
+        let project=tmp.path().join("Selected");
+        fs::create_dir(&project).unwrap();
+        app.choose(&project).unwrap();
+        let selected=read(&app).await;
+        assert_eq!(selected["projectNotesV1"],true);
+        assert_ne!(selected["projectId"],home["projectId"]);
+        app.home().unwrap();
+        let restored=read(&app).await;
+        assert_eq!(restored["projectId"],home["projectId"]);
+        assert!(restored.get("projectNotesV1").is_none());
+    }
+
+
+    #[tokio::test]
+    async fn enrollment_presentation_only_for_explicit_external_native_project() {
+        let tmp=tempfile::tempdir().unwrap();
+        let app=Desktop::new(&tmp.path().join("Desktop")).unwrap();
+        let home=read(&app).await;
+        assert!(home.get("agentEnrollmentV1").is_none());
+        let project=tmp.path().join("Selected");
+        fs::create_dir(&project).unwrap();
+        app.choose(&project).unwrap();
+        let selected=read(&app).await;
+        assert_eq!(selected["agentEnrollmentV1"],true);
+        assert_ne!(selected["projectId"],home["projectId"]);
+        app.home().unwrap();
+        let restored=read(&app).await;
+        assert_eq!(restored["projectId"],home["projectId"]);
+        assert!(restored.get("agentEnrollmentV1").is_none());
+    }
+
+    #[tokio::test]
+    async fn agent_memory_presentation_only_for_explicit_external_native_project() {
+        let tmp=tempfile::tempdir().unwrap();
+        let app=Desktop::new(&tmp.path().join("Desktop")).unwrap();
+        let home=read(&app).await;
+        assert!(home.get("agentMemoryV1").is_none());
+        let project=tmp.path().join("Selected");
+        fs::create_dir(&project).unwrap();
+        app.choose(&project).unwrap();
+        let selected=read(&app).await;
+        assert_eq!(selected["agentEnrollmentV1"],true);
+        assert_eq!(selected["agentMemoryV1"],true);
+        assert_ne!(selected["projectId"],home["projectId"]);
+        app.home().unwrap();
+        let restored=read(&app).await;
+        assert_eq!(restored["projectId"],home["projectId"]);
+        assert!(restored.get("agentMemoryV1").is_none());
     }
 }

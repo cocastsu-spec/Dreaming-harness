@@ -2,13 +2,18 @@
 use super::*;
 
 pub(super) fn control(chat: &Chat, w: &Workspace) -> Html {
-    let help = "Insert UTF-8 text at the caret or after your selection. Review for secrets. Sending shares the entire draft with your provider.";
+    let help = "Insert UTF-8 reference text into the draft at the caret or after your selection. The total draft, including quote markers, must fit in 64 KiB. Nothing is sent by insertion. Review for secrets. Sending shares the entire draft with your provider.";
     html! {
         label.file-insert title=(help) {
             (icon("M13 6 6 13a3 3 0 0 0 4 4L19 8a5 5 0 0 0-7-7L3 10a7 7 0 0 0 10 10l7-7"))
             "Insert text"
             input #chat-file type="file" accept="text/*,.txt,.md,.markdown" aria-label="Insert text file"
+                aria-describedby="chat-file-help chat-file-private"
                 title=(help) disabled[chat.pending || !chat.access_valid(w)];
+        }
+        small.meta #chat-file-help { "UTF-8 reference text · 64 KiB total draft" }
+        span #chat-file-private hidden {
+            "The limit includes quote markers. Nothing is sent by insertion. Review for secrets. Sending shares the entire draft with your provider."
         }
     }
 }
@@ -131,6 +136,36 @@ fn insert_after(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_insert_control_describes_the_shared_draft_budget_before_selection() {
+        let w = Workspace {
+            project_id: "fixture".into(),
+            ..Default::default()
+        };
+        let mut chat = Chat::default();
+        chat.snapshot = Some(Snapshot {
+            project_id: w.project_id.clone(),
+            ..Default::default()
+        });
+        let markup = control(&chat, &w).into_string();
+        assert!(markup.contains("id=\"chat-file\"") && markup.contains("type=\"file\""));
+        assert!(markup.contains("accept=\"text/*,.txt,.md,.markdown\""));
+        assert!(markup.contains("aria-label=\"Insert text file\""));
+        assert!(markup.contains("aria-describedby=\"chat-file-help chat-file-private\""));
+        let help = markup.split_once("id=\"chat-file-help\"").unwrap().1;
+        let (attributes, help) = help.split_once('>').unwrap();
+        assert!(!attributes.contains("hidden"));
+        assert!(help.starts_with("UTF-8 reference text · 64 KiB total draft</small>"));
+        assert!(markup.contains("id=\"chat-file-private\""));
+        assert!(markup.contains("The limit includes quote markers. Nothing is sent by insertion."));
+        assert!(markup.contains("Sending shares the entire draft with your provider."));
+        assert!(!markup.contains("data-action=") && !markup.contains("disabled"));
+
+        chat.pending = true;
+        let pending = control(&chat, &w).into_string();
+        assert!(pending.contains("disabled") && pending.contains("64 KiB total draft"));
+    }
 
     #[test]
     fn quote_only_accepts_the_rendered_line_endings_or_exact_source() {

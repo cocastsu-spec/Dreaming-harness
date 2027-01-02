@@ -475,7 +475,7 @@ def failed_command(page, origin, case):
 
 
 def wide(page, origin, case):
-    # Search and two pointer shortcuts are also keyboard-accessible, before
+    # Search and four pointer shortcuts are also keyboard-accessible, before
     # the unchanged list of native summary controls.
     writes = []
     page.on("request", lambda req: writes.append(True) if req.method != "GET" else None)
@@ -488,12 +488,15 @@ def wide(page, origin, case):
     anchor = page.locator("#chat-history [data-kind=command]").nth(17)
     anchor.locator("summary").click()
     visible(anchor.locator("code"))
+    expect(anchor).to_have_attribute("open", "")
+    anchor_text = anchor.text_content()
     feed = page.locator("#feed")
     before = feed.evaluate("e => e.scrollTop")
     jump = page.locator("#chat-patch")
     jump.focus()
     page.keyboard.press("Enter")
     patch = page.locator("#chat-history [data-kind=diff]")
+    expect(patch).to_have_count(1)
     expect(patch.locator(":scope > summary")).to_be_focused()
     files = patch.locator(".diff-file")
     expect(files).to_have_count(43)
@@ -508,10 +511,16 @@ def wide(page, origin, case):
     expect(find).to_be_focused(timeout=1400)
     previous = patch.get_by_role("button", name="Previous visible file")
     following = patch.get_by_role("button", name="Next visible file")
+    expand = patch.get_by_role("button", name="Expand visible files")
+    collapse = patch.get_by_role("button", name="Collapse visible files")
     page.keyboard.press("Tab")
     expect(previous).to_be_focused()
     page.keyboard.press("Tab")
     expect(following).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(expand).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(collapse).to_be_focused()
     for _ in range(4):
         page.keyboard.press("Tab")
     first = files.nth(3)
@@ -524,9 +533,9 @@ def wide(page, origin, case):
     page.keyboard.press("Escape")
     expect(jump).to_be_focused()
     require(abs(feed.evaluate("e => e.scrollTop") - before) <= 1, "Reader moved")
-    case("diff-wide-reader", "Latest diff, Tab through Find, Previous, Next and four files, inspect unit00, fold and Escape",
+    case("diff-wide-reader", "Latest diff, Tab through Find, Previous, Next, Expand, Collapse and four files, inspect unit00, fold and Escape",
          "Same C4 patch, file visible and focus returns to the exact command", files=43,
-         bytes=len(raw.encode()), focusSteps=7)
+         bytes=len(raw.encode()), focusSteps=9)
 
     page.keyboard.press("Enter")
     page.keyboard.press("Tab")
@@ -570,6 +579,8 @@ def wide(page, origin, case):
     expect(patch.locator(".diff-file:visible")).to_have_count(0)
     expect(previous).to_be_disabled()
     expect(following).to_be_disabled()
+    expect(expand).to_be_disabled()
+    expect(collapse).to_be_disabled()
     page.keyboard.press("Enter")
     expect(find).to_be_focused()
     page.wait_for_timeout(500)
@@ -578,11 +589,94 @@ def wide(page, origin, case):
     expect(patch.locator(".diff-file:visible")).to_have_count(43)
     expect(previous).to_be_enabled()
     expect(following).to_be_enabled()
+    expect(expand).to_be_enabled()
+    expect(collapse).to_be_enabled()
     expect(files.last.locator("code")).to_be_visible()
     require("".join(files.locator("code").all_text_contents()) == raw, "Source modified")
     expect(patch.locator("mark,a")).to_have_count(0)
     case("diff-wide-clear", "Search a line of patch source, clear the unmatched path with Escape",
          "Only names match; all files and their disclosure states return unchanged", files=43)
+
+    # Use an ordinary disclosure to open a nonmatching file before bulk
+    # operations. Filtering must hide the row without changing its open state.
+    before_bulk = files.evaluate_all("rows => rows.map(r => [r.hidden, r.hasAttribute('open')])")
+    outside = first
+    expect(outside).not_to_have_attribute("open", "")
+    expect(outside.locator("summary")).to_be_visible()
+    outside.locator("summary").click()
+    expect(outside).to_have_attribute("open", "")
+    find.fill("UNIT3")
+    expect(outside).to_be_hidden()
+    expect(outside).to_have_attribute("open", "")
+    expect(patch.locator(".diff-file:visible")).to_have_count(10)
+    expect(patch.locator(".diff-file:visible summary bdi")).to_have_text(
+        [f"src/unit{i}.rs" for i in range(30, 40)])
+    expect(anchor).to_have_attribute("open", "")
+    require(anchor.text_content() == anchor_text, "Command receipt changed")
+    names = files.locator("summary bdi").all_text_contents()
+    marker = patch.locator(".diff-file > summary[data-diff-current]")
+    expect(marker).to_have_count(1)
+    marker_text = marker.text_content()
+    states = files.evaluate_all("rows => rows.map(r => [r.hidden, r.hasAttribute('open')])")
+
+    def bulk_state(opened):
+        count = 10 if opened else 0
+        expect(patch.locator(".diff-file:not([hidden])[open]")).to_have_count(count)
+        expected = [[hidden, was_open if hidden else opened] for hidden, was_open in states]
+        require(files.evaluate_all("rows => rows.map(r => [r.hidden, r.hasAttribute('open')])")
+                == expected, "Bulk disclosure changed filtered rows")
+        expect(outside).to_be_hidden()
+        expect(outside).to_have_attribute("open", "")
+        expect(find).to_have_value("UNIT3")
+        expect(patch.locator("output")).to_have_text("10 of 43")
+        expect(marker).to_have_count(1)
+        require(marker.text_content() == marker_text, "Navigation marker changed")
+        require(files.locator("summary bdi").all_text_contents() == names, "File order changed")
+        require("".join(files.locator("code").all_text_contents()) == raw, "Source modified")
+        expect(anchor).to_have_attribute("open", "")
+        require(anchor.text_content() == anchor_text, "Command receipt changed")
+        require(not writes, "Bulk disclosure sent a command")
+
+    expand.focus()
+    page.keyboard.press("Enter")
+    expect(expand).to_be_focused()
+    bulk_state(True)
+    collapse.click()
+    expect(collapse).to_be_focused()
+    bulk_state(False)
+    expand.click()
+    expect(expand).to_be_focused()
+    bulk_state(True)
+    collapse.focus()
+    page.keyboard.press("Space")
+    expect(collapse).to_be_focused()
+    bulk_state(False)
+    find.fill("<mark>empty β</mark>")
+    expect(patch.locator("output")).to_have_text("No matches")
+    expect(patch.locator(".diff-file:visible")).to_have_count(0)
+    for button in (previous, following, expand, collapse):
+        expect(button).to_be_disabled()
+    expect(outside).to_have_attribute("open", "")
+    page.keyboard.press("Escape")
+    expect(find).to_have_value("")
+    expect(patch.locator(".diff-file:visible")).to_have_count(43)
+    for button in (previous, following, expand, collapse):
+        expect(button).to_be_enabled()
+    expect(outside.locator("code")).to_be_visible()
+    require("".join(files.locator("code").all_text_contents()) == raw, "Source modified")
+    expect(anchor).to_have_attribute("open", "")
+    require(anchor.text_content() == anchor_text and not writes, "Review changed a receipt or sent a command")
+    case("diff-wide-bulk", "Expand and collapse UNIT3 matches with Enter, click and Space, then clear",
+         "Only ten visible rows change; hidden open file returns; marker, query, text and command receipt unchanged",
+         matches=10, writes=len(writes))
+
+    # Restore the pre-bulk disclosures via native summaries before the
+    # existing narrow-screen journey. Do not change its setup or fixture.
+    for i, (_, was_open) in enumerate(before_bulk):
+        if (files.nth(i).get_attribute("open") is not None) != was_open:
+            files.nth(i).locator("summary").click()
+    require(files.evaluate_all("rows => rows.map(r => [r.hidden, r.hasAttribute('open')])")
+            == before_bulk, "Prior disclosures not restored before narrow review")
 
     page.set_viewport_size({"width": 340, "height": 650})
     find.fill("empty input")

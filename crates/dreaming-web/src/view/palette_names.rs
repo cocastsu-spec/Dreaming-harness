@@ -17,12 +17,20 @@ fn visible(title: &str) -> Cow<'_, str> {
         .any(|b| b.is_ascii_whitespace() && b != b' ')
         || trimmed.as_bytes().windows(2).any(|p| p == b"  ")
     {
-        Cow::Owned(
-            trimmed
-                .split_ascii_whitespace()
-                .collect::<Vec<_>>()
-                .join(" "),
-        )
+        // Measure the joined bytes using borrowed words, then allocate the
+        // normalized title once instead of collecting a temporary word list.
+        let mut words = trimmed.split_ascii_whitespace();
+        let first = words.next().unwrap_or_default();
+        let bytes = words
+            .clone()
+            .fold(first.len(), |n, word| n + 1 + word.len());
+        let mut normalized = String::with_capacity(bytes);
+        normalized.push_str(first);
+        for word in words {
+            normalized.push(' ');
+            normalized.push_str(word);
+        }
+        Cow::Owned(normalized)
     } else {
         Cow::Borrowed(trimmed)
     }
@@ -68,6 +76,68 @@ impl<'a> Names<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    // Retain the former collection/join as the exact semantic oracle.
+    fn joined_reference(title: &str) -> Cow<'_, str> {
+        let trimmed = title.trim_matches(|c: char| c.is_ascii_whitespace());
+        if trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() && b != b' ')
+            || trimmed.as_bytes().windows(2).any(|p| p == b"  ")
+        {
+            Cow::Owned(trimmed.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
+        } else {
+            Cow::Borrowed(trimmed)
+        }
+    }
+
+    #[test]
+    fn measured_whitespace_join_matches_previous_titles_and_cow_path() {
+        let long = "  β\t🦀  title\r\n".repeat(4096);
+        for title in [
+            "",
+            " \t\r\n",
+            "One",
+            "  One  ",
+            "Two words",
+            "Two  words",
+            "a\tb\nc\rd\x0ce",
+            "a\x0bb",
+            "\u{a0}T3\u{2003}code\u{a0}",
+            "  β  🦀\t café\u{301}  ",
+            long.as_str(),
+        ] {
+            let actual = visible(title);
+            let previous = joined_reference(title);
+            assert_eq!(actual.as_ref(), previous.as_ref());
+            assert_eq!(actual.len(), previous.len());
+            assert_eq!(
+                matches!(&actual, Cow::Borrowed(_)),
+                matches!(&previous, Cow::Borrowed(_))
+            );
+        }
+    }
+
+    #[test]
+    fn normalized_space_variants_keep_duplicate_order_and_non_ascii_separation() {
+        let mut names = Names::collect(
+            ["  α  β ", "α\tβ", "α β", "α\u{a0}β"].into_iter(),
+        );
+        assert_eq!(
+            names.caption("α  β", "unvalidated", false).as_deref(),
+            Some("Most recent turn")
+        );
+        assert_eq!(
+            names.caption("α\tβ", "unvalidated", true).as_deref(),
+            Some("Current chat")
+        );
+        assert_eq!(
+            names.caption("α β", "unvalidated", false).as_deref(),
+            Some("Earlier chat 3")
+        );
+        assert_eq!(names.caption("α\u{a0}β", "unvalidated", false), None);
+    }
 
     #[test]
     fn only_duplicate_rendered_names_have_context_even_with_ref_collision() {

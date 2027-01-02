@@ -661,7 +661,16 @@ impl Mission {
             Resume { task } => {
                 self.require_lead(actor)?;
                 self.slot()?;
-                self.current(&task)?.transition(T::Waiting)?;
+                let t = self.current(&task)?;
+                t.transition(T::Waiting)?;
+                // Restore may preserve the assignment while losing a pin.
+                // Never continue with a partial or unrelated dependency roster.
+                require(
+                    t.pins.len() == t.spec.dependencies.len()
+                        && t.spec.dependencies.iter().all(|id| t.pins.contains_key(id))
+                        && t.pins.keys().all(|id| t.spec.dependencies.contains(id)),
+                    Error::Dependency,
+                )?;
                 let t = self.tasks.get_mut(&task).ok_or(Error::Invalid)?;
                 t.status = T::Running;
                 t.wait_reason = None;

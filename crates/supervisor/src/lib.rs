@@ -149,6 +149,15 @@ pub struct Panel {
     pub history: Vec<Message>,
 }
 
+/// Borrowed attachment metadata for the host's existing authorization checks.
+/// Not a wire projection or authority; contains no observations or history.
+pub struct AttachmentMetadata<'a> {
+    pub profile: &'a ProfilePin,
+    pub grants: &'a [Grant],
+    pub generation: u64,
+    pub enabled: bool,
+}
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct Registry {
     // One slot per owner/project/thread. Vec allows a lossless structured JSON key.
@@ -276,6 +285,19 @@ impl Registry {
     /// Operator-only read after the caller has independently authorized this chat.
     pub fn panel(&self, key: &ChatKey) -> Option<Panel> {
         self.chats.iter().find(|c| &c.key == key).map(Chat::panel)
+    }
+
+    /// Host-only metadata lookup using the same exact key as panel().
+    pub fn attachment_metadata(&self, key: &ChatKey) -> Option<AttachmentMetadata<'_>> {
+        self.chats
+            .iter()
+            .find(|c| &c.key == key)
+            .map(|c| AttachmentMetadata {
+                profile: &c.profile,
+                grants: &c.grants,
+                generation: c.generation,
+                enabled: c.enabled,
+            })
     }
 
     pub fn dispatch(&mut self, ctx: &Context, command: Command) -> Result<Panel, Error> {

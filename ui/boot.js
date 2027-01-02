@@ -32,4 +32,16 @@ async function boot() {
   }
 }
 
+// Track the actual editing node, not the last key pressed. A renderer patch
+// cannot clear an expando; a replacement textarea cannot inherit the old
+// IME session. This is advisory only, never a native authorization signal.
+const ruleIme = Symbol.for("dreaming.owner-direct.composing");
+document.addEventListener("compositionstart", ({target}) => {
+  if (target instanceof HTMLTextAreaElement && target.id === "message")
+    target[ruleIme] = true;
+}, true);
+document.addEventListener("compositionend", ({target}) => {
+  if (target instanceof HTMLTextAreaElement) delete target[ruleIme];
+}, true);
+
 void boot();

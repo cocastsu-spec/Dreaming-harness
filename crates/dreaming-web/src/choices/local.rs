@@ -75,7 +75,18 @@ impl LocalCatalog {
     }
 
     pub fn notice(local: &Value) -> &'static str {
-        if local["source"] == "codex-app-server" {
+        // Compact status-only replies are supported. If evidence is supplied,
+        // it must not contradict an empty list or a signed-out observation.
+        if local["source"] == "codex-app-server"
+            && local.get("stale").is_none_or(|v| v == false)
+            && local["error"].is_null()
+            && local
+                .get("observedAtMs")
+                .is_none_or(|v| v.as_u64().is_some_and(|t| t > 0))
+            && local
+                .get("models")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+        {
             match local["status"].as_str() {
                 Some("signed_out") => return "Sign in with your local Codex CLI, then refresh.",
                 Some("empty") => return "Local Codex listed no available models.",
@@ -126,6 +137,49 @@ mod tests {
             LocalCatalog::notice(&json!({"source":"codex-app-server","status":"signed_out"}))
                 .contains("Sign in")
         );
+    }
+
+    #[test]
+    fn profile_notice_distinguishes_empty_or_signed_out_from_unverified_evidence() {
+        use crate::{choices::Choices, editor_view::model_fields};
+
+        let mut choices = Choices::loading(&json!({"runtime":"codex","model":"saved-model"}));
+        choices.apply(&json!({"runtimes":[{
+            "id":"codex","label":"Codex","available":true,"status":"cli_configured"
+        }]}));
+        let mut check = |observation: Value, expected: &str| {
+            assert!(choices.begin_discovery());
+            let reply = json!({"projectId":"p","revision":3,"localCodex":observation});
+            choices.finish_discovery(&reply, "p", 3);
+            assert_eq!(choices.local_note, expected);
+            assert!(model_fields(&choices).into_string().contains(expected));
+            assert_eq!(choices.model_id(), "saved-model");
+            assert_eq!(choices.catalog().count(), 0);
+        };
+        let unavailable = "Local Codex models unavailable. Check your CLI and refresh.";
+        for (status, expected) in [
+            ("empty", "Local Codex listed no available models."),
+            ("signed_out", "Sign in with your local Codex CLI, then refresh."),
+        ] {
+            let compact = json!({"source":"codex-app-server","status":status});
+            check(compact.clone(), expected);
+            let mut observed = compact;
+            observed["observedAtMs"] = json!(42);
+            observed["models"] = json!([]);
+            check(observed.clone(), expected);
+            for (field, value) in [
+                ("stale", json!(true)),
+                ("stale", json!("false")),
+                ("error", json!("diagnostic not for display")),
+                ("observedAtMs", json!(0)),
+                ("models", json!([{"id":"contradictory"}])),
+                ("models", Value::Null),
+            ] {
+                let mut conflicting = observed.clone();
+                conflicting[field] = value;
+                check(conflicting, unavailable);
+            }
+        }
     }
 
     #[test]

@@ -3,6 +3,10 @@
 use super::*;
 use serde::Deserialize;
 
+#[cfg(target_os = "linux")]
+mod selection;
+#[cfg(target_os = "linux")]
+pub use selection::LocalWorktreeSelection;
 mod status;
 mod verified;
 use status::{Inspection, StatusFailure};
@@ -74,6 +78,14 @@ fn small_pointer(path: &Path, expected: &verified::Identity) -> Result<String> {
 }
 
 fn registration(project: &Path, checkout: &Path) -> Result<(PathBuf, String)> {
+    let (admin, digest, _) = registration_with_admin_identity(project, checkout)?;
+    Ok((admin, digest))
+}
+
+fn registration_with_admin_identity(
+    project: &Path,
+    checkout: &Path,
+) -> Result<(PathBuf, String, verified::Identity)> {
     if project == checkout || !project.is_absolute() || !checkout.is_absolute() {
         return Err(ReadError::Scope);
     }
@@ -115,12 +127,55 @@ fn registration(project: &Path, checkout: &Path) -> Result<(PathBuf, String)> {
         checkout_identity,
         control_identity,
         store_identity,
-        admin_identity,
+        &admin_identity,
         backlink_identity,
         common_identity,
     ))
     .map_err(|_| ReadError::Unsupported)?;
-    Ok((admin, sha256(&bytes)))
+    Ok((admin, sha256(&bytes), admin_identity))
+}
+
+fn custody_admin_handle(admin: &Path) -> Result<fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        verified::directory_handle(admin)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = admin;
+        Err(ReadError::Unsupported)
+    }
+}
+
+// Preview is advisory: a missing slot is only a negative observation, not
+// evidence that a lease was released. Require the same captured registration
+// identity for the held directory and the current pathname before each probe.
+fn custody_marker_not_observed(
+    admin: &Path,
+    directory: &fs::File,
+    expected: &verified::Identity,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if !verified::directory_matches(directory, expected)
+            || !identity(admin, true).is_ok_and(|actual| actual == *expected)
+        {
+            return false;
+        }
+        matches!(
+            rustix::fs::statat(
+                directory,
+                crate::checkout::custody::SLOT,
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            ),
+            Err(rustix::io::Errno::NOENT)
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (admin, directory, expected);
+        false
+    }
 }
 
 pub(super) struct Assessment<'a> {
@@ -149,7 +204,9 @@ impl Assessment<'_> {
         let Some(receipt) = receipt.filter(|r| r.schema_version == 1 && r.id == self.id) else {
             return (false, self.unavailable().unwrap_or(Unverified));
         };
-        let Ok((admin, digest)) = registration(self.project, self.checkout) else {
+        let Ok((admin, digest, admin_identity)) =
+            registration_with_admin_identity(self.project, self.checkout)
+        else {
             return (false, self.unavailable().unwrap_or(ChangedIdentity));
         };
         if digest != receipt.identity {
@@ -209,6 +266,13 @@ impl Assessment<'_> {
             }
         }
 
+        // Keep one verified, nofollow directory handle across both checks.
+        let Ok(admin_directory) = custody_admin_handle(&admin) else {
+            return (true, StatusUnknown);
+        };
+        if !custody_marker_not_observed(&admin, &admin_directory, &admin_identity) {
+            return (true, StatusUnknown);
+        }
         let checkout = Git {
             dir: self.checkout,
             ..*git
@@ -230,7 +294,11 @@ impl Assessment<'_> {
             return (true, NotIncluded);
         }
         // Observations are advisory. Still no authorization or delete route.
-        if !registration(self.project, self.checkout).is_ok_and(|(_, id)| id == digest) {
+        if !registration_with_admin_identity(self.project, self.checkout).is_ok_and(
+            |(current_admin, id, current_identity)| {
+                current_admin == admin && id == digest && current_identity == admin_identity
+            },
+        ) {
             return (false, ChangedIdentity);
         }
         if !checkout
@@ -246,6 +314,11 @@ impl Assessment<'_> {
                 })
         {
             return (true, RefChanged);
+        }
+        // Recheck just before publishing the advisory result. This is not
+        // a reservation and does not exclude future lease acquisition.
+        if !custody_marker_not_observed(&admin, &admin_directory, &admin_identity) {
+            return (true, StatusUnknown);
         }
         (true, ReadOnlyCandidate)
     }
@@ -265,6 +338,193 @@ impl Assessment<'_> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn custody_marker_probe_only_accepts_definite_absence() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = canonical(fixture.path()).unwrap();
+        let admin = root.join("admin");
+        fs::create_dir(&admin).unwrap();
+        let marker = admin.join(crate::checkout::custody::SLOT);
+        let captured = identity(&admin, true).expect("qualified Linux fixture identity");
+        let held = custody_admin_handle(&admin).unwrap();
+        let probe = || custody_marker_not_observed(&admin, &held, &captured);
+        assert!(probe());
+
+        // A late marker is seen using the original held administrator
+        // descriptor. Fixture setup only: never read the marker's contents.
+        fs::write(&marker, b"opaque synthetic marker").unwrap();
+        assert!(!probe());
+        assert!(marker.is_file());
+        fs::remove_file(&marker).unwrap();
+        symlink(root.join("missing-target"), &marker).unwrap();
+        assert!(!probe());
+        assert!(fs::symlink_metadata(&marker).unwrap().file_type().is_symlink());
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        assert!(!probe());
+        fs::remove_dir(&marker).unwrap();
+
+        let alias = root.join("admin-alias");
+        symlink(&admin, &alias).unwrap();
+        assert!(!custody_marker_not_observed(&alias, &held, &captured));
+        assert!(!custody_marker_not_observed(&root.join("missing-admin"), &held, &captured));
+        assert!(probe());
+
+        // Same-name replacement while the original fd remains open: even
+        // with no marker in either directory, neither the stale fd nor a
+        // newly opened replacement fd can witness the captured registration.
+        fs::rename(&admin, root.join("retired-admin")).unwrap();
+        fs::create_dir(&admin).unwrap();
+        assert!(!probe());
+        let replacement = custody_admin_handle(&admin).unwrap();
+        assert!(!custody_marker_not_observed(&admin, &replacement, &captured));
+    }
+
+    #[test]
+    fn cleanup_preview_never_treats_a_custody_marker_as_released() {
+        use crate::checkout::{Custody, Registration};
+        use std::os::unix::fs::MetadataExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = canonical(fixture.path()).unwrap();
+        let project = root.join("project");
+        let leased = root.join("leased");
+        let peer = root.join("peer");
+        let leased_branch = "dreaming/profile-1111111111111111";
+        let peer_branch = "dreaming/profile-2222222222222222";
+        let exe = canonical(Path::new("/usr/bin/git")).unwrap();
+        fs::create_dir(&project).unwrap();
+        let run = |args: &[&str]| {
+            Git {
+                executable: &exe,
+                dir: &project,
+                deadline: Instant::now() + Duration::from_secs(30),
+            }
+            .lines(args)
+            .unwrap()
+        };
+        run(&["init", "--template=", "-q", "-b", "main"]);
+        fs::write(project.join("file.txt"), b"ordinary fixture\n").unwrap();
+        run(&["add", "--", "file.txt"]);
+        run(&[
+            "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "fixture",
+        ]);
+        let head = run(&["rev-parse", "--verify", "HEAD"]).trim().to_owned();
+        for (path, branch) in [(&leased, leased_branch), (&peer, peer_branch)] {
+            run(&[
+                "worktree", "add", "--quiet", "--no-track", "-b", branch,
+                &git_worktree_arg(path).unwrap(), &head,
+            ]);
+        }
+        let id = |path: &Path| {
+            format!(
+                "wt-{}",
+                &sha256(
+                    format!("{}\0{}", project.to_str().unwrap(), path.to_str().unwrap()).as_bytes()
+                )[7..]
+            )
+        };
+        let leased_id = id(&leased);
+        let peer_id = id(&peer);
+        let receipts: BTreeMap<_, _> = [
+            (&leased, leased_branch, &leased_id),
+            (&peer, peer_branch, &peer_id),
+        ]
+        .into_iter()
+        .map(|(path, branch, id)| {
+            (
+                id.to_owned(),
+                OwnershipReceipt::capture(&project, path, id.to_owned(), branch, &head)
+                    .expect("qualified Linux fixture with stable filesystem identities"),
+            )
+        })
+        .collect();
+
+        let inspect = |preview| {
+            let mut inventory = Inventory::inspect(&exe, &project).unwrap();
+            inventory.review(&exe, &project, &receipts, preview, false, &Default::default());
+            serde_json::to_value(inventory).unwrap()
+        };
+        let assert_states = |data: serde_json::Value, leased_state: &str, peer_state: &str| {
+            let linked = data["linked"].as_array().unwrap();
+            assert_eq!(linked.len(), 2);
+            for (id, state) in [(&leased_id, leased_state), (&peer_id, peer_state)] {
+                let row = linked.iter().find(|r| r["id"] == id.as_str()).unwrap();
+                assert_eq!(row["verifiedCreation"], true);
+                assert_eq!(row["cleanupState"], state);
+            }
+        };
+        let no_preview = inspect(false);
+        assert_states(no_preview.clone(), "not_reviewed", "not_reviewed");
+        assert_states(inspect(true), "read_only_candidate", "read_only_candidate");
+
+        let (leased_admin, _) = registration(&project, &leased).unwrap();
+        let (peer_admin, _) = registration(&project, &peer).unwrap();
+        let snapshot = || {
+            let files = [
+                project.join(".git/HEAD"), project.join(".git/index"),
+                project.join(".git/config"), project.join(".git/refs/heads/main"),
+                project.join(format!(".git/refs/heads/{leased_branch}")),
+                project.join(format!(".git/refs/heads/{peer_branch}")),
+                leased_admin.join("HEAD"), leased_admin.join("index"),
+                leased_admin.join("commondir"), leased_admin.join("gitdir"),
+                peer_admin.join("HEAD"), peer_admin.join("index"),
+                peer_admin.join("commondir"), peer_admin.join("gitdir"),
+                project.join("file.txt"), leased.join("file.txt"), peer.join("file.txt"),
+                leased.join(".git"), peer.join(".git"),
+            ].map(|path| fs::read(path).unwrap());
+            (
+                files,
+                run(&["show-ref"]),
+                run(&["worktree", "list", "--porcelain", "-z"]),
+                serde_json::to_value(&receipts).unwrap(),
+            )
+        };
+        let before = snapshot();
+        let marker = leased_admin.join(crate::checkout::custody::SLOT);
+        let marker_stamp = || {
+            let m = fs::symlink_metadata(&marker).unwrap();
+            (m.dev(), m.ino(), m.mode(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+        };
+        let make_lease = |lease: &str, generation| Registration {
+            owner: "fixture-owner".into(),
+            project_id: "fixture-project".into(),
+            task: "fixture-task".into(),
+            generation,
+            worktree_id: leased_id.clone(),
+            lease_id: lease.into(),
+            expires: Instant::now() + Duration::from_secs(120),
+            executable: exe.clone(),
+            repository: project.clone(),
+            worktree: leased.clone(),
+            branch: Some(leased_branch.into()),
+            head: head.clone(),
+        };
+        let check_marker = || {
+            let marker_before = marker_stamp();
+            assert_states(inspect(true), "status_unknown", "read_only_candidate");
+            assert_eq!(inspect(false), no_preview);
+            assert_eq!(marker_stamp(), marker_before);
+            assert_eq!(snapshot(), before);
+        };
+
+        let mut held = Custody::acquire(make_lease("lease-1", 1)).unwrap();
+        assert!(held.live("fixture-owner", "fixture-project", "fixture-task", 1));
+        check_marker();
+        assert!(held.live("fixture-owner", "fixture-project", "fixture-task", 1));
+
+        // The existing explicit release still leaves its durable marker. It
+        // is not a clean-advisory candidate merely because the lock is free.
+        held.release("fixture-owner", "fixture-project", "fixture-task", 1).unwrap();
+        check_marker();
+
+        // A dropped active lease leaves uncertainty; preview must not try to
+        // acquire or reconcile it. This is fixture setup via existing APIs.
+        let abandoned = Custody::acquire(make_lease("lease-2", 2)).unwrap();
+        drop(abandoned);
+        check_marker();
+    }
 
     #[test]
     fn file_identity_distinguishes_replacement_and_refuses_links() {

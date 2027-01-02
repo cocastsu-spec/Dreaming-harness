@@ -7,6 +7,7 @@ use crate::choices::LocalCatalog;
 pub(crate) struct Local {
     pub(crate) pending: Option<u32>,
     list: Option<(String, u64, LocalCatalog)>,
+    generation: u32,
     notice: Option<&'static str>,
 }
 impl Local {
@@ -61,6 +62,40 @@ impl Chat {
             .filter(|(project, revision, _)| project == &w.project_id && *revision == w.revision)
             .map(|(_, _, catalog)| catalog)
     }
+    // Exact accepted native observation, not a provider/launch grant.
+    // Keep private discovery internals out of DOM attributes and never
+    // reconstruct a catalog from the selected option's label.
+    pub(crate) fn local_finder_catalog(&self, w: &Workspace) -> Option<(u32, &LocalCatalog)> {
+        if !self.direct() || self.provider != "codex" || !self.direct_provider_available(w, "codex")
+            || !self.access_valid(w) || self.confirm_provider || self.pending
+            || self.error.is_some() || self.retry.is_some() || self.relay_retry.is_some()
+            || self.local.pending.is_some() || self.local.notice.is_some() || self.held_new()
+            || self.stop_uncertain() || self.pending_feedback().is_some()
+        {
+            return None;
+        }
+        Some((self.local.generation, self.catalog(w)?))
+    }
+
+    // Same model is a true no-op, *before* any repaint or housekeeping.
+    // A different exact current catalog row uses the existing local model
+    // transition: set only model and clear effort for explicit reselection.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn choose_local_finder(
+        &mut self, w: &Workspace, generation: u32, observed: &LocalCatalog, id: &str,
+    ) -> Option<bool> {
+        let (current, catalog) = self.local_finder_catalog(w)?;
+        if current != generation || catalog != observed
+            || catalog.models.iter().filter(|row| row.id == id).take(2).count() != 1
+        {
+            return None;
+        }
+        if self.model == id { return Some(false); }
+        self.model = id.to_owned();
+        self.effort.clear();
+        Some(true)
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     pub(super) fn listed_request(&self, w: &Workspace, t: &Thread) -> bool {
         if t.provider != "codex"
@@ -94,6 +129,47 @@ impl Chat {
         })
     }
 
+    fn effort_step(&self, w: &Workspace) -> Option<(&str, &str, String)> {
+        if !self.direct() || self.confirm_provider || self.pending || self.local.pending.is_some() {
+            return None;
+        }
+        let model = self.catalog(w)?.models.iter().find(|m| m.id == self.model)?;
+        let levels = &model.reasoning;
+        if levels.len() < 2 {
+            return None;
+        }
+        let (current, index) = if self.effort.is_empty() {
+            let index = model
+                .default_reasoning
+                .as_ref()
+                .and_then(|level| levels.iter().position(|candidate| candidate == level));
+            (
+                index.map_or("Default", |i| levels[i].as_str()),
+                index.map_or(0, |i| (i + 1) % levels.len()),
+            )
+        } else {
+            let index = levels.iter().position(|level| level == &self.effort)?;
+            (self.effort.as_str(), (index + 1) % levels.len())
+        };
+        let next = levels[index].as_str();
+        // Bind the action to the rendered observation and pair. A refresh
+        // at the same workspace revision must not reinterpret an old click.
+        let rendered = serde_json::json!([self.local.generation, self.model, self.effort, next]);
+        Some((current, next, rendered.to_string()))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn cycle_local_effort(&mut self, w: &Workspace, rendered: &str) -> bool {
+        let Some((_, next, binding)) = self.effort_step(w) else {
+            return false;
+        };
+        if binding != rendered {
+            return false;
+        }
+        self.effort = next.to_owned();
+        true
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn accept_local(
         &mut self,
@@ -111,6 +187,7 @@ impl Chat {
         self.local = if let Some(catalog) = LocalCatalog::from_reply(data, project, revision) {
             Local {
                 list: Some((project.into(), revision, catalog)),
+                generation: id,
                 ..Local::default()
             }
         } else if data["projectId"] == project && data["revision"] == revision {
@@ -160,11 +237,31 @@ pub(super) fn fields(chat: &Chat, w: &Workspace) -> Html {
                     option value=(level) selected[level==&chat.effort] { (level) }
                 }
             }
+            @if let Some((current, next, binding)) = chat.effort_step(w) {
+                @let source = if chat.effort.is_empty() && current != "Default" { "catalog default " } else { "" };
+                button #chat-effort-next type="button" data-action="chat.effort-next" data-id=(binding)
+                    aria-label=(format!("Next reasoning: {next}. Current: {source}{current}")) {
+                    "Next reasoning: " (next)
+                }
+            } @else if selected.is_some_and(|m| m.reasoning.is_empty()) {
+                small { "No reasoning efforts listed." }
+            } @else if let Some(model) = selected.filter(|m| m.reasoning.len() == 1) {
+                @if chat.effort.is_empty() && model.default_reasoning.is_none() {
+                    small { "Only listed effort: " (&model.reasoning[0]) ". Default not reported." }
+                } @else {
+                    small { "No other listed effort" }
+                }
+            } @else if chat.model.is_empty() {
+                small { "Choose a listed model to cycle reasoning." }
+            }
         }
         @if direct {
             button #chat-discover type="button" data-action="chat.discover" disabled[loading || chat.pending]
                 title="Launch your configured local Codex CLI to read its model list. Sends no chat message." {
                 @if manual { "Local models" } @else if loading { "Checking…" } @else { "Refresh models" }
+            }
+            @if manual {
+                small { "Check local models to cycle reasoning." }
             }
             @if !manual {
                 button #chat-manual type="button" data-action="chat.manual" disabled[chat.pending] { "Enter ID" }
@@ -185,5 +282,198 @@ pub(super) fn note(chat: &Chat, w: &Workspace) -> Html {
                 "Local Codex CLI · " (catalog.models.len()) " models listed. Availability is checked on send."
             } @else { "Choose a listed model and effort or switch to Enter ID. No setting was changed automatically." }
         }
+        @if chat.local_finder_catalog(w).is_some() {
+            // This is a sibling after the existing Send form, not its field.
+            // It does not use the generic action/submit/change dispatcher.
+            details #chat-model-finder {
+                summary #chat-model-finder-title { "Find and compare local models" }
+                label for="chat-model-finder-query" { "Search model ID, name or reasoning effort" }
+                input #chat-model-finder-query type="search" autocomplete="off" spellcheck="false"
+                    aria-describedby="chat-model-finder-status" disabled;
+                small #chat-model-finder-status role="status" { "Open to browse the last accepted local catalog." }
+                div #chat-model-finder-results {}
+                nav aria-label="Local model search pages" {
+                    button #chat-model-finder-previous type="button" disabled { "Previous models" }
+                    button #chat-model-finder-next type="button" disabled { "Next models" }
+                }
+            }
+        }
+    }
+}
+
+// The new leaf's pure matcher tests also run in the existing native web
+// suite; its DOM controller is WASM-only. No second production module.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../browser/chatting/model_finder.rs"]
+mod finder_native_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn listed_chat(levels: &[&str], default: Option<&str>, effort: &str) -> (Chat, Workspace) {
+        let w = Workspace {
+            project_id: "p".into(),
+            revision: 3,
+            ..Default::default()
+        };
+        let mut chat = Chat {
+            open: true,
+            provider: "codex".into(),
+            model: "model".into(),
+            effort: effort.into(),
+            local: Local::loading(7),
+            snapshot: Some(serde_json::from_value(json!({
+                "projectId":"p","providers":[{
+                    "provider":"codex","detail":"Configured","available":true
+                }],"threads":[]
+            })).unwrap()),
+            ..Default::default()
+        };
+        let reply = json!({
+            "projectId":"p","revision":3,
+            "localCodex":{
+                "source":"codex-app-server","status":"available","observedAtMs":10,
+                "models":[{"id":"model","displayName":"Model","reasoning":levels,
+                           "defaultReasoning":default}]
+            }
+        });
+        assert!(chat.accept_local(7, "p", 3, &reply));
+        (chat, w)
+    }
+
+    #[test]
+    fn zero_and_one_without_reported_default_describe_only_listed_efforts() {
+        let (chat, w) = listed_chat(&[], None, "");
+        let markup = fields(&chat, &w).into_string();
+        assert!(markup.contains("<small>No reasoning efforts listed.</small>"));
+        assert!(!markup.contains("No other listed effort"));
+        assert!(!markup.contains("chat-effort-next"));
+        assert!(markup.contains("<option value=\"\" selected>Default</option>"));
+        assert!(chat.effort.is_empty() && chat.can_send(&w));
+
+        let (chat, w) = listed_chat(&["high"], None, "");
+        let markup = fields(&chat, &w).into_string();
+        assert!(markup.contains("<small>Only listed effort: high. Default not reported.</small>"));
+        assert!(!markup.contains("No other listed effort"));
+        assert!(!markup.contains("chat-effort-next"));
+        assert!(markup.contains("<option value=\"\" selected>Default</option>"));
+        assert!(markup.contains("<option value=\"high\">high</option>"));
+        assert!(chat.effort.is_empty() && chat.can_send(&w));
+    }
+
+    #[test]
+    fn one_known_default_or_explicit_selection_preserves_existing_label_and_options() {
+        let (chat, w) = listed_chat(&["high"], Some("high"), "");
+        let markup = fields(&chat, &w).into_string();
+        assert!(markup.contains("<small>No other listed effort</small>"));
+        assert!(markup.contains("<option value=\"\" selected>Default · high</option>"));
+        assert!(!markup.contains("Only listed effort:") && !markup.contains("chat-effort-next"));
+        assert!(chat.effort.is_empty() && chat.can_send(&w));
+
+        let (chat, w) = listed_chat(&["high"], None, "high");
+        let markup = fields(&chat, &w).into_string();
+        assert!(markup.contains("<small>No other listed effort</small>"));
+        assert!(markup.contains("<option value=\"high\" selected>high</option>"));
+        assert!(!markup.contains("Only listed effort:") && !markup.contains("chat-effort-next"));
+        assert_eq!(chat.effort, "high");
+        assert!(chat.can_send(&w));
+
+        let (chat, w) = listed_chat(&["high"], None, "low");
+        let markup = fields(&chat, &w).into_string();
+        assert!(markup.contains("<small>No other listed effort</small>"));
+        assert!(markup.contains("<option disabled selected>low · Not listed</option>"));
+        assert!(!markup.contains("Only listed effort:") && !markup.contains("chat-effort-next"));
+        assert_eq!(chat.effort, "low");
+        assert!(!chat.can_send(&w));
+    }
+
+    #[test]
+    fn larger_and_unverified_catalogs_keep_existing_actions_and_gates() {
+        let (chat, w) = listed_chat(&["minimal", "medium", "xhigh"], Some("medium"), "");
+        let markup = fields(&chat, &w).into_string();
+        assert!(markup.contains("Next reasoning: xhigh. Current: catalog default medium"));
+        assert!(
+            markup.find("value=\"minimal\"").unwrap()
+                < markup.find("value=\"medium\"").unwrap()
+                && markup.find("value=\"medium\"").unwrap()
+                    < markup.find("value=\"xhigh\"").unwrap()
+        );
+        assert!(!markup.contains("Only listed effort:"));
+        assert!(!markup.contains("No reasoning efforts listed."));
+        assert!(chat.effort.is_empty() && chat.can_send(&w));
+
+        let (chat, mut w) = listed_chat(&["high"], None, "");
+        w.revision += 1;
+        let stale = fields(&chat, &w).into_string();
+        assert!(!stale.contains("Only listed effort:"));
+        assert!(!stale.contains("No reasoning efforts listed."));
+        assert!(!stale.contains("No other listed effort"));
+        assert!(!stale.contains("chat-effort-next") && !chat.can_send(&w));
+
+        let (chat, w) = listed_chat(&["high"], Some("low"), "");
+        let invalid = fields(&chat, &w).into_string();
+        assert!(!invalid.contains("Only listed effort:"));
+        assert!(!invalid.contains("No reasoning efforts listed."));
+        assert!(!invalid.contains("No other listed effort"));
+        assert!(!invalid.contains("chat-effort-next") && !chat.can_send(&w));
+    }
+
+    #[test]
+    fn local_finder_same_id_preserves_effort_and_all_chat_draft_settings() {
+        let (mut c,w)=listed_chat(&["low","high"],Some("low"),"high");
+        c.drafts.insert(None,"Tiếng Việt 🦀".into());
+        c.review_settings=true;
+        let (generation,catalog)=c.local_finder_catalog(&w).unwrap();
+        let catalog=catalog.clone();
+        let old=c.drafts.clone();
+        assert_eq!(c.choose_local_finder(&w,generation,&catalog,"model"),Some(false));
+        assert_eq!(c.model,"model");assert_eq!(c.effort,"high");
+        assert_eq!(c.drafts,old);assert!(c.review_settings);
+        assert!(c.selected.is_none()&&c.route.is_none()&&c.profile.is_none());
+    }
+
+    #[test]
+    fn local_finder_requires_exact_generation_and_distinct_canonical_choice() {
+        let (mut c,w)=listed_chat(&["low","high"],Some("low"),"high");
+        let (old_generation,old_catalog)=c.local_finder_catalog(&w).unwrap();
+        let old_catalog=old_catalog.clone();
+        c.local=Local::loading(old_generation+1);
+        let reply=json!({"projectId":"p","revision":3,"localCodex":{
+            "source":"codex-app-server","status":"available","observedAtMs":10,
+            "models":[{"id":"model","displayName":"Same label","reasoning":["low","high"],"defaultReasoning":"low"},
+                {"id":"other","displayName":"Same label","reasoning":["medium"],"defaultReasoning":"medium"}]
+        }});
+        assert!(c.accept_local(old_generation+1,"p",3,&reply));
+        c.drafts.insert(None,"keep".into());c.review_settings=true;
+        let (generation,observed)=c.local_finder_catalog(&w).unwrap();let observed=observed.clone();
+        assert_eq!(c.choose_local_finder(&w,old_generation,&old_catalog,"other"),None);
+        assert_eq!(c.choose_local_finder(&w,generation,&observed,"Same label"),None);
+        assert_eq!(c.choose_local_finder(&w,generation,&observed,"OTHER"),None);
+        assert_eq!(c.effort,"high");assert_eq!(c.model,"model");
+        assert_eq!(c.choose_local_finder(&w,generation,&observed,"other"),Some(true));
+        assert_eq!(c.model,"other");assert!(c.effort.is_empty());
+        assert_eq!(c.drafts.get(&None).map(String::as_str),Some("keep"));assert!(c.review_settings);
+        c.confirm_provider=true;assert!(c.local_finder_catalog(&w).is_none());
+        assert_eq!(c.choose_local_finder(&w,generation,&observed,"model"),None);
+    }
+
+    #[test]
+    fn local_finder_markup_follows_send_form_and_keeps_existing_model_controls() {
+        let (mut c,w)=listed_chat(&["low","high"],Some("low"),"high");
+        c.model="retained-unlisted".into();
+        let controls=super::super::controls(&c,&w).into_string();
+        let close=controls.find("</form>").unwrap();let finder=controls.find("id=\"chat-model-finder\"").unwrap();
+        assert!(close<finder);
+        let fields=fields(&c,&w).into_string();
+        for old in ["id=\"chat-model\"","CLI default","Enter ID","Refresh models","Not listed"] {
+            assert!(fields.contains(old),"{old}");
+        }
+        let markup=note(&c,&w).into_string();
+        assert!(markup.contains("Find and compare local models")&&markup.contains("type=\"button\""));
+        assert!(!markup.contains("data-action=")&&!markup.contains(" name=")&&!markup.contains(" form="));
+        c.local=Local::error("unavailable");
+        assert!(!note(&c,&w).into_string().contains("chat-model-finder"));
     }
 }

@@ -212,6 +212,7 @@ pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Op
     let omitted = data["omitted"].as_u64().filter(|n| *n <= 65_536)?;
     let mut rows = Vec::with_capacity(files.len());
     let mut names = std::collections::BTreeSet::new();
+    let (mut staged, mut unstaged, mut untracked, mut conflicted) = (0, 0, 0, 0);
     for row in files {
         let path = row["path"].as_str()?;
         if path.len() > 240
@@ -240,7 +241,32 @@ pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Op
         } else {
             None
         };
-        rows.push((path, state(index)?, state(work)?, detail));
+        let (index_label, work_label) = (state(index)?, state(work)?);
+        // Count only validated displayed paths. Index and worktree changes
+        // can overlap; unmerged paths are a separate category, not stages.
+        if detail.is_some() {
+            conflicted += 1;
+        } else {
+            staged += usize::from(index != "unchanged");
+            unstaged += usize::from(work != "unchanged" && work != "untracked");
+            untracked += usize::from(work == "untracked");
+        }
+        // Optional display annotation, never an additional row/status
+        // requirement or a statement about worktree bytes or permissions.
+        let staged_mode = if index == "modified" && detail.is_none() {
+            match row["stagedModeOnly"].as_str() {
+                Some("executableBitAdded") => {
+                    Some("Staged mode only · executable bit added (vs HEAD)")
+                }
+                Some("executableBitRemoved") => {
+                    Some("Staged mode only · executable bit removed (vs HEAD)")
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        rows.push((path, index_label, work_label, detail, staged_mode));
     }
     let mut labels = vec![None; rows.len()];
     let comparison = comparison(query, reply, omitted, &mut labels)?;
@@ -258,6 +284,11 @@ pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Op
             (repository(&data["repository"], !rows.is_empty() || omitted != 0))
             (comparison)
             @if !rows.is_empty() {
+                small.git-status-counts {
+                    "Listed statuses: " (staged) " staged · " (unstaged) " unstaged tracked · "
+                    (untracked) " untracked · " (conflicted) " conflicted. A path may count in more than one category."
+                    @if omitted > 0 { " Counts exclude omitted entries." }
+                }
                 @if let Some(paths) = reported {
                     @let matched = paths.iter().filter(|p| names.contains(**p)).count();
                     small { "Paths in common with the last turn’s reported diff: " (matched) ". Contents not compared." }
@@ -279,7 +310,7 @@ pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Op
                             }
                         }
                         tbody {
-                            @for ((path,index,work,detail),label) in rows.into_iter().zip(labels) {
+                            @for ((path,index,work,detail,staged_mode),label) in rows.into_iter().zip(labels) {
                                 tr {
                                     th scope="row" {
                                         bdi dir="ltr" { (path) }
@@ -288,7 +319,10 @@ pub(crate) fn receipt(c: &Chat, query: &Value, reply: &Value, clock: &str) -> Op
                                     @if let Some((code,meaning))=detail {
                                         td colspan="2" { strong { (code) } br; (meaning) }
                                     } @else {
-                                        td { (index) }
+                                        td {
+                                            (index)
+                                            @if let Some(mode) = staged_mode { br; small { (mode) } }
+                                        }
                                         td { (work) }
                                     }
                                 }
@@ -381,6 +415,43 @@ mod tests {
         assert!(render(&data).contains("Unborn branch"));
         data["changes"]["repository"] = json!({"headKind":"unknown","dirty":false});
         assert!(!render(&data).contains("git-repository"));
+    }
+
+    #[test]
+    fn status_summary_counts_only_listed_paths_and_keeps_conflicts_separate() {
+        let s = desktop();
+        let q = query(&s).unwrap();
+        let mut data = sample(&q);
+        let render = |data: &Value| receipt(&s.chat, &q, data, "now").unwrap().into_string();
+        let files = data["changes"]["files"].as_array_mut().unwrap();
+        // A staged deletion can be replaced by a new untracked path.
+        files.extend([
+            json!({"path":"replacement.rs","index":"deleted","worktree":"untracked"}),
+            json!({"path":"staged.rs","index":"added","worktree":"unchanged"}),
+            json!({"path":"unstaged.rs","index":"unchanged","worktree":"modified"}),
+        ]);
+        let html = render(&data);
+        assert!(html.contains(
+            "Listed statuses: 3 staged · 2 unstaged tracked · 2 untracked · 1 conflicted."
+        ));
+        assert!(html.contains("A path may count in more than one category."));
+        assert!(html.contains("Counts exclude omitted entries.") && html.contains("3 omitted"));
+        data["changes"]["omitted"] = json!(0);
+        assert!(!render(&data).contains("Counts exclude omitted entries."));
+
+        let conflict = data["changes"]["files"][2].clone();
+        data["changes"]["files"] = json!([conflict]);
+        let html = render(&data);
+        assert!(html.contains(
+            "Listed statuses: 0 staged · 0 unstaged tracked · 0 untracked · 1 conflicted."
+        ));
+        assert!(html.contains("Unmerged"));
+        data["changes"]["files"] = json!([]);
+        let html = render(&data);
+        assert!(html.contains("No changes listed") && !html.contains("git-status-counts"));
+        data["changes"]["omitted"] = json!(3);
+        let html = render(&data);
+        assert!(html.contains("3 omitted") && !html.contains("git-status-counts"));
     }
 
     #[test]
@@ -625,5 +696,50 @@ mod tests {
             .contains("Previous check no longer applies"));
         data["checkId"] = json!("unverified");
         assert!(render(&data).is_none());
+    }
+
+    #[test]
+    fn optional_staged_mode_only_labels_ignore_invalid_tokens_and_mismatched_rows() {
+        let s = desktop();
+        let q = query(&s).unwrap();
+        let mut data = sample(&q);
+        let render = |d: &Value| receipt(&s.chat, &q, d, "now").unwrap().into_string();
+        let baseline = render(&data);
+        assert!(!baseline.contains("Staged mode only"));
+        for (token, direction) in [
+            ("executableBitAdded", "added"),
+            ("executableBitRemoved", "removed"),
+        ] {
+            data["changes"]["files"][0]["stagedModeOnly"] = json!(token);
+            let html = render(&data);
+            let expected = format!("Staged mode only · executable bit {direction} (vs HEAD)");
+            assert_eq!(html.matches(&expected).count(), 1);
+            // The staged cell keeps its legacy status and adds the direction.
+            assert!(html.contains(&format!("<td>Modified<br><small>{expected}</small></td>")));
+            assert!(html.contains("<td>Deleted</td>"));
+            assert!(html.contains("Listed statuses: 1 staged · 1 unstaged tracked · 1 untracked · 1 conflicted."));
+        }
+        for bad in [
+            json!(null), json!(false), json!(1), json!({}), json!([]),
+            json!("ExecutableBitAdded"), json!("executableBitRemoved "),
+            json!("executableBitAddeԁ"), json!("<img>"),
+        ] {
+            data["changes"]["files"][0]["stagedModeOnly"] = bad;
+            assert_eq!(render(&data), baseline);
+        }
+        data["changes"]["files"][0].as_object_mut().unwrap().remove("stagedModeOnly");
+        // A known token on a non-modified index or conflict is ignored.
+        for i in [1, 2] {
+            data["changes"]["files"][i]["stagedModeOnly"] = json!("executableBitAdded");
+            assert_eq!(render(&data), baseline);
+            data["changes"]["files"][i].as_object_mut().unwrap().remove("stagedModeOnly");
+        }
+        for index in ["added", "deleted", "unchanged"] {
+            data["changes"]["files"][0]["index"] = json!(index);
+            let legacy = render(&data);
+            data["changes"]["files"][0]["stagedModeOnly"] = json!("executableBitRemoved");
+            assert_eq!(render(&data), legacy);
+            data["changes"]["files"][0].as_object_mut().unwrap().remove("stagedModeOnly");
+        }
     }
 }

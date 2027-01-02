@@ -1,7 +1,9 @@
 //! Modal navigation and native read-only project records. Never forward
 //! arbitrary DOM strings to action().
 use super::*;
-use crate::view::workspace::{InventoryPage, KnowledgeRead};
+mod project_notes;
+mod agent_enrollment;
+use crate::view::workspace::{InventoryPage, KnowledgeRead, KnowledgeState};
 use std::rc::Rc;
 use web_sys::HtmlDialogElement;
 
@@ -12,6 +14,10 @@ type Listener = Closure<dyn FnMut(Event)>;
 
 struct KnowledgeListeners {
     dialog: HtmlDialogElement,
+    list: Element,
+    form: Element,
+    result: Element,
+    state: Rc<RefCell<KnowledgeState>>,
     click: Listener,
     submit: Listener,
 }
@@ -31,12 +37,19 @@ thread_local! {
     static KNOWLEDGE_LISTENERS: RefCell<Option<KnowledgeListeners>> = const { RefCell::new(None) };
 }
 
+// Existing accepted incremental Chat readback and ordinary state-sync
+// edges already call mission_approval_sync. This is a no-op unless a
+// current private C2 child actually owns a mounted visible scope.
+pub(super) fn memory_scope_sync(){agent_enrollment::memory_scope_sync();}
+
 // A whole-workspace redraw bypasses the dialog's close event. Do not
 // retain its detached node (including local query and result text).
 pub(super) fn detached() {
     if KNOWLEDGE_LISTENERS.with_borrow(|v| v.as_ref().is_some_and(|v| !v.dialog.is_connected())) {
         KNOWLEDGE_LISTENERS.take();
     }
+    project_notes::detached();
+    agent_enrollment::detached();
 }
 
 pub(super) fn open() {
@@ -65,7 +78,9 @@ pub(super) fn open() {
         if dialog.show_modal().is_err() {
             dialog.remove();
         } else {
-            bind_knowledge(dialog);
+            bind_knowledge(dialog.clone());
+            project_notes::bind(dialog.clone());
+            agent_enrollment::bind(dialog);
         }
     }
 }
@@ -75,14 +90,6 @@ struct KnowledgeScope {
     project: String,
     revision: u64,
     pairing: u32,
-}
-
-#[derive(Default)]
-struct KnowledgeState {
-    pending: bool,
-    retired: bool,
-    last_page: Option<InventoryPage>,
-    visible_page: Option<InventoryPage>,
 }
 
 #[derive(Clone, Copy)]
@@ -128,11 +135,19 @@ fn knowledge_status(dialog: &HtmlDialogElement, value: &str) {
     }
 }
 
+fn bound_knowledge_node(dialog: &HtmlDialogElement, selector: &str) -> Option<Element> {
+    let nodes = dialog.query_selector_all(selector).ok()?;
+    if nodes.length() != 1 { return None; }
+    nodes.item(0)?.dyn_into::<Element>().ok()
+}
+
 fn bind_knowledge(dialog: HtmlDialogElement) {
     KNOWLEDGE_LISTENERS.take();
-    if inside(&dialog, "#project-knowledge-list").is_none() {
-        return;
-    }
+    let (Some(list), Some(form), Some(result)) = (
+        bound_knowledge_node(&dialog, "#project-knowledge-list"),
+        bound_knowledge_node(&dialog, "#project-knowledge-search"),
+        bound_knowledge_node(&dialog, "#project-knowledge-results"),
+    ) else { return; };
     let Some(scope) = knowledge_scope() else {
         knowledge_status(&dialog, KNOWLEDGE_CHANGED);
         return;
@@ -152,20 +167,38 @@ fn bind_knowledge(dialog: HtmlDialogElement) {
             else {
                 return;
             };
+            // The actual enrollment subview owns this modal. Do not let
+            // a covered Knowledge control (or an already queued submit)
+            // start a request, even if its DOM visibility was disturbed.
+            if agent_enrollment::blocks_navigation(&dialog) {
+                if target.closest("section[aria-labelledby='project-knowledge-title']").ok().flatten()
+                    .is_some_and(|section| dialog.contains(Some(&section))) {
+                    event.prevent_default();
+                }
+                return;
+            }
             let action = if search {
                 (target.id() == "project-knowledge-search").then_some(KnowledgeAction::Search)
             } else {
-                target
+                let Some(button) = target
                     .closest("button")
                     .ok()
                     .flatten()
                     .filter(|button| dialog.contains(Some(button)))
-                    .and_then(|button| match button.id().as_str() {
-                        "project-knowledge-list" => Some(KnowledgeAction::List),
-                        "project-knowledge-previous" => Some(KnowledgeAction::Previous),
-                        "project-knowledge-next" => Some(KnowledgeAction::Next),
-                        _ => None,
-                    })
+                else {
+                    return;
+                };
+                match button.id().as_str() {
+                    "project-knowledge-edit-query" => {
+                        event.prevent_default();
+                        edit_knowledge_query(&dialog, &scope, &state);
+                        return;
+                    }
+                    "project-knowledge-list" => Some(KnowledgeAction::List),
+                    "project-knowledge-previous" => Some(KnowledgeAction::Previous),
+                    "project-knowledge-next" => Some(KnowledgeAction::Next),
+                    _ => None,
+                }
             };
             if let Some(action) = action {
                 event.prevent_default();
@@ -177,6 +210,7 @@ fn bind_knowledge(dialog: HtmlDialogElement) {
         dialog,
         click: listener(false),
         submit: listener(true),
+        list, form, result, state: Rc::clone(&state),
     };
     if bindings
         .dialog
@@ -188,6 +222,60 @@ fn bind_knowledge(dialog: HtmlDialogElement) {
             .is_ok()
     {
         KNOWLEDGE_LISTENERS.replace(Some(bindings));
+    }
+}
+
+// The enrollment subview is allowed to cover the original Knowledge UI
+// only while that exact modal's retained request state is actually settled.
+fn knowledge_pending(dialog: &HtmlDialogElement) -> bool {
+    if !current_dialog(dialog) { return true; }
+    KNOWLEDGE_LISTENERS.with_borrow(|active| {
+        let mounted = active.as_ref().filter(|binding| binding.dialog == *dialog
+            && binding.list.is_connected() && binding.form.is_connected() && binding.result.is_connected()
+            && bound_knowledge_node(dialog, "#project-knowledge-list").as_ref() == Some(&binding.list)
+            && bound_knowledge_node(dialog, "#project-knowledge-search").as_ref() == Some(&binding.form)
+            && bound_knowledge_node(dialog, "#project-knowledge-results").as_ref() == Some(&binding.result));
+        let marker = inside(dialog, "#project-knowledge-results")
+            .is_some_and(|r| r.get_attribute("aria-busy").as_deref() == Some("true"));
+        view::workspace::knowledge_blocks_enrollment(mounted.map(|b| b.state.as_ref()), marker)
+    })
+}
+
+// This is local navigation, not a read. Preserve any edits the user made
+// after the empty result, rather than restoring the last submitted query.
+fn edit_knowledge_query(
+    dialog: &HtmlDialogElement,
+    scope: &KnowledgeScope,
+    state: &RefCell<KnowledgeState>,
+) {
+    if !current_dialog(dialog) || state.borrow().pending || state.borrow().retired {
+        return;
+    }
+    if knowledge_scope().as_ref() != Some(scope) {
+        retire_knowledge(state, dialog);
+        return knowledge_feedback(dialog, KNOWLEDGE_CHANGED);
+    }
+    if let Some(input) = inside(dialog, "#project-knowledge-query")
+        .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
+    {
+        // The search field can have a mid-string caret or a backward range.
+        // DOM offsets are UTF-16 units: use them unchanged, never byte lengths.
+        let (Ok(Some(start)), Ok(Some(end)), Ok(Some(direction))) = (
+            input.selection_start(),
+            input.selection_end(),
+            input.selection_direction(),
+        ) else {
+            return;
+        };
+        let options = web_sys::FocusOptions::new();
+        options.set_prevent_scroll(true);
+        if input.focus_with_options(&options).is_ok()
+            && input
+                .set_selection_range_with_direction(start, end, &direction)
+                .is_ok()
+        {
+            reveal_knowledge(dialog, &input);
+        }
     }
 }
 
@@ -257,6 +345,10 @@ fn knowledge_busy(dialog: &HtmlDialogElement, result: &Element, busy: bool) {
 }
 
 fn reveal_knowledge(dialog: &HtmlDialogElement, item: &Element) {
+    // Even a late read-only callback cannot scroll a sibling which the
+    // explicit enrollment subview has covered. Visible old callers retain
+    // their exact geometry and focus behavior.
+    if !item.is_connected() || !matches!(item.closest("[hidden], [inert], [aria-hidden=true]"), Ok(None)) { return; }
     let bounds = dialog.get_bounding_client_rect();
     let row = item.get_bounding_client_rect();
     let top = inside(dialog, ":scope > .title")
@@ -291,6 +383,21 @@ fn knowledge_feedback(dialog: &HtmlDialogElement, value: &str) {
     }
 }
 
+// Match the native inventory's literal-query validation. A locally invalid
+// search is not a new read and must not discard an accepted inventory page.
+fn hidden_knowledge_query_char(c: char) -> bool {
+    (c.is_control() && c != '\t')
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
+}
+
+fn invalid_knowledge_query(value: &str) -> bool {
+    value.trim().is_empty() || value.len() > 256 || value.chars().any(hidden_knowledge_query_char)
+}
+
 fn request_knowledge(
     dialog: HtmlDialogElement,
     scope: KnowledgeScope,
@@ -319,11 +426,20 @@ fn request_knowledge(
     let Some(result) = inside(&dialog, "#project-knowledge-results") else {
         return;
     };
-    result.set_text_content(None);
     if knowledge_scope().as_ref() != Some(&scope) {
         retire_knowledge(&state, &dialog);
         return knowledge_feedback(&dialog, KNOWLEDGE_CHANGED);
     }
+    // A locally rejected query is not a new read. Keep the accepted list.
+    if matches!(action, KnowledgeAction::Search)
+        && active_page.is_some()
+        && inside(&dialog, "#project-knowledge-query")
+            .and_then(|e| e.dyn_into::<HtmlInputElement>().ok())
+            .is_some_and(|input| invalid_knowledge_query(&input.value()))
+    {
+        return knowledge_feedback(&dialog, "Enter one line of text, up to 256 UTF-8 bytes.");
+    }
+    result.set_text_content(None);
     let query = if offset.is_none() {
         state.borrow_mut().visible_page = None;
         knowledge_pages(&dialog, None, false);
@@ -333,10 +449,7 @@ fn request_knowledge(
             return;
         };
         let value = input.value();
-        if value.trim().is_empty()
-            || value.len() > 256
-            || value.chars().any(|c| c.is_control() && c != '\t')
-        {
+        if invalid_knowledge_query(&value) {
             return knowledge_feedback(&dialog, "Enter one line of text, up to 256 UTF-8 bytes.");
         }
         Some(value)
@@ -354,7 +467,8 @@ fn request_knowledge(
     spawn_local(async move {
         // The task may start after the owner dismissed the dialog; do not
         // initiate even a read if it no longer owns this view.
-        let reply = if current_dialog(&dialog) && knowledge_scope().as_ref() == Some(&scope) {
+        let reply = if current_dialog(&dialog) && !agent_enrollment::blocks_navigation(&dialog)
+            && knowledge_scope().as_ref() == Some(&scope) {
             let mut input = json!({"projectId": scope.project, "expectedRevision": scope.revision});
             if let Some(query) = &query {
                 input["query"] = json!(query);
@@ -466,12 +580,24 @@ fn restore_focus() {
     }
 }
 
+pub(super) fn notes_rebind_blocked() -> bool {
+    project_notes::rebind_blocked() || agent_enrollment::rebind_blocked()
+}
+
+fn close_dialog(dialog: &HtmlDialogElement) {
+    agent_enrollment::retire_dialog(dialog);
+    project_notes::retire_dialog(dialog);
+    KNOWLEDGE_LISTENERS.take();
+    dialog.close();
+    dialog.remove();
+    restore_focus();
+}
+
 pub(super) fn close() {
     if let Some(dialog) = element(ID).and_then(|el| el.dyn_into::<HtmlDialogElement>().ok()) {
-        KNOWLEDGE_LISTENERS.take();
-        dialog.close();
-        dialog.remove();
-        restore_focus();
+        if !project_notes::guard_close(&dialog) && !agent_enrollment::guard_close(&dialog) {
+            close_dialog(&dialog);
+        }
     }
 }
 
@@ -483,6 +609,8 @@ pub(super) fn closed(ev: &Event) {
         .and_then(|t| t.dyn_into::<HtmlDialogElement>().ok())
     {
         if dialog.id() == ID && dialog.is_connected() && !dialog.open() {
+            agent_enrollment::retire_dialog(&dialog);
+            project_notes::retire_dialog(&dialog);
             KNOWLEDGE_LISTENERS.take();
             dialog.remove();
             restore_focus();
@@ -631,9 +759,12 @@ pub(super) fn go(id: Option<&str>) {
     let Some(name) = id.filter(|id| view::workspace::destination(id)) else {
         return;
     };
-    if !element(ID).is_some_and(|el| el.has_attribute("open"))
-        || rebind::preparing()
+    let Some(dialog) = element(ID).and_then(|el| el.dyn_into::<HtmlDialogElement>().ok())
+        .filter(current_dialog) else { return; };
+    if rebind::preparing()
         || !SESSION.with_borrow(|s| s.paired && s.ready && s.data.is_some())
+        || project_notes::guard_close(&dialog)
+        || agent_enrollment::blocks_navigation(&dialog)
     {
         return;
     }
@@ -649,9 +780,51 @@ pub(super) fn go(id: Option<&str>) {
         }
         return;
     }
-    close();
+    close_dialog(&dialog);
     if SESSION.with_borrow(|s| s.nav) {
         toggle_navigation(false);
     }
     action(name, None);
+}
+
+#[cfg(test)]
+mod knowledge_query_tests {
+    use super::*;
+
+    #[test]
+    fn knowledge_query_rejects_each_native_hidden_range_before_a_read() {
+        for (start, end) in [
+            (0x00ad, 0x00ad),
+            (0x061c, 0x061c),
+            (0x200b, 0x200f),
+            (0x2028, 0x202e),
+            (0x2060, 0x206f),
+            (0xfeff, 0xfeff),
+        ] {
+            for code in start..=end {
+                let marker = char::from_u32(code).unwrap();
+                assert!(invalid_knowledge_query(&marker.to_string()));
+                assert!(invalid_knowledge_query(&format!("a{marker}b")));
+            }
+        }
+        for value in ["a\0b", "a\nb", "a\rb", "a\u{7f}b", "a\u{0085}b"] {
+            assert!(invalid_knowledge_query(value));
+        }
+    }
+
+    #[test]
+    fn knowledge_query_keeps_literal_unicode_tab_and_exact_utf8_byte_limits() {
+        for value in ["Kiểm thử\t中文", "điều kiện 🦀", "a\u{0301}b", "\tvalid\t", "a\u{202f}b"] {
+            assert!(!invalid_knowledge_query(value));
+        }
+        for value in ["", " \t ", "\u{2003}"] {
+            assert!(invalid_knowledge_query(value));
+        }
+        assert!(!invalid_knowledge_query(&"x".repeat(256)));
+        assert!(invalid_knowledge_query(&"x".repeat(257)));
+        let exact = format!("{}x", "ệ".repeat(85));
+        assert_eq!(exact.len(), 256);
+        assert!(!invalid_knowledge_query(&exact));
+        assert!(invalid_knowledge_query(&format!("{exact}x")));
+    }
 }

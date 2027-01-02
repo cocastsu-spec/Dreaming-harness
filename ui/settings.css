@@ -1,10 +1,17 @@
 /* The title and view switcher stay in reach as long profile lists scroll. */
-#inspector > .title {
+#inspector-surface {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+#inspector-surface > .title {
   flex: none;
   height: var(--toolbar-height);
   padding: 0 10px 0 16px;
 }
-#inspector > .title button,
+#inspector-surface > .title button,
 #profile-editor > .title button {
   color: var(--muted);
   width: 30px;
@@ -366,10 +373,10 @@ button.create-profile,
   }
 }
 @media (max-width: 720px) {
-  .tabs button, .scope-tabs button, #inspector > .title button, #detail-unsaved button {
+  .tabs button, .scope-tabs button, #inspector-surface > .title button, #detail-unsaved button {
     min-height: 44px;
   }
-  #inspector > .title button { width: 44px; }
+  #inspector-surface > .title button { width: 44px; }
 }
 @media (max-width: 344px) {
   .tabs {
@@ -711,8 +718,11 @@ button.create-profile,
   font-size: 12px;
   font-weight: 500;
 }
-.worktree-head {
+.worktree-head, .worktree-observation-commit {
   font-variant-numeric: tabular-nums;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .worktree-confirm {
   margin: 12px 20px 16px;
@@ -1021,4 +1031,16 @@ button.create-profile,
     grid-template-columns: minmax(0, 1fr) auto;
   }
   #worktree-manager .worktree-filter-field:first-child { grid-column: 1 / -1; }
+}
+
+@media (height <= 240px) {
+  .settings-dialog[open] {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scroll-padding-block: 12px;
+  }
+  .settings-dialog > .settings-scroll {
+    flex: none;
+    overflow: visible;
+  }
 }

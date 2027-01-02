@@ -143,6 +143,30 @@
 #project-nav .rail .row:hover {
   color: var(--text);
 }
+/* The button already describes the status; keep its text nodes objective-only. */
+#mission-list > .row[data-action="mission"] > small[data-state] {
+  min-width: 0;
+  max-width: 40%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+}
+#mission-list > .row[data-action="mission"] > small[data-state]::after {
+  content: attr(data-state);
+}
+/* The status dot keeps its existing final position. An unsent draft belongs
+   to this particular row, not to the currently open composer. */
+#chat-list .row[data-draft]::after {
+  content: "Draft";
+  flex: none;
+  font-size: 11px;
+  line-height: 16px;
+  margin-left: auto;
+  color: var(--muted);
+}
+#chat-list .row[data-draft] i {
+  margin-left: 0;
+}
 .rail .row:focus-visible,
 #matches button:focus-visible {
   outline-offset: -2px;

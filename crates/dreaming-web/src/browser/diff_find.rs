@@ -65,6 +65,78 @@ pub(super) fn input(target: &Element) {
     }
 }
 
+// Bulk disclosure is local to this mounted toolbar. Validate the whole
+// target set first. Hidden rows contribute only to the list-size bound;
+// their content, focus and open state are never examined or changed.
+fn bulk_rows(root: &Element, button: &Element, expand: bool) -> Option<Vec<Element>> {
+    let history = document().get_element_by_id("chat-history")?;
+    if !root.is_connected()
+        || root.parent_element()? != history
+        || !root.matches(PATCH).ok()?
+        || button.closest("[hidden], [inert]").ok()?.is_some()
+        || button.has_attribute("disabled")
+        || button.get_attribute("data-diff-step")?.as_str() != if expand { "expand" } else { "collapse" }
+    {
+        return None;
+    }
+    let nav = root.query_selector(":scope > .diff-find > .diff-nav").ok()??;
+    if button.parent_element()? != nav {
+        return None;
+    }
+    let total = root.query_selector_all(":scope > .diff-file").ok()?.length();
+    if !(8..=64).contains(&total) {
+        return None;
+    }
+    let visible = root.query_selector_all(":scope > .diff-file:not([hidden])").ok()?;
+    if visible.length() == 0 || visible.length() > total {
+        return None;
+    }
+    (0..visible.length()).map(|i| {
+        let row = visible.item(i)?.dyn_into::<Element>().ok()?;
+        if !row.matches("details.diff-file:not([inert]):not([name])").ok()?
+            || !row.first_element_child()?.matches("summary:not([hidden]):not([inert])").ok()?
+        {
+            return None;
+        }
+        Some(row)
+    }).collect()
+}
+
+fn bulk(root: &Element, button: &Element, expand: bool) -> Option<()> {
+    let rows = bulk_rows(root, button, expand)?;
+    if !expand {
+        let active = document().active_element()?;
+        for row in &rows {
+            if row.has_attribute("open") && *row != active && row.contains(Some(&active)) {
+                let summary = row.first_element_child()?.dyn_into::<HtmlElement>().ok()?;
+                if !summary.contains(Some(&active)) {
+                    // Native activation normally leaves focus on the toolbar.
+                    // Move it only if the operation would hide it. Focus can
+                    // invoke synchronous handlers, so verify the target set again.
+                    let opts = web_sys::FocusOptions::new();
+                    opts.set_prevent_scroll(true);
+                    summary.focus_with_options(&opts).ok()?;
+                    if document().active_element()? != *summary.as_ref()
+                        || bulk_rows(root, button, expand)? != rows
+                        || row.first_element_child()? != *summary.as_ref()
+                    {
+                        return None;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    for row in rows {
+        if expand && !row.has_attribute("open") {
+            row.set_attribute("open", "").ok()?;
+        } else if !expand && row.has_attribute("open") {
+            row.remove_attribute("open").ok()?;
+        }
+    }
+    Some(())
+}
+
 pub(super) fn click(target: &Element) -> bool {
     fn reveal(target: &Element) -> Option<()> {
         let button = target.closest("button[data-diff-step]").ok()??;
@@ -73,6 +145,8 @@ pub(super) fn click(target: &Element) -> bool {
             return None;
         }
         let backward = match button.get_attribute("data-diff-step")?.as_str() {
+            "expand" => return bulk(&root, &button, true),
+            "collapse" => return bulk(&root, &button, false),
             "previous" => true,
             "next" => false,
             _ => return None,

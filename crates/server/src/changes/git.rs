@@ -138,8 +138,12 @@ impl Git<'_> {
 
     pub(super) fn policy(&self) -> Option<String> {
         let config = self.project.join(".git/config");
+        Self::policy_text(&self.config(&config)?)
+    }
+
+    pub(super) fn policy_text(raw: &[u8]) -> Option<String> {
         let mut text = String::from("[core]\n bare = false\n");
-        for pair in rows(&self.config(&config)?)? {
+        for pair in rows(raw)? {
             let mut parts = pair.splitn(2, |b| *b == b'\n');
             let key = std::str::from_utf8(parts.next()?).ok()?;
             let v = parts.next().unwrap_or(b"true");
@@ -166,14 +170,25 @@ impl Git<'_> {
                 key,
                 "core.autocrlf" | "core.filemode" | "core.ignorecase" | "core.symlinks"
             ) {
-                if !matches!(v, b"true" | b"false" | b"input") {
+                // Emit only canonical literals, not bytes from the source config.
+                let value = if v.eq_ignore_ascii_case(b"true")
+                    || v.eq_ignore_ascii_case(b"yes")
+                    || v.eq_ignore_ascii_case(b"on")
+                    || v == b"1"
+                {
+                    "true"
+                } else if v.eq_ignore_ascii_case(b"false")
+                    || v.eq_ignore_ascii_case(b"no")
+                    || v.eq_ignore_ascii_case(b"off")
+                    || v == b"0"
+                {
+                    "false"
+                } else if key == "core.autocrlf" && v == b"input" {
+                    "input"
+                } else {
                     return None;
-                }
-                text.push_str(&format!(
-                    " {} = {}\n",
-                    &key[5..],
-                    std::str::from_utf8(v).ok()?
-                ));
+                };
+                text.push_str(&format!(" {} = {}\n", &key[5..], value));
             }
         }
         // Never copy the owner's config, authentication details or any executable setting.

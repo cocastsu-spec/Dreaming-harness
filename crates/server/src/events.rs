@@ -22,6 +22,7 @@ struct Follow {
     revisions: watch::Receiver<u64>,
     chats: watch::Receiver<()>,
     initial: bool,
+    chat_first: bool,
     until: Instant,
     _slot: OwnedSemaphorePermit,
 }
@@ -31,13 +32,24 @@ impl Follow {
         let chat = if self.initial {
             false
         } else {
-            // A single bounded feed. Do not let a token burst starve a
-            // workspace revision, and never queue text or grants per tab.
+            // A single bounded feed. Initially prefer the revision; after
+            // each regular emission prefer the other source on the next
+            // tie. Either ready source can still proceed on its own.
+            // Retain the original order for an already closed chat watch.
+            let chat_first = self.chat_first && self.chats.has_changed().is_ok();
             timeout_at(self.until, async {
-                tokio::select! {
-                    biased;
-                    result = self.revisions.changed() => result.map(|_| false),
-                    result = self.chats.changed() => result.map(|_| true),
+                if chat_first {
+                    tokio::select! {
+                        biased;
+                        result = self.chats.changed() => result.map(|_| true),
+                        result = self.revisions.changed() => result.map(|_| false),
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        result = self.revisions.changed() => result.map(|_| false),
+                        result = self.chats.changed() => result.map(|_| true),
+                    }
                 }
             })
             .await
@@ -48,6 +60,11 @@ impl Follow {
         // Recheck even when a value is already buffered in the watch channel.
         if Instant::now() >= self.until || self.revisions.has_changed().is_err() {
             return None;
+        }
+        // Connecting is not a regular emission for fairness: the first
+        // simultaneous invalidations still prefer the workspace revision.
+        if !self.initial {
+            self.chat_first = !chat;
         }
         self.initial = false;
         if chat {
@@ -90,6 +107,7 @@ pub(super) async fn events(
         revisions: host.revisions,
         chats: host.native.changes(),
         initial: true,
+        chat_first: false,
         until,
         _slot: slot,
     };
@@ -113,6 +131,7 @@ mod tests {
             revisions,
             chats,
             initial: false,
+            chat_first: false,
             until: Instant::now() - Duration::from_secs(1),
             _slot: slots.clone().try_acquire_owned().unwrap(),
         };
@@ -130,6 +149,7 @@ mod tests {
             revisions,
             chats,
             initial: true,
+            chat_first: false,
             until: Instant::now() + Duration::from_secs(2),
             _slot: slots.clone().try_acquire_owned().unwrap(),
         };
@@ -147,5 +167,146 @@ mod tests {
         assert_eq!(slots.available_permits(), 0);
         drop(follow);
         assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_invalidations_alternate_even_while_both_refill() {
+        let (tx, revisions) = watch::channel(0);
+        let (changed, chats) = watch::channel(());
+        let slots = Arc::new(Semaphore::new(1));
+        let follow = Follow {
+            revisions,
+            chats,
+            initial: true,
+            chat_first: false,
+            until: Instant::now() + Duration::from_secs(60),
+            _slot: slots.clone().try_acquire_owned().unwrap(),
+        };
+
+        // Initial latest revision, not a chat invalidation or preference flip.
+        tx.send_replace(1);
+        tx.send_replace(2);
+        changed.send_replace(());
+        let (_, mut follow) = follow.next().await.unwrap();
+        assert_eq!(*follow.revisions.borrow(), 2);
+        assert!(!follow.revisions.has_changed().unwrap());
+        assert!(follow.chats.has_changed().unwrap());
+
+        for cycle in 0..32u64 {
+            let latest = 4 + cycle * 3;
+            tx.send_replace(latest - 1);
+            tx.send_replace(latest);
+            changed.send_replace(());
+            changed.send_replace(());
+            assert!(follow.revisions.has_changed().unwrap() && follow.chats.has_changed().unwrap());
+
+            // Both ready: revision first on connect and after every chat.
+            let (_, after_revision) = follow.next().await.unwrap();
+            assert_eq!(*after_revision.revisions.borrow(), latest);
+            assert!(!after_revision.revisions.has_changed().unwrap());
+            assert!(after_revision.chats.has_changed().unwrap());
+
+            // Refill revision before polling again. Chat must still proceed;
+            // it must leave that newer revision unseen for the next poll.
+            tx.send_replace(latest + 1);
+            assert!(after_revision.revisions.has_changed().unwrap()
+                && after_revision.chats.has_changed().unwrap());
+            let (_, after_chat) = after_revision.next().await.unwrap();
+            assert!(!after_chat.chats.has_changed().unwrap());
+            assert!(after_chat.revisions.has_changed().unwrap());
+            assert_eq!(*after_chat.revisions.borrow(), latest + 1);
+            assert_eq!(slots.available_permits(), 0);
+            follow = after_chat;
+        }
+
+        // Drain exactly the latest buffered revision, then prove that a
+        // nonpreferred lone revision and a nonpreferred lone chat each
+        // proceed in the next call without another producer event.
+        let (_, follow) = follow.next().await.unwrap();
+        assert!(!follow.revisions.has_changed().unwrap());
+        assert!(!follow.chats.has_changed().unwrap());
+        tx.send_replace(500);
+        let (_, follow) = follow.next().await.unwrap();
+        assert_eq!(*follow.revisions.borrow(),500);
+        assert!(!follow.revisions.has_changed().unwrap());
+        changed.send_replace(());
+        let (_, follow) = follow.next().await.unwrap();
+        assert!(!follow.chats.has_changed().unwrap());
+        changed.send_replace(());
+        let (_, follow) = follow.next().await.unwrap();
+        assert!(!follow.chats.has_changed().unwrap());
+        assert!(!follow.revisions.has_changed().unwrap());
+        drop(follow);
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn chat_priority_does_not_emit_after_expiry_or_revision_close() {
+        for expire in [true, false] {
+            let (tx, revisions) = watch::channel(0);
+            let (changed, chats) = watch::channel(());
+            let slots = Arc::new(Semaphore::new(1));
+            let follow = Follow {
+                revisions,
+                chats,
+                initial: false,
+                chat_first: false,
+                until: Instant::now() + Duration::from_secs(60),
+                _slot: slots.clone().try_acquire_owned().unwrap(),
+            };
+            tx.send_replace(1);
+            let (_, mut follow) = follow.next().await.unwrap();
+            assert!(follow.chat_first);
+            tx.send_replace(2);
+            changed.send_replace(());
+            if expire {
+                follow.until = Instant::now();
+            } else {
+                drop(tx);
+            }
+            assert!(follow.next().await.is_none());
+            assert_eq!(slots.available_permits(),1);
+        }
+    }
+
+    #[tokio::test]
+    async fn already_closed_chat_preserves_revision_first_then_releases_slot() {
+        for final_buffered_chat in [false, true] {
+            let (tx, revisions) = watch::channel(0);
+            let (changed, chats) = watch::channel(());
+            let slots = Arc::new(Semaphore::new(1));
+            let follow = Follow {
+                revisions,
+                chats,
+                initial: false,
+                chat_first: false,
+                until: Instant::now() + Duration::from_secs(60),
+                _slot: slots.clone().try_acquire_owned().unwrap(),
+            };
+            tx.send_replace(1);
+            let (_, follow) = follow.next().await.unwrap();
+            assert!(follow.chat_first);
+            if final_buffered_chat {
+                changed.send_replace(());
+            }
+            drop(changed);
+            tx.send_replace(2);
+            let (_, follow) = follow.next().await.unwrap();
+            assert_eq!(*follow.revisions.borrow(), 2);
+            assert!(!follow.revisions.has_changed().unwrap());
+            let follow = if final_buffered_chat {
+                // has_changed() reports a closed watch, but changed() still
+                // returns its final unseen value. The fallback order does
+                // not suppress it when no new revision is pending.
+                let (_, follow) = follow.next().await.unwrap();
+                assert!(!follow.chat_first);
+                assert!(!follow.revisions.has_changed().unwrap());
+                follow
+            } else {
+                follow
+            };
+            assert!(follow.next().await.is_none());
+            assert_eq!(slots.available_permits(), 1);
+        }
     }
 }

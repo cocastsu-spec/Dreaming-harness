@@ -18,7 +18,136 @@ pub(super) struct Approvals {
     decisions: Vec<(String, bool)>,
 }
 
+// Display proof only. It is deliberately not serializable and is never used
+// to authorize or execute a setup. A later owner projection may copy these
+// already-declared facts; the setup gate and its hash stay unchanged.
+#[allow(dead_code)] // no display consumer until the separate projection is wired
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TaskReviewSetupProof<'a> {
+    pub(crate) base_commit: &'a str,
+    pub(crate) candidate_commit: &'a str,
+    pub(crate) candidate_digest: &'a str,
+}
+
 impl Plan {
+    #[allow(dead_code)] // source-only prerequisite for a subsequent projection
+    pub(crate) fn task_review_setup_proof<'a>(
+        &'a self,
+        m: &'a Mission,
+        profiles: &ProfileService,
+    ) -> Option<TaskReviewSetupProof<'a>> {
+        let [job] = self.jobs.as_slice() else {
+            return None;
+        };
+        if self.phase != "awaiting_approval"
+            || m.status() != Status::Running
+            || self.stage.is_some()
+            || m.pending().len() != 1
+            || self.team.len() != 3
+            || !self.approvals.proposals.is_empty()
+            || job.intent.kind != "review.start"
+            || !matches!(self.base.len(), 40 | 64)
+            || !self.base.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+
+        // Recheck the exact historical team, not the current edited profile.
+        // mission_profile also excludes archived profiles; a digest alone is
+        // not evidence of an admitted, still-unarchived profile revision.
+        let mut identities = std::collections::BTreeSet::new();
+        for (key, role) in [
+            ("lead", Role::Lead),
+            ("engineer", Role::Engineer),
+            ("reviewer", Role::Reviewer),
+        ] {
+            let member = self.team.get(key)?;
+            let pin = member.pin();
+            let tree = tree_id(m, if role == Role::Lead { m.lead() } else { key });
+            let profile = profiles.mission_profile(pin).ok()?;
+            if !identities.insert(pin.profile_id.as_str())
+                || !Self::exact_team_pin(member, role, &tree)
+                || !Self::matches_worker_profile(member, profile, role)
+            {
+                return None;
+            }
+        }
+        let lead = self.team.get("lead")?;
+        let saved = profiles.lead_view(m)?;
+        let pin = lead.pin();
+        let snapshot = lead.snapshot();
+        let mode = match snapshot.mode {
+            Mode::Supervised => "supervised",
+            Mode::Ask => "ask",
+            Mode::FullAccess => "full_access",
+        };
+        if saved.profile_id != pin.profile_id
+            || saved.profile_version != pin.profile_version
+            || saved.manifest_digest != pin.manifest_digest
+            || saved.runtime != snapshot.runtime
+            || saved.provider != snapshot.provider_instance
+            || saved.model != snapshot.requested_model
+            || saved.permission_mode != mode
+            || saved.requested_reasoning() != Some(snapshot.reasoning.as_deref())
+        {
+            return None;
+        }
+
+        // The immutable Reviewer seed may allocate only the actual actor's
+        // derived tree. No new resolution, filesystem read or role fallback.
+        let seed = self.team.get("reviewer")?;
+        let job_pin = job.manifest.pin();
+        let mut expected = seed.snapshot().clone();
+        expected.worktree = tree_id(m, &job.actor);
+        if seed.snapshot().mode != Mode::Supervised
+            || job_pin.profile_id != seed.pin().profile_id
+            || job_pin.profile_version != seed.pin().profile_version
+            || job.manifest.snapshot() != &expected
+            || !Self::exact_team_pin(&job.manifest, Role::Reviewer, &expected.worktree)
+        {
+            return None;
+        }
+
+        // The native workflow::writer derives the task actor independently
+        // from the mission/task identity (never from the stored assignment).
+        // Mirror that exact nonempty TASK formula here: a mutually consistent
+        // alternate actor/tree/pin is not the actor assigned by this broker.
+        // The integration writer is intentionally excluded.
+        let task_id = job.intent.payload.get("task_id")?.as_str()?;
+        if task_id.is_empty() {
+            return None;
+        }
+        let task = m.task(task_id)?;
+        let engineer_actor = format!(
+            "engineer:{}",
+            sha256(format!("{}\0{task_id}", m.id()).as_bytes())
+        );
+        if task.engineer()? != engineer_actor.as_str() {
+            return None;
+        }
+        let engineer_tree = tree_id(m, &engineer_actor);
+        // The SLP companion then compares the exact current private
+        // assignment and attempt; no receipt chronology, skills reread
+        // or synthetic authority Manifest.
+        let engineer_seed = self.team.get("engineer")?;
+        let candidate = m.pending_review_candidate_with_engineer(
+            &job.intent, &job.actor, &job.manifest,
+            &engineer_actor, &engineer_tree, engineer_seed,
+        )?;
+        if candidate.commit.len() != self.base.len() {
+            return None;
+        }
+        let gate = self.approval(m)?;
+        if self.approvals.decisions.iter().any(|(id, _)| id == &gate.id) {
+            return None;
+        }
+        Some(TaskReviewSetupProof {
+            base_commit: &self.base,
+            candidate_commit: &candidate.commit,
+            candidate_digest: &candidate.digest,
+        })
+    }
+
     fn gate(&self, m: &Mission) -> Result<Option<MissionApproval>> {
         if self.jobs.is_empty() {
             return Ok(None);

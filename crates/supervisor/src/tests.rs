@@ -435,6 +435,84 @@ fn scope(c: &Context) -> Scope<'_> {
 }
 
 #[test]
+fn attachment_metadata_borrows_exact_chat_and_preserves_capped_pages() {
+    let mut r = init();
+    for i in 1..=300 {
+        r.observe(&key(), 1, fact(i, Activity::Task)).unwrap();
+    }
+
+    // Distinct real registry slots sharing the thread ID, not just missing keys.
+    let mut owner = ctx("other-owner", 0);
+    owner.owner_id = "other".into();
+    owner.approved_profile.as_mut().unwrap().profile_version = 3;
+    owner.grant_ceiling.clear();
+    r.execute(scope(&owner), attach()).unwrap();
+    let mut project = ctx("other-project", 0);
+    project.project_id = "other".into();
+    project.approved_profile.as_mut().unwrap().profile_version = 4;
+    project.grant_ceiling.clear();
+    r.execute(scope(&project), attach()).unwrap();
+    r.execute(scope(&ctx("ordinary-local-question", 1)), ask())
+        .unwrap();
+
+    let c = ctx("read", 1);
+    let before = to_value(&r).unwrap();
+    assert_eq!(r.panel(&key()).unwrap().observations.len(), 256);
+    let first = r.read(scope(&c), None, 25).unwrap();
+    assert_eq!(
+        first.panel.observations,
+        (276..=300)
+            .map(|i| fact(i, Activity::Task))
+            .collect::<Vec<_>>()
+    );
+    let mark = first.next.as_ref().unwrap();
+    let next = r.read(scope(&c), Some(mark), 25).unwrap();
+    assert_eq!(
+        next.panel.observations,
+        (251..=275)
+            .map(|i| fact(i, Activity::Task))
+            .collect::<Vec<_>>()
+    );
+
+    for k in [
+        key(),
+        ChatKey {
+            owner_id: owner.owner_id,
+            ..key()
+        },
+        ChatKey {
+            project_id: project.project_id,
+            ..key()
+        },
+    ] {
+        let chat = r.chats.iter().find(|chat| chat.key == k).unwrap();
+        let panel = r.panel(&k).unwrap();
+        let AttachmentMetadata {
+            profile,
+            grants,
+            generation,
+            enabled,
+        } = r.attachment_metadata(&k).unwrap();
+        assert!(std::ptr::eq(profile, &chat.profile));
+        assert!(std::ptr::eq(grants, chat.grants.as_slice()));
+        assert_eq!(profile, &panel.profile);
+        assert_eq!(grants, panel.grants.as_slice());
+        assert_eq!(generation, panel.generation);
+        assert_eq!(enabled, panel.enabled);
+    }
+    assert!(r
+        .attachment_metadata(&ChatKey {
+            owner_id: "other".into(),
+            project_id: "other".into(),
+            ..key()
+        })
+        .is_none());
+    assert_eq!(to_value(&r).unwrap(), before);
+    assert_eq!(r.read(scope(&c), None, 25).unwrap(), first);
+    assert_eq!(r.read(scope(&c), Some(mark), 25).unwrap(), next);
+}
+
+#[test]
 fn workspace_attach_uses_server_chat_and_round_trips_in_one_registry() {
     let mut r = Registry::default();
     let c = ctx("call", 0);

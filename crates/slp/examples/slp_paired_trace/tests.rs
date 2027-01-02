@@ -266,3 +266,34 @@ fn children_need_a_preceding_parent_in_the_same_arm() {
     p["mission"]["run"]["turns"][1]["start_ms"] = json!(0);
     assert_eq!(inspect(&p), Err("invalid_lineage"));
 }
+
+#[test]
+fn gateway_preflight_is_not_a_dreaming_turn_or_a_terminal_outcome() {
+    // Synthetic, redacted gateway-only observation; no Dreaming dispatch receipt.
+    let preflight = json!({"responses_http":200, "upstream_calls":1, "marker_seen":true});
+    for absent in [&["direct"][..], &["mission"][..], &["direct", "mission"][..]] {
+        let mut pair: Value = serde_json::from_slice(FIXTURE).unwrap();
+        for &arm in absent {
+            pair[arm]["route"] = json!("missing_runtime");
+            pair[arm]["run"] = Value::Null;
+        }
+        let (report, code) = inspect(&pair).unwrap();
+        assert_eq!((code, &report["status"]), (3, &json!("fixture_only")));
+        for arm in ["direct", "mission"] {
+            if absent.contains(&arm) {
+                assert!(report[arm]["issues"].as_array().unwrap().contains(&json!("missing_run")));
+                for field in ["turns", "outcome", "wall_ms", "tokens"] {
+                    assert!(report[arm].get(field).is_none(), "{arm}.{field}");
+                }
+                // Substituting the gateway response itself, even for one missing arm,
+                // must not produce either a valid run or a comparable pair.
+                let mut substituted = pair.clone();
+                substituted[arm]["run"] = preflight.clone();
+                assert_eq!(inspect(&substituted), Err("invalid_schema"));
+            } else {
+                // Preserve this arm's own fixture ledger; never borrow its turns.
+                assert_eq!(report[arm]["turns"], pair[arm]["run"]["observed_turn_count"]);
+            }
+        }
+    }
+}
